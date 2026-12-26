@@ -593,7 +593,7 @@ func (v *exactView) mayShareRestName(name string) bool {
 }
 
 func (v *exactView) excludesAnySharedRest(p *keyPart, extraCount int) bool {
-	if extraCount == 0 || (len(v.index) == 0 && len(v.sourcesReplaced) == 0) {
+	if extraCount == 0 || (len(v.index) == 0 && len(v.sourcesReplaced) == 0 && len(v.poolOwnedClaimed) == 0) {
 		return false
 	}
 	for name := range v.index {
@@ -603,6 +603,11 @@ func (v *exactView) excludesAnySharedRest(p *keyPart, extraCount int) bool {
 	}
 	for name := range v.sourcesReplaced {
 		if len(p.byName[name]) > 0 && v.mayShareRestName(name) {
+			return true
+		}
+	}
+	for name := range v.poolOwnedClaimed {
+		if len(p.byName[name]) > 0 {
 			return true
 		}
 	}
@@ -634,7 +639,7 @@ func (v *exactView) filterExcludedShared(in []*models.Mock) ([]*models.Mock, boo
 			continue
 		}
 		_, rep := v.sourcesReplaced[mk.Name]
-		if (v.holds(mk.Name) || rep) && !mk.IsProtocolPhase() {
+		if (v.holds(mk.Name) || rep || v.poolOwnedClaimedHidden(mk)) && !mk.IsProtocolPhase() {
 			continue
 		}
 		out = append(out, mk)
@@ -755,7 +760,7 @@ func (v *exactView) declaredInPool(mk *models.Mock) bool {
 // outside every test in the staging: the part of shows that changes while the
 // view is in force.
 func (v *exactView) unspentNow(mk *models.Mock) bool {
-	return !v.spentIn(mk.Name) && !v.spentOutside(mk.Name)
+	return !v.spentIn(mk.Name) && !v.spentOutside(mk.Name) && !v.poolOwnedClaimedHidden(mk)
 }
 
 // spentIn reports whether a parser spent name in v (exactView.spent). It takes

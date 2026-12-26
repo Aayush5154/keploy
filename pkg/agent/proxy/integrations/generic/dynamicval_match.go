@@ -981,6 +981,7 @@ type genericDynamicEchoState struct {
 	amqpUnitUsed                 map[string][]bool
 	stagedSnaps                  map[genericStagedSnapKey]*genericStagedSnapshot
 	stagedSnapOrder              []genericStagedSnapKey
+	viewEndHooked                map[genericDynamicScopeKey]struct{}
 	preparedSelectIDs            map[string]struct{}
 	preparedSelectScanned        bool
 	preparedSelectGen            uint64
@@ -1469,6 +1470,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
+		s.viewEndHooked = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !s.preparedSelectHasGen || curGen != s.preparedSelectGen {
 			s.preparedSelectIDs = nil
@@ -1522,6 +1524,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.amqpUnitUsed = nil
 		s.stagedSnaps = nil
 		s.stagedSnapOrder = nil
+		s.viewEndHooked = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !s.preparedSelectHasGen || curGen != s.preparedSelectGen {
 			s.preparedSelectIDs = nil
@@ -1608,6 +1611,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.amqpUnitUsed = nil
 		st.stagedSnaps = nil
 		st.stagedSnapOrder = nil
+		st.viewEndHooked = nil
 		curGen, hasGen := integrations.RecordedSetGenOf(db)
 		if !hasGen || !st.preparedSelectHasGen || curGen != st.preparedSelectGen {
 			st.preparedSelectIDs = nil
@@ -1659,7 +1663,82 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 	if needArm {
 		st.armWhenRestaged(db)
 	}
+	if hasScope {
+		st.ensureViewEndHook(db, scopeKey)
+	}
 	return st, epoch, scopeKey, hasScope
+}
+
+func isGenericExactTestView(db integrations.MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	sv, ok := integrations.SequenceViewOf(db)
+	return ok && sv.Cursor != nil && sv.Test != ""
+}
+
+// dropScope releases all cached snapshots and per-test scope bindings for
+// scopeKey once its exact test view ends, without disturbing any open test.
+func (s *genericDynamicEchoState) dropScope(scopeKey genericDynamicScopeKey) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.scopes, scopeKey)
+	if len(s.scopeOrder) > 0 {
+		out := s.scopeOrder[:0]
+		for _, k := range s.scopeOrder {
+			if k != scopeKey {
+				out = append(out, k)
+			}
+		}
+		s.scopeOrder = out
+	}
+	if len(s.stagedSnaps) > 0 {
+		for k := range s.stagedSnaps {
+			if k.scope == scopeKey {
+				delete(s.stagedSnaps, k)
+			}
+		}
+		out := s.stagedSnapOrder[:0]
+		for _, k := range s.stagedSnapOrder {
+			if k.scope != scopeKey {
+				out = append(out, k)
+			}
+		}
+		s.stagedSnapOrder = out
+	}
+	delete(s.viewEndHooked, scopeKey)
+	s.mu.Unlock()
+}
+
+// ensureViewEndHook registers a one-shot AtViewEnd callback for an open exact
+// test view so its staged snapshot and scope bindings are released as soon as
+// the test closes. Returns false when the view has already ended.
+func (s *genericDynamicEchoState) ensureViewEndHook(db integrations.MockMemDb, scopeKey genericDynamicScopeKey) bool {
+	if s == nil || !isGenericExactTestView(db) {
+		return true
+	}
+	ve, ok := db.(integrations.ViewEnd)
+	if !ok {
+		return true
+	}
+	s.mu.Lock()
+	if _, hooked := s.viewEndHooked[scopeKey]; hooked {
+		s.mu.Unlock()
+		return true
+	}
+	if s.viewEndHooked == nil {
+		s.viewEndHooked = make(map[genericDynamicScopeKey]struct{}, 4)
+	}
+	s.viewEndHooked[scopeKey] = struct{}{}
+	s.mu.Unlock()
+
+	if !ve.AtViewEnd(func() { s.dropScope(scopeKey) }) {
+		s.dropScope(scopeKey)
+		return false
+	}
+	return true
 }
 
 func (s *genericDynamicEchoState) lookup(scopeKey genericDynamicScopeKey, hasScope bool, rec string) (string, bool) {
@@ -2496,7 +2575,19 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(db integrations.MockM
 	snap.ownAll = append(snap.ownAll, snap.ownUnf...)
 
 	if okPost && postGen == gen && integrations.KeptGeneration(postGen) {
+		exactTestView := isGenericExactTestView(db)
+		if exactTestView && !s.ensureViewEndHook(db, scopeKey) {
+			return snap, nil
+		}
 		s.mu.Lock()
+		if exactTestView {
+			if _, ok := db.(integrations.ViewEnd); ok {
+				if _, stillHooked := s.viewEndHooked[scopeKey]; !stillHooked {
+					s.mu.Unlock()
+					return snap, nil
+				}
+			}
+		}
 		if s.stagedSnaps == nil {
 			s.stagedSnaps = make(map[genericStagedSnapKey]*genericStagedSnapshot, 4)
 		}

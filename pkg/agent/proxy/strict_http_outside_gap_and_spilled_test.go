@@ -1,9 +1,15 @@
 package proxy
 
 import (
+	"bufio"
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1382,6 +1388,284 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 				stM, bM := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/reports/%s/1815099", atMiss), "", "", nil)
 				if stM != http.StatusBadGateway {
 					t.Fatalf("c-path never-recorded id 1815099 must refuse 502, got (%d, %q)", stM, bM)
+				}
+			})
+
+			// 17. Immediate replay (<60s after recording) with moved timestamps in
+			// body, query, and path between tests must match cleanly (not refuse
+			// during the first 60s), while a non-shifted or unrelated jump stays
+			// refused and emits time-only advice rather than "record again".
+			t.Run("outside_gap_immediate_replay_under_60s_and_time_only_advice", func(t *testing.T) {
+				for _, shift := range []time.Duration{5 * time.Second, 25 * time.Second, 55 * time.Second} {
+					t.Run(fmt.Sprintf("shift_%ds", int(shift.Seconds())), func(t *testing.T) {
+						var pool []*models.Mock
+						for n := 1; n <= 4; n++ {
+							rt := t0.Add(time.Duration(n) * 600 * time.Millisecond)
+							at := rt.UTC().Format("2006-01-02T15:04:05.000Z")
+							mBody := makeDynHTTPMock(fmt.Sprintf("imm-body-%d", n), http.MethodPost, "127.0.0.1:8097",
+								"/find", "application/json", fmt.Sprintf(`{"id":%d,"at":"%s"}`, 1811000+n, at), fmt.Sprintf("own-%d", 1811000+n), rt)
+							mQuery := makeDynHTTPMock(fmt.Sprintf("imm-query-%d", n), http.MethodGet, "127.0.0.1:8097",
+								fmt.Sprintf("/items?id=%d&at=%s", 1813000+n, at), "", "", fmt.Sprintf("own-%d", 1813000+n), rt)
+							mQuery.Spec.HTTPReq.URLParams = map[string]string{
+								"id": fmt.Sprintf("%d", 1813000+n),
+								"at": at,
+							}
+							mPath := makeDynHTTPMock(fmt.Sprintf("imm-path-%d", n), http.MethodGet, "127.0.0.1:8097",
+								fmt.Sprintf("/reports/%s/%d", at, 1815000+n), "", "", fmt.Sprintf("own-%d", 1815000+n), rt)
+							for _, m := range []*models.Mock{mBody, mQuery, mPath} {
+								m.TestModeInfo.IsFiltered = false
+								m.TestModeInfo.Lifetime = models.LifetimePerTest
+								m.TestModeInfo.LifetimeDerived = true
+								m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+								m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+							}
+							pool = append(pool, mBody, mQuery, mPath)
+						}
+						mT1 := makeDynHTTPMock("imm-tc1", http.MethodGet, "127.0.0.1:8097", "/own/1000001", "", "", "own-1000001", t0.Add(100*time.Millisecond))
+						mT1.TestModeInfo.IsFiltered = true
+						mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+						mT1.TestModeInfo.LifetimeDerived = true
+						mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+						mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						liveBase := t0.Add(shift)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+						mm.ResetForReplaySession()
+						mm.ArmSetFence()
+						all := append([]*models.Mock{mT1}, pool...)
+						wireRecordedAllForTest(mm, all)
+						mm.SetMocksWithWindow([]*models.Mock{mT1}, pool, models.BaseTime, t0.Add(20*time.Second))
+						mm.ServeExactTest("tc-imm-1", []*models.Mock{mT1})
+						names := make([]string, len(pool))
+						for i, m := range pool {
+							names[i] = m.Name
+						}
+						mm.ServeExactPool(models.PoolKeyNone, names)
+
+						h := httpint.New(zap.NewNop())
+						for n := 1; n <= 4; n++ {
+							at := liveBase.Add(time.Duration(n) * 600 * time.Millisecond).UTC().Format("2006-01-02T15:04:05.000Z")
+							stB, bB := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/find", "application/json", fmt.Sprintf(`{"id":%d,"at":"%s"}`, 1811000+n, at), nil)
+							if want := fmt.Sprintf("own-%d", 1811000+n); stB != http.StatusOK || !strings.Contains(bB, want) {
+								t.Fatalf("shift=%v n=%d body want 200 %q, got (%d, %q)", shift, n, want, stB, bB)
+							}
+							stQ, bQ := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/items?id=%d&at=%s", 1813000+n, at), "", "", nil)
+							if want := fmt.Sprintf("own-%d", 1813000+n); stQ != http.StatusOK || !strings.Contains(bQ, want) {
+								t.Fatalf("shift=%v n=%d query want 200 %q, got (%d, %q)", shift, n, want, stQ, bQ)
+							}
+							stP, bP := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/reports/%s/%d", at, 1815000+n), "", "", nil)
+							if want := fmt.Sprintf("own-%d", 1815000+n); stP != http.StatusOK || !strings.Contains(bP, want) {
+								t.Fatalf("shift=%v n=%d path want 200 %q, got (%d, %q)", shift, n, want, stP, bP)
+							}
+						}
+						// Unrelated +30m jump under a <60s clock shift must still refuse 502.
+						badAt := liveBase.Add(30 * time.Minute).UTC().Format("2006-01-02T15:04:05.000Z")
+						stBad, bBad := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/find", "application/json", fmt.Sprintf(`{"id":1811001,"at":"%s"}`, badAt), nil)
+						if stBad != http.StatusBadGateway {
+							t.Fatalf("shift=%v unrelated +30m timestamp must refuse 502, got (%d, %q)", shift, stBad, bBad)
+						}
+					})
+				}
+
+				// Verify time-only miss advice does not tell the user to record again.
+				mTime := makeDynHTTPMock("imm-advice-1", http.MethodPost, "127.0.0.1:8097",
+					"/find", "application/json", `{"id":1811001,"at":"2026-12-26T12:00:00.000Z"}`, "own-1811001", t0)
+				mTime.TestModeInfo.IsFiltered = true
+				mTime.TestModeInfo.Lifetime = models.LifetimePerTest
+				mTime.TestModeInfo.LifetimeDerived = true
+				mTime.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+				mmAdv := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mmAdv.Close)
+				mmAdv.SetExactMatching(true)
+				mmAdv.SetMockReplaySession(true)
+				mmAdv.SetAppClock(func(time.Time) (time.Time, bool) { return t0.Add(5 * time.Second), true })
+				mmAdv.ResetForReplaySession()
+				mmAdv.ArmSetFence()
+				wireRecordedAllForTest(mmAdv, []*models.Mock{mTime})
+				mmAdv.SetMocksWithWindow([]*models.Mock{mTime}, nil, t0.Add(-time.Second), t0.Add(time.Second))
+				mmAdv.ServeExactTest("tc-adv-1", []*models.Mock{mTime})
+				hAdv := httpint.New(zap.NewNop())
+				rawAdv := makeRawReq(http.MethodPost, "127.0.0.1:8097", "/find", "application/json", `{"id":1811001,"at":"2026-12-26T12:00:05.000Z"}`, nil)
+				appConn, agentConn := net.Pipe()
+				advCtx, advCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer advCancel()
+				advDone := make(chan error, 1)
+				go func() {
+					advDone <- hAdv.MockOutgoing(advCtx, agentConn, &models.ConditionalDstCfg{}, mmAdv, models.OutgoingOptions{})
+					_ = agentConn.Close()
+				}()
+				go func() {
+					_, _ = appConn.Write(rawAdv)
+				}()
+				respAdv, respErr := http.ReadResponse(bufio.NewReader(appConn), nil)
+				if respErr != nil {
+					_ = appConn.Close()
+					t.Fatalf("read advice response: %v (mockOutgoing: %v)", respErr, <-advDone)
+				}
+				_, _ = io.ReadAll(respAdv.Body)
+				_ = respAdv.Body.Close()
+				_ = appConn.Close()
+				errAdv := <-advDone
+				if errAdv == nil {
+					t.Fatalf("expected MockReplay time-only miss error")
+				}
+				var repHolder interface {
+					MismatchReport() *models.MockMismatchReport
+				}
+				if !errors.As(errAdv, &repHolder) || repHolder.MismatchReport() == nil {
+					t.Fatalf("expected MismatchReport on error, got %v", errAdv)
+				}
+				rep := repHolder.MismatchReport()
+				if !strings.Contains(rep.NextSteps, "only its time moved") {
+					t.Fatalf("time-only miss NextSteps must mention only its time moved, got %q", rep.NextSteps)
+				}
+				lowSteps := strings.ToLower(rep.NextSteps)
+				if strings.Contains(lowSteps, "record again") || strings.Contains(lowSteps, "record the test set again") {
+					t.Fatalf("time-only miss NextSteps must not advise re-recording, got %q", rep.NextSteps)
+				}
+			})
+
+			// 18. Mutating writes between tests carrying a fresh app-made UUID
+			// (id, id + unchanged field, time, id + time) must answer 10/10 on
+			// unused recordings in both modes, refuse when an unchanged field
+			// drifts, and refuse once all data-bearing recordings are used.
+			t.Run("outside_gap_app_made_uuid_write_all_four_shapes_and_exhaust_refuse", func(t *testing.T) {
+				const nRecs = 10
+				var pool []*models.Mock
+				for i := 1; i <= nRecs; i++ {
+					rt := t0.Add(time.Duration(i) * 500 * time.Millisecond)
+					at := rt.UTC().Format("2006-01-02T15:04:05.000Z")
+					recUUID := func(tag int) string {
+						return deterministicTestUUIDv4(fmt.Sprintf("r255-rec-%d", tag), i)
+					}
+					mID := makeDynHTTPMock(fmt.Sprintf("w-id-%d", i), http.MethodPost, "127.0.0.1:8097",
+						"/events/id", "application/json", fmt.Sprintf(`{"id":"%s"}`, recUUID(1)), fmt.Sprintf(`{"saved":"id-%d"}`, i), rt)
+					mIDUnch := makeDynHTTPMock(fmt.Sprintf("w-idu-%d", i), http.MethodPost, "127.0.0.1:8097",
+						"/events/id-unchanged", "application/json", fmt.Sprintf(`{"id":"%s","kind":"steady"}`, recUUID(2)), fmt.Sprintf(`{"saved":"idu-%d"}`, i), rt)
+					mTime := makeDynHTTPMock(fmt.Sprintf("w-time-%d", i), http.MethodPost, "127.0.0.1:8097",
+						"/events/time", "application/json", fmt.Sprintf(`{"at":"%s"}`, at), fmt.Sprintf(`{"saved":"time-%d"}`, i), rt)
+					mIDTime := makeDynHTTPMock(fmt.Sprintf("w-idt-%d", i), http.MethodPost, "127.0.0.1:8097",
+						"/events/id-time", "application/json", fmt.Sprintf(`{"id":"%s","at":"%s"}`, recUUID(4), at), fmt.Sprintf(`{"saved":"idt-%d"}`, i), rt)
+					for _, m := range []*models.Mock{mID, mIDUnch, mTime, mIDTime} {
+						m.TestModeInfo.IsFiltered = false
+						m.TestModeInfo.Lifetime = models.LifetimeSession
+						m.TestModeInfo.LifetimeDerived = true
+						m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+						m.Spec.Metadata["lifetime"] = models.MetadataLifetimeSession
+					}
+					pool = append(pool, mID, mIDUnch, mTime, mIDTime)
+				}
+				mT1 := makeDynHTTPMock("w-tc1", http.MethodGet, "127.0.0.1:8097", "/health", "", "", `{"ok":true}`, t0.Add(100*time.Millisecond))
+				mT1.TestModeInfo.IsFiltered = true
+				mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+				mT1.TestModeInfo.LifetimeDerived = true
+				mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				liveBase := t0.Add(25 * time.Second)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedStartupCutoff(t0.Add(-time.Second))
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "tc-w-1", Start: t0, End: t0.Add(200 * time.Millisecond)},
+				})
+				all := append([]*models.Mock{mT1}, pool...)
+				wireRecordedAllForTest(mm, all)
+				mm.SetMocksWithWindow([]*models.Mock{mT1}, pool, models.BaseTime, t0.Add(30*time.Second))
+				mm.ServeExactTest("tc-w-1", []*models.Mock{mT1})
+				names := make([]string, len(pool))
+				for i, m := range pool {
+					names[i] = m.Name
+				}
+				mm.ServeExactPool(models.PoolKeyNone, names)
+
+				h := httpint.New(zap.NewNop())
+				liveUUID := func(tag, i int) string {
+					return deterministicTestUUIDv4(fmt.Sprintf("r255-live-%d", tag), i)
+				}
+				for i := 1; i <= nRecs; i++ {
+					at := liveBase.Add(time.Duration(i) * 500 * time.Millisecond).UTC().Format("2006-01-02T15:04:05.000Z")
+					if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/id", "application/json", fmt.Sprintf(`{"id":"%s"}`, liveUUID(1, i)), nil); st != http.StatusOK || !strings.Contains(b, "id-") {
+						t.Fatalf("i=%d id-only write want 200, got (%d, %q)", i, st, b)
+					}
+					if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/id-unchanged", "application/json", fmt.Sprintf(`{"id":"%s","kind":"steady"}`, liveUUID(2, i)), nil); st != http.StatusOK || !strings.Contains(b, "idu-") {
+						t.Fatalf("i=%d id+unchanged write want 200, got (%d, %q)", i, st, b)
+					}
+					if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/time", "application/json", fmt.Sprintf(`{"at":"%s"}`, at), nil); st != http.StatusOK || !strings.Contains(b, "time-") {
+						t.Fatalf("i=%d time-only write want 200, got (%d, %q)", i, st, b)
+					}
+					if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/id-time", "application/json", fmt.Sprintf(`{"id":"%s","at":"%s"}`, liveUUID(4, i), at), nil); st != http.StatusOK || !strings.Contains(b, "idt-") {
+						t.Fatalf("i=%d id+time write want 200, got (%d, %q)", i, st, b)
+					}
+				}
+				// 11th call after all 10 data-bearing recordings are used must refuse 502.
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/id", "application/json", fmt.Sprintf(`{"id":"%s"}`, liveUUID(1, 99)), nil); st != http.StatusBadGateway {
+					t.Fatalf("11th fresh UUID write after all 10 data-bearing recordings used must refuse 502, got (%d, %q)", st, b)
+				}
+				// Drifted non-UUID business field ("other" vs "steady") must refuse 502.
+				if st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "127.0.0.1:8097", "/events/id-unchanged", "application/json", fmt.Sprintf(`{"id":"%s","kind":"other"}`, liveUUID(2, 99)), nil); st != http.StatusBadGateway {
+					t.Fatalf("drifted unchanged field must refuse 502, got (%d, %q)", st, b)
+				}
+			})
+
+			// 19. Time-only bare path GET /reports/<time> across 30 pauses under
+			// <60s clock shift must serve each pause's own unserved recording
+			// in recorded order (30/30) in both modes.
+			t.Run("outside_gap_time_only_bare_path_30_pauses_unused_order", func(t *testing.T) {
+				const nPauses = 30
+				var pool []*models.Mock
+				for n := 1; n <= nPauses; n++ {
+					rt := t0.Add(time.Duration(n) * 400 * time.Millisecond)
+					at := rt.UTC().Format("2006-01-02T15:04:05.000Z")
+					m := makeDynHTTPMock(fmt.Sprintf("bare-ts-%02d", n), http.MethodGet, "127.0.0.1:8097",
+						fmt.Sprintf("/reports/%s", at), "", "", fmt.Sprintf("pause-%02d", n), rt)
+					m.TestModeInfo.IsFiltered = false
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.LifetimeDerived = true
+					m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+					m.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+					pool = append(pool, m)
+				}
+				mT1 := makeDynHTTPMock("bare-tc1", http.MethodGet, "127.0.0.1:8097", "/own/1", "", "", "own-1", t0.Add(50*time.Millisecond))
+				mT1.TestModeInfo.IsFiltered = true
+				mT1.TestModeInfo.Lifetime = models.LifetimePerTest
+				mT1.TestModeInfo.LifetimeDerived = true
+				mT1.Spec.Metadata["lifetime"] = models.MetadataLifetimePerTest
+
+				mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				liveBase := t0.Add(15 * time.Second)
+				var curNowUnixNano atomic.Int64
+				curNowUnixNano.Store(liveBase.UnixNano())
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return time.Unix(0, curNowUnixNano.Load()).UTC(), true })
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				all := append([]*models.Mock{mT1}, pool...)
+				wireRecordedAllForTest(mm, all)
+				mm.SetMocksWithWindow([]*models.Mock{mT1}, pool, models.BaseTime, t0.Add(30*time.Second))
+				mm.ServeExactTest("tc-bare-1", []*models.Mock{mT1})
+				names := make([]string, len(pool))
+				for i, m := range pool {
+					names[i] = m.Name
+				}
+				mm.ServeExactPool(models.PoolKeyNone, names)
+
+				h := httpint.New(zap.NewNop())
+				for n := 1; n <= nPauses; n++ {
+					pauseNow := liveBase.Add(time.Duration(n) * 400 * time.Millisecond)
+					curNowUnixNano.Store(pauseNow.UnixNano())
+					at := pauseNow.UTC().Format("2006-01-02T15:04:05.000Z")
+					st, b := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "127.0.0.1:8097", fmt.Sprintf("/reports/%s", at), "", "", nil)
+					want := fmt.Sprintf("pause-%02d", n)
+					if st != http.StatusOK || !strings.Contains(b, want) {
+						t.Fatalf("pause %d/%d GET /reports/<time> want 200 %q, got (%d, %q)", n, nPauses, want, st, b)
+					}
 				}
 			})
 		})

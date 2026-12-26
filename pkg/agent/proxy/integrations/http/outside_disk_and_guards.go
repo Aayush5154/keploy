@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
@@ -162,10 +163,28 @@ func allowHTTPChangedDiffInPhase(
 	nonEntity := allDiffsAreNonEntityEphemeral(diffs)
 	dataFreeWrite := isHTTPDataFreeWrite(input, m)
 
+	if cand.hasClockMismatch && isOutsideCallInGap(mockDb) && !markedNoise && !dataFreeWrite {
+		return false
+	}
+	if hasLoginTokenDiff(input, diffs) {
+		return false
+	}
+
 	if !cand.anyUnclear {
 		kind := dynamicval.KindID
 		if clockOnly {
 			kind = dynamicval.KindTimestamp
+		}
+		isMutatingWrite := !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m)
+		allowWrite := dataFreeWrite
+		if isMutatingWrite && !dataFreeWrite {
+			if isOutsideCallInGap(mockDb) && !markedNoise && !nonEntity && !clockOnly {
+				st := servedInReplayFor(mockDb)
+				if integrations.IsRecordingUsed(mockDb, m) || (st != nil && st.wasServedInReplay(m.Name)) {
+					return false
+				}
+			}
+			allowWrite = true
 		}
 		return integrations.AllowOutsideRecordingChangedValueWithKind(
 			mockDb,
@@ -173,7 +192,7 @@ func allowHTTPChangedDiffInPhase(
 			dynamicval.VerdictAppMinted,
 			kind,
 			markedNoise || nonEntity,
-			dataFreeWrite,
+			allowWrite,
 			integrations.OutsideRecordingWriteRefuse,
 		)
 	}
@@ -385,10 +404,14 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 	}
 	cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, baseOpts, dynamicBindingSnapshot{})
 	if !ok {
+		if cand.hasClockMismatch {
+			return true
+		}
 		// VerdictDifferent on a multi-recording poll body (e.g. changing short
 		// poll nonce "aaaa" -> "yyyy" with non-echoed {"ack":2} response) is
 		// not an entity/customer ID lookup; reject if a diff carries a URL
-		// change, structured ID (UUID/ObjectId/ULID), or an entity-ID field.
+		// change, structured ID (UUID/ObjectId/ULID), clock timestamp jump, or
+		// an entity-ID field.
 		for _, f := range diffs {
 			if strings.HasPrefix(f.diff.Path, "url.") || strings.HasPrefix(f.diff.Path, "query.") {
 				return true
@@ -408,7 +431,8 @@ func (h *HTTP) outsideDiffsHaveIDOrEcho(
 			liveV := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
 			if dynamicval.IsUUID(rec) || dynamicval.IsUUID(liveV) ||
 				dynamicval.IsObjectID(rec) || dynamicval.IsObjectID(liveV) ||
-				dynamicval.IsULID(rec) || dynamicval.IsULID(liveV) {
+				dynamicval.IsULID(rec) || dynamicval.IsULID(liveV) ||
+				(isClockDateOrTimeToken(rec) && isClockDateOrTimeToken(liveV)) {
 				return true
 			}
 		}
@@ -442,10 +466,385 @@ func isHTTPDataFreeWrite(input *req, m *models.Mock) bool {
 	}
 	b := strings.TrimSpace(resp.EffectiveBody())
 	switch b {
-	case "", "{}", "true", `{"ok":true}`, `{"ok": true}`, `{"status":"ok"}`, `{"status": "ok"}`:
+	case "", "{}", "true", `{"ok":true}`, `{"ok": true}`, `{"status":"ok"}`, `{"status": "ok"}`,
+		`{"success":true}`, `{"success": true}`:
 		return true
 	}
 	return false
+}
+
+// countDistinctUnreadableLoginsAtRoute counts distinct recorded login requests
+// at input's method+path that do not carry a readable JWT identity (opaque or
+// masked login credentials). Identical repeated login recordings for the same
+// client (e.g. three OAuth refreshes with the same client_id/client_secret)
+// count as one distinct login; readable JWT logins for other named users are
+// excluded because they are already disambiguated by JWT claims.
+func countDistinctUnreadableLoginsAtRoute(pool []*models.Mock, input *req) int {
+	if len(pool) == 0 || input == nil || input.url == nil {
+		return 0
+	}
+	livePath := normalizeExactPath(input.url.Path)
+	seen := make(map[string]struct{}, 4)
+	for _, m := range pool {
+		if m == nil || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != input.method {
+			continue
+		}
+		mp, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !ok || normalizeExactPath(mp) != livePath {
+			continue
+		}
+		recBody := recordedBody(m.Spec.HTTPReq)
+		if models.RequestPersonIdentity(m.Spec.HTTPReq.Header, string(recBody)) != "" {
+			continue
+		}
+		var sig strings.Builder
+		sig.Write(recBody)
+		sig.WriteByte(0)
+		for k, v := range m.Spec.HTTPReq.Header {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
+				sig.WriteString(lk)
+				sig.WriteByte('=')
+				sig.WriteString(v)
+				sig.WriteByte(0)
+			}
+		}
+		seen[sig.String()] = struct{}{}
+		if len(seen) > 1 {
+			return len(seen)
+		}
+	}
+	return len(seen)
+}
+
+func hasLoginTokenDiff(input *req, diffs []strictField) bool {
+	loginCtx := input != nil && bodyHasLoginOrSTSContext(input.body)
+	for _, f := range diffs {
+		p := f.diff.Path
+		if strings.HasPrefix(p, "header.") {
+			hk := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(p, "header.")))
+			if models.IsLoginWallHeader(hk) || isOutsideWriteCredentialHeader(hk) {
+				return true
+			}
+			continue
+		}
+		if leaf, ok := outsideLoginLeafKey(p); ok {
+			if isOutsideLoginTokenKey(leaf) || (loginCtx && isOutsideLoginEphemeralSessionKey(leaf)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func firstLoginDiffField(diffs []strictField) string {
+	for _, d := range diffs {
+		if d.diff.Path != "" {
+			return d.diff.Path
+		}
+	}
+	return "body"
+}
+
+// httpLoginRenewalAllowed reports whether diffs between input and outside
+// recording m satisfy the shared login-token renewal rule (including single-
+// recorded-login gating for opaque/masked tokens and RoleSessionName-only STS
+// renewals). Returns the differing field name and true when allowed; always
+// returns false under MockReplay, on explicit learned clock rules, or on a
+// per-test owned recording inside an open test.
+func httpLoginRenewalAllowed(mockDb integrations.MockMemDb, input *req, m *models.Mock, diffs []strictField, pool []*models.Mock) (string, bool) {
+	if mockDb == nil || input == nil || m == nil || len(diffs) == 0 || integrations.MockReplaySession(mockDb) {
+		return "", false
+	}
+	// Never override explicit learned JWT clock rules in m.Spec.Clocks.
+	for _, d := range diffs {
+		if d.clock {
+			return "", false
+		}
+		if len(m.Spec.Clocks) > 0 && d.diff.Path != "" {
+			if _, hasClock := m.Spec.Clocks[d.diff.Path]; hasClock {
+				return "", false
+			}
+			if _, hasClock := m.Spec.Clocks[strings.TrimPrefix(d.diff.Path, "body.")]; hasClock {
+				return "", false
+			}
+		}
+	}
+	// Inside an open test, login-token renewal applies to outside/session
+	// recordings, never bypassing strict per-test JWT validation on an own
+	// LifetimePerTest recording.
+	if !integrations.OutsideTestView(mockDb) &&
+		!integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+		m.TestModeInfo.Lifetime == models.LifetimePerTest &&
+		len(m.Spec.Clocks) > 0 {
+		return "", false
+	}
+	soleLogin := true
+	if pool != nil {
+		// When m.Noise explicitly obfuscated the differing login field (e.g.
+		// masked OBO assertions), keep all masked candidates eligible so
+		// isMaskedBodySignInIndistinguishable picks the earliest recording.
+		if len(m.Noise) > 0 && mockNoiseCoversLoginField(m, diffs) {
+			soleLogin = true
+		} else {
+			soleLogin = countDistinctUnreadableLoginsAtRoute(pool, input) <= 1
+		}
+	}
+	if !outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin) {
+		return "", false
+	}
+	return firstLoginDiffField(diffs), true
+}
+
+func mockNoiseCoversLoginField(m *models.Mock, diffs []strictField) bool {
+	if m == nil || len(m.Noise) == 0 {
+		return false
+	}
+	for _, d := range diffs {
+		leaf, ok := outsideLoginLeafKey(d.diff.Path)
+		if !ok || !isOutsideLoginTokenKey(leaf) {
+			continue
+		}
+		for _, pat := range m.Noise {
+			if strings.Contains(strings.ToLower(pat), leaf) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isReadOnlyOrLookupHTTPInput reports whether input is an HTTP read or a
+// POST lookup/search/query endpoint (such as POST /accounts/find) where a
+// differing customer/entity UUID must still be refused in gaps between tests.
+func isReadOnlyOrLookupHTTPInput(input *req) bool {
+	if input == nil {
+		return false
+	}
+	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) {
+		return true
+	}
+	if input.method != http.MethodPost || input.url == nil {
+		return false
+	}
+	segs := pathSegments(input.url.Path)
+	if len(segs) == 0 {
+		return false
+	}
+	last := strings.ToLower(segs[len(segs)-1])
+	switch last {
+	case "find", "search", "lookup", "query", "fetch", "get", "list", "read", "count", "mget", "msearch":
+		return true
+	}
+	return false
+}
+
+// bodyHasAppMintedIDToken reports in O(len(body)) whether body contains a
+// UUID, ObjectId, or ULID token so mutating-write gap fast-rejects skip only
+// plain non-UUID payloads.
+func bodyHasAppMintedIDToken(body []byte) bool {
+	if len(body) < 24 {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if c == '"' || c == '=' || c == '&' {
+			start := i + 1
+			end := start
+			for end < len(body) && body[end] != '"' && body[end] != '&' && body[end] != ' ' && end-start <= 40 {
+				end++
+			}
+			n := end - start
+			if n == 36 || n == 24 || n == 26 {
+				tok := string(body[start:end])
+				if dynamicval.IsUUID(tok) || dynamicval.IsObjectID(tok) || dynamicval.IsULID(tok) {
+					return true
+				}
+			}
+			i = end - 1
+		}
+	}
+	return false
+}
+
+func requestHasOutsideLoginOrEphemeralKey(input *req) bool {
+	if input == nil {
+		return false
+	}
+	if bodyHasLoginOrSTSContext(input.body) {
+		return true
+	}
+	if len(input.body) > 0 {
+		low := strings.ToLower(string(input.body))
+		for _, needle := range []string{
+			"nonce", "request_id", "requestid", "req_id", "reqid",
+			"trace_id", "traceid", "correlation_id", "correlationid",
+			"csrf", "rolesessionname", "role_session_name", "session_name",
+			"token", "secret", "credential", "assertion",
+		} {
+			if strings.Contains(low, needle) {
+				return true
+			}
+		}
+	}
+	for k := range input.header {
+		lk := strings.ToLower(k)
+		if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
+			return true
+		}
+	}
+	return false
+}
+
+// plainBodyCannotMatchExact reports in O(len) with zero allocations whether
+// recBody and liveBody are provably semantically unequal under exact comparison
+// (with zero noise marks, clocks, or env rewrites). Returns false on any
+// ambiguous case (key-order permutation, float/escape formatting, or nested
+// JSON) so full strictDiff remains authoritative.
+func plainBodyCannotMatchExact(recBody, liveBody []byte) bool {
+	if bytes.Equal(recBody, liveBody) {
+		return false
+	}
+	if len(recBody) == 0 || len(liveBody) == 0 {
+		return true
+	}
+	rTrim := bytes.TrimSpace(recBody)
+	lTrim := bytes.TrimSpace(liveBody)
+	if bytes.Equal(rTrim, lTrim) {
+		return false
+	}
+	if rTrim[0] == '{' && lTrim[0] == '{' {
+		return plainFlatJSONObjectDiffers(rTrim, lTrim)
+	}
+	return false
+}
+
+// plainFlatJSONObjectDiffers returns true only when both a and b are flat JSON
+// objects (no nested objects/arrays, no escapes, no floats) with the same keys
+// in the same order and at least one differing plain scalar value.
+func plainFlatJSONObjectDiffers(a, b []byte) bool {
+	_, differs := plainFlatJSONFirstDiffKey(a, b)
+	return differs
+}
+
+// plainFlatJSONFirstDiffKey compares two flat JSON objects with zero
+// allocations. When both are flat JSON objects (no nested objects/arrays, no
+// escapes, no floats) with the same keys in the same order and at least one
+// differing plain scalar value, it returns the first differing unquoted key
+// name and true. On any ambiguous structure it returns ("", false).
+func plainFlatJSONFirstDiffKey(a, b []byte) (string, bool) {
+	a = bytes.TrimSpace(a)
+	b = bytes.TrimSpace(b)
+	if len(a) < 2 || len(b) < 2 || a[0] != '{' || b[0] != '{' || a[len(a)-1] != '}' || b[len(b)-1] != '}' {
+		return "", false
+	}
+	ia, ib := 1, 1
+	skipWS := func(s []byte, i int) int {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		return i
+	}
+	readQuoted := func(s []byte, i int) (tok []byte, next int, ok bool) {
+		if i >= len(s) || s[i] != '"' {
+			return nil, i, false
+		}
+		start := i
+		i++
+		for i < len(s) {
+			if s[i] == '\\' {
+				return nil, i, false
+			}
+			if s[i] == '"' {
+				return s[start : i+1], i + 1, true
+			}
+			i++
+		}
+		return nil, i, false
+	}
+	readPlainScalar := func(s []byte, i int) (tok []byte, next int, ok bool) {
+		if i >= len(s) {
+			return nil, i, false
+		}
+		if s[i] == '"' {
+			return readQuoted(s, i)
+		}
+		if s[i] == '{' || s[i] == '[' {
+			return nil, i, false
+		}
+		start := i
+		for i < len(s) && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+			if s[i] == '.' || s[i] == 'e' || s[i] == 'E' {
+				return nil, i, false
+			}
+			i++
+		}
+		if i == start {
+			return nil, i, false
+		}
+		return s[start:i], i, true
+	}
+	var firstDiffKey []byte
+	differed := false
+	for {
+		ia = skipWS(a, ia)
+		ib = skipWS(b, ib)
+		if ia >= len(a) || ib >= len(b) {
+			return "", false
+		}
+		if a[ia] == '}' && b[ib] == '}' {
+			if !differed {
+				return "", false
+			}
+			if len(firstDiffKey) >= 2 {
+				return string(firstDiffKey[1 : len(firstDiffKey)-1]), true
+			}
+			return "", true
+		}
+		if a[ia] == '}' || b[ib] == '}' {
+			return "", true
+		}
+		ka, na, oka := readQuoted(a, ia)
+		kb, nb, okb := readQuoted(b, ib)
+		if !oka || !okb || !bytes.Equal(ka, kb) {
+			return "", false
+		}
+		ia, ib = skipWS(a, na), skipWS(b, nb)
+		if ia >= len(a) || ib >= len(b) || a[ia] != ':' || b[ib] != ':' {
+			return "", false
+		}
+		ia, ib = skipWS(a, ia+1), skipWS(b, ib+1)
+		va, na, oka := readPlainScalar(a, ia)
+		vb, nb, okb := readPlainScalar(b, ib)
+		if !oka || !okb {
+			return "", false
+		}
+		if !bytes.Equal(va, vb) {
+			if !differed {
+				firstDiffKey = ka
+			}
+			differed = true
+		}
+		ia, ib = skipWS(a, na), skipWS(b, nb)
+		if ia >= len(a) || ib >= len(b) {
+			return "", false
+		}
+		if a[ia] == ',' && b[ib] == ',' {
+			ia++
+			ib++
+			continue
+		}
+		if a[ia] == '}' && b[ib] == '}' {
+			if !differed {
+				return "", false
+			}
+			if len(firstDiffKey) >= 2 {
+				return string(firstDiffKey[1 : len(firstDiffKey)-1]), true
+			}
+			return "", true
+		}
+		return "", false
+	}
 }
 
 func (h *HTTP) outsideDiffsAllowedWithPolicy(
@@ -457,22 +856,47 @@ func (h *HTTP) outsideDiffsAllowedWithPolicy(
 	n strictNoise,
 	clockOnly bool,
 ) bool {
+	return h.outsideDiffsAllowedWithPolicyAndPool(ctx, mockDb, input, live, m, n, clockOnly, nil)
+}
+
+func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	clockOnly bool,
+	pool []*models.Mock,
+) bool {
 	if input == nil || m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
-	// Fast-reject O(1) when only moved clocks are allowed, the live request
-	// carries no clock/date value, the recording has no noise or PII masking,
-	// and its path/query already differs.
-	if clockOnly && len(m.Noise) == 0 && !mockMayHaveMaskedURL(m) &&
-		len(n.url) == 0 && len(n.header) == 0 && len(n.headerPats) == 0 && n.body.Empty() &&
-		!requestHasClockDateOrTime(input) && !mockMatchesExactPathAndQuery(input, m) {
-		return false
+	// Fast-reject O(1) when only moved clocks are allowed (or when a mutating
+	// write carries no UUID/ObjectId/ULID token), no env rewrite or
+	// noise/masked/login/clock markers are present, and either the path/query
+	// or a flat plain-scalar JSON body already differs. Header noise maps only
+	// govern headers and can never excuse a differing path, query, or body.
+	fastRejectAllowed := clockOnly || !bodyHasAppMintedIDToken(input.body)
+	if fastRejectAllowed && !envrewrite.Active(ctx) &&
+		len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) &&
+		len(n.url) == 0 && n.body.Empty() &&
+		!requestHasClockDateOrTime(input) && !requestHasOutsideLoginOrEphemeralKey(input) {
+		if !mockMatchesExactPathAndQuery(input, m) {
+			return false
+		}
+		if len(input.body) > 0 && plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body) {
+			return false
+		}
 	}
 	diffs := strictDiff(ctx, input, live, m, n)
 	if len(diffs) == 0 {
 		return true
 	}
 	if allDiffsAreNonEntityEphemeral(diffs) {
+		return true
+	}
+	if _, okLogin := httpLoginRenewalAllowed(mockDb, input, m, diffs, pool); okLogin {
 		return true
 	}
 	if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
@@ -558,6 +982,34 @@ func isOutsideCallInGap(mockDb integrations.MockMemDb) bool {
 //   - On URL-varied routes, reads, or gap data-bearing calls, an unproved
 //     changed value is allowed ONLY before the first test AND while m is
 //     unused (delegated to integrations.AllowSingleRecordedOutsideValue).
+func (h *HTTP) allowOutsideChangedValueForMockWithPool(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	input *req,
+	live destination,
+	m *models.Mock,
+	n strictNoise,
+	servedTracker *servedInReplayTracker,
+	enforceSingleValueRule bool,
+	pool []*models.Mock,
+) bool {
+	if !hasOutsideGuardPhaseInfo(mockDb) {
+		return true
+	}
+	dataFree := isHTTPDataFreeWrite(input, m)
+	inGap := isOutsideCallInGap(mockDb)
+	if inGap && !dataFree {
+		clockOnly := isReadOnlyOrLookupHTTPInput(input) || isReadOnlyHTTPMock(m) ||
+			integrations.IsRecordingUsed(mockDb, m) ||
+			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
+		return h.outsideDiffsAllowedWithPolicyAndPool(ctx, mockDb, input, live, m, n, clockOnly, pool)
+	}
+	return h.allowOutsideChangedValueForMockPrechecked(
+		ctx, mockDb, input, live, m, n, servedTracker, h.oneLoginCITrackerFor(mockDb),
+		inGap, enforceSingleValueRule, false, false,
+	)
+}
+
 func (h *HTTP) allowOutsideChangedValueForMock(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -592,10 +1044,14 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 		return true
 	}
 	dataFree := isHTTPDataFreeWrite(input, m)
-	// In the gap between tests, reads and data-bearing writes must never accept
-	// a changed UUID/token/id in path, query, or body as app-made.
+	// In the gap between tests, reads/lookups and already-used data-bearing
+	// writes allow moved clock timestamps and marked noise only; unused
+	// mutating writes also allow proved app-made IDs (UUID/ObjectId/ULID).
 	if inGap && !dataFree {
-		return h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, live, m, n, true)
+		clockOnly := isReadOnlyOrLookupHTTPInput(input) || isReadOnlyHTTPMock(m) ||
+			integrations.IsRecordingUsed(mockDb, m) ||
+			(servedTracker != nil && servedTracker.wasServedInReplay(m.Name))
+		return h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, live, m, n, clockOnly)
 	}
 	if !enforceSingleValueRule {
 		return true
@@ -609,7 +1065,8 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 	if dataFree {
 		return true
 	}
-	if integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+	if soleOutsideCandidateForSingleValue(mockDb, m, enforceSingleValueRule) &&
+		integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 		integrations.AllowSingleRecordedOutsideValue(mockDb, m) &&
 		(servedTracker == nil || !servedTracker.wasServedInReplay(m.Name)) &&
 		(oneLoginTr == nil || !oneLoginTr.wasRuleAServed(m.Name)) {
@@ -619,6 +1076,84 @@ func (h *HTTP) allowOutsideChangedValueForMockPrechecked(
 		return precheckedAllow
 	}
 	return h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, live, m, n, false)
+}
+
+// soleOutsideCandidateForSingleValue checks whether candidate m recorded before
+// startupCutoff (when a startup cutoff is known) so a future between-tests
+// recording is never borrowed by a never-recorded start-up call before the
+// first test.
+func soleOutsideCandidateForSingleValue(mockDb integrations.MockMemDb, m *models.Mock, enforceSingleValueRule bool) bool {
+	if !enforceSingleValueRule || m == nil {
+		return true
+	}
+	if cutoff := integrations.StartupCutoffOf(mockDb); !cutoff.IsZero() && cutoff.After(models.BaseTime) {
+		if ts := recordedTimestampOf(m); !ts.IsZero() && ts.After(cutoff) {
+			return false
+		}
+	}
+	return true
+}
+
+// pathHasAppMintedIDSegment reports whether any segment of path is a
+// structured app-minted identifier (UUID, ObjectId, or ULID). Plain numeric
+// entity IDs (e.g. /own/2000000) return false.
+func pathHasAppMintedIDSegment(p string) bool {
+	for _, seg := range pathSegments(p) {
+		if dynamicval.IsUUID(seg) || dynamicval.IsObjectID(seg) || dynamicval.IsULID(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// distinctRecordedPathsAtMostOne reports in O(2) whether cands holds at most
+// one distinct normalized request path. A route with >=2 distinct recorded
+// paths (such as /own/2000000 and /own/2000001) is a multi-entity route, never
+// a single-recorded start-up value.
+func distinctRecordedPathsAtMostOne(cands []*models.Mock) bool {
+	first := ""
+	hasFirst := false
+	for _, m := range cands {
+		if m == nil || m.Spec.HTTPReq == nil {
+			continue
+		}
+		p, ok := recordedURLPath(m.Spec.HTTPReq.URL)
+		if !ok {
+			return true
+		}
+		np := normalizeExactPath(p)
+		if !hasFirst {
+			first = np
+			hasFirst = true
+			continue
+		}
+		if np != first {
+			return false
+		}
+	}
+	return true
+}
+
+// outsideReadCannotMatchDifferentPath reports whether an outside-of-test read
+// call whose exact path had zero recorded matches can provably never match any
+// different-path recording in a multi-recording coarse bucket (no clock
+// timestamps, no UUID/ObjectId/ULID segment, no env rewrite, no URL noise, and
+// no URL redaction). Used to skip O(N) resident scans and >4,096 off-heap disk
+// cohort streams on never-recorded calls in O(1) with 0 disk decodes.
+func outsideReadCannotMatchDifferentPath(ctx context.Context, mockDb integrations.MockMemDb, input *req, urlNoise []string) bool {
+	if input == nil || input.url == nil || !hasOutsideGuardPhaseInfo(mockDb) {
+		return false
+	}
+	if input.method != http.MethodGet && input.method != http.MethodHead && !isReadOnlyHTTPInput(input) {
+		return false
+	}
+	if envrewrite.Active(ctx) || len(urlNoise) > 0 || hasURLRedaction() {
+		return false
+	}
+	if requestHasClockDateOrTime(input) || pathHasAppMintedIDSegment(input.url.Path) {
+		return false
+	}
+	return true
 }
 
 // exactHTTPHeadersMatchWithNoise reports whether every non-ephemeral,

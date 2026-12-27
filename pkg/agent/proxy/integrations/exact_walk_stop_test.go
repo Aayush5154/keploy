@@ -677,10 +677,10 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 				login := logins[i%len(logins)]
 				conn := conns[(i/2)%len(conns)]
 				owner := ""
-				switch {
-				case i%4 == 0:
+				switch i % 4 {
+				case 0:
 					owner = "test-1"
-				case i%4 == 1:
+				case 1:
 					owner = "test-2"
 				}
 				if sc.size >= 5000 && i < 4500 {

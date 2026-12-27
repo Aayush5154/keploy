@@ -19,6 +19,39 @@ import (
 	"go.uber.org/zap"
 )
 
+func preferKnownZoneOutsideFittingSet(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, n strictNoise, ordered []*models.Mock, base, blocked map[*models.Mock]bool, st *servedInReplayTracker, tr *oneLoginCITracker, cl *httpOutsidePauseClaims) map[*models.Mock]bool {
+	if len(base) <= 1 || !requestHasClockDateOrTime(input) {
+		return base
+	}
+	known, hasUnused := make(map[*models.Mock]bool, len(base)), false
+	for _, m := range ordered {
+		if base[m] && !blocked[m] && outsideDiffsKnownZoneClockDates(ctx, mockDb, input, live, m, n) {
+			known[m] = true
+			hasUnused = hasUnused || !httpIsOutsideWriteMockUsed(mockDb, st, tr, cl, m)
+		}
+	}
+	if hasUnused {
+		return known
+	}
+	return base
+}
+
+func outsideDiffsKnownZoneClockDates(ctx context.Context, mockDb integrations.MockMemDb, input *req, live destination, m *models.Mock, n strictNoise) bool {
+	opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
+	if opts.Now.IsZero() {
+		opts.Now = integrations.AppClockNow(mockDb, time.Now())
+	}
+	for _, f := range strictDiff(ctx, input, live, m, n) {
+		rec, lv := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected)), strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if _, ok1 := parseHTTPClockDay(rec); rec != lv && ok1 {
+			if _, ok2 := parseHTTPClockDay(lv); ok2 && !sameClockDateInKnownZones(rec, lv, opts, opts.Now) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // filterSameRecordedBody returns the subset of fits whose recorded request body
 // is byte-equal to chosen's recorded request body, preserving slice order.
 func filterSameRecordedBody(fits []*models.Mock, chosen *models.Mock) []*models.Mock {
@@ -1174,6 +1207,17 @@ func (h *HTTP) selectOutsideRuleASecondLook(
 				} else {
 					filteredTier = bm
 				}
+			}
+		}
+		if len(filteredTier) > 1 && requestHasClockDateOrTime(input) {
+			var knownTier []*models.Mock
+			for _, m := range filteredTier {
+				if outsideDiffsKnownZoneClockDates(ctx, mockDb, input, live, m, n) {
+					knownTier = append(knownTier, m)
+				}
+			}
+			if len(knownTier) > 0 {
+				filteredTier = knownTier
 			}
 		}
 		if len(filteredTier) > 0 {

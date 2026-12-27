@@ -1163,13 +1163,14 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}}
 	}
 
+	fitSet := preferKnownZoneOutsideFittingSet(ctx, mockDb, input, live, n, ordered, baseFittingSet, blockedByExactOwner, servedTracker, oneLoginTr, claims)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return baseFittingSet[m] && !blockedByExactOwner[m]
+			return fitSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
@@ -1653,13 +1654,14 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	wholeShape := sortMocksRecordedOrder(shapeCands)
 	fittingOrdered := sortMocksRecordedOrder(fittingCands)
 
+	fitSet := preferKnownZoneOutsideFittingSet(ctx, mockDb, input, live, n, wholeShape, baseTierSet, blockedByExactOwner, servedTracker, oneLoginTr, claims)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return baseTierSet[m] && !blockedByExactOwner[m]
+			return fitSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)
@@ -2127,13 +2129,14 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 
 	wholeShape := sortMocksRecordedOrder(routeCands)
 
+	fitSet := preferKnownZoneOutsideFittingSet(ctx, mockDb, input, live, n, wholeShape, baseFittingSet, blockedByExactOwner, servedTracker, oneLoginTr, claims)
 	req := integrations.OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey:    httpOutsideWriteShapeKey(input, live, idVaried),
 		Diffs:       combinedDiffs,
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		AnswerBytes: httpOutsidePauseAnswerBytes,
 		Fits: func(m *models.Mock) bool {
-			return baseFittingSet[m] && !blockedByExactOwner[m]
+			return fitSet[m] && !blockedByExactOwner[m]
 		},
 		IsUsed: func(m *models.Mock) bool {
 			return httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m)

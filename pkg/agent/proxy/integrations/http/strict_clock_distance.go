@@ -85,7 +85,7 @@ func selectClockPreferredDynamicCandidates(
 				}
 			}
 			if hasClockDate {
-				return chooseOwn(sortByRecordedOrder(noMismatch)), true
+				return chooseOwn(sortByRecordedOrder(preferKnownZoneClockCandidates(noMismatch))), true
 			}
 			return chooseOwn(noMismatch), true
 		}

@@ -2594,6 +2594,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				//     every unclear leaf is a plain opaque token that cannot match
 				//     another recording as app-made or clock-moved.
 				if judgedSteps == 1 && !cand.queryCursorDiff &&
+					(!cand.hasTimeDiff || cand.allTimeDiffsExactTZ) &&
 					((baseOpts.IndexIncomplete && cand.allUnclearIndexIncomp && (!cand.hasClockMismatch || maxEqual == 0)) ||
 						(maxEqual == 0 && !cand.hasClockMismatch && cand.unclearAllPlainOpaque) ||
 						(!marks.isEmpty() && cand.diffCount == 1 && !cand.hasClockMismatch && cand.equalLeaves == maxEqual && !cand.hasOverlapText)) &&
@@ -4240,6 +4241,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			chosen = boundChosen
 		}
 	}
+	chosen = preferKnownZoneClockCandidates(chosen)
 	for _, requireSameHost := range []bool{true, false} {
 		for i := len(chosen) - 1; i >= 0; i-- {
 			c := chosen[i]
@@ -5860,7 +5862,7 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				return true, true
 			}
 			if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts) {
-				return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
+				return true, sameClockDateInKnownZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts, now)
 			}
 			return false, false
 		}
@@ -5883,7 +5885,7 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 			return false, false
 		}
 		if nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(rt.Format(time.RFC3339), lt.Format(time.RFC3339), clockOpts) {
-			return true, sameCalendarDayDistanceInExactZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts.RecordedAt, now)
+			return true, sameClockDateInKnownZones(rt.Format("2006-01-02"), lt.Format("2006-01-02"), opts, now)
 		}
 		return false, false
 	}
@@ -5893,7 +5895,7 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 				return true, true
 			}
 			dayOK := nearClockPair(rISO, lISO) && dynamicval.SameClockDistance(rISO, lISO, clockOpts)
-			if dayOK && sameCalendarDayDistanceInExactZones(rISO, lISO, opts.RecordedAt, now) {
+			if dayOK && sameClockDateInKnownZones(rISO, lISO, opts, now) {
 				return true, true
 			}
 			periodOK, periodExact := isSamePeriodStartDateHTTPInZones(recVal, liveVal, opts.RecordedAt, now)
@@ -5913,7 +5915,7 @@ func isMovedClockTimePairExact(fieldPath, recVal, liveVal string, opts dynamicva
 		return true, true
 	}
 	dayOK := nearClockPair(recVal, liveVal) && dynamicval.SameClockDistance(recVal, liveVal, clockOpts)
-	if dayOK && sameCalendarDayDistanceInExactZones(recVal, liveVal, opts.RecordedAt, now) {
+	if dayOK && sameClockDateInKnownZones(recVal, liveVal, opts, now) {
 		return true, true
 	}
 	periodOK, periodExact := isSamePeriodStartDateHTTPInZones(recVal, liveVal, opts.RecordedAt, now)
@@ -6188,30 +6190,43 @@ func parseHTTPPlainDate(s string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func sameCalendarDayDistanceInExactZones(recVal, liveVal string, recAt, now time.Time) bool {
-	rd, ok1 := parseHTTPPlainDate(recVal)
-	ld, ok2 := parseHTTPPlainDate(liveVal)
+func preferKnownZoneClockCandidates(cands []dynamicMatchCandidate) []dynamicMatchCandidate {
+	var exact []dynamicMatchCandidate
+	for _, c := range cands {
+		if !c.hasTimeDiff || c.allTimeDiffsExactTZ {
+			exact = append(exact, c)
+		}
+	}
+	if len(exact) > 0 {
+		return exact
+	}
+	return cands
+}
+
+func parseHTTPClockDay(s string) (time.Time, bool) {
+	if t, ok := parseHTTPPlainDate(s); ok {
+		return t, true
+	}
+	t, hasH, ok := dynamicval.ParseExtraDateForm(s)
+	return t, ok && !hasH
+}
+
+func sameClockDateInKnownZones(recVal, liveVal string, opts dynamicval.Options, now time.Time) bool {
+	rd, ok1 := parseHTTPClockDay(recVal)
+	ld, ok2 := parseHTTPClockDay(liveVal)
 	if !ok1 || !ok2 {
 		return false
 	}
 	dayNum := func(t time.Time) int {
-		u := time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
-		return int(u.Unix() / 86400)
+		return int(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
 	}
-	rDay := dayNum(rd)
-	lDay := dayNum(ld)
-	zones := []*time.Location{time.UTC, time.Local, now.Location(), recAt.Location()}
-	for _, loc := range zones {
-		if loc == nil {
-			continue
-		}
-		recAnchor := dayNum(recAt.In(loc))
-		liveAnchor := dayNum(now.In(loc))
-		if (rDay - recAnchor) == (lDay - liveAnchor) {
+	rDay, lDay, recAt := dayNum(rd), dayNum(ld), opts.RecordedAt
+	for _, loc := range []*time.Location{time.UTC, time.Local, now.Location(), recAt.Location(), opts.AppZone} {
+		if loc != nil && (rDay-dayNum(recAt.In(loc))) == (lDay-dayNum(now.In(loc))) {
 			return true
 		}
 	}
-	return false
+	return (rDay - dayNum(recAt)) == (lDay - dayNum(now))
 }
 
 func isDateOrTimestampLikePair(recVal, liveVal string) bool {

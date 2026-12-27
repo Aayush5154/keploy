@@ -488,9 +488,26 @@ func IsTickedOffForChangedOutsideCalls(db MockMemDb, state *OutsidePauseState, n
 	return resolveOutsidePauseState(db, state).isTickedOff(name)
 }
 
-// OutsidePauseCollector evaluates the unified ROW 253 / 260 / 261 rule in a
-// single O(1)-memory streaming pass over a shape's recorded outside-of-test
-// candidates (including off-heap giant cohorts streamed via
+const (
+	// maxTrackedEarlierUnused bounds the in-order earlier-pause candidates kept
+	// inside OutsidePauseCollector so concurrent streaming callers resolve up
+	// to 16 simultaneous tick-off races in a single O(1)-memory pass without
+	// re-streaming.
+	maxTrackedEarlierUnused = 16
+	// maxStreamRacedTickRetries caps re-stream retries when >16 concurrent
+	// streaming callers exhaust all tracked earlier-pause entries at once.
+	maxStreamRacedTickRetries = 64
+)
+
+type trackedEarlierMock[T any] struct {
+	cand T
+	mk   *models.Mock
+	at   time.Time
+}
+
+// OutsidePauseCollector evaluates the unified outside-of-test write and pause
+// guard in a single O(1)-memory streaming pass over a shape's recorded
+// outside-of-test candidates (including off-heap giant cohorts streamed via
 // StreamWindowOffHeapCohort on disk).
 type OutsidePauseCollector[T any] struct {
 	db    MockMemDb
@@ -510,10 +527,10 @@ type OutsidePauseCollector[T any] struct {
 	firstAnsByte []byte
 	firstAnsTime time.Time
 
-	hasEarlier      bool
-	oldestEarlier   T
-	oldestEarlierMk *models.Mock
-	oldestEarlierAt time.Time
+	earlier         []trackedEarlierMock[T]
+	earlierOverflow bool
+	hasLater        bool
+	racedTick       bool
 
 	hasPresent      bool
 	oldestPresent   T
@@ -562,10 +579,10 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	c.totalCount++
 
 	// Determine whether the shape's recorded answers carry data (differ in
-	// more than times). Once proven true (or already cached with sufficient
-	// count), skip all answer comparisons.
-	needCompare := !c.answersData && (!c.hasCached || c.totalCount > c.cachedShape.checkedCount)
-	if needCompare {
+	// more than times). Always capture the first candidate while answersData
+	// is false so that if a cached cohort grows past checkedCount, candidate
+	// checkedCount+1 is compared against candidate 1.
+	if !c.answersData {
 		if !c.hasFirstAns {
 			c.hasFirstAns = true
 			c.firstMock = mk
@@ -573,7 +590,7 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			if c.req.AnswerBytes != nil {
 				c.firstAnsByte = c.req.AnswerBytes(cand)
 			}
-		} else {
+		} else if !c.hasCached || c.totalCount > c.cachedShape.checkedCount {
 			var equal bool
 			if c.req.AnswerBytes != nil {
 				ans := c.req.AnswerBytes(cand)
@@ -589,8 +606,8 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		}
 	}
 
-	// Rule 1 (ROW 253 + ROW 261): a used recording is NEVER given again,
-	// whichever path used it. Unnamed recordings fail closed as used.
+	// Rule 1: a used recording is NEVER given again, whichever path used it.
+	// Unnamed recordings fail closed as used.
 	if mk.Name == "" || (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
 		return
 	}
@@ -616,12 +633,7 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	}
 	switch {
 	case recPause < c.curPause:
-		if !c.hasEarlier || earlierRecording(at, mk.Name, c.oldestEarlierAt, c.oldestEarlierMk.Name) {
-			c.hasEarlier = true
-			c.oldestEarlier = cand
-			c.oldestEarlierMk = mk
-			c.oldestEarlierAt = at
-		}
+		c.recordEarlierUnused(trackedEarlierMock[T]{cand: cand, mk: mk, at: at})
 	case recPause == c.curPause:
 		if !c.hasPresent || earlierRecording(at, mk.Name, c.oldestPresentAt, c.oldestPresentMk.Name) {
 			c.hasPresent = true
@@ -629,7 +641,45 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 			c.oldestPresentMk = mk
 			c.oldestPresentAt = at
 		}
+	default:
+		c.hasLater = true
 	}
+}
+
+func (c *OutsidePauseCollector[T]) recordEarlierUnused(entry trackedEarlierMock[T]) {
+	// Deduplicate by recording name so repeated Add of the same mock never
+	// consumes two slots in the bounded earlier-pause slice.
+	for i := range c.earlier {
+		if c.earlier[i].mk.Name == entry.mk.Name {
+			return
+		}
+	}
+	pos := len(c.earlier)
+	for i := range c.earlier {
+		if earlierRecording(entry.at, entry.mk.Name, c.earlier[i].at, c.earlier[i].mk.Name) {
+			pos = i
+			break
+		}
+	}
+	if len(c.earlier) < maxTrackedEarlierUnused {
+		c.earlier = append(c.earlier, trackedEarlierMock[T]{})
+		copy(c.earlier[pos+1:], c.earlier[pos:])
+		c.earlier[pos] = entry
+		return
+	}
+	c.earlierOverflow = true
+	if pos >= maxTrackedEarlierUnused {
+		return
+	}
+	copy(c.earlier[pos+1:], c.earlier[pos:maxTrackedEarlierUnused-1])
+	c.earlier[pos] = entry
+}
+
+// RacedTick reports whether Decide hit a concurrent tick-off race after all
+// bounded tracked earlier-pause candidates were simultaneously claimed by
+// other goroutines, signaling streaming callers to re-stream once.
+func (c *OutsidePauseCollector[T]) RacedTick() bool {
+	return c != nil && c.racedTick
 }
 
 func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) bool {
@@ -742,10 +792,25 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 
 	// Rule 3: an earlier pause (including start-up pause 0) still has an
 	// unused recording of this shape -> refuse and tick off the oldest one
-	// for changed calls only (equal calls can still get it).
-	if c.hasEarlier {
-		name := c.oldestEarlierMk.Name
-		if !c.state.tryTickOff(name) {
+	// for changed calls only (equal calls can still get it). Walk the
+	// bounded in-order earlier-pause candidates so concurrent streaming
+	// callers resolve simultaneous tick-offs in one pass without falsely
+	// refusing when no unticked earlier-pause recording remains.
+	if len(c.earlier) > 0 {
+		for i := range c.earlier {
+			name := c.earlier[i].mk.Name
+			if c.state.tryTickOff(name) {
+				return OutsidePauseDecision[T]{
+					Action:         OutsidePauseRefuse,
+					Reason:         OutsidePauseRefuseEarlierUnused,
+					TickedOff:      name,
+					AnswersHasData: true,
+					CurrentPause:   c.curPause,
+				}, false
+			}
+		}
+		if c.earlierOverflow {
+			c.racedTick = true
 			return OutsidePauseDecision[T]{
 				Action:         OutsidePauseRefuse,
 				Reason:         OutsidePauseRefuseEarlierUnused,
@@ -753,13 +818,17 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 				CurrentPause:   c.curPause,
 			}, true
 		}
-		return OutsidePauseDecision[T]{
-			Action:         OutsidePauseRefuse,
-			Reason:         OutsidePauseRefuseEarlierUnused,
-			TickedOff:      name,
-			AnswersHasData: true,
-			CurrentPause:   c.curPause,
-		}, false
+		// All earlier-pause unused recordings observed during this pass were
+		// ticked off by concurrent goroutines; fall through to present-pause
+		// serving or exact refusal reason.
+		if !c.hasPresent && !c.hasLater {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseRefuse,
+				Reason:         OutsidePauseRefuseAllUsed,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
 	}
 
 	// Rule 2: unused recordings only in the present pause (and none in an
@@ -784,9 +853,42 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	}, false
 }
 
-// DecideOutsideChangedCall is the single shared ROW 253 / 260 / 261 decision
-// function for outside-of-test calls (and late background calls arriving after
-// the next test opened) after exact matching did not find an equal recording.
+// DecideOutsideChangedCallStream runs OutsidePauseCollector over a streaming
+// cohort (such as StreamWindowOffHeapCohort on disk), automatically retrying
+// if concurrent goroutines exhaust all bounded tracked earlier-pause
+// candidates during a single streaming pass.
+func DecideOutsideChangedCallStream[T any](
+	db MockMemDb,
+	req OutsideChangedCallRequest[T],
+	stream func(add func(T)) error,
+) (OutsidePauseDecision[T], error) {
+	if stream == nil || req.MockOf == nil || outsideGuardBypassed(db) || !hasAnyNonExemptDiff(req.Diffs) {
+		return OutsidePauseDecision[T]{
+			Action:       OutsidePauseAsToday,
+			CurrentPause: -1,
+		}, nil
+	}
+	for attempt := 0; attempt <= maxStreamRacedTickRetries; attempt++ {
+		col := NewOutsidePauseCollector(db, req)
+		if err := stream(col.Add); err != nil {
+			return OutsidePauseDecision[T]{}, err
+		}
+		dec, racedTick := col.decideInternal()
+		if !racedTick {
+			return dec, nil
+		}
+	}
+	col := NewOutsidePauseCollector(db, req)
+	if err := stream(col.Add); err != nil {
+		return OutsidePauseDecision[T]{}, err
+	}
+	return col.Decide(), nil
+}
+
+// DecideOutsideChangedCall is the single shared outside-of-test write and
+// pause guard decision function for outside-of-test calls (and late
+// background calls arriving after the next test opened) after exact matching
+// did not find an equal recording.
 //
 // Pass ALL recorded outside-of-test candidates of req.ShapeKey (both used and
 // unused) without pre-filtering out used ones so the shape's recorded answers

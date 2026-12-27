@@ -79,7 +79,7 @@ func TestDecideOutsideChangedCall_RealMockManagerCrossPathAndRestage(t *testing.
 		t.Fatalf("path A pause 1 call 1 got %+v, want Refuse(EarlierUnused, boot-1)", dec1)
 	}
 
-	// ROW 261 cross-path proof: Path B (scopedMockDb) MUST immediately see
+	// Cross-path proof: Path B (scopedMockDb) MUST immediately see
 	// boot-1 ticked off on the shared MockManager root, so it serves p1-a!
 	dec2 := integrations.DecideOutsideChangedCall(p1Scoped, req, allPool)
 	if dec2.Action != integrations.OutsidePauseServe || dec2.Mock != mP1a {
@@ -180,7 +180,7 @@ func TestDecideOutsideChangedCall_MockReplayWithoutWindowSchedule(t *testing.T) 
 }
 
 // TestDecideOutsideChangedCall_AnnouncedNotOpenWindowAndNoFutureSteal pins
-// both rules of INBOX 08:58 #1 on a real MockManager:
+// both announced-window and pause-isolation rules on a real MockManager:
 //
 //	(a) A changed or time-only call with data gets unused recordings ONLY of
 //	    the present pause (never an earlier pause and never a later pause);

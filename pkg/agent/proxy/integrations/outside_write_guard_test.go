@@ -377,7 +377,7 @@ func TestAnswersEqualApartFromTimes_AllFormats(t *testing.T) {
 		t.Fatal("BodySkipped HTTP responses must not be treated as no-data")
 	}
 
-	// 10. INBOX 09:32 #3: real time.Time, []byte, numbers, and Postgres
+	// 10. Real time.Time, []byte, numbers, and Postgres two-digit TZ offsets.
 	// timestamptz with +00 offset (both raw []byte and base64-encoded in JSON).
 	if !ValuesEqualApartFromTimes(tA, tA, tB, tB) {
 		t.Fatal("real time.Time values matching recordedAt/now must be equal apart from times")
@@ -562,7 +562,7 @@ func TestDecideOutsideChangedCall_FullPauseAndTickOffRules(t *testing.T) {
 	}
 	db.markUsed(m1a.Name)
 
-	// 5. Time-only write on this SAME data-bearing shape (INBOX 08:39 #2):
+	// 5. Time-only write on this SAME data-bearing shape:
 	// follows the SAME rule -> serves m1b (never reuses used m1a!).
 	tsReq := req
 	tsReq.Diffs = []OutsideWriteDiff{{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}}
@@ -626,7 +626,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndMySQLOverride(t *testing.T) 
 	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
 
 	// 1. Heartbeat (all answers equal apart from times, even when ALL used):
-	// N+1 calls stay OutsidePauseAsToday (INBOX 08:39 #1).
+	// N+1 calls stay OutsidePauseAsToday.
 	hb1 := makeGenericMock("hb1", base.Add(2*time.Second), `{"next_in":30,"ts":"2026-12-27T10:00:02Z"}`)
 	hb2 := makeGenericMock("hb2", base.Add(18*time.Second), `{"next_in":30,"ts":"2026-12-27T10:00:18Z"}`)
 	db.markUsed("hb1")
@@ -640,7 +640,7 @@ func TestDecideOutsideChangedCall_HeartbeatSingleAndMySQLOverride(t *testing.T) 
 		t.Fatalf("heartbeat N+1 got %+v, want AsToday(AnswersHasData=false)", dec)
 	}
 
-	// 2. Single recorded answer (INBOX 08:39 #3) -> FallbackReleased.
+	// 2. Single recorded answer -> FallbackReleased.
 	only := makeGenericMock("only-1", base.Add(18*time.Second), `{"id":999}`)
 	singleReq := OutsideChangedCallRequest[*models.Mock]{
 		ShapeKey: "http:POST:/single",
@@ -899,5 +899,240 @@ func TestDecideOutsideChangedCall_Scale5000TestsAnd1MBAnswerCost(t *testing.T) {
 	}
 	if answerCalls != 2 {
 		t.Fatalf("cached calls re-read 1MB answers: got %d total reads, want 2", answerCalls)
+	}
+}
+
+func TestOutsidePauseCollector_ConcurrentStreamingRacedTick(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(2 * time.Second), End: base.Add(4 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(10 * time.Second), End: base.Add(12 * time.Second)},
+	})
+
+	t.Run("two_concurrent_collectors_boot1_and_p1a", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+		mBoot := makeHTTPMock("boot-1", base.Add(1*time.Second), 200, nil, `{"id":1}`)
+		mP1a := makeHTTPMock("p1-a", base.Add(6*time.Second), 200, nil, `{"id":2}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/stream-race-1",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		// Two streaming goroutines finish Add before either calls Decide.
+		col1 := NewOutsidePauseCollector(db, req)
+		col2 := NewOutsidePauseCollector(db, req)
+		for _, mk := range []*models.Mock{mBoot, mP1a} {
+			col1.Add(mk)
+			col2.Add(mk)
+		}
+
+		dec1 := col1.Decide()
+		if dec1.Action != OutsidePauseRefuse || dec1.Reason != OutsidePauseRefuseEarlierUnused || dec1.TickedOff != "boot-1" {
+			t.Fatalf("collector 1 got %+v, want Refuse(EarlierUnused, boot-1)", dec1)
+		}
+		dec2 := col2.Decide()
+		if dec2.Action != OutsidePauseServe || dec2.Mock != mP1a {
+			t.Fatalf("collector 2 raced boot-1 tick: got %+v, want Serve(p1-a)", dec2)
+		}
+	})
+
+	t.Run("three_concurrent_collectors_two_boot_and_p1a", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+		mBoot1 := makeHTTPMock("boot-1", base.Add(1*time.Second), 200, nil, `{"id":1}`)
+		mBoot2 := makeHTTPMock("boot-2", base.Add(1500*time.Millisecond), 200, nil, `{"id":2}`)
+		mP1a := makeHTTPMock("p1-a", base.Add(6*time.Second), 200, nil, `{"id":3}`)
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/stream-race-2",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+
+		cols := []*OutsidePauseCollector[*models.Mock]{
+			NewOutsidePauseCollector(db, req),
+			NewOutsidePauseCollector(db, req),
+			NewOutsidePauseCollector(db, req),
+		}
+		for _, mk := range []*models.Mock{mBoot2, mP1a, mBoot1} {
+			for _, col := range cols {
+				col.Add(mk)
+			}
+		}
+
+		d1 := cols[0].Decide()
+		if d1.Action != OutsidePauseRefuse || d1.Reason != OutsidePauseRefuseEarlierUnused || d1.TickedOff != "boot-1" {
+			t.Fatalf("col 0 got %+v, want Refuse(EarlierUnused, boot-1)", d1)
+		}
+		d2 := cols[1].Decide()
+		if d2.Action != OutsidePauseRefuse || d2.Reason != OutsidePauseRefuseEarlierUnused || d2.TickedOff != "boot-2" {
+			t.Fatalf("col 1 got %+v, want Refuse(EarlierUnused, boot-2)", d2)
+		}
+		d3 := cols[2].Decide()
+		if d3.Action != OutsidePauseServe || d3.Mock != mP1a {
+			t.Fatalf("col 2 got %+v, want Serve(p1-a)", d3)
+		}
+	})
+
+	t.Run("only_earlier_unused_raced_reports_all_used", func(t *testing.T) {
+		db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+		mUsed := makeHTTPMock("boot-0", base.Add(500*time.Millisecond), 200, nil, `{"id":0}`)
+		mBoot := makeHTTPMock("boot-1", base.Add(1*time.Second), 200, nil, `{"id":1}`)
+		db.used["boot-0"] = true
+		req := OutsideChangedCallRequest[*models.Mock]{
+			ShapeKey: "http:POST:/stream-race-only-boot",
+			Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+			MockOf:   func(m *models.Mock) *models.Mock { return m },
+		}
+		col1 := NewOutsidePauseCollector(db, req)
+		col2 := NewOutsidePauseCollector(db, req)
+		for _, mk := range []*models.Mock{mUsed, mBoot} {
+			col1.Add(mk)
+			col2.Add(mk)
+		}
+		d1 := col1.Decide()
+		if d1.Action != OutsidePauseRefuse || d1.Reason != OutsidePauseRefuseEarlierUnused || d1.TickedOff != "boot-1" {
+			t.Fatalf("col 1 got %+v, want Refuse(EarlierUnused, boot-1)", d1)
+		}
+		d2 := col2.Decide()
+		if d2.Action != OutsidePauseRefuse || d2.Reason != OutsidePauseRefuseAllUsed || d2.TickedOff != "" {
+			t.Fatalf("col 2 got %+v, want Refuse(AllUsed)", d2)
+		}
+	})
+}
+
+func TestOutsidePauseCollector_CachedShapeComparesNewCandidateAgainstFirst(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(2 * time.Second), End: base.Add(4 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(10 * time.Second), End: base.Add(12 * time.Second)},
+	})
+	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+
+	hb1 := makeHTTPMock("hb-1", base.Add(6*time.Second), 200, nil, `{"ok":true}`)
+	hb2 := makeHTTPMock("hb-2", base.Add(7*time.Second), 200, nil, `{"ok":true}`)
+	hb3 := makeHTTPMock("hb-3", base.Add(8*time.Second), 200, nil, `{"id":999}`)
+	req := OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey: "http:POST:/cached-grow",
+		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+	}
+
+	// First observation caches (hasData=false, checkedCount=2).
+	if dec := DecideOutsideChangedCall(db, req, []*models.Mock{hb1, hb2}); dec.Action != OutsidePauseAsToday || dec.AnswersHasData {
+		t.Fatalf("initial 2-mock call got %+v, want AsToday(hasData=false)", dec)
+	}
+	// Larger cohort (3 mocks) must compare candidate 3 against candidate 1.
+	col := NewOutsidePauseCollector(db, req)
+	for _, mk := range []*models.Mock{hb1, hb2, hb3} {
+		col.Add(mk)
+	}
+	dec := col.Decide()
+	if !dec.AnswersHasData || dec.Action != OutsidePauseServe || dec.Mock != hb1 {
+		t.Fatalf("3-mock call after cached 2-mock no-data got %+v, want Serve(hb-1, hasData=true)", dec)
+	}
+}
+
+func TestDecideOutsideChangedCallStream_OverflowConcurrencyRace(t *testing.T) {
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: base.Add(2 * time.Second), End: base.Add(4 * time.Second)},
+		{TestCase: "test-2", Start: base.Add(10 * time.Second), End: base.Add(12 * time.Second)},
+	})
+	db := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+
+	// 20 earlier-pause recordings (> maxTrackedEarlierUnused=16) + 1 present-pause recording.
+	const numEarlier = 20
+	cohort := make([]*models.Mock, 0, numEarlier+1)
+	for i := 0; i < numEarlier; i++ {
+		cohort = append(cohort, makeHTTPMock(
+			fmt.Sprintf("boot-%02d", i),
+			base.Add(time.Duration(100+i*10)*time.Millisecond),
+			200,
+			nil,
+			fmt.Sprintf(`{"id":%d}`, i+1),
+		))
+	}
+	mP1a := makeHTTPMock("p1-a", base.Add(6*time.Second), 200, nil, `{"id":999}`)
+	cohort = append(cohort, mP1a)
+
+	req := OutsideChangedCallRequest[*models.Mock]{
+		ShapeKey: "http:POST:/stream-overflow",
+		Diffs:    []OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}},
+		MockOf:   func(m *models.Mock) *models.Mock { return m },
+	}
+
+	// Direct RacedTick proof when 17 collectors exceed the 16-slot earlier buffer.
+	t.Run("raced_tick_flagged_on_overflow", func(t *testing.T) {
+		localDB := newStubOutsideWriteDB(sched, models.RunEnd(0), true, true)
+		cols := make([]*OutsidePauseCollector[*models.Mock], maxTrackedEarlierUnused+1)
+		for i := range cols {
+			cols[i] = NewOutsidePauseCollector(localDB, req)
+			for _, mk := range cohort {
+				cols[i].Add(mk)
+			}
+		}
+		for i := 0; i < maxTrackedEarlierUnused; i++ {
+			dec := cols[i].Decide()
+			if dec.Action != OutsidePauseRefuse || dec.TickedOff == "" || cols[i].RacedTick() {
+				t.Fatalf("col %d got dec=%+v raced=%v, want non-raced tick-off", i, dec, cols[i].RacedTick())
+			}
+		}
+		last := cols[maxTrackedEarlierUnused]
+		dec := last.Decide()
+		if !last.RacedTick() || dec.Action != OutsidePauseRefuse || dec.TickedOff != "" {
+			t.Fatalf("overflow col got dec=%+v raced=%v, want RacedTick=true", dec, last.RacedTick())
+		}
+	})
+
+	// 20 concurrent streaming goroutines tick off all 20 distinct earlier mocks,
+	// then the 21st call serves p1-a.
+	var mu sync.Mutex
+	ticked := make(map[string]int, numEarlier)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < numEarlier; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			dec, err := DecideOutsideChangedCallStream(db, req, func(add func(*models.Mock)) error {
+				for _, mk := range cohort {
+					add(mk)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Errorf("DecideOutsideChangedCallStream err: %v", err)
+				return
+			}
+			if dec.Action != OutsidePauseRefuse || dec.Reason != OutsidePauseRefuseEarlierUnused || dec.TickedOff == "" {
+				t.Errorf("concurrent overflow stream got %+v, want Refuse(EarlierUnused, non-empty TickedOff)", dec)
+				return
+			}
+			mu.Lock()
+			ticked[dec.TickedOff]++
+			mu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if len(ticked) != numEarlier {
+		t.Fatalf("expected %d distinct earlier recordings ticked off, got %d (%v)", numEarlier, len(ticked), ticked)
+	}
+	for name, cnt := range ticked {
+		if cnt != 1 {
+			t.Fatalf("recording %s ticked off %d times, want 1", name, cnt)
+		}
+	}
+
+	decNext, err := DecideOutsideChangedCallStream(db, req, func(add func(*models.Mock)) error {
+		for _, mk := range cohort {
+			add(mk)
+		}
+		return nil
+	})
+	if err != nil || decNext.Action != OutsidePauseServe || decNext.Mock != mP1a {
+		t.Fatalf("post-drain streaming call got dec=%+v err=%v, want Serve(p1-a)", decNext, err)
 	}
 }

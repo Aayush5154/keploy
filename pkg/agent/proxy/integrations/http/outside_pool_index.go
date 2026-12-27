@@ -224,9 +224,20 @@ func fastIndexedRequest(m *models.Mock) (string, string, bool) {
 	return string(m.Spec.HTTPReq.Method), raw, true
 }
 
+type outsidePoolFlightKey struct {
+	key any
+	rev uint64
+}
+
+type outsidePoolFlight struct {
+	done  chan struct{}
+	entry *outsidePoolEntry
+}
+
 type outsidePoolCache struct {
-	mu   sync.RWMutex
-	byDB map[any]*outsidePoolEntry
+	mu       sync.RWMutex
+	byDB     map[any]*outsidePoolEntry
+	inflight map[outsidePoolFlightKey]*outsidePoolFlight
 }
 
 // outsidePoolRestageSlot gives each (cache, key) pair its own WhenRestaged
@@ -395,6 +406,43 @@ func (c *outsidePoolCache) lookup(base, db integrations.MockMemDb) *outsidePoolE
 		return cur
 	}
 
+	fkey := outsidePoolFlightKey{key: key, rev: rev}
+	c.mu.Lock()
+	if cur = c.byDB[key]; cur != nil && cur.rev == rev {
+		c.mu.Unlock()
+		return cur
+	}
+	if f := c.inflight[fkey]; f != nil {
+		c.mu.Unlock()
+		<-f.done
+		if f.entry != nil {
+			return f.entry
+		}
+		c.mu.RLock()
+		cur = c.byDB[key]
+		c.mu.RUnlock()
+		if cur != nil && cur.rev == rev {
+			return cur
+		}
+		// Leader saw an eviction or revision change; fall through to read fresh.
+		pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
+		return buildOutsidePoolEntry(db, base, rev, pool, ahead, ok)
+	}
+	flight := &outsidePoolFlight{done: make(chan struct{})}
+	if c.inflight == nil {
+		c.inflight = make(map[outsidePoolFlightKey]*outsidePoolFlight, 4)
+	}
+	c.inflight[fkey] = flight
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.inflight[fkey] == flight {
+			delete(c.inflight, fkey)
+		}
+		c.mu.Unlock()
+		close(flight.done)
+	}()
+
 	// Arm per-key restage / close release before reading so a concurrent
 	// restage or Close cannot slip past our write without dropping this entry,
 	// and multiple wrappers sharing one root store never collide on the same
@@ -411,6 +459,7 @@ func (c *outsidePoolCache) lookup(base, db integrations.MockMemDb) *outsidePoolE
 
 	pool, ahead, ok := integrations.OutsideTestPool(db, models.HTTP)
 	entry := buildOutsidePoolEntry(db, base, rev, pool, ahead, ok)
+	flight.entry = entry
 
 	// Re-check revision and eviction flag after building so a concurrent
 	// restage or Close during OutsideTestPool does not publish a stale snapshot.

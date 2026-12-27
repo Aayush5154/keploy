@@ -822,6 +822,81 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			}
 		}
 	}
+	if !verifying && !envActive && !isDryMatch(ctx) && !n.noiseStrict &&
+		!hasGlobalNoiseMarkings(n) && !hasURLRedaction() &&
+		(n.noiseEngine == nil || !n.noiseEngine.DetectionEnabled()) &&
+		!requestHasClockDateOrTime(input) && len(withVars) == 0 &&
+		look.ownedIx != nil && len(look.ownedIx.byURL[sieve.method]) == 0 {
+		pk := sieve.method + " " + sieve.masked
+		if bucketPos := look.ownedIx.byKey[pk]; len(bucketPos) > 16 {
+			cur := look.ownedIx.exactCursorFor(pk)
+			isUsedPos := func(pos int) bool {
+				if pos < 0 || pos >= len(look.ownedAll) {
+					return true
+				}
+				m := look.ownedAll[pos]
+				return m == nil || mockSpent(m.Name) || spent(m)
+			}
+			for attempt := 0; attempt < len(bucketPos); attempt++ {
+				if ctx.Err() != nil {
+					return outCtx, nil, false, 0, 0, ctx.Err()
+				}
+				var (
+					picked    *models.Mock
+					pickedIdx int
+				)
+				integrations.WalkExactKey(
+					cur,
+					bucketPos,
+					isUsedPos,
+					integrations.UsedNone,
+					false,
+					func(pos int, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
+						m := look.ownedAll[pos]
+						if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
+							return integrations.WalkContinue
+						}
+						strictVisits.Add(1)
+						if !strictFitsMock(ctx, input, live, m, n) {
+							return integrations.WalkContinue
+						}
+						if httpCanStopExactOwnWalk(ctx, input, live, m, own, n, unused, false) {
+							picked, pickedIdx = m, idx
+							return integrations.WalkStop
+						}
+						return integrations.WalkContinue
+					},
+				)
+				if picked == nil {
+					break
+				}
+				if mayAdmit && !hasTurn() {
+					if weight := int64(len(input.body)) + int64(len(recordedBody(picked.Spec.HTTPReq))); weight > heavyCallBytes {
+						turn, end, aErr := admit(ctx, input.client, weight)
+						if aErr != nil {
+							return outCtx, nil, false, 0, 0, aErr
+						}
+						setTurn(turn, end)
+					}
+				}
+				served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, []*models.Mock{picked}, own, db, n, statefulMocks, true)
+				if err != nil {
+					return outCtx, nil, false, 0, 0, err
+				}
+				if answered != nil {
+					return outCtx, nil, false, 0, 0, nil
+				}
+				if served != nil {
+					cur.MarkUsedAt(pickedIdx)
+					return outCtx, served, false, 0, 0, nil
+				}
+				if retry {
+					continue
+				}
+				break
+			}
+		}
+	}
 	cands, spentSeen, err := look.candidates(ctx, sieve, input, n, envActive, declaresSources, livePrintFn, mockSpent, spent)
 	if err != nil {
 		return outCtx, nil, false, 0, 0, err
@@ -841,7 +916,6 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	var (
 		firstFit        *models.Mock
 		firstFitOwn     bool
-		firstFitSame    bool
 		firstFitCan     bool
 		uniformHit      bool
 		markExcusedSeen int
@@ -942,15 +1016,13 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			if !verifying && firstFit == nil && m != nil && m.Spec.HTTPReq != nil {
 				firstFit = m
 				firstFitOwn = own != nil && own(m)
-				firstFitSame = sameDestination(live, recordedDestination(m))
 				firstFitCan = firstFitOwn && m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
 					len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
 					(!hasURLRedaction() || len(m.Noise) == 0)
 				// Unbeatable fit: open test's own, same host, non-cursor, non-redacted
-				// URL, and bidirectional exact header match (no missing, changed, or
-				// extra live headers including login/non-meaning headers) ->
-				// no later candidate can outrank firstFit.
-				if firstFitCan && firstFitSame && !pathHasRedactedSegment(m) && !mockMayHaveMaskedURL(m) && headersExactBidirectional(input.header, m.Spec.HTTPReq.Header, n) {
+				// URL, and bidirectional exact header match -> ask the shared
+				// integrations.CanStopExactWalk contract.
+				if httpCanStopExactOwnWalk(ctx, input, live, m, own, n, true, verifying) {
 					break
 				}
 			}

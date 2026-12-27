@@ -143,7 +143,7 @@ func TestCanStopExactWalk(t *testing.T) {
 	}
 }
 
-func TestExactKeyCursor_FirstUnusedAndMarkUsedAt(t *testing.T) {
+func TestExactKeyCursor_FirstUnusedMarkUsedAtAndRewindTo(t *testing.T) {
 	var cur integrations.ExactKeyCursor
 	used := make([]bool, 10)
 	isUsed := func(i int) bool { return used[i] }
@@ -152,7 +152,7 @@ func TestExactKeyCursor_FirstUnusedAndMarkUsedAt(t *testing.T) {
 		t.Fatalf("initial FirstUnused = %d, want 0", got)
 	}
 
-	// Mark prefix 0..3 used; FirstUnused must jump directly to 4 and cache it.
+	// Mark prefix 0..3 used; FirstUnused jumps directly to 4 and caches it.
 	used[0], used[1], used[2], used[3] = true, true, true, true
 	if got := cur.FirstUnused(len(used), isUsed); got != 4 || cur.Load() != 4 {
 		t.Fatalf("after 0..3 used: FirstUnused=%d Load=%d, want 4/4", got, cur.Load())
@@ -180,6 +180,14 @@ func TestExactKeyCursor_FirstUnusedAndMarkUsedAt(t *testing.T) {
 		t.Fatalf("FirstUnused after 4+5 used = %d (Load=%d), want 6/6", got, cur.Load())
 	}
 
+	// Store give-back (e.g. rolled-back failed claim at index 2): RewindTo(2)
+	// makes index 2 visible again immediately.
+	used[2] = false
+	cur.RewindTo(2)
+	if got := cur.FirstUnused(len(used), isUsed); got != 2 {
+		t.Fatalf("after RewindTo(2): FirstUnused = %d, want 2", got)
+	}
+
 	// Exhaust all items: FirstUnused returns len(used).
 	for i := range used {
 		used[i] = true
@@ -188,15 +196,10 @@ func TestExactKeyCursor_FirstUnusedAndMarkUsedAt(t *testing.T) {
 		t.Fatalf("exhausted FirstUnused = %d, want %d", got, len(used))
 	}
 
-	// Smaller slice length clamps cleanly without panicking.
-	if got := cur.FirstUnused(3, isUsed); got != 3 {
-		t.Fatalf("clamped FirstUnused(3) = %d, want 3", got)
-	}
-
-	// Reset restores cursor to 0 for a new staging generation.
-	cur.Reset()
-	if got := cur.Load(); got != 0 {
-		t.Fatalf("after Reset Load = %d, want 0", got)
+	// Defensive shorter slice: never hides unused entries when n < cached pos.
+	shortUsed := []bool{true, false, true}
+	if got := cur.FirstUnused(len(shortUsed), func(i int) bool { return shortUsed[i] }); got != 1 {
+		t.Fatalf("shorter slice FirstUnused = %d, want 1", got)
 	}
 
 	// Nil cursor degrades safely to scanning from 0.
@@ -206,7 +209,115 @@ func TestExactKeyCursor_FirstUnusedAndMarkUsedAt(t *testing.T) {
 		t.Fatalf("nil cursor FirstUnused = %d, want 1", got)
 	}
 	nilCur.MarkUsedAt(1)
-	nilCur.Reset()
+	nilCur.RewindTo(0)
+}
+
+// TestExactKeyCursor_GiveBackRewindNoABA proves that a concurrent FirstUnused
+// scan that began BEFORE a store give-back (RewindTo) cannot publish its stale
+// forward position afterwards and hide the given-back recording.
+func TestExactKeyCursor_GiveBackRewindNoABA(t *testing.T) {
+	var cur integrations.ExactKeyCursor
+	used := make([]atomic.Bool, 8)
+	for i := 0; i < 6; i++ {
+		used[i].Store(true)
+	}
+
+	inScan := make(chan struct{})
+	releaseScan := make(chan struct{})
+	done := make(chan int, 1)
+
+	go func() {
+		// Stale scan observes 0..5 as used, then pauses right before returning
+		// so RewindTo(2) runs concurrently while this goroutine still holds the
+		// pre-rewind epoch.
+		got := cur.FirstUnused(len(used), func(i int) bool {
+			if i == 5 {
+				close(inScan)
+				<-releaseScan
+			}
+			return used[i].Load()
+		})
+		done <- got
+	}()
+
+	<-inScan
+	// Store rolls back claim at index 2 and rewinds cursor.
+	used[2].Store(false)
+	cur.RewindTo(2)
+	close(releaseScan)
+	<-done
+
+	// The stale goroutine's advanceInEpoch CAS MUST have failed on epoch
+	// mismatch; index 2 must remain visible.
+	if got := cur.Load(); got > 2 {
+		t.Fatalf("stale FirstUnused overwrote RewindTo(2): cursor Load = %d, want <= 2", got)
+	}
+	if got := cur.FirstUnused(len(used), func(i int) bool { return used[i].Load() }); got != 2 {
+		t.Fatalf("after concurrent give-back, FirstUnused = %d, want 2", got)
+	}
+}
+
+// TestWalkExactKey_Phase1FallbackSuppressesPhase2Used proves that when Phase 1
+// holds a fallback unused candidate (e.g. LoginSatisfied=false, returning
+// WalkMatchKeep), WalkExactKey continues scanning remaining unused items for a
+// better unused match and NEVER enters Phase 2 (used) where a used item could
+// overwrite the held unused candidate.
+func TestWalkExactKey_Phase1FallbackSuppressesPhase2Used(t *testing.T) {
+	type item struct {
+		name  string
+		login string
+		used  bool
+	}
+	items := []item{
+		{name: "used-exact-login", login: "tok-a", used: true},
+		{name: "unused-fallback-1", login: "tok-b", used: false},
+		{name: "unused-fallback-2", login: "tok-b", used: false},
+	}
+
+	var cur integrations.ExactKeyCursor
+	var picked *item
+	usedVisited := 0
+
+	integrations.WalkExactKey(
+		&cur,
+		items,
+		func(it item) bool { return it.used },
+		integrations.UsedNewestFirst,
+		false,
+		func(it item, _ int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
+			if !unused {
+				usedVisited++
+			}
+			loginOK := it.login == "tok-a"
+			// Strict-improvement check: keep first unused fallback on tie.
+			if picked == nil || (loginOK && picked.login != "tok-a") {
+				cp := it
+				picked = &cp
+			}
+			if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+				ExactMatch:          true,
+				Unused:              unused,
+				AllUnusedExhausted:  allUnusedExhausted,
+				BestScope:           true,
+				RecordedOrder:       true,
+				LoginSatisfied:      loginOK,
+				ConnectionSatisfied: true,
+			}) {
+				return integrations.WalkStop
+			}
+			if unused {
+				return integrations.WalkMatchKeep
+			}
+			return integrations.WalkContinue
+		},
+	)
+
+	if usedVisited != 0 {
+		t.Fatalf("Phase 2 visited %d used items even though Phase 1 held an unused fallback", usedVisited)
+	}
+	if picked == nil || picked.name != "unused-fallback-1" {
+		t.Fatalf("picked = %+v, want unused-fallback-1 (first in recorded order, never overwritten by later fallback or used item)", picked)
+	}
 }
 
 type mockStoreLedger struct {
@@ -285,9 +396,10 @@ func makeRedisInTestMock(name, cmd, key, reply string, ts time.Time) *models.Moc
 }
 
 // TestWalkExactKey_HTTP11InTest6000Copies200Concurrent proves the HTTP/1.1
-// inside-a-test template: 6,000 equal GET recordings, 200 concurrent callers,
-// plus half-used (3,000 already consumed) follow-up calls never walk past the
-// used prefix and stop on the first unused match via CanStopExactWalk.
+// inside-a-test cursor + stop pattern: 6,000 equal GET recordings, 200
+// concurrent callers, plus half-used (3,000 already consumed) follow-up calls
+// never walk past the used prefix and stop on the first unused match via
+// CanStopExactWalk.
 func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 	const (
 		totalCopies = 6000
@@ -318,13 +430,15 @@ func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 				func(m *models.Mock) bool { return ledger.isSpent(m.Name) },
 				integrations.UsedNone,
 				false,
-				func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) bool {
+				func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
 					totalVisits.Add(1)
 					if m.Spec.HTTPReq.Header["Authorization"] != liveAuth {
-						return false
+						return integrations.WalkContinue
 					}
-					picked, pickedIdx = m, idx
-					return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+					if picked == nil {
+						picked, pickedIdx = m, idx
+					}
+					if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 						ExactMatch:          true,
 						Unused:              unused,
 						AllUnusedExhausted:  allUnusedExhausted,
@@ -332,7 +446,10 @@ func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 						RecordedOrder:       true,
 						LoginSatisfied:      true,
 						ConnectionSatisfied: true,
-					})
+					}) {
+						return integrations.WalkStop
+					}
+					return integrations.WalkMatchKeep
 				},
 			)
 			if picked == nil {
@@ -345,7 +462,6 @@ func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 		}
 	}
 
-	// Phase A: 200 concurrent callers arrive at once inside the open test.
 	startCh := make(chan struct{})
 	var wg sync.WaitGroup
 	results := make([]string, conns)
@@ -373,12 +489,9 @@ func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 		}
 	}
 
-	// Phase B: simulate 3,000 consumed copies; next 20 sequential calls must
-	// NEVER walk past the 3,000 used copies (1 visit per call).
 	for i := 0; i < 3000; i++ {
 		ledger.markSpent(items[i].Name)
 	}
-	// Prime cursor past 3,000 once, then verify every subsequent call visits 1.
 	first, ok := matchHTTP(auth)
 	if !ok || first.Name != "http-3000" {
 		t.Fatalf("after 3000 spent: got ok=%v mock=%v, want http-3000", ok, first)
@@ -398,7 +511,7 @@ func TestWalkExactKey_HTTP11InTest6000Copies200Concurrent(t *testing.T) {
 }
 
 // TestWalkExactKey_RedisInTest6000Copies200Concurrent proves the Redis inside-a-test
-// template: 6,000 equal GET recordings, 200 concurrent callers, plus an
+// cursor + stop pattern: 6,000 equal recordings, 200 concurrent callers, plus an
 // out-of-order skipped entry (+QUEUED ECHO outside MULTI) that the cursor must
 // never skip past for a later in-MULTI caller.
 func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
@@ -433,13 +546,15 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 				func(m *models.Mock) bool { return ledger.isSpent(m.Name) },
 				integrations.UsedNone,
 				false,
-				func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) bool {
+				func(m *models.Mock, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
 					visits.Add(1)
 					if !inMulti && m.Spec.Metadata["reply"] == "+QUEUED\r\n" {
-						return false
+						return integrations.WalkContinue
 					}
-					picked, pickedIdx = m, idx
-					return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+					if picked == nil {
+						picked, pickedIdx = m, idx
+					}
+					if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 						ExactMatch:          true,
 						Unused:              unused,
 						AllUnusedExhausted:  allUnusedExhausted,
@@ -447,7 +562,10 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 						RecordedOrder:       true,
 						LoginSatisfied:      true,
 						ConnectionSatisfied: true,
-					})
+					}) {
+						return integrations.WalkStop
+					}
+					return integrations.WalkMatchKeep
 				},
 			)
 			if picked == nil {
@@ -460,7 +578,6 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 		}
 	}
 
-	// 200 concurrent callers inside an open test.
 	startCh := make(chan struct{})
 	var wg sync.WaitGroup
 	got := make([]string, conns)
@@ -488,11 +605,9 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 		}
 	}
 
-	// Mark 0..2499 used so 2500 (+QUEUED) is at the front of the unused suffix.
 	for i := 0; i < 2500; i++ {
 		ledger.markSpent(items[i].Name)
 	}
-	// Non-MULTI caller skips 2500 (+QUEUED) and claims 2501; cursor must stay at 2500.
 	m1, ok := matchRedis(false)
 	if !ok || m1.Name != "redis-2501" {
 		t.Fatalf("non-MULTI call: got ok=%v mock=%v, want redis-2501", ok, m1)
@@ -500,12 +615,10 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 	if cur.Load() != 2500 {
 		t.Fatalf("cursor advanced past skipped +QUEUED entry: Load=%d, want 2500", cur.Load())
 	}
-	// Subsequent in-MULTI caller MUST still find redis-2500.
 	m2, ok := matchRedis(true)
 	if !ok || m2.Name != "redis-2500" {
 		t.Fatalf("in-MULTI call: got ok=%v mock=%v, want redis-2500", ok, m2)
 	}
-	// Next call jumps past 2500 and already-spent 2501 directly to 2502 in 1 visit.
 	vBefore := visits.Load()
 	m3, ok := matchRedis(false)
 	if !ok || m3.Name != "redis-2502" {
@@ -518,8 +631,8 @@ func TestWalkExactKey_RedisInTest6000Copies200Concurrent(t *testing.T) {
 
 // TestWalkExactKey_UsedRecordingsEarlyStop proves that when all 6,000 equal
 // recordings are already used, WalkExactKey with UsedNewestFirst visits 1
-// recording (the newest) and stops immediately via CanStopExactWalk, while a
-// walk with LaterTieBreakerActive=true completes the walk to find the newest.
+// recording (newest recorded) and stops immediately via CanStopExactWalk,
+// while a walk with LaterTieBreakerActive=true completes the walk.
 func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 	const totalCopies = 6000
 	recBase := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
@@ -532,12 +645,10 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 	allUsed := func(*models.Mock) bool { return true }
 	var cur integrations.ExactKeyCursor
 
-	// Prime cursor to exhausted (6000).
 	if first := cur.FirstUnused(len(items), func(int) bool { return true }); first != totalCopies {
 		t.Fatalf("FirstUnused on all-used = %d, want %d", first, totalCopies)
 	}
 
-	// 20 repeat calls with UsedNewestFirst must each visit exactly 1 recording (used-5999).
 	for c := 0; c < 20; c++ {
 		visits := 0
 		var picked *models.Mock
@@ -547,13 +658,15 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 			allUsed,
 			integrations.UsedNewestFirst,
 			false,
-			func(m *models.Mock, _ int, unused bool, allUnusedExhausted bool) bool {
+			func(m *models.Mock, _ int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
 				visits++
 				if unused || !allUnusedExhausted {
 					t.Fatalf("expected used item with allUnusedExhausted=true, got unused=%v exhausted=%v", unused, allUnusedExhausted)
 				}
-				picked = m
-				return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+				if picked == nil {
+					picked = m
+				}
+				if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 					ExactMatch:          true,
 					Unused:              unused,
 					AllUnusedExhausted:  allUnusedExhausted,
@@ -561,7 +674,10 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 					RecordedOrder:       true,
 					LoginSatisfied:      true,
 					ConnectionSatisfied: true,
-				})
+				}) {
+					return integrations.WalkStop
+				}
+				return integrations.WalkContinue
 			},
 		)
 		if picked == nil || picked.Name != "used-5999" || visits != 1 {
@@ -569,8 +685,6 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 		}
 	}
 
-	// Recorded-order walk with LaterTieBreakerActive=true (seeking newest in
-	// forward order) MUST keep walking until the end and still pick used-5999.
 	visitsFwd := 0
 	var newest *models.Mock
 	integrations.WalkExactKey(
@@ -579,12 +693,12 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 		allUsed,
 		integrations.UsedRecordedOrder,
 		false,
-		func(m *models.Mock, _ int, unused bool, allUnusedExhausted bool) bool {
+		func(m *models.Mock, _ int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
 			visitsFwd++
 			if newest == nil || m.Spec.ReqTimestampMock.After(newest.Spec.ReqTimestampMock) {
 				newest = m
 			}
-			return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+			if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 				ExactMatch:            true,
 				Unused:                unused,
 				AllUnusedExhausted:    allUnusedExhausted,
@@ -593,7 +707,10 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 				LoginSatisfied:        true,
 				ConnectionSatisfied:   true,
 				LaterTieBreakerActive: true,
-			})
+			}) {
+				return integrations.WalkStop
+			}
+			return integrations.WalkContinue
 		},
 	)
 	if newest == nil || newest.Name != "used-5999" || visitsFwd != totalCopies {
@@ -603,10 +720,11 @@ func TestWalkExactKey_UsedRecordingsEarlyStop(t *testing.T) {
 
 // TestWalkExactKey_FastVsFullEquivalence20000Calls proves exact equivalence
 // (matched recording Name, Refused bit, and MarkedUsed set) between
-// ExactKeyCursor + CanStopExactWalk and an unaccelerated full walk across
-// 20,000 randomized calls spanning sizes {1, 2, 64, 65, 300, 5000}, unused /
-// half-used / used initial states, all 4 replay phases, and 8 value shapes for
-// both HTTP/1.1 and Redis recording shapes.
+// ExactKeyCursor + WalkExactKey + CanStopExactWalk and an independent naive
+// full-scan reference loop (that does NOT call WalkExactKey) across 20,000+
+// randomized calls spanning sizes {1, 2, 64, 65, 300, 5000}, unused /
+// half-used / used states, all 4 replay phases, 8 value shapes, and mixed
+// logins/connections/owners within every single key bucket.
 func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261227))
 	recBase := time.Date(2026, 4, 2, 10, 0, 0, 0, time.UTC)
@@ -665,19 +783,24 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 		t.Run(scName, func(t *testing.T) {
 			buckets := make(map[string][]rec)
 			allNames := make([]string, sc.size)
-			nGroups := 4
+			nGroups := 3 // coprime with len(valueShapes)=8 so every group mixes all shapes
 			if sc.size >= 5000 {
 				nGroups = 2
 			}
+			keySpan := nGroups * len(valueShapes)
 			for i := 0; i < sc.size; i++ {
 				nm := fmt.Sprintf("%s-%05d", sc.proto, i)
 				allNames[i] = nm
 				grp := i % nGroups
 				vi := (i / nGroups) % len(valueShapes)
-				login := logins[i%len(logins)]
-				conn := conns[(i/2)%len(conns)]
+				// Derive login, conn, and owner from the repetition index
+				// inside each exact key so every bucket mixes logins,
+				// connections, and owners (never locked to grp).
+				rep := i / keySpan
+				login := logins[rep%len(logins)]
+				conn := conns[(rep/2)%len(conns)]
 				owner := ""
-				switch i % 4 {
+				switch (rep + i/3) % 4 {
 				case 0:
 					owner = "test-1"
 				case 1:
@@ -686,9 +809,11 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 				if sc.size >= 5000 && i < 4500 {
 					grp = 0
 					vi = 3
-					login = "tok-a"
-					conn = "c1"
-					owner = "test-1"
+					login = logins[(i/2)%len(logins)]
+					conn = conns[(i/3)%len(conns)]
+					if i%5 != 0 {
+						owner = "test-1"
+					}
 				}
 				k := fmt.Sprintf("%s:g%d:%s", sc.proto, grp, valueShapes[vi])
 				r := rec{
@@ -740,16 +865,30 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 				usedOrder = integrations.UsedNone
 			}
 
-			runMatch := func(spent map[string]bool, wholeWalk bool, key, liveLogin, liveConn string) (string, bool) {
-				items := buckets[key]
-				var cur *integrations.ExactKeyCursor
-				if !wholeWalk {
-					cur = cursors[key]
+			eligibleAndScope := func(r rec) (bool, int) {
+				if openTest != "" && r.owner != "" && r.owner != openTest {
+					return false, 0
 				}
+				if openTest == "" && r.owner != "" {
+					return false, 0
+				}
+				if openTest != "" {
+					if r.owner == openTest {
+						return true, 0
+					}
+					return true, 1
+				}
+				return true, 0
+			}
+
+			// Fast path: uses ExactKeyCursor + WalkExactKey + CanStopExactWalk.
+			runFast := func(key, liveLogin, liveConn string) (string, bool) {
+				items := buckets[key]
+				cur := cursors[key]
 				var (
 					bestRec    *rec
 					bestIdx    int
-					bestScope  int // 0 = own / best pool, 1 = other
+					bestScope  int
 					bestLogin  bool
 					bestConn   bool
 					bestUnused bool
@@ -757,24 +896,13 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 				integrations.WalkExactKey(
 					cur,
 					items,
-					func(r rec) bool { return spent[r.name] },
+					func(r rec) bool { return fastSpent[r.name] },
 					usedOrder,
-					wholeWalk,
-					func(r rec, idx int, unused bool, allUnusedExhausted bool) bool {
-						// Inside an open test, skip other test's owned recordings.
-						if openTest != "" && r.owner != "" && r.owner != openTest {
-							return false
-						}
-						if openTest == "" && r.owner != "" {
-							return false
-						}
-						scope := 1
-						if openTest != "" {
-							if r.owner == openTest {
-								scope = 0
-							}
-						} else {
-							scope = 0
+					false,
+					func(r rec, idx int, unused bool, allUnusedExhausted bool) integrations.ExactWalkAction {
+						ok, scope := eligibleAndScope(r)
+						if !ok {
+							return integrations.WalkContinue
 						}
 						loginOK := r.login == liveLogin
 						connOK := r.conn == liveConn
@@ -796,7 +924,7 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 							bestRec, bestIdx = &cp, idx
 							bestScope, bestLogin, bestConn, bestUnused = scope, loginOK, connOK, unused
 						}
-						return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+						if integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
 							ExactMatch:          true,
 							Unused:              unused,
 							AllUnusedExhausted:  allUnusedExhausted,
@@ -804,19 +932,80 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 							RecordedOrder:       true,
 							LoginSatisfied:      loginOK,
 							ConnectionSatisfied: connOK,
-							WholeWalkRequired:   wholeWalk,
-						})
+						}) {
+							return integrations.WalkStop
+						}
+						if unused {
+							return integrations.WalkMatchKeep
+						}
+						return integrations.WalkContinue
 					},
 				)
 				if bestRec == nil {
 					return "", false
 				}
-				if !spent[bestRec.name] {
-					spent[bestRec.name] = true
-					if cur != nil {
-						cur.MarkUsedAt(bestIdx)
+				if !fastSpent[bestRec.name] {
+					fastSpent[bestRec.name] = true
+					cur.MarkUsedAt(bestIdx)
+				}
+				return bestRec.name, true
+			}
+
+			// Independent naive full-scan oracle (does NOT call WalkExactKey,
+			// ExactKeyCursor, or CanStopExactWalk).
+			runNaiveFull := func(key, liveLogin, liveConn string) (string, bool) {
+				items := buckets[key]
+				var (
+					bestRec   *rec
+					bestScope int
+					bestLogin bool
+					bestConn  bool
+				)
+				// Pass 1: all unused in recorded order.
+				for _, r := range items {
+					if fullSpent[r.name] {
+						continue
+					}
+					ok, scope := eligibleAndScope(r)
+					if !ok {
+						continue
+					}
+					loginOK := r.login == liveLogin
+					connOK := r.conn == liveConn
+					if bestRec == nil || scope < bestScope ||
+						(scope == bestScope && loginOK && !bestLogin) ||
+						(scope == bestScope && loginOK == bestLogin && connOK && !bestConn) {
+						cp := r
+						bestRec = &cp
+						bestScope, bestLogin, bestConn = scope, loginOK, connOK
 					}
 				}
+				// Pass 2: only if no unused matched and usedOrder allows used.
+				if bestRec == nil && usedOrder == integrations.UsedNewestFirst {
+					for i := len(items) - 1; i >= 0; i-- {
+						r := items[i]
+						if !fullSpent[r.name] {
+							continue
+						}
+						ok, scope := eligibleAndScope(r)
+						if !ok {
+							continue
+						}
+						loginOK := r.login == liveLogin
+						connOK := r.conn == liveConn
+						if bestRec == nil || scope < bestScope ||
+							(scope == bestScope && loginOK && !bestLogin) ||
+							(scope == bestScope && loginOK == bestLogin && connOK && !bestConn) {
+							cp := r
+							bestRec = &cp
+							bestScope, bestLogin, bestConn = scope, loginOK, connOK
+						}
+					}
+				}
+				if bestRec == nil {
+					return "", false
+				}
+				fullSpent[bestRec.name] = true
 				return bestRec.name, true
 			}
 
@@ -828,14 +1017,12 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 				if sc.size >= 5000 && c%3 != 0 {
 					grp = 0
 					vi = 3
-					login = "tok-a"
-					conn = "c1"
 				}
 				key := fmt.Sprintf("%s:g%d:%s", sc.proto, grp, valueShapes[vi])
-				fName, fOK := runMatch(fastSpent, false, key, login, conn)
-				wName, wOK := runMatch(fullSpent, true, key, login, conn)
+				fName, fOK := runFast(key, login, conn)
+				wName, wOK := runNaiveFull(key, login, conn)
 				if fOK != wOK || fName != wName {
-					t.Fatalf("call %d (key=%s login=%s conn=%s): fast=(%v,%q) != full=(%v,%q)",
+					t.Fatalf("call %d (key=%s login=%s conn=%s): fast=(%v,%q) != naive_full=(%v,%q)",
 						c, key, login, conn, fOK, fName, wOK, wName)
 				}
 				totalCalls++
@@ -858,5 +1045,5 @@ func TestWalkExactKey_FastVsFullEquivalence20000Calls(t *testing.T) {
 	if totalServed == 0 || totalRefused == 0 {
 		t.Fatalf("expected both served (%d) and refused (%d) calls", totalServed, totalRefused)
 	}
-	t.Logf("20000-call fast-vs-full equivalence PASS: total=%d served=%d refused=%d", totalCalls, totalServed, totalRefused)
+	t.Logf("20000-call fast-vs-naive-full equivalence PASS: total=%d served=%d refused=%d", totalCalls, totalServed, totalRefused)
 }

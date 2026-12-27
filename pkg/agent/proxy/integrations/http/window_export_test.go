@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
@@ -115,4 +116,49 @@ func HoldAllButOneHeavyTurnForWindowTest() (release func(), heavyThreshold int) 
 // call turns.
 func HeavyTurnsInUseForWindowTest() int {
 	return len(heavyTurns())
+}
+
+// NewHTTPForWindowTest returns a single shared *HTTP matcher instance for
+// concurrent multi-connection tests mirroring production proxy behavior.
+func NewHTTPForWindowTest() *HTTP {
+	return newHTTP()
+}
+
+// NewHTTPWithVerifyForWindowTest returns a shared *HTTP matcher instance with
+// an explicit per-instance verifying flag (false = fast path with
+// CanStopExactWalk + ExactKeyCursor, true = unaccelerated full walk).
+func NewHTTPWithVerifyForWindowTest(verify bool) *HTTP {
+	h := newHTTP()
+	b := new(atomic.Bool)
+	b.Store(verify)
+	h.verify = b
+	return h
+}
+
+// MatchWithSharedForWindowTest runs h.matchOf using the shared *HTTP instance
+// h (preserving strictIx and dynPoolIx across calls and concurrent goroutines).
+func (h *HTTP) MatchWithSharedForWindowTest(ctx context.Context, method, rawURL string, headers http.Header, body []byte, mockDb, base integrations.MockMemDb, urlNoise []string, autoURLDynamic, statefulMocks bool) (bool, *models.Mock, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false, nil, err
+	}
+	if headers == nil {
+		headers = http.Header{}
+	}
+	if headers.Get("Host") == "" && u.Host != "" {
+		headers.Set("Host", u.Host)
+	}
+	in := &req{
+		method: method,
+		url:    u,
+		header: headers,
+		body:   body,
+	}
+	ok, stub, _, err := h.matchOf(ctx, in, mockDb, base, nil, nil, urlNoise, autoURLDynamic, false, false, statefulMocks, false)
+	return ok, stub, err
+}
+
+// StrictVisitsForWindowTest returns the cumulative strictVisits counter.
+func StrictVisitsForWindowTest() int64 {
+	return strictVisits.Load()
 }

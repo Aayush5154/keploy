@@ -217,6 +217,28 @@ type strictOwned struct {
 	// equalLeaf caches per-route raw equal-leaf inverted buckets (single-flight,
 	// ctx-aware) over fixed recording pointers.
 	equalLeaf equalLeafBucketCache
+	// exactCursorsMu guards exactCursors, one lock-free ExactKeyCursor per
+	// immutable byKey[pk] route slice for this open test (allocated fresh per
+	// test, never Reset).
+	exactCursorsMu sync.Mutex
+	exactCursors   map[string]*integrations.ExactKeyCursor
+}
+
+func (o *strictOwned) exactCursorFor(key string) *integrations.ExactKeyCursor {
+	if o == nil || key == "" {
+		return nil
+	}
+	o.exactCursorsMu.Lock()
+	if o.exactCursors == nil {
+		o.exactCursors = make(map[string]*integrations.ExactKeyCursor, 4)
+	}
+	cur := o.exactCursors[key]
+	if cur == nil {
+		cur = &integrations.ExactKeyCursor{}
+		o.exactCursors[key] = cur
+	}
+	o.exactCursorsMu.Unlock()
+	return cur
 }
 
 func (o *strictOwned) queryBucketFor(key string, entries []*models.Mock, exact []int, urlNoise []*regexp.Regexp) *queryBucket {

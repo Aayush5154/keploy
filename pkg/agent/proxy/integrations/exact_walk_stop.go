@@ -22,10 +22,10 @@ type ExactWalkStopInput struct {
 	Unused bool
 
 	// AllUnusedExhausted must be true only when the walk has already proved
-	// that no unvisited unused recording of equal or better scope remains
-	// later in this walk (for example, WalkExactKey finished its unused pass
-	// or ExactKeyCursor reached the end of the slice and the walk is now
-	// visiting used recordings in winning order).
+	// that no matching unused recording of equal or better scope exists
+	// anywhere in the walk (for example, WalkExactKey finished its unused pass
+	// with zero unused matches and is now visiting used recordings in winning
+	// order).
 	AllUnusedExhausted bool
 
 	// BestScope must be true only when no later recording in this walk can
@@ -36,8 +36,8 @@ type ExactWalkStopInput struct {
 
 	// RecordedOrder must be true only when the walk visits candidates in
 	// canonical winning order for the current pass (recorded order for unused
-	// or first-wins passes, or newest-first for used outside-read passes) so
-	// ties at BestScope keep the first recording met.
+	// or first-wins passes, or reverse recorded order for newest-recorded used
+	// passes) so ties at BestScope keep the first recording met.
 	RecordedOrder bool
 
 	// LoginSatisfied must be true only when no later recording can improve
@@ -87,17 +87,29 @@ func CanStopExactWalk(in ExactWalkStopInput) bool {
 }
 
 // ExactKeyCursor tracks the monotonic prefix of permanently-used recordings
-// for one exact-match key within a single staging generation or snapshot.
+// for one immutable exact-match key slice within a single kept staging
+// generation (integrations.KeptGeneration).
 //
-// Invariant: for every index j < Load(), the item at j has already been
-// observed permanently used in the current staging generation (call Reset or
-// discard the cursor on restage/rewind). Callers start their walk at
-// FirstUnused so repeated or concurrent calls never walk past thousands of
-// already-used equal recordings.
+// Generation and concurrency contract:
+//   - Always allocate a fresh ExactKeyCursor per immutable per-generation key
+//     slice; pass a nil cursor whenever KeptGeneration(gen) is false or a
+//     slice is rebuilt. Never reuse one cursor across different slices.
+//   - The state packs (epoch uint32 << 32 | pos uint32) in a single atomic
+//     uint64 so RewindTo bumps the epoch and prevents any concurrent
+//     FirstUnused scan that started before a store give-back from advancing
+//     past the returned recording (zero ABA race).
 //
 // The zero value is ready to use and safe for concurrent callers.
 type ExactKeyCursor struct {
-	next atomic.Int64
+	state atomic.Uint64
+}
+
+func packCursorState(epoch, pos uint32) uint64 {
+	return (uint64(epoch) << 32) | uint64(pos)
+}
+
+func unpackCursorState(v uint64) (epoch, pos uint32) {
+	return uint32(v >> 32), uint32(v)
 }
 
 // Load returns the current cached cursor index (>= 0).
@@ -105,20 +117,8 @@ func (c *ExactKeyCursor) Load() int {
 	if c == nil {
 		return 0
 	}
-	v := c.next.Load()
-	if v < 0 {
-		return 0
-	}
-	return int(v)
-}
-
-// Reset rewinds the cursor to 0. Call only when the cursor's slice is replaced
-// or a staging generation resets.
-func (c *ExactKeyCursor) Reset() {
-	if c == nil {
-		return
-	}
-	c.next.Store(0)
+	_, pos := unpackCursorState(c.state.Load())
+	return int(pos)
 }
 
 // FirstUnused returns the smallest index i in [0, n] for which isUsed(i) is
@@ -126,18 +126,23 @@ func (c *ExactKeyCursor) Reset() {
 // past any permanently-used prefix in amortized O(1) time.
 //
 // isUsed must reflect permanent consumption in the current generation (never
-// per-call skips such as login, header, or transaction mismatch).
+// per-call skips such as login, header, or transaction mismatch). If RewindTo
+// runs concurrently (e.g. a store failed-claim give-back), the epoch bump causes
+// this call's CAS publish to be discarded so the returned item is never hidden.
 func (c *ExactKeyCursor) FirstUnused(n int, isUsed func(idx int) bool) int {
 	if n <= 0 {
 		return 0
 	}
+	var ep uint32
 	start := 0
 	if c != nil {
-		if v := int(c.next.Load()); v > 0 {
-			start = v
-		}
+		var pos uint32
+		ep, pos = unpackCursorState(c.state.Load())
+		start = int(pos)
 		if start > n {
-			start = n
+			// Guard against defensive misuse with a shorter slice: never hide
+			// entries if a caller passed a shorter slice than cached pos.
+			start = 0
 		}
 	}
 	if isUsed == nil {
@@ -147,55 +152,110 @@ func (c *ExactKeyCursor) FirstUnused(n int, isUsed func(idx int) bool) int {
 	for i < n && isUsed(i) {
 		i++
 	}
-	if c != nil && i > start {
-		c.advanceTo(i)
+	if c != nil && i > start && i <= int(^uint32(0)) {
+		c.advanceInEpoch(ep, uint32(i))
 	}
 	return i
 }
 
 // MarkUsedAt hints that the item at idx was just permanently consumed in the
 // store. It advances the cursor from idx to idx+1 using compare-and-swap only
-// when idx is at the front of the unused suffix, so out-of-order claims (after
-// temporarily skipping an earlier unused item for a per-call rule) never hide
-// earlier unconsumed items.
+// when idx is at the front of the unused suffix in the current epoch, so
+// out-of-order claims (after temporarily skipping an earlier unused item for a
+// per-call rule) never hide earlier unconsumed items.
 func (c *ExactKeyCursor) MarkUsedAt(idx int) {
-	if c == nil || idx < 0 {
+	if c == nil || idx < 0 || idx >= int(^uint32(0)) {
 		return
 	}
-	c.next.CompareAndSwap(int64(idx), int64(idx+1))
+	v := c.state.Load()
+	ep, pos := unpackCursorState(v)
+	if int(pos) != idx {
+		return
+	}
+	c.state.CompareAndSwap(v, packCursorState(ep, pos+1))
 }
 
-func (c *ExactKeyCursor) advanceTo(target int) {
-	t := int64(target)
+// RewindTo moves the cursor back to at most idx and increments the epoch so
+// any in-flight FirstUnused scan that observed a transient used bit before a
+// same-generation store give-back (such as a rolled-back claim) cannot publish
+// a stale forward position over idx.
+func (c *ExactKeyCursor) RewindTo(idx int) {
+	if c == nil {
+		return
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	target := uint32(idx)
 	for {
-		cur := c.next.Load()
-		if cur >= t {
+		v := c.state.Load()
+		ep, pos := unpackCursorState(v)
+		newPos := pos
+		if target < newPos {
+			newPos = target
+		}
+		if c.state.CompareAndSwap(v, packCursorState(ep+1, newPos)) {
 			return
 		}
-		if c.next.CompareAndSwap(cur, t) {
+	}
+}
+
+func (c *ExactKeyCursor) advanceInEpoch(ep, target uint32) {
+	for {
+		v := c.state.Load()
+		curEp, curPos := unpackCursorState(v)
+		if curEp != ep || curPos >= target {
+			return
+		}
+		if c.state.CompareAndSwap(v, packCursorState(curEp, target)) {
 			return
 		}
 	}
 }
 
 // ExactKeyUsedOrder controls whether and in what order WalkExactKey visits
-// used recordings after every unused recording for the key has been exhausted.
+// used recordings after every unused recording for the key has been checked
+// with zero unused matches.
 type ExactKeyUsedOrder uint8
 
 const (
 	// UsedNone skips used recordings altogether (standard inside an open test
-	// where consumed per-test recordings are not re-served).
+	// where consumed per-test recordings are not re-served, and mandatory for
+	// message-delivery polls such as Kafka fetch, SQS receive, Redis BLPOP,
+	// and change streams).
 	UsedNone ExactKeyUsedOrder = iota
 
 	// UsedRecordedOrder visits used recordings from index 0 to len(items)-1.
 	UsedRecordedOrder
 
-	// UsedNewestFirst visits used recordings from len(items)-1 down to 0 so
-	// an outside read whose slice is in chronological recorded order meets
-	// the newest used recording first and can stop on the first hit.
-	// If items are not sorted chronologically, the caller must set
-	// LaterTieBreakerActive=true in CanStopExactWalk.
+	// UsedNewestFirst visits used recordings in reverse recorded order
+	// (len(items)-1 down to 0, i.e. newest recorded first, NOT last answered).
+	// Callers whose repeat rule serves the last-answered recording rather than
+	// the newest recorded one must track the last-answered recording directly
+	// or set LaterTieBreakerActive=true in CanStopExactWalk.
 	UsedNewestFirst
+)
+
+// ExactWalkAction tells WalkExactKey how to proceed after inspecting one item.
+type ExactWalkAction uint8
+
+const (
+	// WalkContinue keeps walking. If Phase 1 (unused) finishes with only
+	// WalkContinue results, zero unused candidates matched and Phase 2 (used)
+	// may run with allUnusedExhausted=true.
+	WalkContinue ExactWalkAction = iota
+
+	// WalkMatchKeep records that the caller held a fallback unused match (for
+	// example an unused candidate with non-best login or scope that cannot
+	// stop early yet). WalkExactKey continues walking remaining unused items
+	// in Phase 1 so a better unused item can still win, and suppresses Phase 2
+	// (used) so a used recording can never be visited or overwrite the held
+	// unused match.
+	WalkMatchKeep
+
+	// WalkStop terminates the walk immediately (returned when
+	// CanStopExactWalk returns true).
+	WalkStop
 )
 
 // WalkExactKey walks equal-key recordings in two phases:
@@ -203,13 +263,17 @@ const (
 //  1. Unused phase: starting at cur.FirstUnused (or 0 when wholeWalk is true
 //     or cur is nil), visits each unused item in recorded order with
 //     unused=true, allUnusedExhausted=false.
-//  2. Used phase (only if phase 1 did not stop and usedOrder != UsedNone):
-//     visits used items in usedOrder with unused=false,
-//     allUnusedExhausted=true.
+//  2. Used phase (only if phase 1 returned neither WalkStop nor WalkMatchKeep,
+//     and usedOrder != UsedNone): visits used items in usedOrder with
+//     unused=false, allUnusedExhausted=true.
 //
-// Walking stops immediately when visit returns true (typically the result of
-// CanStopExactWalk). When wholeWalk is true, cur is neither read nor mutated,
-// letting differential tests compare fast cursor+early-stop walks against
+// Callbacks that can continue past a match (returning WalkMatchKeep or
+// WalkContinue) must keep their best candidate via a strict-improvement check
+// (first-wins on tie, unused over used) rather than unconditionally
+// overwriting the held pick on every visit.
+//
+// When wholeWalk is true, cur is neither read nor mutated, letting
+// differential tests compare fast cursor+early-stop walks against
 // unaccelerated full walks.
 func WalkExactKey[T any](
 	cur *ExactKeyCursor,
@@ -217,7 +281,7 @@ func WalkExactKey[T any](
 	isUsed func(T) bool,
 	usedOrder ExactKeyUsedOrder,
 	wholeWalk bool,
-	visit func(item T, idx int, unused bool, allUnusedExhausted bool) (stop bool),
+	visit func(item T, idx int, unused bool, allUnusedExhausted bool) ExactWalkAction,
 ) {
 	if visit == nil || len(items) == 0 {
 		return
@@ -230,13 +294,20 @@ func WalkExactKey[T any](
 	if !wholeWalk && cur != nil {
 		start = cur.FirstUnused(len(items), func(i int) bool { return isUsed(items[i]) })
 	}
+	heldUnused := false
 	for i := start; i < len(items); i++ {
 		if isUsed(items[i]) {
 			continue
 		}
-		if visit(items[i], i, true, false) {
+		switch visit(items[i], i, true, false) {
+		case WalkStop:
 			return
+		case WalkMatchKeep:
+			heldUnused = true
 		}
+	}
+	if heldUnused {
+		return
 	}
 
 	switch usedOrder {
@@ -245,7 +316,7 @@ func WalkExactKey[T any](
 			if !isUsed(items[i]) {
 				continue
 			}
-			if visit(items[i], i, false, true) {
+			if visit(items[i], i, false, true) == WalkStop {
 				return
 			}
 		}
@@ -254,7 +325,7 @@ func WalkExactKey[T any](
 			if !isUsed(items[i]) {
 				continue
 			}
-			if visit(items[i], i, false, true) {
+			if visit(items[i], i, false, true) == WalkStop {
 				return
 			}
 		}

@@ -130,8 +130,16 @@ func TestAppStartNonSQSActionWritesRepeatAtStart(t *testing.T) {
 				mm.ServeExactPool(models.PoolKeyNone, []string{mk.Name})
 
 				// Pool-only recording (not in worker scope): call 1 and call 2
-				// must both succeed at app start (never spent after 1 use).
+				// must both see mk in the start pool and succeed (never spent
+				// after 1 use).
+				pool1, _, ok := mm.OutsideTestPool(kind)
+				require.True(t, ok)
+				require.Equal(t, []string{mk.Name}, mockSliceNames(pool1))
 				require.True(t, mm.DeleteFilteredMock(*mk), "first call at app start must succeed")
+
+				pool2, _, ok := mm.OutsideTestPool(kind)
+				require.True(t, ok)
+				require.Equal(t, []string{mk.Name}, mockSliceNames(pool2))
 				require.True(t, mm.DeleteFilteredMock(*mk), "second call at app start must repeat cleanly")
 			})
 		}
@@ -243,40 +251,67 @@ func TestAppStartLaterPauseSendMessageStaysHiddenWhileStartRepeatsOwn(t *testing
 	cutoff := base.Add(10 * time.Second)
 	wins := []models.TestWindow{{TestCase: "test-1", Start: cutoff, End: cutoff.Add(5 * time.Second)}}
 
+	sendCases := []struct {
+		name    string
+		hdr     map[string]string
+		reqBody string
+		resp1   string
+		resp2   string
+	}{
+		{
+			name:    "json_send_message",
+			hdr:     map[string]string{"Host": "sqs.us-east-1.amazonaws.com", "X-Amz-Target": "AmazonSQS.SendMessage"},
+			reqBody: `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123456789012/orders","MessageBody":"hello"}`,
+			resp1:   `{"MessageId":"msg-start-1"}`,
+			resp2:   `{"MessageId":"msg-later-2"}`,
+		},
+		{
+			name:    "xml_send_message_batch",
+			hdr:     map[string]string{"Host": "sqs.us-east-1.amazonaws.com"},
+			reqBody: "Action=SendMessageBatch&SendMessageBatchRequestEntry.1.Id=1&SendMessageBatchRequestEntry.1.MessageBody=hello",
+			resp1:   `<SendMessageBatchResponse><SendMessageBatchResult><SendMessageBatchResultEntry><Id>1</Id><MessageId>msg-start-1</MessageId></SendMessageBatchResultEntry></SendMessageBatchResult></SendMessageBatchResponse>`,
+			resp2:   `<SendMessageBatchResponse><SendMessageBatchResult><SendMessageBatchResultEntry><Id>1</Id><MessageId>msg-later-2</MessageId></SendMessageBatchResultEntry></SendMessageBatchResult></SendMessageBatchResponse>`,
+		},
+	}
+
 	for _, kind := range []models.Kind{models.HTTP, models.HTTP2} {
-		t.Run(string(kind)+"/json_send_message", func(t *testing.T) {
-			hdr := map[string]string{"Host": "sqs.us-east-1.amazonaws.com", "X-Amz-Target": "AmazonSQS.SendMessage"}
-			reqBody := `{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123456789012/orders","MessageBody":"hello"}`
-			s1 := makeStartCheckHTTPMock(kind, "sqs-send-start", "POST", "https://sqs.us-east-1.amazonaws.com/123456789012/orders",
-				hdr, reqBody, 200, `{"MessageId":"msg-start-1"}`, base.Add(time.Second))
-			p2 := makeStartCheckHTTPMock(kind, "sqs-send-pause1", "POST", "https://sqs.us-east-1.amazonaws.com/123456789012/orders",
-				hdr, reqBody, 200, `{"MessageId":"msg-later-2"}`, cutoff.Add(6*time.Second))
+		for _, tc := range sendCases {
+			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
+				s1 := makeStartCheckHTTPMock(kind, "sqs-send-start", "POST", "https://sqs.us-east-1.amazonaws.com/123456789012/orders",
+					tc.hdr, tc.reqBody, 200, tc.resp1, base.Add(time.Second))
+				p2 := makeStartCheckHTTPMock(kind, "sqs-send-pause1", "POST", "https://sqs.us-east-1.amazonaws.com/123456789012/orders",
+					tc.hdr, tc.reqBody, 200, tc.resp2, cutoff.Add(6*time.Second))
 
-			require.False(t, isAppStartNoDataAck(p2), "SendMessage carries MessageId and must stay hidden from later pauses")
-			require.False(t, isSQSAppStartRefusedWrite(s1), "Pause 0 SendMessage must repeat on extra calls")
-			require.True(t, isLaterPauseAtCutoff(p2, cutoff), "later-pause SendMessage must be hidden at app start")
+				require.False(t, isAppStartNoDataAck(p2), "SendMessage/SendMessageBatch carries MessageId and must stay hidden from later pauses")
+				require.False(t, isSQSAppStartRefusedWrite(s1), "Pause 0 SendMessage/SendMessageBatch must repeat on extra calls")
+				require.True(t, isLaterPauseAtCutoff(p2, cutoff), "later-pause SendMessage/SendMessageBatch must be hidden at app start")
 
-			mm := NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			mm.ResetForReplaySession()
-			mm.ArmSetFence()
-			mm.SeedRecordedWindows(wins)
-			mm.SetMocksWithWindow([]*models.Mock{s1, p2}, nil, models.BaseTime, cutoff.Add(time.Hour))
-			mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name, p2.Name})
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.ResetForReplaySession()
+				mm.ArmSetFence()
+				mm.SeedRecordedWindows(wins)
+				mm.SetMocksWithWindow([]*models.Mock{s1, p2}, nil, models.BaseTime, cutoff.Add(time.Hour))
+				mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name, p2.Name})
 
-			// At app start, only Pause 0's S1 is visible; P2 is hidden and refused.
-			pool, _, ok := mm.OutsideTestPool(kind)
-			require.True(t, ok)
-			require.Equal(t, []string{s1.Name}, mockSliceNames(pool))
-			require.True(t, mm.DeleteFilteredMock(*s1), "first start SendMessage serves S1")
-			require.True(t, mm.DeleteFilteredMock(*s1), "extra start SendMessage repeats S1")
-			require.False(t, mm.DeleteFilteredMock(*p2), "later-pause SendMessage P2 must be refused at app start")
+				// At app start, only Pause 0's S1 is visible; P2 is hidden and refused.
+				pool1, _, ok := mm.OutsideTestPool(kind)
+				require.True(t, ok)
+				require.Equal(t, []string{s1.Name}, mockSliceNames(pool1))
+				require.True(t, mm.DeleteFilteredMock(*s1), "first start send serves S1")
 
-			// After Test 1 closes, Pause 1 sees and serves its own P2.
-			mm.ServeExactTest("test-1", nil)
-			mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name, p2.Name})
-			require.True(t, mm.DeleteFilteredMock(*p2), "Pause 1 must serve its own P2")
-		})
+				pool2, _, ok := mm.OutsideTestPool(kind)
+				require.True(t, ok)
+				require.Equal(t, []string{s1.Name}, mockSliceNames(pool2))
+				require.True(t, mm.DeleteFilteredMock(*s1), "extra start send repeats S1")
+				require.False(t, mm.DeleteFilteredMock(*p2), "later-pause send P2 must be refused at app start")
+
+				// After Test 1 closes, Pause 1 sees and serves its own P2.
+				mm.ServeExactTest("test-1", nil)
+				mm.ServeExactPool(models.PoolKeyNone, []string{s1.Name, p2.Name})
+				require.True(t, mm.DeleteFilteredMock(*p2), "Pause 1 must serve its own P2")
+			})
+		}
 	}
 }
 

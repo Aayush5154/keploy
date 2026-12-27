@@ -1462,6 +1462,19 @@ func newExactPlan(mappings map[string][]models.MockEntry, worker []models.MockEn
 }
 
 func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, stored ...[]*models.Mock) *exactPlan {
+	return newExactPlanCore(mappings, worker, excluded, false, stored...)
+}
+
+// newExactPlanConsumingWorker is newExactPlanWithExcluded for a caller that
+// owns worker exclusively and drops its reference immediately afterward: it
+// compacts kept entries into worker's backing array in place (clearing any
+// dropped tail slots) so window-derived workerScope and exactPlan.worker never
+// coexist as two full copies in heap.
+func newExactPlanConsumingWorker(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, stored ...[]*models.Mock) *exactPlan {
+	return newExactPlanCore(mappings, worker, excluded, true, stored...)
+}
+
+func newExactPlanCore(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, reuseWorker bool, stored ...[]*models.Mock) *exactPlan {
 	p := &exactPlan{
 		owned:    make(map[string][]string, len(mappings)),
 		ownedSet: make(map[string]map[string]bool, len(mappings)),
@@ -1575,8 +1588,13 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 		workerCap++
 	}
+	var workerDst []models.MockEntry
 	if workerCap > 0 {
-		p.worker = make([]models.MockEntry, 0, workerCap)
+		if reuseWorker {
+			workerDst = worker[:0]
+		} else {
+			workerDst = make([]models.MockEntry, 0, workerCap)
+		}
 		p.workerSet = make(map[string]struct{}, workerCap)
 	}
 	for _, e := range worker {
@@ -1611,7 +1629,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			e.Optional = true
 		}
 		mapped[e.Name] = true
-		p.worker = append(p.worker, e)
+		workerDst = append(workerDst, e)
 		p.workerSet[e.Name] = struct{}{}
 		if idle[e.Name] {
 			if p.idle == nil {
@@ -1625,6 +1643,16 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			}
 			p.optional[e.Name] = true
 		}
+	}
+	if reuseWorker {
+		if len(workerDst) < len(worker) {
+			clear(worker[len(workerDst):])
+		}
+		if len(workerDst) > 0 {
+			p.worker = workerDst[:len(workerDst):len(workerDst)]
+		}
+	} else if len(workerDst) > 0 {
+		p.worker = workerDst
 	}
 	poolCap := 0
 	for _, list := range stored {

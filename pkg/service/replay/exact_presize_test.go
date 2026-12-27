@@ -97,6 +97,63 @@ func TestExactPlanAndWindowOwnership_PresizedExactCapacities(t *testing.T) {
 	}
 }
 
+func TestNewExactPlanConsumingWorker_ReusesBackingArrayAndClearsTail(t *testing.T) {
+	stored := []*models.Mock{
+		{Name: "w-1", Kind: models.PostgresV3},
+		{Name: "owned-1", Kind: models.PostgresV3},
+		{Name: "w-2", Kind: models.PostgresV3},
+		{Name: "excl-1", Kind: models.PostgresV3},
+		{Name: "w-3", Kind: models.PostgresV3},
+	}
+	mappings := map[string][]models.MockEntry{
+		"test-1": {{Name: "owned-1"}},
+	}
+	excluded := map[string]bool{"excl-1": true}
+	src := []models.MockEntry{
+		{Name: "w-1", Place: "test-1"},
+		{Name: "owned-1", Place: "test-1"},
+		{Name: "w-2", Place: "test-1"},
+		{Name: "excl-1", Place: "test-1"},
+		{Name: "w-3", Place: "test-1"},
+	}
+	srcCopy := append([]models.MockEntry(nil), src...)
+	wantPlan := newExactPlanWithExcluded(mappings, srcCopy, excluded, stored)
+
+	origFirstAddr := &src[0]
+	gotPlan := newExactPlanConsumingWorker(mappings, src, excluded, stored)
+
+	if !reflect.DeepEqual(gotPlan.worker, wantPlan.worker) {
+		t.Fatalf("worker = %+v, want %+v", gotPlan.worker, wantPlan.worker)
+	}
+	if !reflect.DeepEqual(gotPlan.workerSet, wantPlan.workerSet) {
+		t.Fatalf("workerSet = %+v, want %+v", gotPlan.workerSet, wantPlan.workerSet)
+	}
+	if !reflect.DeepEqual(gotPlan.pool, wantPlan.pool) {
+		t.Fatalf("pool = %+v, want %+v", gotPlan.pool, wantPlan.pool)
+	}
+	if len(gotPlan.worker) != 3 || &gotPlan.worker[0] != origFirstAddr {
+		t.Fatalf("expected p.worker to reuse src backing array in place (orig=%p got=%p)", origFirstAddr, &gotPlan.worker[0])
+	}
+	if cap(gotPlan.worker) != len(gotPlan.worker) {
+		t.Fatalf("cap(p.worker) = %d, want %d (clamped to len)", cap(gotPlan.worker), len(gotPlan.worker))
+	}
+	for i := len(gotPlan.worker); i < len(src); i++ {
+		if !reflect.DeepEqual(src[i], models.MockEntry{}) {
+			t.Fatalf("tail slot src[%d] = %+v, want zeroed MockEntry", i, src[i])
+		}
+	}
+
+	// All entries dropped -> nil worker/workerSet and entire backing slice cleared.
+	allDrop := []models.MockEntry{{Name: "excl-1", Place: "test-1"}}
+	gotEmpty := newExactPlanConsumingWorker(nil, allDrop, excluded, stored)
+	if gotEmpty.worker != nil || gotEmpty.workerSet != nil {
+		t.Fatalf("expected nil worker/workerSet when all dropped, got %+v / %+v", gotEmpty.worker, gotEmpty.workerSet)
+	}
+	if !reflect.DeepEqual(allDrop[0], models.MockEntry{}) {
+		t.Fatalf("dropped slot allDrop[0] = %+v, want zeroed MockEntry", allDrop[0])
+	}
+}
+
 func BenchmarkWindowOwnershipAndExactPlan_Worker30k(b *testing.B) {
 	r := &Replayer{logger: zap.NewNop()}
 	cases, stored := buildLargeReplayExactFixture(30000)
@@ -118,6 +175,17 @@ func BenchmarkWindowOwnershipAndExactPlan_Worker30k(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			p := newExactPlanWithExcluded(mappings, worker, nil, stored)
+			if len(p.worker) != 30000 {
+				b.Fatalf("len(p.worker) = %d", len(p.worker))
+			}
+		}
+	})
+
+	b.Run("newExactPlanConsumingWorker", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			p := newExactPlanConsumingWorker(mappings, worker, nil, stored)
 			if len(p.worker) != 30000 {
 				b.Fatalf("len(p.worker) = %d", len(p.worker))
 			}

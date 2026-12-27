@@ -3341,7 +3341,15 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
 		if r.exactServing() {
-			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			var share *sharePlan
+			if share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
+				return nil, nil, err
+			}
+			if fromWindows {
+				r.exact = newExactPlanConsumingWorker(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			} else {
+				r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
+			}
 			if !s12Background && !fromWindows {
 				syncCutoff := firstRecordedTestStart(testCases)
 				if recorded := r.recordedFirstTestStart(ctx, testSetID); !recorded.IsZero() && (syncCutoff.IsZero() || recorded.Before(syncCutoff)) {
@@ -3352,9 +3360,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.exact.noteAhead(servingMappings, testCases)
 			r.exact.noteWindowOverlaps(testCases, filtered, unfiltered)
 			r.exact.order, r.exact.mainPass = passOrder(testCases)
-			if r.exact.share, err = newSharePlan(ctx, conc, workerScope, filtered, unfiltered); err != nil {
-				return nil, nil, err
-			}
+			r.exact.share = share
 			// keploy record's full round shares the recordings made while
 			// several tests' requests were open between those tests, when
 			// the agent serves them (models.ExactConcurrentHeader, read

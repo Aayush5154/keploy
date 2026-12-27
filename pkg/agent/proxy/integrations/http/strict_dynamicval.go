@@ -32,6 +32,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -320,18 +321,19 @@ func sameCallServedFor(mockDb integrations.MockMemDb) *sameCallServedTracker {
 		}
 	}
 	needHook := !tr.hooked
-	if needHook {
-		tr.hooked = true
-	}
 	tr.mu.Unlock()
 	if needHook {
-		integrations.WhenRestaged(mockDb, sameCallServedSlot{}, func() {
+		if integrations.WhenRestaged(mockDb, sameCallServedSlot{}, func() {
 			tr.mu.Lock()
 			tr.lastEpoch = 0
 			tr.served = nil
 			tr.hooked = false
 			tr.mu.Unlock()
-		})
+		}) {
+			tr.mu.Lock()
+			tr.hooked = true
+			tr.mu.Unlock()
+		}
 	}
 	return tr
 }
@@ -359,13 +361,18 @@ func (tr *sameCallServedTracker) wasServed(name string) bool {
 }
 
 // sameCallUsedOf returns a predicate reporting whether a recording has already
-// been served during the current staging (via sameCallServedTracker, MockSpent,
-// or the served cursor). Returns nil when mockDb exposes none of those trackers.
+// been served during the current staging (via MockSpent, the served cursor,
+// or sameCallServedTracker when exact serving is not active). Under an exact
+// view, only MockSpent and the test's own cursor are consulted so a retried
+// test starts fresh. Returns nil when mockDb exposes none of those trackers.
 func sameCallUsedOf(mockDb integrations.MockMemDb) func(*models.Mock) bool {
 	if mockDb == nil {
 		return nil
 	}
-	tr := sameCallServedFor(mockDb)
+	var tr *sameCallServedTracker
+	if !integrations.ExactServing(mockDb) {
+		tr = sameCallServedFor(mockDb)
+	}
 	sg, hasSG := mockDb.(integrations.StagingGenerations)
 	sv, hasSV := integrations.SequenceViewOf(mockDb)
 	cs, hasCS := mockDb.(integrations.MockCursor)
@@ -409,6 +416,209 @@ func preferUnusedSameCall(candidates []*models.Mock, isUsed func(*models.Mock) b
 		return candidates
 	}
 	return unused
+}
+
+func isSameCallIdentityHeader(lk string) bool {
+	return models.IsLoginWallHeader(lk) ||
+		isOutsideWriteCredentialHeader(lk) ||
+		isOutsideWriteTenantOrUserHeader(lk)
+}
+
+func sameCallIdentityHeaderMap(hdr map[string]string) map[string]string {
+	var out map[string]string
+	for k, v := range hdr {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isSameCallIdentityHeader(lk) {
+			continue
+		}
+		tv := strings.TrimSpace(v)
+		if tv == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, 4)
+		}
+		out[lk] = tv
+	}
+	return out
+}
+
+func sameCallLiveIdentityHeaderMap(hdr stdhttp.Header) map[string]string {
+	var out map[string]string
+	for k, vs := range hdr {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !isSameCallIdentityHeader(lk) {
+			continue
+		}
+		tv := strings.TrimSpace(strings.Join(vs, ", "))
+		if tv == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, 4)
+		}
+		out[lk] = tv
+	}
+	return out
+}
+
+func sameCallHeaderMapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCallMockHost(m *models.Mock) string {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return ""
+	}
+	if d := recordedDestination(m); d.host != "" {
+		return d.host
+	}
+	for k, v := range m.Spec.HTTPReq.Header {
+		if strings.EqualFold(k, "host") {
+			if tv := strings.ToLower(strings.TrimSpace(v)); tv != "" {
+				return tv
+			}
+		}
+	}
+	if u, err := url.Parse(m.Spec.HTTPReq.URL); err == nil && u != nil && u.Host != "" {
+		return strings.ToLower(strings.TrimSpace(u.Host))
+	}
+	return ""
+}
+
+func sameCallDestEqual(a, b *models.Mock) bool {
+	da := recordedDestination(a)
+	db := recordedDestination(b)
+	if !sameDestination(da, db) {
+		return false
+	}
+	return sameCallMockHost(a) == sameCallMockHost(b)
+}
+
+func sameCallLiveDestEqual(liveDest destination, input *req, m *models.Mock) bool {
+	if !sameDestination(liveDest, recordedDestination(m)) {
+		return false
+	}
+	lh := liveHost(input)
+	mh := sameCallMockHost(m)
+	if lh != "" && mh != "" && lh != mh {
+		return false
+	}
+	return true
+}
+
+func sameCallURLEqual(a, b *models.Mock) bool {
+	if a == nil || b == nil || a.Spec.HTTPReq == nil || b.Spec.HTTPReq == nil {
+		return false
+	}
+	pa, okA := recordedURLPath(a.Spec.HTTPReq.URL)
+	pb, okB := recordedURLPath(b.Spec.HTTPReq.URL)
+	if !okA || !okB || normalizeExactPath(pa) != normalizeExactPath(pb) {
+		return false
+	}
+	qa := recordedCleanQuery(a.Spec.HTTPReq.URL, a.Spec.HTTPReq.URLParams)
+	qb := recordedCleanQuery(b.Spec.HTTPReq.URL, b.Spec.HTTPReq.URLParams)
+	if len(qa) != len(qb) {
+		return false
+	}
+	for k, va := range qa {
+		vb, ok := qb[k]
+		if !ok {
+			return false
+		}
+		sa := splitSortedQueryVals(va, len(a.Spec.HTTPReq.URLParams) > 0)
+		sb := splitSortedQueryVals(vb, len(b.Spec.HTTPReq.URLParams) > 0)
+		if !slices.Equal(sa, sb) {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *HTTP) sameCallUnnoisedBodyEqual(a, b *models.Mock) bool {
+	if a == nil || b == nil || a.Spec.HTTPReq == nil || b.Spec.HTTPReq == nil {
+		return false
+	}
+	ba := recordedBody(a.Spec.HTTPReq)
+	bb := recordedBody(b.Spec.HTTPReq)
+	if bytes.Equal(ba, bb) {
+		return true
+	}
+	ra, okA := h.ownBodies.read(a)
+	rb, okB := h.ownBodies.read(b)
+	if !okA || !okB || ra.json() == nil || rb.json() == nil {
+		return false
+	}
+	return len(mocknoise.SameCallDrift(httpNoiseAdapter{}, &models.Mock{Kind: models.HTTP}, ra.json(), true, rb.json(), nil)) == 0
+}
+
+func (h *HTTP) sameCallIdentityEqual(a, b *models.Mock) bool {
+	if a == nil || b == nil || a.Spec.HTTPReq == nil || b.Spec.HTTPReq == nil {
+		return false
+	}
+	if !sameCallHeaderMapsEqual(sameCallIdentityHeaderMap(a.Spec.HTTPReq.Header), sameCallIdentityHeaderMap(b.Spec.HTTPReq.Header)) {
+		return false
+	}
+	if !sameCallDestEqual(a, b) {
+		return false
+	}
+	if !sameCallURLEqual(a, b) {
+		return false
+	}
+	return h.sameCallUnnoisedBodyEqual(a, b)
+}
+
+func sameCallCandidateAnchorRank(liveDest destination, input *req, liveIDHdrs map[string]string, m *models.Mock) int {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return 0
+	}
+	rank := 0
+	if sameCallHeaderMapsEqual(liveIDHdrs, sameCallIdentityHeaderMap(m.Spec.HTTPReq.Header)) {
+		rank += 2
+	}
+	if sameCallLiveDestEqual(liveDest, input, m) {
+		rank += 1
+	}
+	return rank
+}
+
+// preferUnusedSameCallCohort restricts unused-first selection to recordings
+// carrying the exact same call identity (login / opaque API key / tenant
+// header, destination/host, URL, and un-noised body up to JSON key order) as
+// the anchor recording (preferring candidates that match the live login and
+// destination, else candidates[0] matching v3.13.23).
+func (h *HTTP) preferUnusedSameCallCohort(ctx context.Context, input *req, candidates []*models.Mock, isUsed func(*models.Mock) bool) []*models.Mock {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	liveDest := liveDestination(ctx, input)
+	var liveIDHdrs map[string]string
+	if input != nil {
+		liveIDHdrs = sameCallLiveIdentityHeaderMap(input.header)
+	}
+	anchor := candidates[0]
+	bestRank := sameCallCandidateAnchorRank(liveDest, input, liveIDHdrs, anchor)
+	for _, m := range candidates[1:] {
+		if r := sameCallCandidateAnchorRank(liveDest, input, liveIDHdrs, m); r > bestRank {
+			bestRank = r
+			anchor = m
+		}
+	}
+	cohort := make([]*models.Mock, 0, len(candidates))
+	for _, m := range candidates {
+		if m == anchor || h.sameCallIdentityEqual(anchor, m) {
+			cohort = append(cohort, m)
+		}
+	}
+	return preferUnusedSameCall(cohort, isUsed)
 }
 
 func (tr *servedInReplayTracker) recordServedOwnExact(name string) {

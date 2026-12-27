@@ -3271,35 +3271,40 @@ func (h *HTTP) matchGiantLax(
 		}
 
 		var (
-			bootInit          bool
-			startupCutoff     time.Time
-			maxBootEpoch      int
-			maxBootKnown      bool
-			corrBest          *models.Mock
-			corrBindings      map[string]string
-			corrSlots         = -1
-			corrTier          []*models.Mock
-			sameCallBest      *models.Mock
-			sameCallSlots     = -1
-			sameCallTier      []*models.Mock
-			sameCallUsedBest  *models.Mock
-			sameCallUsedSlots = -1
-			sameCallUsedTier  []*models.Mock
-			sameCallUsed      func(*models.Mock) bool
-			singleBodyBest    *models.Mock
-			totalBodyMatched  int
-			fuzzyBest         *models.Mock
-			fuzzySlots        = -1
-			fuzzyTier         []*models.Mock
-			urlRes            []*regexp.Regexp
-			urlResBuilt       bool
-			totalShortListed  int
-			sawSchema         bool
-			sawAfterKept      bool
-			sawBeforeStrict   bool
-			sawBodyMatched    bool
-			streamErr         error
+			bootInit           bool
+			startupCutoff      time.Time
+			maxBootEpoch       int
+			maxBootKnown       bool
+			corrBest           *models.Mock
+			corrBindings       map[string]string
+			corrSlots          = -1
+			corrTier           []*models.Mock
+			sameCallBootRef    *models.Mock
+			sameCallSlots      = -1
+			sameCallTier       []*models.Mock
+			sameCallAnchor     *models.Mock
+			sameCallAnchorRank = -1
+			sameCallBestUnused *models.Mock
+			sameCallUsed       func(*models.Mock) bool
+			singleBodyBest     *models.Mock
+			totalBodyMatched   int
+			fuzzyBest          *models.Mock
+			fuzzySlots         = -1
+			fuzzyTier          []*models.Mock
+			urlRes             []*regexp.Regexp
+			urlResBuilt        bool
+			totalShortListed   int
+			sawSchema          bool
+			sawAfterKept       bool
+			sawBeforeStrict    bool
+			sawBodyMatched     bool
+			streamErr          error
 		)
+		liveDestGiant := liveDestination(ctx, input)
+		var liveIDHdrsGiant map[string]string
+		if input != nil {
+			liveIDHdrsGiant = sameCallLiveIdentityHeaderMap(input.header)
+		}
 		if !outsideCallGiant {
 			sameCallUsed = sameCallUsedOf(mockDb)
 		}
@@ -3429,7 +3434,9 @@ func (h *HTTP) matchGiantLax(
 
 			// If Tier 2 already has a final literal winner, skip Tier 2/3 work
 			// while scanning remaining chunks for Tier 1.
-			if (!redactOnGiant || sameCallSlots == 0) && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			if (!redactOnGiant || sameCallSlots == 0) && sameCallAnchor != nil &&
+				giantFitFinal(sameCallAnchor, own, startupCutoff, maxBootEpoch, maxBootKnown) &&
+				(outsideCallGiant || (sameCallAnchorRank == 3 && (sameCallUsed == nil || sameCallBestUnused != nil))) {
 				return true
 			}
 
@@ -3470,81 +3477,74 @@ func (h *HTTP) matchGiantLax(
 
 			totalShortListed += len(shortListed)
 
-			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy,
-			// while still letting a later pre-cutoff boot epoch or strictly fewer
-			// redacted URL slots replace an earlier candidate). Inside a test, prefer
-			// unused recordings across chunks and fall back to already-used matches
-			// only when all matching recordings have been used (matching v3.13.23).
+			// Tier 2: sameCallBodies in exact memory order:
+			//  1. latest startup boot epoch (matching match.go:4333)
+			//  2. fewest redacted URL slots (matching laxPasses:5159; all tied
+			//     candidates, used and unused, feed ambiguousRedactedURLFits)
+			//  3. anchor matching live login/dest (else first, matching v3.13.23)
+			//  4. inside a test, earliest unused recording with the same call
+			//     identity (login/API-key/tenant, dest/host, URL, un-noised body)
+			//     as the anchor, falling back to the anchor when all are used.
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
-				var unusedSC []*models.Mock
-				if sameCallUsed != nil {
-					for _, m := range sc {
-						if !sameCallUsed(m) {
-							unusedSC = append(unusedSC, m)
-						}
-					}
-				} else {
-					unusedSC = sc
+				if !maxBootKnown || maxBootEpoch > 0 {
+					sc = preferLatestStartupBoot(sc, own, startupCutoff)
 				}
-				if len(unusedSC) == 0 {
-					if redactOnGiant {
-						scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
-						if sameCallUsedSlots < 0 || scSlots < sameCallUsedSlots {
-							sameCallUsedSlots = scSlots
-							sameCallUsedTier = append(sameCallUsedTier[:0], scBest...)
-							sameCallUsedBest = nil
-						} else if scSlots == sameCallUsedSlots {
-							sameCallUsedTier = append(sameCallUsedTier, scBest...)
-						} else {
-							return true
-						}
-						if !maxBootKnown || maxBootEpoch > 0 {
-							scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
-						}
-						if sameCallUsedBest == nil || betterStartupBootCandidate(sameCallUsedBest, scBest[0], own, startupCutoff) {
-							sameCallUsedBest = scBest[0]
-						}
-					} else if maxBootKnown && maxBootEpoch <= 0 {
-						if sameCallUsedBest == nil {
-							sameCallUsedBest = sc[0]
-						}
-					} else if betterStartupBootCandidate(sameCallUsedBest, sc[0], own, startupCutoff) {
-						sameCallUsedBest = sc[0]
-					}
+				if sameCallBootRef != nil && betterStartupBootCandidate(sc[0], sameCallBootRef, own, startupCutoff) {
 					return true
 				}
-				sc = unusedSC
+				if sameCallBootRef == nil || betterStartupBootCandidate(sameCallBootRef, sc[0], own, startupCutoff) {
+					sameCallBootRef = sc[0]
+					sameCallSlots = -1
+					sameCallTier = sameCallTier[:0]
+					sameCallAnchor = nil
+					sameCallAnchorRank = -1
+					sameCallBestUnused = nil
+				}
 				if redactOnGiant {
 					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
-					if sameCallSlots < 0 || scSlots < sameCallSlots {
-						sameCallSlots = scSlots
-						sameCallTier = append(sameCallTier[:0], scBest...)
-						sameCallBest = nil
-					} else if scSlots == sameCallSlots {
-						sameCallTier = append(sameCallTier, scBest...)
-					} else {
+					if sameCallSlots >= 0 && scSlots > sameCallSlots {
 						return true
 					}
-					if !maxBootKnown || maxBootEpoch > 0 {
-						scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
+					if sameCallSlots < 0 || scSlots < sameCallSlots {
+						sameCallSlots = scSlots
+						sameCallTier = sameCallTier[:0]
+						sameCallAnchor = nil
+						sameCallAnchorRank = -1
+						sameCallBestUnused = nil
 					}
-					if sameCallBest == nil || betterStartupBootCandidate(sameCallBest, scBest[0], own, startupCutoff) {
-						sameCallBest = scBest[0]
+					if scSlots > 0 {
+						sameCallTier = append(sameCallTier, scBest...)
 					}
-					if sameCallSlots == 0 && !wantCorr && ((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					sc = scBest
+				} else {
+					sameCallSlots = 0
+				}
+				for _, m := range sc {
+					if outsideCallGiant {
+						if sameCallAnchor == nil {
+							sameCallAnchor = m
+						}
+						continue
+					}
+					rank := sameCallCandidateAnchorRank(liveDestGiant, input, liveIDHdrsGiant, m)
+					if sameCallAnchor == nil || rank > sameCallAnchorRank {
+						sameCallAnchor = m
+						sameCallAnchorRank = rank
+						sameCallBestUnused = nil
+						if sameCallUsed != nil && !sameCallUsed(m) {
+							sameCallBestUnused = m
+						}
+					} else if rank == sameCallAnchorRank {
+						if sameCallUsed != nil && sameCallBestUnused == nil && !sameCallUsed(m) && h.sameCallIdentityEqual(sameCallAnchor, m) {
+							sameCallBestUnused = m
+						}
+					}
+				}
+				if !wantCorr && sameCallSlots == 0 && sameCallAnchor != nil &&
+					((maxBootKnown && maxBootEpoch <= 0) || giantFitFinal(sameCallAnchor, own, startupCutoff, maxBootEpoch, maxBootKnown)) {
+					if outsideCallGiant || (sameCallAnchorRank == 3 && (sameCallUsed == nil || sameCallBestUnused != nil)) {
 						return false
 					}
-					return true
-				}
-				if maxBootKnown && maxBootEpoch <= 0 {
-					sameCallBest = sc[0]
-					return wantCorr
-				}
-				if betterStartupBootCandidate(sameCallBest, sc[0], own, startupCutoff) {
-					sameCallBest = sc[0]
-				}
-				if !wantCorr && giantFitFinal(sameCallBest, own, startupCutoff, maxBootEpoch, maxBootKnown) {
-					return false
 				}
 				return true
 			}
@@ -3615,10 +3615,9 @@ func (h *HTTP) matchGiantLax(
 			noteServedAs(how, dynID, false)
 			return true, sv, nil, false, nil
 		}
-		if sameCallBest == nil && sameCallUsedBest != nil {
-			sameCallBest = sameCallUsedBest
-			sameCallSlots = sameCallUsedSlots
-			sameCallTier = sameCallUsedTier
+		sameCallBest := sameCallBestUnused
+		if sameCallBest == nil {
+			sameCallBest = sameCallAnchor
 		}
 		if sameCallSlots > 0 {
 			sameCallTier = preferLatestStartupBoot(sameCallTier, own, startupCutoff)
@@ -5182,7 +5181,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			sameCall = preferFewestRawQueryDiffsAndOverlap(input, sameCall)
 		}
 		if !outsideCall && !maskedBodySignIn && len(sameCall) > 1 {
-			sameCall = preferUnusedSameCall(sameCall, sameCallUsedOf(mockDb))
+			sameCall = h.preferUnusedSameCallCohort(ctx, input, sameCall, sameCallUsedOf(mockDb))
 		}
 		bestMatch = sameCall[0]
 	} else {
@@ -8470,8 +8469,10 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
 		return nil, false, nil
 	}
-	if st := sameCallServedFor(mockDb); st != nil {
-		st.recordServed(m.Name)
+	if !isDryMatch(ctx) {
+		if st := sameCallServedFor(mockDb); st != nil {
+			st.recordServed(m.Name)
+		}
 	}
 	bumpHTTPRefusalCacheVersion(mockDb)
 	// Honor request→response correlations: render the live values captured from

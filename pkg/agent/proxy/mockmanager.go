@@ -5857,6 +5857,80 @@ func (m *MockManager) StreamWindowOffHeapCohortPartitioned(
 	return m.streamWindowOffHeapCohortPartitionedIn(m.activeReadView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
 }
 
+func (m *MockManager) streamWindowOffHeapCohortOrderedIn(
+	v *exactView,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) error {
+	if visit == nil {
+		return nil
+	}
+	wrapVisit := func(tier int8, chunk []*models.Mock) bool {
+		chunk = filterChunkAtAppStart(v, chunk)
+		if len(chunk) == 0 {
+			return true
+		}
+		return visit(tier, chunk)
+	}
+	uw := m.activeUnfilteredWindow()
+	pw := m.activeExactPoolWindow()
+	uwActive := uw != nil && uw.KindActive(kind)
+	pwActive := pw != nil && pw.KindActive(kind)
+	if !uwActive && !pwActive {
+		return nil
+	}
+	if uwActive && !pwActive {
+		_, err := uw.streamOffHeapCohortOrdered(m, kind, keys, chunkSize, reverseDeferred, classify, wrapVisit)
+		return err
+	}
+	if pwActive && !uwActive {
+		_, err := pw.streamOffHeapCohortOrderedIn(m, v, kind, keys, chunkSize, reverseDeferred, classify, wrapVisit)
+		return err
+	}
+	// Both UnfilteredWindow and ExactPoolWindow are active for kind: visit each
+	// priority tier (0, 1, 2) strictly across both stores before entering the
+	// next tier.
+	for _, wantTier := range []int8{0, 1, 2} {
+		onlyTier := func(name string, placeTsNano int64) int8 {
+			t := int8(0)
+			if classify != nil {
+				t = classify(name, placeTsNano)
+			}
+			if t != wantTier {
+				return -1
+			}
+			return wantTier
+		}
+		stopped, err := uw.streamOffHeapCohortOrdered(m, kind, keys, chunkSize, reverseDeferred, onlyTier, wrapVisit)
+		if err != nil || stopped {
+			return err
+		}
+		stopped, err = pw.streamOffHeapCohortOrderedIn(m, v, kind, keys, chunkSize, reverseDeferred, onlyTier, wrapVisit)
+		if err != nil || stopped {
+			return err
+		}
+	}
+	return nil
+}
+
+// StreamWindowOffHeapCohortOrdered implements
+// integrations.WindowOffHeapOrderedStreamer so giant-cohort callers can stream
+// off-heap mocks in metadata-classified priority tiers with O(1) decodes.
+func (m *MockManager) StreamWindowOffHeapCohortOrdered(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) error {
+	return m.streamWindowOffHeapCohortOrderedIn(m.activeReadView(), kind, keys, chunkSize, reverseDeferred, classify, visit)
+}
+
 // AdmitWindowMock implements integrations.WindowBackstop.
 func (m *MockManager) AdmitWindowMock(mk *models.Mock) error {
 	if uw := m.activeUnfilteredWindow(); uw != nil {

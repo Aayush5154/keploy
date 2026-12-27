@@ -40,6 +40,9 @@ const (
 	// 1=Session, 2=Connection) at zero extra byte cost per entry.
 	compactFlagLifetimeShift       = 6
 	compactFlagLifetimeMask  uint8 = 0x3 << compactFlagLifetimeShift
+	// Bit 6 of compactEntry.protoFlags marks Spec.Fault.OpenAtStop watches,
+	// which remain visible at app start even when placed after Test 1.
+	compactProtoFlagOpenAtStop uint8 = 1 << 6
 	// Bit 7 of compactEntry.protoFlags marks recordings excluded from
 	// ColdCacheReadPool (protocol-phase, undelivered, message delivery, async).
 	compactProtoFlagColdExcluded uint8 = 1 << 7
@@ -361,9 +364,12 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		name = name[:65535]
 	}
 	addSeq := uint32(c.totalCount)
-	protoFlags := meta.protoFlags &^ compactProtoFlagColdExcluded
+	protoFlags := meta.protoFlags &^ (compactProtoFlagColdExcluded | compactProtoFlagOpenAtStop)
 	if e.coldExcluded {
 		protoFlags |= compactProtoFlagColdExcluded
+	}
+	if m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop {
+		protoFlags |= compactProtoFlagOpenAtStop
 	}
 	ce := compactEntry{
 		reqTsNano:   e.reqTsNano,

@@ -1976,6 +1976,210 @@ func (w *UnfilteredWindow) streamOffHeapIdxs(
 	return streamPass(idxs, 2)
 }
 
+// streamOffHeapCohortOrdered streams off-heap mocks for keys in metadata-
+// classified priority tiers (tier 0 lazily in recorded order, then tier 1 in
+// recorded order, then tier 2 in forward or reverse order) without decoding
+// skipped or lower-priority entries when an earlier tier stops.
+func (w *UnfilteredWindow) streamOffHeapCohortOrdered(
+	m *MockManager,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) || visit == nil {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 8
+	}
+	w.mu.Lock()
+	if w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return false, nil
+	}
+	var missingKeys []string
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, done := w.completeKeys[ck]; !done {
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	w.mu.Unlock()
+	if len(missingKeys) == 0 {
+		return false, nil
+	}
+
+	var unionIdxs []uint32
+	for _, k := range missingKeys {
+		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+		if err != nil {
+			return false, err
+		}
+		unionIdxs = append(unionIdxs, idxs...)
+	}
+	if len(unionIdxs) == 0 {
+		return false, nil
+	}
+	if len(unionIdxs) > 1 {
+		slices.Sort(unionIdxs)
+		unionIdxs = slices.Compact(unionIdxs)
+	}
+
+	w.mu.Lock()
+	var offIdxs []uint32
+	for _, g := range unionIdxs {
+		if _, ok := w.resident[g]; !ok {
+			offIdxs = append(offIdxs, g)
+		}
+	}
+	applyMapping := w.applyMapping
+	tsStart, tsEnd, tsFirstStart, tsStrict := w.tsStart, w.tsEnd, w.tsFirstStart, w.stagedTsStrict
+	var mappingCopy map[string]bool
+	if applyMapping {
+		mappingCopy = make(map[string]bool, len(w.currentMapping))
+		for k, v := range w.currentMapping {
+			mappingCopy[k] = v
+		}
+	}
+	var replacedCopy map[string]bool
+	if len(w.replacedNames) > 0 {
+		replacedCopy = make(map[string]bool, len(w.replacedNames))
+		for k, v := range w.replacedNames {
+			replacedCopy[k] = v
+		}
+	}
+	w.mu.Unlock()
+	if len(offIdxs) == 0 {
+		return false, nil
+	}
+	setGen := m.setGen.Load()
+
+	decodeAndVisit := func(tier int8, batch []uint32, reverseOrder bool) (bool, error) {
+		if len(batch) == 0 {
+			return false, nil
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		if err != nil {
+			return false, err
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		w.mu.Lock()
+		if reverseOrder {
+			for i := len(decoded) - 1; i >= 0; i-- {
+				im := decoded[i]
+				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+					continue
+				}
+				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+				if !ok {
+					continue
+				}
+				chunk = append(chunk, mk)
+			}
+		} else {
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+					continue
+				}
+				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+				if !ok {
+					continue
+				}
+				chunk = append(chunk, mk)
+			}
+		}
+		w.mu.Unlock()
+		if len(chunk) > 0 && !visit(tier, chunk) {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	tier0Batch := make([]uint32, 0, chunkSize)
+	var tier1Idxs []uint32
+	var tier2Idxs []uint32
+
+	for _, g := range offIdxs {
+		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+		if err != nil {
+			return false, err
+		}
+		if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+			continue
+		}
+		var t int8
+		if classify != nil {
+			t = classify(meta.Name, meta.PlaceTsNano)
+		}
+		switch {
+		case t < 0:
+			continue
+		case t == 0:
+			tier0Batch = append(tier0Batch, g)
+			if len(tier0Batch) >= chunkSize {
+				stopped, err := decodeAndVisit(0, tier0Batch, false)
+				tier0Batch = tier0Batch[:0]
+				if err != nil || stopped {
+					return stopped, err
+				}
+			}
+		case t == 1:
+			tier1Idxs = append(tier1Idxs, g)
+		default:
+			tier2Idxs = append(tier2Idxs, g)
+		}
+	}
+	if len(tier0Batch) > 0 {
+		stopped, err := decodeAndVisit(0, tier0Batch, false)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	for pos := 0; pos < len(tier1Idxs); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier1Idxs) {
+			end = len(tier1Idxs)
+		}
+		stopped, err := decodeAndVisit(1, tier1Idxs[pos:end], false)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	if len(tier2Idxs) == 0 {
+		return false, nil
+	}
+	if reverseDeferred {
+		for end := len(tier2Idxs); end > 0; end -= chunkSize {
+			start := end - chunkSize
+			if start < 0 {
+				start = 0
+			}
+			stopped, err := decodeAndVisit(2, tier2Idxs[start:end], true)
+			if err != nil || stopped {
+				return stopped, err
+			}
+		}
+		return false, nil
+	}
+	for pos := 0; pos < len(tier2Idxs); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier2Idxs) {
+			end = len(tier2Idxs)
+		}
+		stopped, err := decodeAndVisit(2, tier2Idxs[pos:end], false)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	return false, nil
+}
+
 // AdmitServedMock inserts ONE served mock (selected from a transient
 // giant-cohort chunk) into m.unfiltered and m.unfilteredByKind[mk.Kind] so
 // consume/update/overlay tracking works identically to normal resident mocks.

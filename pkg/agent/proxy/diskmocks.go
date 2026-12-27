@@ -198,6 +198,7 @@ type OffHeapEntryMeta struct {
 	OrigLifetime    models.Lifetime
 	Pinned          bool
 	ProtocolPhase   bool
+	OpenAtStop      bool
 	de              diskEntry
 }
 
@@ -3306,6 +3307,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 		OrigLifetime:    ce.origLifetime(),
 		Pinned:          ce.flags&compactFlagPinned != 0,
 		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
+		OpenAtStop:      ce.protoFlags&compactProtoFlagOpenAtStop != 0,
 		de:              de,
 	}, true, nil
 }
@@ -3414,6 +3416,7 @@ func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, 
 		OrigLifetime:    ce.origLifetime(),
 		Pinned:          ce.flags&compactFlagPinned != 0,
 		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
+		OpenAtStop:      ce.protoFlags&compactProtoFlagOpenAtStop != 0,
 		de:              de,
 	}, true, nil
 }

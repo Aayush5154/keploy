@@ -748,6 +748,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 			continue
 		}
+		if v.isLaterPauseMetaAtAppStart(meta) {
+			continue
+		}
 		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
 			continue
 		}
@@ -856,6 +859,224 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 		}
 		if len(chunk) > 0 && !visit(chunk) {
 			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// streamOffHeapCohortOrderedIn streams off-heap outside-pool mocks visible in v
+// classified via compact index metadata (zero disk decode) into priority tiers:
+//   - tier < 0: skipped without decoding,
+//   - tier 0:   streamed lazily in recorded order (stops immediately when visit returns false),
+//   - tier 1:   streamed in recorded order only if tier 0 did not stop early,
+//   - tier 2:   streamed only if tiers 0 and 1 did not stop early (in reverse
+//     recorded order when reverseDeferred is true).
+func (w *ExactPoolWindow) streamOffHeapCohortOrderedIn(
+	m *MockManager,
+	v *exactView,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) (bool, error) {
+	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) || v == nil || visit == nil {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 8
+	}
+	w.mu.Lock()
+	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+		w.mu.Unlock()
+		return false, nil
+	}
+	setGen := m.setGen.Load()
+	pubGen := w.publishGen.Load()
+	var missingKeys []string
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		ck := string(kind) + "\x00" + k
+		if _, done := w.completeKeys[ck]; !done {
+			missingKeys = append(missingKeys, k)
+		}
+	}
+	w.mu.Unlock()
+	if len(missingKeys) == 0 {
+		return false, nil
+	}
+
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	var unionIdxs []uint32
+	if useReqKeys {
+		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
+		if err != nil {
+			return false, err
+		}
+		unionIdxs = idxs
+	} else {
+		for _, k := range missingKeys {
+			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+			if err != nil {
+				return false, err
+			}
+			unionIdxs = append(unionIdxs, idxs...)
+		}
+	}
+	if len(unionIdxs) == 0 {
+		return false, nil
+	}
+	if len(unionIdxs) > 1 {
+		slices.Sort(unionIdxs)
+		unionIdxs = slices.Compact(unionIdxs)
+	}
+
+	w.mu.Lock()
+	var offIdxs []uint32
+	for _, g := range unionIdxs {
+		if _, ok := w.resident[g]; !ok {
+			offIdxs = append(offIdxs, g)
+		}
+	}
+	w.mu.Unlock()
+	if len(offIdxs) == 0 {
+		return false, nil
+	}
+
+	decodeAndVisit := func(tier int8, batch []uint32, reverseOrder bool) (bool, error) {
+		if len(batch) == 0 {
+			return false, nil
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		if err != nil {
+			return false, err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		if reverseOrder {
+			for i := len(decoded) - 1; i >= 0; i-- {
+				im := decoded[i]
+				if im.Mock == nil || im.Mock.Kind != kind {
+					continue
+				}
+				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
+					continue
+				}
+				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+				chunk = append(chunk, im.Mock)
+			}
+		} else {
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind {
+					continue
+				}
+				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
+					continue
+				}
+				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+				chunk = append(chunk, im.Mock)
+			}
+		}
+		if len(chunk) > 0 && !visit(tier, chunk) {
+			return true, nil
+		}
+		return false, nil
+	}
+
+	tier0Batch := make([]uint32, 0, chunkSize)
+	var tier1Idxs []uint32
+	var tier2Idxs []uint32
+
+	for _, g := range offIdxs {
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return false, nil
+		}
+		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+		if err != nil {
+			return false, err
+		}
+		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+			continue
+		}
+		if v.isLaterPauseMetaAtAppStart(meta) {
+			continue
+		}
+		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+			continue
+		}
+		if startupHasName(m, meta.Name) {
+			continue
+		}
+		var t int8
+		if classify != nil {
+			t = classify(meta.Name, meta.PlaceTsNano)
+		}
+		switch {
+		case t < 0:
+			continue
+		case t == 0:
+			tier0Batch = append(tier0Batch, g)
+			if len(tier0Batch) >= chunkSize {
+				stopped, err := decodeAndVisit(0, tier0Batch, false)
+				tier0Batch = tier0Batch[:0]
+				if err != nil || stopped {
+					return stopped, err
+				}
+			}
+		case t == 1:
+			tier1Idxs = append(tier1Idxs, g)
+		default:
+			tier2Idxs = append(tier2Idxs, g)
+		}
+	}
+	if len(tier0Batch) > 0 {
+		stopped, err := decodeAndVisit(0, tier0Batch, false)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	for pos := 0; pos < len(tier1Idxs); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier1Idxs) {
+			end = len(tier1Idxs)
+		}
+		stopped, err := decodeAndVisit(1, tier1Idxs[pos:end], false)
+		if err != nil || stopped {
+			return stopped, err
+		}
+	}
+	if len(tier2Idxs) == 0 {
+		return false, nil
+	}
+	if reverseDeferred {
+		for end := len(tier2Idxs); end > 0; end -= chunkSize {
+			start := end - chunkSize
+			if start < 0 {
+				start = 0
+			}
+			stopped, err := decodeAndVisit(2, tier2Idxs[start:end], true)
+			if err != nil || stopped {
+				return stopped, err
+			}
+		}
+		return false, nil
+	}
+	for pos := 0; pos < len(tier2Idxs); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier2Idxs) {
+			end = len(tier2Idxs)
+		}
+		stopped, err := decodeAndVisit(2, tier2Idxs[pos:end], false)
+		if err != nil || stopped {
+			return stopped, err
 		}
 	}
 	return false, nil

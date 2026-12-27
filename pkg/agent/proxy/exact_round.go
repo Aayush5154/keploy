@@ -2051,6 +2051,21 @@ func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
 	return h.streamWindowOffHeapCohortPartitionedIn(h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
 }
 
+// StreamWindowOffHeapCohortOrdered implements
+// integrations.WindowOffHeapOrderedStreamer against h.readView so ordered
+// giant-cohort streaming matches the view the call reads.
+func (h *heldScope) StreamWindowOffHeapCohortOrdered(
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) error {
+	h.noteStartRead()
+	return h.streamWindowOffHeapCohortOrderedIn(h.readView(), kind, keys, chunkSize, reverseDeferred, classify, visit)
+}
+
 // BackgroundRecordings filters the current set's background recordings against
 // h.readView so app-start filtering stays pinned even if test 1 opens mid-call.
 func (h *heldScope) BackgroundRecordings(kind models.Kind) []models.BackgroundRecording {

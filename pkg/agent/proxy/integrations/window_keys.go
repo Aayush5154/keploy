@@ -418,6 +418,144 @@ func StreamWindowOffHeapCohortStaged(db MockMemDb, kind models.Kind, keys []stri
 	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, visit)
 }
 
+// WindowOffHeapOrderedStreamer is an optional extension of WindowBackstop
+// implemented by MockManager and heldScope to stream a deferred giant cohort
+// in metadata-classified priority tiers without decoding lower-priority or
+// skipped recordings:
+//   - tier < 0: skipped without decoding,
+//   - tier 0:   highest priority (e.g. open-test own or present-pause unused),
+//     streamed lazily in recorded order,
+//   - tier 1:   next priority (e.g. other-pause unused), streamed in recorded
+//     order only if tier 0 did not stop early,
+//   - tier 2:   deferred/used, streamed only if tiers 0 and 1 did not stop
+//     early (in reverse recorded order when reverseDeferred is true).
+type WindowOffHeapOrderedStreamer interface {
+	StreamWindowOffHeapCohortOrdered(
+		kind models.Kind,
+		keys []string,
+		chunkSize int,
+		reverseDeferred bool,
+		classify func(name string, placeTsNano int64) int8,
+		visit func(tier int8, chunk []*models.Mock) bool,
+	) error
+}
+
+// StreamWindowOffHeapCohortOrdered streams off-heap mocks for keys in
+// metadata-classified priority tiers (0, then 1, then 2), applying db's
+// WindowChunkFilter chain before reaching visit. Falls back cleanly on test
+// doubles implementing only WindowBackstop.
+func StreamWindowOffHeapCohortOrdered(
+	db MockMemDb,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	reverseDeferred bool,
+	classify func(name string, placeTsNano int64) int8,
+	visit func(tier int8, chunk []*models.Mock) bool,
+) error {
+	wb := unwrapWindowBackstop(db)
+	if wb == nil || visit == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	wrapVisit := func(tier int8, chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(tier, chunk)
+	}
+	if os, ok := wb.(WindowOffHeapOrderedStreamer); ok {
+		return os.StreamWindowOffHeapCohortOrdered(kind, keys, chunkSize, reverseDeferred, classify, wrapVisit)
+	}
+	// Fallback for test doubles implementing WindowBackstop without
+	// WindowOffHeapOrderedStreamer.
+	var tier1, tier2 []*models.Mock
+	stopped := false
+	if err := wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, func(chunk []*models.Mock) bool {
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+		}
+		if len(chunk) == 0 {
+			return true
+		}
+		var tier0 []*models.Mock
+		for _, m := range chunk {
+			if m == nil {
+				continue
+			}
+			var t int8
+			if classify != nil {
+				var placeNano int64
+				if p := models.PlaceOf(m); !p.IsZero() {
+					placeNano = p.UnixNano()
+				}
+				t = classify(m.Name, placeNano)
+			}
+			switch {
+			case t < 0:
+				continue
+			case t == 0:
+				tier0 = append(tier0, m)
+			case t == 1:
+				tier1 = append(tier1, m)
+			default:
+				tier2 = append(tier2, m)
+			}
+		}
+		if len(tier0) > 0 && !visit(0, tier0) {
+			stopped = true
+			return false
+		}
+		return true
+	}); err != nil || stopped {
+		return err
+	}
+	if chunkSize <= 0 {
+		chunkSize = 8
+	}
+	for pos := 0; pos < len(tier1); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier1) {
+			end = len(tier1)
+		}
+		if !visit(1, tier1[pos:end]) {
+			return nil
+		}
+	}
+	if len(tier2) == 0 {
+		return nil
+	}
+	if reverseDeferred {
+		for end := len(tier2); end > 0; end -= chunkSize {
+			start := end - chunkSize
+			if start < 0 {
+				start = 0
+			}
+			rev := make([]*models.Mock, 0, end-start)
+			for i := end - 1; i >= start; i-- {
+				rev = append(rev, tier2[i])
+			}
+			if !visit(2, rev) {
+				return nil
+			}
+		}
+		return nil
+	}
+	for pos := 0; pos < len(tier2); pos += chunkSize {
+		end := pos + chunkSize
+		if end > len(tier2) {
+			end = len(tier2)
+		}
+		if !visit(2, tier2[pos:end]) {
+			return nil
+		}
+	}
+	return nil
+}
+
 // AdmitWindowMock admits a single served mock (e.g. selected from a transient
 // giant-cohort chunk) into the resident unfiltered trees before consume.
 func AdmitWindowMock(db MockMemDb, mk *models.Mock) error {

@@ -8562,6 +8562,49 @@ func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
 	return isLaterPauseAtCutoff(mk, v.startSchedule.Window(0).Start)
 }
 
+// isLaterPauseMetaAtAppStart reports whether an off-heap entry described only
+// by compact index metadata is guaranteed to be hidden at app start by
+// !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk), allowing
+// off-heap streamers and keyed walks to skip it before decoding from disk.
+// Returns false conservatively whenever any exemption (reusable worker rule,
+// non-PerTest lifetime, protocol phase, OpenAtStop fault, declared session
+// calls, staged-at-staging, carry-over, untimed, or pre-cutoff timestamp)
+// might apply.
+func (v *exactView) isLaterPauseMetaAtAppStart(meta OffHeapEntryMeta) bool {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 {
+		return false
+	}
+	if meta.OrigLifetime != models.LifetimePerTest || meta.ProtocolPhase || meta.OpenAtStop {
+		return false
+	}
+	if meta.Name != "" {
+		if _, ok := v.reusableWorkerRules[meta.Name]; ok {
+			return false
+		}
+		if v.isReusableWorker(meta.Name) {
+			return false
+		}
+	}
+	if models.SessionCallsDeclared() || models.StagedAtStagingRegistered() || models.CarryOverRegistered() {
+		return false
+	}
+	firstStart := v.startSchedule.Window(0).Start
+	if firstStart.IsZero() {
+		return false
+	}
+	if meta.ReqTsNano == 0 && meta.ResTsNano == 0 {
+		return false
+	}
+	firstNano := firstStart.UnixNano()
+	if meta.ReqTsNano != 0 && meta.ReqTsNano < firstNano && (meta.ResTsNano == 0 || meta.ResTsNano < firstNano) {
+		return false
+	}
+	if meta.PlaceTsNano == 0 {
+		return false
+	}
+	return meta.PlaceTsNano >= firstNano
+}
+
 // isPostStartAtAppStart reports whether mk is a timed non-protocol-phase
 // recording placed at or after the first recorded test window's start while v
 // is the app-start view (regardless of lifetime). Used to keep Pause 0

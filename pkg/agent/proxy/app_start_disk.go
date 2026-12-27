@@ -391,6 +391,14 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 	}
 
 	atAppStart := v != nil && v.atAppStart
+	var diskMetaStore *DiskMocks
+	if atAppStart {
+		if pw := m.poolWin.Load(); pw != nil && pw.store != nil {
+			diskMetaStore = pw.store
+		} else if uw := m.unfilteredWin.Load(); uw != nil && uw.store != nil {
+			diskMetaStore = uw.store
+		}
+	}
 	skipAtAppStart := func(mk *models.Mock) bool {
 		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
 	}
@@ -423,6 +431,11 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 					return false
 				}
 				return true
+			}
+			if atAppStart && diskMetaStore != nil {
+				if meta, ok, merr := diskMetaStore.LookupEntryMetaByName(name); merr == nil && ok && v.isLaterPauseMetaAtAppStart(meta) {
+					return true
+				}
 			}
 		}
 		wrappedLoad := load

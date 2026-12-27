@@ -352,32 +352,41 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 
 	sched := NewWindowSchedule(ws)
 	bgConsumers := backgroundConsumerClients(ws, ms, sched)
+	workerCount, routedCount, testCounts := countWindowMappings(ws, ms, sched, bgConsumers, opts)
 	out := WindowMappings{Tests: make([]MappedTestCase, len(ws))}
+	if workerCount > 0 {
+		out.Worker = make([]MockEntry, 0, workerCount)
+	}
+	if routedCount > 0 {
+		out.Routed = make([]RoutedWrite, 0, routedCount)
+	}
 	for i, w := range ws {
-		out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: []MockEntry{}}
+		if i < len(testCounts) && testCounts[i] > 0 {
+			out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: make([]MockEntry, 0, testCounts[i])}
+		} else {
+			out.Tests[i] = MappedTestCase{ID: w.TestCase, Mocks: []MockEntry{}}
+		}
 	}
 	concurrent := make([]bool, len(ws))
 	// groupOf names each concurrency group by its windows (groupKey).
 	groupOf := map[string]string{}
 
-	// A sweep over the mocks in time order. open holds the windows that have
-	// started, in start order: its head, once the windows that ended before
-	// the mock are dropped from it, is the earliest-started window containing
-	// the mock. ending holds the same windows by end, so that once those that
-	// ended before the mock are popped it holds exactly the windows containing
-	// it. A window that ended before a mock ended before every later one.
-	var open []int
+	// A sweep over the mocks in time order. ws[openHead:next] holds the windows
+	// that have started and whose head has not yet ended before the mock: its
+	// head (openHead) is the earliest-started window containing the mock.
+	// ending holds the same windows by end, so that once those that ended before
+	// the mock are popped it holds exactly the windows containing it.
+	openHead := 0
 	ending := &windowEnds{ws: ws}
 	next := 0
 	for _, m := range ms {
 		at := m.placed()
 		for next < len(ws) && !ws[next].Start.After(at) {
-			open = append(open, next)
 			heap.Push(ending, next)
 			next++
 		}
-		for len(open) > 0 && ws[open[0]].End.Before(at) {
-			open = open[1:]
+		for openHead < next && ws[openHead].End.Before(at) {
+			openHead++
 		}
 		for ending.Len() > 0 && ws[ending.idx[0]].End.Before(at) {
 			heap.Pop(ending)
@@ -400,7 +409,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			out.Worker = append(out.Worker, e)
 			continue
 		}
-		if len(open) == 0 {
+		if openHead == next {
 			// The gap between two tests. A call sent here and answered at or
 			// after the next test's start was in flight when that test began
 			// (a consumer's long poll): that test's, as
@@ -422,7 +431,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			out.Worker = append(out.Worker, m.placedAfter(ws, next))
 			continue
 		}
-		owner := open[0]
+		owner := openHead
 		group := ""
 		if ending.Len() > 1 {
 			// ending holds exactly the windows that contain the mock's
@@ -451,6 +460,52 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		}
 	}
 	return out
+}
+
+// countWindowMappings performs a zero-allocation pass over sorted windows and
+// mocks to compute exact capacities for WindowMappings.Worker, Routed, and
+// each test's Mocks slice so DeriveWindowMappingsWith allocates each slice
+// once without doubling copies or empty-slice inflation.
+func countWindowMappings(ws []TestWindow, ms []WindowedMock, sched *WindowSchedule, bgConsumers map[consumerKey]bool, opts DeriveOptions) (workerCount, routedCount int, testCounts []int) {
+	if len(ms) == 0 {
+		return 0, 0, nil
+	}
+	if len(ws) > 0 {
+		testCounts = make([]int, len(ws))
+	}
+	openHead, next := 0, 0
+	for _, m := range ms {
+		at := m.placed()
+		for next < len(ws) && !ws[next].Start.After(at) {
+			next++
+		}
+		for openHead < next && ws[openHead].End.Before(at) {
+			openHead++
+		}
+		if m.Idle {
+			workerCount++
+			continue
+		}
+		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] && m.ConsumerLoop == ConsumerLoopBookkeeping {
+			workerCount++
+			continue
+		}
+		if openHead == next {
+			if m.InFlight && next < len(ws) && sched.InFlightInto(m.At, m.Res, ws[next].Start) {
+				if opts.routes(m, ws[next]) {
+					workerCount++
+					routedCount++
+					continue
+				}
+				testCounts[next]++
+				continue
+			}
+			workerCount++
+			continue
+		}
+		testCounts[openHead]++
+	}
+	return workerCount, routedCount, testCounts
 }
 
 // consumerKey identifies a message-broker consumer client within a mock kind.

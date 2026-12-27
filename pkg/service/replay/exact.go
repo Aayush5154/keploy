@@ -1361,22 +1361,35 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	for _, tc := range cases {
 		windows = append(windows, models.RecordedWindow(tc))
 	}
+	totalCap := len(skipped)
+	for _, list := range stored {
+		totalCap += len(list)
+	}
 	var mocks []models.WindowedMock
-	seen := map[string]bool{}
+	if totalCap > 0 {
+		mocks = make([]models.WindowedMock, 0, totalCap)
+	}
+	seen := make(map[string]struct{}, totalCap)
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" || seen[mk.Name] || mk.IsReadThrough() {
+			if mk == nil || mk.Name == "" || mk.IsReadThrough() {
 				continue
 			}
-			seen[mk.Name] = true
+			if _, dup := seen[mk.Name]; dup {
+				continue
+			}
+			seen[mk.Name] = struct{}{}
 			mocks = append(mocks, models.NewWindowedMock(mk))
 		}
 	}
 	for _, w := range skipped {
-		if w.Name == "" || seen[w.Name] {
+		if w.Name == "" {
 			continue
 		}
-		seen[w.Name] = true
+		if _, dup := seen[w.Name]; dup {
+			continue
+		}
+		seen[w.Name] = struct{}{}
 		mocks = append(mocks, w)
 	}
 	derived := models.DeriveWindowMappings(windows, mocks)
@@ -1393,17 +1406,19 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	// for it, and requires it once keploy has stopped the application.
 	// A mock with no place (one built without it) is read by its request
 	// time, as the derivation places it.
-	placed := make(map[string]time.Time, len(mocks))
-	for _, m := range mocks {
-		if !m.Place.IsZero() {
-			placed[m.Name] = m.Place
-		}
-	}
-	models.MarkAtStop(derived.Worker, placed, models.LastWindowEnd(windows))
 	atStop := 0
-	for _, e := range derived.Worker {
-		if e.AtStop {
-			atStop++
+	if len(derived.Worker) > 0 {
+		placed := make(map[string]time.Time, len(mocks))
+		for _, m := range mocks {
+			if !m.Place.IsZero() {
+				placed[m.Name] = m.Place
+			}
+		}
+		models.MarkAtStop(derived.Worker, placed, models.LastWindowEnd(windows))
+		for _, e := range derived.Worker {
+			if e.AtStop {
+				atStop++
+			}
 		}
 	}
 	winMsg := "keploy matched each test case to the dependency calls recorded during its window"
@@ -1451,13 +1466,21 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		owned:    make(map[string][]string, len(mappings)),
 		ownedSet: make(map[string]map[string]bool, len(mappings)),
 	}
+	storedCap := 0
+	for _, list := range stored {
+		storedCap += len(list)
+	}
+	mappedCap := len(worker)
+	for _, entries := range mappings {
+		mappedCap += len(entries)
+	}
 	// held: the stored mocks by name, true for a test mock
 	// (models.Mock.OutsideTestScopes: data-plane, and no answer the client
 	// never read, nor a recorded HTTP mock answered by egress passthrough,
 	// so whatever mapping lists one, neither its test nor the worker scope
 	// requires it).
-	held := map[string]bool{}
-	storedByName := map[string]*models.Mock{}
+	held := make(map[string]bool, storedCap)
+	storedByName := make(map[string]*models.Mock, storedCap)
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
@@ -1479,7 +1502,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	// entries) are staged in the worker scope so every test may be answered on
 	// exact match, even when a test's mapping also lists them. Message
 	// deliveries and unmarked writes fail closed and remain per-test owned.
-	reusableWorker := map[string]bool{}
+	var reusableWorker map[string]bool
 	for _, e := range worker {
 		if e.Name == "" {
 			continue
@@ -1489,14 +1512,16 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			continue
 		}
 		mk := storedByName[e.Name]
-		if models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk) {
-			reusableWorker[e.Name] = true
-		} else if models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk) {
+		if (models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk)) ||
+			(models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk)) {
+			if reusableWorker == nil {
+				reusableWorker = map[string]bool{}
+			}
 			reusableWorker[e.Name] = true
 		}
 	}
 	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
-	mapped := map[string]bool{}
+	mapped := make(map[string]bool, mappedCap)
 	for test, entries := range mappings {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
@@ -1525,13 +1550,34 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.ownedSet[test] = set
 		}
 	}
-	idle := map[string]bool{}
+	var idle map[string]bool
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
+				if idle == nil {
+					idle = map[string]bool{}
+				}
 				idle[mk.Name] = true
 			}
 		}
+	}
+	workerCap := 0
+	for _, e := range worker {
+		if e.Name == "" || mapped[e.Name] {
+			continue
+		}
+		dataPlane, isStored := held[e.Name]
+		if (isStored && !dataPlane) || (!isStored && isUnassertedMockEntry(e, nil)) {
+			continue
+		}
+		if !isStored && models.IsWorkerRuleEntry(e) {
+			continue
+		}
+		workerCap++
+	}
+	if workerCap > 0 {
+		p.worker = make([]models.MockEntry, 0, workerCap)
+		p.workerSet = make(map[string]struct{}, workerCap)
 	}
 	for _, e := range worker {
 		if e.Name == "" || mapped[e.Name] {
@@ -1566,12 +1612,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 		mapped[e.Name] = true
 		p.worker = append(p.worker, e)
-		if p.workerSet == nil {
-			p.workerSet = make(map[string]struct{})
-		}
-		if e.Name != "" {
-			p.workerSet[e.Name] = struct{}{}
-		}
+		p.workerSet[e.Name] = struct{}{}
 		if idle[e.Name] {
 			if p.idle == nil {
 				p.idle = map[string]bool{}
@@ -1585,14 +1626,29 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.optional[e.Name] = true
 		}
 	}
-	seen := map[string]bool{}
+	poolCap := 0
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" || mapped[mk.Name] || seen[mk.Name] {
+			if mk == nil || mk.Name == "" || mapped[mk.Name] {
 				continue
 			}
-			seen[mk.Name] = true
-			p.pool = append(p.pool, mk.Name)
+			poolCap++
+		}
+	}
+	if poolCap > 0 {
+		seen := make(map[string]struct{}, poolCap)
+		p.pool = make([]string, 0, poolCap)
+		for _, list := range stored {
+			for _, mk := range list {
+				if mk == nil || mk.Name == "" || mapped[mk.Name] {
+					continue
+				}
+				if _, dup := seen[mk.Name]; dup {
+					continue
+				}
+				seen[mk.Name] = struct{}{}
+				p.pool = append(p.pool, mk.Name)
+			}
 		}
 	}
 	return p

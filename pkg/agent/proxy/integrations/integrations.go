@@ -1513,6 +1513,27 @@ func BackgroundRecordingsAt(db MockMemDb, call CallRound, kind models.Kind) []mo
 	return BackgroundRecordingsOf(db, kind)
 }
 
+// RoundKeyedBackgroundReader is an optional MockMemDb capability that decodes
+// off-heap background recordings of kind matching window/request keys for the
+// set call was marked in when ExactPoolWindow omits large optional key-paged
+// gap pools from the in-memory background slice.
+type RoundKeyedBackgroundReader interface {
+	BackgroundRecordingsForKeysIn(call CallRound, kind models.Kind, keys []string) []models.BackgroundRecording
+}
+
+// BackgroundRecordingsForKeysAt returns off-heap background recordings of kind
+// matching keys in the set call was marked in, or nil when db does not
+// implement RoundKeyedBackgroundReader or has no off-heap pool window.
+func BackgroundRecordingsForKeysAt(db MockMemDb, call CallRound, kind models.Kind, keys []string) []models.BackgroundRecording {
+	if len(keys) == 0 {
+		return nil
+	}
+	if r, ok := db.(RoundKeyedBackgroundReader); ok {
+		return r.BackgroundRecordingsForKeysIn(call, kind, keys)
+	}
+	return nil
+}
+
 // BoundValues is what a set's test variables had bound, as a background
 // miss reads them (Mongo's markBackground): the bindings the variable scope
 // the call was marked in made itself (variables.Table.OwnIn, of the mark's

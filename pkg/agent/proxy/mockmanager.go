@@ -8105,6 +8105,37 @@ func (m *MockManager) BackgroundRecordingsIn(call integrations.CallRound, kind m
 	return in.of(kind)
 }
 
+// BackgroundRecordingsForKeysIn implements integrations.RoundKeyedBackgroundReader:
+// when ExactPoolWindow is active for the call's set epoch and kind is key-paged,
+// it looks up matching off-heap background recordings by window/request keys
+// (filtered to explicit worker/startup names and respecting plain startup:
+// ownership under the proven switch).
+func (m *MockManager) BackgroundRecordingsForKeysIn(call integrations.CallRound, kind models.Kind, keys []string) []models.BackgroundRecording {
+	if len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return nil
+	}
+	pw := m.activeExactPoolWindow()
+	if pw == nil {
+		return nil
+	}
+	in := m.background.Load()
+	if call.Read() && in != nil && call.Epoch() < in.from {
+		return nil
+	}
+	hideStartup := call.Read() && call.InTest() && provenswitch.ExactMatching() && in != nil && len(in.startup) > 0
+	return pw.BackgroundRecordingsByKeys(kind, keys, func(name string) bool {
+		if !m.IsExplicitWorkerOrStartup(name) {
+			return false
+		}
+		if hideStartup && in.startup[name] {
+			return false
+		}
+		return true
+	})
+}
+
+var _ integrations.RoundKeyedBackgroundReader = (*MockManager)(nil)
+
 // at is the install in force in the staging epoch epoch: in, or the first of
 // the installs it replaced that took effect at or before epoch. nil for an
 // epoch before them all.

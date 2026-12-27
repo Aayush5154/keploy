@@ -61,6 +61,7 @@ type ExactPoolWindow struct {
 
 	inFlight              atomic.Int64
 	published             atomic.Bool
+	hasPendingReset       atomic.Bool
 	residentBytesAtom     atomic.Int64
 	evictionDeferredCount atomic.Int64
 
@@ -68,15 +69,17 @@ type ExactPoolWindow struct {
 	evictCount     atomic.Int64
 	keyLookupCount atomic.Int64
 
-	mu             sync.Mutex
-	pinnedKinds    map[models.Kind]bool
-	resident       map[uint32]poolWindowRec
-	residentByName map[string]uint32
-	residentByKind map[models.Kind]int
-	residentBytes  int64
-	admitOrder     []uint32
-	completeKeys   map[string]struct{}
-	giantKeys      map[string]struct{}
+	mu              sync.Mutex
+	pendingReset    bool
+	pendingResetMgr *MockManager
+	pinnedKinds     map[models.Kind]bool
+	resident        map[uint32]poolWindowRec
+	residentByName  map[string]uint32
+	residentByKind  map[models.Kind]int
+	residentBytes   int64
+	admitOrder      []uint32
+	completeKeys    map[string]struct{}
+	giantKeys       map[string]struct{}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -146,14 +149,33 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 }
 
 // BeginCall acquires the in-flight eviction guard and returns a one-shot
-// release func.
+// release func. When the last in-flight call finishes and a ResetAdmitted
+// call was deferred while calls were in flight, the release drains it.
 func (w *ExactPoolWindow) BeginCall() func() {
 	w.inFlight.Add(1)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			w.inFlight.Add(-1)
+			if w.inFlight.Add(-1) == 0 && w.hasPendingReset.Load() {
+				w.drainPendingReset()
+			}
 		})
+	}
+}
+
+func (w *ExactPoolWindow) drainPendingReset() {
+	w.mu.Lock()
+	if !w.pendingReset || w.inFlight.Load() > 0 {
+		w.mu.Unlock()
+		return
+	}
+	mgr := w.pendingResetMgr
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
+	w.mu.Unlock()
+	if mgr != nil {
+		w.ResetAdmitted(mgr)
 	}
 }
 
@@ -943,6 +965,9 @@ func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
 		return
 	}
 	w.mu.Lock()
+	w.pendingReset = false
+	w.pendingResetMgr = nil
+	w.hasPendingReset.Store(false)
 	clear(w.resident)
 	clear(w.residentByName)
 	clear(w.residentByKind)
@@ -959,11 +984,34 @@ func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
 // statelessUnfiltered, and outsideState.admitted while keeping ExactPoolWindow
 // published and active. Used by loadKeptLearning on retry cycles so subsequent
 // on-demand decodes pick up disk.SetOnLoad(kept.Into) without detaching poolWin.
+//
+// If a matcher call is in flight (w.inFlight > 0), the reset is deferred and
+// drained automatically when the last BeginCall release drops inFlight to 0 so
+// active calls never see admitted mocks disappear mid-match.
 func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 	if !w.isActiveFor(m) {
 		return
 	}
 	w.mu.Lock()
+	if w.inFlight.Load() > 0 {
+		w.pendingReset = true
+		w.pendingResetMgr = m
+		w.hasPendingReset.Store(true)
+		// Re-check after publishing hasPendingReset so a concurrent BeginCall
+		// release that just decremented inFlight to 0 cannot miss the flag.
+		if w.inFlight.Load() > 0 {
+			w.evictionDeferredCount.Add(1)
+			w.mu.Unlock()
+			return
+		}
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	} else if w.pendingReset {
+		w.pendingReset = false
+		w.pendingResetMgr = nil
+		w.hasPendingReset.Store(false)
+	}
 	var evictKeys []models.TestModeInfo
 	var evictNames []string
 	var evictDNSNames map[string]struct{}
@@ -1032,6 +1080,72 @@ func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 			m.bumpOutsidePoolRevisionKind(k)
 		}
 	}
+}
+
+// maxKeyedBackgroundDecode bounds per-miss disk decoding when classifying a
+// miss against off-heap key-paged background recordings (e.g. a giant cohort
+// route). Checking the narrowest keys (body/exact) first keeps normal routes
+// complete and giant routes bounded.
+const maxKeyedBackgroundDecode = 256
+
+// BackgroundRecordingsByKeys decodes off-heap background recordings of kind
+// matching any of keys whose name passes allowName, without mutating
+// MockManager trees or retaining the decoded mocks in RAM.
+func (w *ExactPoolWindow) BackgroundRecordingsByKeys(kind models.Kind, keys []string, allowName func(string) bool) []models.BackgroundRecording {
+	if w == nil || w.store == nil || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return nil
+	}
+	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+	var toDecode []uint32
+	seenIdx := make(map[uint32]struct{})
+	for _, k := range keys {
+		if k == "" || len(toDecode) >= maxKeyedBackgroundDecode {
+			continue
+		}
+		var idxs []uint32
+		var err error
+		if useReqKeys {
+			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+		} else {
+			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
+		}
+		if err != nil || len(idxs) == 0 {
+			continue
+		}
+		for _, g := range idxs {
+			if len(toDecode) >= maxKeyedBackgroundDecode {
+				break
+			}
+			if _, dup := seenIdx[g]; dup {
+				continue
+			}
+			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+			if mErr != nil || !ok || meta.Kind != kind {
+				continue
+			}
+			if allowName != nil && !allowName(meta.Name) {
+				continue
+			}
+			seenIdx[g] = struct{}{}
+			toDecode = append(toDecode, g)
+		}
+	}
+	if len(toDecode) == 0 {
+		return nil
+	}
+	slices.Sort(toDecode)
+	decoded, err := w.store.LoadGlobalIdxsWithIdx(toDecode)
+	if err != nil || len(decoded) == 0 {
+		return nil
+	}
+	out := make([]models.BackgroundRecording, 0, len(decoded))
+	for _, im := range decoded {
+		if im.Mock == nil || im.Mock.Kind != kind {
+			continue
+		}
+		out = append(out, models.BackgroundRecording{Mock: im.Mock})
+	}
+	return out
 }
 
 // EvictOverBudget runs at view boundaries (outside round.mu) to LRU-evict

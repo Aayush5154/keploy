@@ -118,6 +118,50 @@ func (h *HTTP) markBackground(ctx context.Context, report *models.MockMismatchRe
 // the matching recording's excusals. Returns false where the store hands none.
 func (h *HTTP) backgroundCall(ctx context.Context, input *req, heldDb, mockDb integrations.MockMemDb, mark integrations.CallRound, restaged bool, headerNoise, bodyNoise map[string][]string, urlNoise []string) (bool, []models.BackgroundBinding, *bgEnvMatch) {
 	recs := integrations.BackgroundRecordingsAt(mockDb, mark, models.HTTP)
+	if input != nil && input.url != nil {
+		var keys []string
+		if len(input.body) > 0 {
+			raw := httpWindowKeysForWithBodyBytes(input.method, input.url.Path, input.body)
+			// Prefer the narrowest body-hashed key first so giant-cohort
+			// routes find exact-body matches within the decode cap.
+			exactK, coarseK, bodyK := splitHTTPWindowKeys(raw)
+			if bodyK != "" {
+				keys = append(keys, bodyK)
+			}
+			if exactK != "" {
+				keys = append(keys, exactK)
+			}
+			if coarseK != "" {
+				keys = append(keys, coarseK)
+			}
+		} else {
+			keys = httpWindowKeysFor(input.method, input.url.Path)
+		}
+		if extra := integrations.BackgroundRecordingsForKeysAt(mockDb, mark, models.HTTP, keys); len(extra) > 0 {
+			if len(recs) == 0 {
+				recs = extra
+			} else {
+				seen := make(map[string]struct{}, len(recs))
+				for _, r := range recs {
+					if r.Mock != nil && r.Mock.Name != "" {
+						seen[r.Mock.Name] = struct{}{}
+					}
+				}
+				merged := make([]models.BackgroundRecording, len(recs), len(recs)+len(extra))
+				copy(merged, recs)
+				for _, r := range extra {
+					if r.Mock != nil && r.Mock.Name != "" {
+						if _, dup := seen[r.Mock.Name]; dup {
+							continue
+						}
+						seen[r.Mock.Name] = struct{}{}
+					}
+					merged = append(merged, r)
+				}
+				recs = merged
+			}
+		}
+	}
 	if len(recs) == 0 {
 		return false, nil, nil
 	}

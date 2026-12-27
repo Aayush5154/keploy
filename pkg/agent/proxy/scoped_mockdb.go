@@ -1785,6 +1785,14 @@ func (s *scopedMockDb) BackgroundRecordingsIn(call integrations.CallRound, kind 
 
 var _ integrations.RoundBackgroundReader = (*scopedMockDb)(nil)
 
+// BackgroundRecordingsForKeysIn forwards keyed off-heap background lookup for
+// the set call was marked in (integrations.RoundKeyedBackgroundReader).
+func (s *scopedMockDb) BackgroundRecordingsForKeysIn(call integrations.CallRound, kind models.Kind, keys []string) []models.BackgroundRecording {
+	return integrations.BackgroundRecordingsForKeysAt(s.MockMemDb, call, kind, keys)
+}
+
+var _ integrations.RoundKeyedBackgroundReader = (*scopedMockDb)(nil)
+
 // BoundValuesIn is the bound values of the set call was marked in
 // (integrations.RoundBoundReader): the store's, as Variables and TrailOf.
 func (s *scopedMockDb) BoundValuesIn(call integrations.CallRound) integrations.BoundValues {

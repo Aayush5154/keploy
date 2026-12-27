@@ -1866,11 +1866,13 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					}
 				}
 			}
-			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, otDiag, nil)
-			if retryBg {
-				continue
+			if !exactGiant {
+				okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(matchCtx, otDiag, nil)
+				if retryBg {
+					continue
+				}
+				return okBg, servedBg, diagBg, errBg
 			}
-			return okBg, servedBg, diagBg, errBg
 		}
 
 		// Fetch HTTP mocks from BOTH pools:
@@ -1953,7 +1955,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			h.Logger.Debug(fmt.Sprintf("Length of unfilteredMocks:%v", len(unfilteredMocks)))
 		}
 
-		hasGiantPool := (!hasOTPool && (exactGiant || (!exactMatch && coarseGiant))) || (hasOTPool && !exactMatch && coarseGiant && !exactGiant)
+		hasGiantPool := exactGiant || (!exactMatch && coarseGiant)
 		if len(unfilteredMocks) == 0 && !hasGiantPool {
 			phase := models.MatchPhaseNoMocks
 			if integrations.WindowKindActive(mockDb, models.HTTP) && integrations.WindowTotalByKind(mockDb, models.HTTP) > 0 {
@@ -2171,7 +2173,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// helper method so its streaming closures do not cause matchCascade's
 		// stack locals (noiseEngine, endTurn, ctx) to escape on the normal
 		// non-giant hot path (decode_cost_test.go).
-		if giantHTTP && (!hasOTPool || (coarseGiant && !exactGiant)) {
+		if giantHTTP {
 			if fallbackOnly {
 				// Failure Mode B (exactGiant, exact cohort > 4096) stays
 				// fail-closed and never runs the absent-header fallback.
@@ -2227,6 +2229,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			}
 			if matched {
 				if outsideTest && served != nil {
+					if otSnap != nil {
+						otSnap.noteKeepingServe(mockDb, served)
+					}
 					h.noteOutsideTestServe(matchCtx, input, mockDb, served, headerNoise, userBodyNoise, urlNoise)
 				}
 				return true, served, nil, nil
@@ -3109,6 +3114,30 @@ func (h *HTTP) matchGiantLax(
 			sm = filterOutsideGiant(sm, dynID)
 			if len(sm) == 0 {
 				return true
+			}
+			if outsideCallGiant && hasOutsideGuardPhaseInfo(mockDb) {
+				strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
+				if isNarrowOutsideHTTPWrite(input) {
+					sm = h.filterOutsideChangedWriteCandidates(ctx, input, liveDestGiant, mockDb, strictN, sm)
+				} else {
+					inGap := isOutsideCallInGap(mockDb)
+					servedTracker := servedInReplayFor(mockDb)
+					oneLoginTr := h.oneLoginCITrackerFor(mockDb)
+					enforceSingle := isReadOnlyOrLookupHTTPInput(input) || dynID
+					kept := make([]*models.Mock, 0, len(sm))
+					for _, m := range sm {
+						if m == nil {
+							continue
+						}
+						if h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDestGiant, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, false, false) {
+							kept = append(kept, m)
+						}
+					}
+					sm = kept
+				}
+				if len(sm) == 0 {
+					return true
+				}
 			}
 			sawSchema = true
 			sm = integrations.WithoutKept(mockDb, sm)

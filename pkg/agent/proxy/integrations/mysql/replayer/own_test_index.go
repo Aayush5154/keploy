@@ -3001,6 +3001,20 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 					cache.mu.Unlock()
 				}
 			}
+			flightClosed := false
+			if ownFlight != nil {
+				defer func() {
+					if flightClosed {
+						return
+					}
+					cache.mu.Lock()
+					if cache.inflight[cacheKey] == ownFlight {
+						delete(cache.inflight, cacheKey)
+					}
+					cache.mu.Unlock()
+					close(ownFlight.done)
+				}()
+			}
 			var keyedAny, keyedNoTest bool
 			checkOne := func(m *models.Mock) {
 				if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
@@ -3063,6 +3077,7 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 				ownFlight.noTestMatch = keyedNoTest
 				ownFlight.ok = valid
 				cache.mu.Unlock()
+				flightClosed = true
 				close(ownFlight.done)
 				if shouldArm {
 					cache.armWhenRestaged(mockDb)

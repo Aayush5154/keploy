@@ -284,6 +284,133 @@ func (tr *servedInReplayTracker) wasServedInReplay(name string) bool {
 	return ok
 }
 
+type sameCallServedSlot struct{}
+
+type sameCallServedTracker struct {
+	mu        sync.RWMutex
+	lastEpoch uint64
+	served    map[string]struct{}
+	hooked    bool
+}
+
+func sameCallServedFor(mockDb integrations.MockMemDb) *sameCallServedTracker {
+	if mockDb == nil {
+		return nil
+	}
+	v, kept := integrations.Keep(mockDb, sameCallServedSlot{}, func() any {
+		return &sameCallServedTracker{}
+	})
+	if !kept {
+		return nil
+	}
+	tr, ok := v.(*sameCallServedTracker)
+	if !ok || tr == nil {
+		return nil
+	}
+	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
+	tr.mu.Lock()
+	if hasEpoch && epoch > 0 && integrations.KeptGeneration(epoch) {
+		if epoch < tr.lastEpoch {
+			tr.mu.Unlock()
+			return nil
+		}
+		if epoch > tr.lastEpoch {
+			tr.lastEpoch = epoch
+			tr.served = nil
+		}
+	}
+	needHook := !tr.hooked
+	if needHook {
+		tr.hooked = true
+	}
+	tr.mu.Unlock()
+	if needHook {
+		integrations.WhenRestaged(mockDb, sameCallServedSlot{}, func() {
+			tr.mu.Lock()
+			tr.lastEpoch = 0
+			tr.served = nil
+			tr.hooked = false
+			tr.mu.Unlock()
+		})
+	}
+	return tr
+}
+
+func (tr *sameCallServedTracker) recordServed(name string) {
+	if tr == nil || name == "" {
+		return
+	}
+	tr.mu.Lock()
+	if tr.served == nil {
+		tr.served = make(map[string]struct{}, 16)
+	}
+	tr.served[name] = struct{}{}
+	tr.mu.Unlock()
+}
+
+func (tr *sameCallServedTracker) wasServed(name string) bool {
+	if tr == nil || name == "" {
+		return false
+	}
+	tr.mu.RLock()
+	_, ok := tr.served[name]
+	tr.mu.RUnlock()
+	return ok
+}
+
+// sameCallUsedOf returns a predicate reporting whether a recording has already
+// been served during the current staging (via sameCallServedTracker, MockSpent,
+// or the served cursor). Returns nil when mockDb exposes none of those trackers.
+func sameCallUsedOf(mockDb integrations.MockMemDb) func(*models.Mock) bool {
+	if mockDb == nil {
+		return nil
+	}
+	tr := sameCallServedFor(mockDb)
+	sg, hasSG := mockDb.(integrations.StagingGenerations)
+	sv, hasSV := integrations.SequenceViewOf(mockDb)
+	cs, hasCS := mockDb.(integrations.MockCursor)
+	if tr == nil && !hasSG && !hasSV && !hasCS {
+		return nil
+	}
+	return func(m *models.Mock) bool {
+		if m == nil || m.Name == "" {
+			return false
+		}
+		if tr != nil && tr.wasServed(m.Name) {
+			return true
+		}
+		if hasSG && sg.MockSpent(m.Name) {
+			return true
+		}
+		if hasSV && sv.Cursor != nil && sv.Cursor.MockCursorIndex("served\x00"+m.Name, 2) > 0 {
+			return true
+		}
+		if hasCS && cs.MockCursorIndex("served\x00"+m.Name, 2) > 0 {
+			return true
+		}
+		return false
+	}
+}
+
+// preferUnusedSameCall keeps recordings not yet served in the current staging
+// while preserving recorded order. When every candidate has already been
+// served, it returns candidates unchanged so replay matches v3.13.23.
+func preferUnusedSameCall(candidates []*models.Mock, isUsed func(*models.Mock) bool) []*models.Mock {
+	if len(candidates) <= 1 || isUsed == nil {
+		return candidates
+	}
+	var unused []*models.Mock
+	for _, m := range candidates {
+		if !isUsed(m) {
+			unused = append(unused, m)
+		}
+	}
+	if len(unused) == 0 {
+		return candidates
+	}
+	return unused
+}
+
 func (tr *servedInReplayTracker) recordServedOwnExact(name string) {
 	if tr == nil || name == "" {
 		return

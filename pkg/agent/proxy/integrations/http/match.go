@@ -3271,31 +3271,38 @@ func (h *HTTP) matchGiantLax(
 		}
 
 		var (
-			bootInit         bool
-			startupCutoff    time.Time
-			maxBootEpoch     int
-			maxBootKnown     bool
-			corrBest         *models.Mock
-			corrBindings     map[string]string
-			corrSlots        = -1
-			corrTier         []*models.Mock
-			sameCallBest     *models.Mock
-			sameCallSlots    = -1
-			sameCallTier     []*models.Mock
-			singleBodyBest   *models.Mock
-			totalBodyMatched int
-			fuzzyBest        *models.Mock
-			fuzzySlots       = -1
-			fuzzyTier        []*models.Mock
-			urlRes           []*regexp.Regexp
-			urlResBuilt      bool
-			totalShortListed int
-			sawSchema        bool
-			sawAfterKept     bool
-			sawBeforeStrict  bool
-			sawBodyMatched   bool
-			streamErr        error
+			bootInit          bool
+			startupCutoff     time.Time
+			maxBootEpoch      int
+			maxBootKnown      bool
+			corrBest          *models.Mock
+			corrBindings      map[string]string
+			corrSlots         = -1
+			corrTier          []*models.Mock
+			sameCallBest      *models.Mock
+			sameCallSlots     = -1
+			sameCallTier      []*models.Mock
+			sameCallUsedBest  *models.Mock
+			sameCallUsedSlots = -1
+			sameCallUsedTier  []*models.Mock
+			sameCallUsed      func(*models.Mock) bool
+			singleBodyBest    *models.Mock
+			totalBodyMatched  int
+			fuzzyBest         *models.Mock
+			fuzzySlots        = -1
+			fuzzyTier         []*models.Mock
+			urlRes            []*regexp.Regexp
+			urlResBuilt       bool
+			totalShortListed  int
+			sawSchema         bool
+			sawAfterKept      bool
+			sawBeforeStrict   bool
+			sawBodyMatched    bool
+			streamErr         error
 		)
+		if !outsideCallGiant {
+			sameCallUsed = sameCallUsedOf(mockDb)
+		}
 		exactGiantChunkSize := 32
 		if httpCompareBypassFastPaths.Load() {
 			exactGiantChunkSize = 2048
@@ -3465,8 +3472,48 @@ func (h *HTTP) matchGiantLax(
 
 			// Tier 2: sameCallBodies (first match across all chunks wins over any fuzzy,
 			// while still letting a later pre-cutoff boot epoch or strictly fewer
-			// redacted URL slots replace an earlier candidate).
+			// redacted URL slots replace an earlier candidate). Inside a test, prefer
+			// unused recordings across chunks and fall back to already-used matches
+			// only when all matching recordings have been used (matching v3.13.23).
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
+				var unusedSC []*models.Mock
+				if sameCallUsed != nil {
+					for _, m := range sc {
+						if !sameCallUsed(m) {
+							unusedSC = append(unusedSC, m)
+						}
+					}
+				} else {
+					unusedSC = sc
+				}
+				if len(unusedSC) == 0 {
+					if redactOnGiant {
+						scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
+						if sameCallUsedSlots < 0 || scSlots < sameCallUsedSlots {
+							sameCallUsedSlots = scSlots
+							sameCallUsedTier = append(sameCallUsedTier[:0], scBest...)
+							sameCallUsedBest = nil
+						} else if scSlots == sameCallUsedSlots {
+							sameCallUsedTier = append(sameCallUsedTier, scBest...)
+						} else {
+							return true
+						}
+						if !maxBootKnown || maxBootEpoch > 0 {
+							scBest = preferLatestStartupBoot(scBest, own, startupCutoff)
+						}
+						if sameCallUsedBest == nil || betterStartupBootCandidate(sameCallUsedBest, scBest[0], own, startupCutoff) {
+							sameCallUsedBest = scBest[0]
+						}
+					} else if maxBootKnown && maxBootEpoch <= 0 {
+						if sameCallUsedBest == nil {
+							sameCallUsedBest = sc[0]
+						}
+					} else if betterStartupBootCandidate(sameCallUsedBest, sc[0], own, startupCutoff) {
+						sameCallUsedBest = sc[0]
+					}
+					return true
+				}
+				sc = unusedSC
 				if redactOnGiant {
 					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
 					if sameCallSlots < 0 || scSlots < sameCallSlots {
@@ -3567,6 +3614,11 @@ func (h *HTTP) matchGiantLax(
 			recordServedAbsentExcusedForHTTP(ctx, mockDb, corrBest, input, headerNoise, false)
 			noteServedAs(how, dynID, false)
 			return true, sv, nil, false, nil
+		}
+		if sameCallBest == nil && sameCallUsedBest != nil {
+			sameCallBest = sameCallUsedBest
+			sameCallSlots = sameCallUsedSlots
+			sameCallTier = sameCallUsedTier
 		}
 		if sameCallSlots > 0 {
 			sameCallTier = preferLatestStartupBoot(sameCallTier, own, startupCutoff)
@@ -5128,6 +5180,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 			}
 			sameCall = preferFewestRawQueryDiffsAndOverlap(input, sameCall)
+		}
+		if !outsideCall && !maskedBodySignIn && len(sameCall) > 1 {
+			sameCall = preferUnusedSameCall(sameCall, sameCallUsedOf(mockDb))
 		}
 		bestMatch = sameCall[0]
 	} else {
@@ -8414,6 +8469,9 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	}
 	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
 		return nil, false, nil
+	}
+	if st := sameCallServedFor(mockDb); st != nil {
+		st.recordServed(m.Name)
 	}
 	bumpHTTPRefusalCacheVersion(mockDb)
 	// Honor request→response correlations: render the live values captured from

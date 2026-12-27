@@ -3933,7 +3933,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// bound transaction the test's own exact match
 							// that waited for the bound connection outranks
 							// it (the connection rule).
-							candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || isMySQLGiantSessionServed(mockDb, mock.Name)
+							candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || (giantMySQL && isMySQLGiantSessionServed(mockDb, mock.Name))
 							if betterUnownedExactPick(queryExactMock, queryExactUsed, mock, candUsed) {
 								queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 							}
@@ -4514,7 +4514,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							if exactServing && !testsOwn(mock) {
-								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || isMySQLGiantSessionServed(mockDb, mock.Name)
+								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || (giantMySQL && isMySQLGiantSessionServed(mockDb, mock.Name))
 								if betterUnownedExactPick(defExecMock, defExecUsed, mock, candUsed) {
 									defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 								}

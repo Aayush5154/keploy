@@ -226,12 +226,15 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							return true, respDisk, nil
 						}
 					}
+					var outsideBindings []genericDynamicBinding
+					var outsideScopeKey genericDynamicScopeKey
+					var outsideHasScope bool
 					if matched == nil && len(snap.pool) > 0 {
 						if !dynBaseOptsReady {
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						matched = matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
+						matched, outsideBindings, outsideScopeKey, outsideHasScope = matchOutsideChangedWrite(ctx, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						changedOutsideMatch = matched != nil
 					}
 					if matched != nil {
@@ -266,6 +269,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						markOutsideServedOnDB(mockDb, matched)
 						stateServed(ctx, matched, reqBuff)
 						if changedOutsideMatch {
+							if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+								claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+							}
 							noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 						}
 						return true, responseMock, nil
@@ -1429,7 +1435,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
 							}
-							if matched := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts); matched != nil {
+							if matched, outsideBindings, outsideScopeKey, outsideHasScope := matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts); matched != nil {
 								if err := ctx.Err(); err != nil {
 									return false, nil, err
 								}
@@ -1452,6 +1458,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								}
 								markOutsideServedOnDB(mockDb, matched)
 								stateServed(ctx, matched, reqBuff)
+								if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+									claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+								}
 								noteGenericBgServed(logger, mockDb, matched)
 								noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 								return true, responseMock, nil
@@ -1962,6 +1971,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						return true, respDisk, nil
 					}
 				}
+				var outsideBindings []genericDynamicBinding
+				var outsideScopeKey genericDynamicScopeKey
+				var outsideHasScope bool
 				if matched == nil {
 					poolCands := make([]*models.Mock, 0, len(filteredMocks)+len(unfilteredMocks))
 					poolCands = append(poolCands, filteredMocks...)
@@ -1971,7 +1983,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						matched = matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
+						matched, outsideBindings, outsideScopeKey, outsideHasScope = matchOutsideChangedWrite(ctx, mockDb, reqBuff, poolCands, refused, nil, dynBaseOpts)
 						changedOutsideMatch = matched != nil
 					}
 				}
@@ -2004,6 +2016,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					stateServed(ctx, matched, reqBuff)
 					noteGenericBgServed(logger, mockDb, matched)
 					if changedOutsideMatch {
+						if claimEcho != nil && outsideHasScope && len(outsideBindings) > 0 {
+							claimEcho.recordBindings(claimEp, outsideScopeKey, outsideBindings)
+						}
 						noteGenericOutsideWriteServe(logger, mockDb, genericOutsideWriteShape(reqBuff), updatedMock.Name)
 					}
 					return true, responseMock, nil
@@ -2476,6 +2491,9 @@ func isGenericOutsideWriteRequest(mockDb integrations.MockMemDb, reqBuff [][]byt
 	if startsWithMQTTPublishPrefix(buf, total) || startsWithSTOMPSendFrame(buf) {
 		return true
 	}
+	if isTDSOutsideWritePacket(buf) {
+		return true
+	}
 	if frames, ok := parseAMQP091Frames(buf); ok {
 		for _, f := range frames {
 			if f.frameType == 1 && len(f.payload) >= 4 && f.payload[0] == 0x00 && f.payload[1] == 0x3c && f.payload[2] == 0x00 && f.payload[3] == 0x28 {
@@ -2746,21 +2764,22 @@ func matchOutsideChangedWrite(
 	refused map[any]struct{},
 	cache *genericOutsideCache,
 	baseOpts dynamicval.Options,
-) *models.Mock {
+) (*models.Mock, []genericDynamicBinding, genericDynamicScopeKey, bool) {
 	if len(candidates) == 0 || (ctx != nil && ctx.Err() != nil) {
-		return nil
+		return nil, nil, genericDynamicScopeKey{}, false
 	}
 	total := totalBytes(reqBuff)
 	if total == 0 || total > maxGenericDynamicValBytes {
-		return nil
+		return nil, nil, genericDynamicScopeKey{}, false
 	}
 	liveRaw := joinChunksBounded(reqBuff, total)
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
 	if livePrep == nil {
-		return nil
+		return nil, nil, genericDynamicScopeKey{}, false
 	}
 	echo, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
 	var best *models.Mock
+	var bestBindings []genericDynamicBinding
 	bestMissedClock := true
 	bestSameDist := -1
 	bestEchoConflict := true
@@ -2770,10 +2789,10 @@ func matchOutsideChangedWrite(
 	work := 0
 	for i, m := range candidates {
 		if i&63 == 0 && ctx != nil && ctx.Err() != nil {
-			return nil
+			return nil, nil, genericDynamicScopeKey{}, false
 		}
 		if work >= genericDynamicTotalNodesLimit {
-			return nil
+			return nil, nil, genericDynamicScopeKey{}, false
 		}
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
@@ -2806,7 +2825,7 @@ func matchOutsideChangedWrite(
 		}
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
 		if res.aborted {
-			return nil
+			return nil, nil, genericDynamicScopeKey{}, false
 		}
 		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" {
 			continue
@@ -2832,6 +2851,7 @@ func matchOutsideChangedWrite(
 		}
 		if better {
 			best = m
+			bestBindings = res.bindings
 			bestMissedClock = res.missedSameClockDist
 			bestSameDist = res.sameDistDateCount
 			bestEchoConflict = res.echoConflict
@@ -2840,7 +2860,7 @@ func matchOutsideChangedWrite(
 			bestEqual = res.equalLeafCount
 		}
 	}
-	return best
+	return best, bestBindings, scopeKey, hasScope
 }
 
 // isGenericReadRequest reports whether reqBuff is a recognized idempotent read

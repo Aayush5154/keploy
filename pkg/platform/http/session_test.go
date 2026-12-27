@@ -135,6 +135,86 @@ func TestSessionReapplyFailsWhenStoredMocksCannotBeReadBack(t *testing.T) {
 	}
 }
 
+// Under multi-set Docker Compose reuse, a finished test set retires its
+// stepStoreMocks before pruning or noise persistence rewrites mocks.yaml.
+// A subsequent agent restart before the next set stores its own mocks skips
+// the retired set cleanly, an in-flight reapply tolerates retirement while
+// running, and once the next set stores its own mocks an unexpected active-set
+// replacement still fails closed with models.ErrPayloadFileReplaced.
+func TestSessionReapplySkipsRetiredStoredMocksAfterSetEnd(t *testing.T) {
+	t.Run("retired_before_restart_skips_stale_store_mocks", func(t *testing.T) {
+		s := newSession(t, true)
+		var mu sync.Mutex
+		var got []string
+		storeCalls := 0
+		s.record(stepMockOutgoing, noteStep(&got, &mu, "outgoing"))
+		s.record(stepStoreMocks, func(context.Context) error {
+			storeCalls++
+			return fmt.Errorf("stale set-0 mock file rewritten: %w", models.ErrPayloadFileReplaced)
+		})
+		s.record(stepMockParams, noteStep(&got, &mu, "params"))
+		s.record(stepAgentReady, noteStep(&got, &mu, "ready"))
+
+		// Test set 0 finishes and retires its stored mocks before UpdateMocks /
+		// PersistMockNoise rewrites test-set-0/mocks.yaml.
+		s.retireStoredMocks()
+
+		core, logs := observer.New(zapcore.WarnLevel)
+		if err := s.reapply(context.Background(), zap.New(core)); err != nil {
+			t.Fatalf("reapply after retired set-0 mocks failed: %v", err)
+		}
+		if storeCalls != 0 {
+			t.Fatalf("retired stepStoreMocks was called %d times, want 0", storeCalls)
+		}
+		if want := "outgoing params ready"; strings.Join(got, " ") != want {
+			t.Fatalf("reapply ran %v, want %q", got, want)
+		}
+		if errLogs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errLogs) != 0 {
+			t.Fatalf("unexpected Error logs on between-sets restart: %v", errLogs)
+		}
+
+		// Test set 1 stores its own mocks; an unexpected active-set replacement
+		// during set 1 must still fail closed.
+		got = nil
+		s.record(stepStoreMocks, func(context.Context) error {
+			return fmt.Errorf("active set-1 mock file replaced: %w", models.ErrPayloadFileReplaced)
+		})
+		err := s.reapply(context.Background(), zap.New(core))
+		if !errors.Is(err, models.ErrPayloadFileReplaced) {
+			t.Fatalf("active set-1 replacement error = %v, want models.ErrPayloadFileReplaced", err)
+		}
+		if errLogs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errLogs) == 0 {
+			t.Fatalf("expected Error log for active set-1 replacement, got %v", logs.All())
+		}
+	})
+
+	t.Run("retired_while_reapply_in_flight_continues_cleanly", func(t *testing.T) {
+		s := newSession(t, true)
+		var mu sync.Mutex
+		var got []string
+		s.record(stepMockOutgoing, noteStep(&got, &mu, "outgoing"))
+		s.record(stepStoreMocks, func(context.Context) error {
+			// Simulate set-0 finishing and retiring its mocks concurrently while
+			// this reapply already snapshotted stepStoreMocks.
+			s.retireStoredMocks()
+			return fmt.Errorf("concurrently rewritten: %w", models.ErrPayloadFileReplaced)
+		})
+		s.record(stepMockParams, noteStep(&got, &mu, "params"))
+		s.record(stepAgentReady, noteStep(&got, &mu, "ready"))
+
+		core, logs := observer.New(zapcore.DebugLevel)
+		if err := s.reapply(context.Background(), zap.New(core)); err != nil {
+			t.Fatalf("reapply failed when stepStoreMocks was retired concurrently: %v", err)
+		}
+		if want := "outgoing params ready"; strings.Join(got, " ") != want {
+			t.Fatalf("reapply ran %v, want %q", got, want)
+		}
+		if errLogs := logs.FilterLevelExact(zapcore.ErrorLevel).All(); len(errLogs) != 0 {
+			t.Fatalf("unexpected Error logs when retired concurrently: %v", errLogs)
+		}
+	})
+}
+
 // The replayer goes on changing the consumed-mocks map it hands over; the
 // copy recorded is the call as it was made.
 func TestCopyMockParamsSharesNothing(t *testing.T) {

@@ -2082,6 +2082,13 @@ func (a *AgentClient) whileAgentRuns(ctx context.Context) (context.Context, func
 // once it is (models.Mock.WithPayload), so the corpus is never whole in memory
 // here either. A payload that cannot be read back fails the call, and the
 // agent, whose stream ends early, keeps the mocks it held.
+// RetireStoredMocks drops any recorded StoreMocks replay step from this
+// agent's restart session once a test set finishes and before post-set mock
+// file rewrites (pruning or noise persistence) replace the file on disk.
+func (a *AgentClient) RetireStoredMocks() {
+	a.session().retireStoredMocks()
+}
+
 func (a *AgentClient) StoreMocks(ctx context.Context, filtered []*models.Mock, unFiltered []*models.Mock) (retErr error) {
 	// The callers strip what the agent does not hold (models.AgentBound) at
 	// the source, so their counts agree with what is sent; this is the same

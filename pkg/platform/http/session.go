@@ -44,6 +44,11 @@ type agentSession struct {
 	// has ended.
 	restartable bool
 	steps       []sessionStep
+	// storedMocksGen advances whenever stepStoreMocks is recorded, retired
+	// at a test set's end, or cleared when the run ends, so an in-flight
+	// reapply can distinguish a finished set's rewritten mock file from an
+	// unexpected active-set replacement.
+	storedMocksGen uint64
 	// gen counts the agents compose started again that setting up began on;
 	// a stream whose connection is to an agent before gen is stale.
 	gen int
@@ -421,10 +426,23 @@ func (s *agentSession) end() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ends++
+	s.storedMocksGen++
 	s.steps = nil
 	s.refused = nil
 	s.notSetUp = false
 	s.notify()
+}
+
+// retireStoredMocks drops any recorded stepStoreMocks for a finished test set
+// so a later agent restart before the next set stores its own mocks does not
+// re-read a mock file rewritten by pruning or noise persistence.
+func (s *agentSession) retireStoredMocks() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.storedMocksGen++
+	s.steps = slices.DeleteFunc(s.steps, func(st sessionStep) bool {
+		return st.kind == stepStoreMocks
+	})
 }
 
 // settingUp notes that the setup of an agent compose started again begins:
@@ -460,6 +478,9 @@ func (s *agentSession) record(kind string, apply func(ctx context.Context) error
 	defer s.mu.Unlock()
 	if !s.restartable {
 		return
+	}
+	if kind == stepStoreMocks {
+		s.storedMocksGen++
 	}
 	for i := range s.steps {
 		if s.steps[i].kind == kind {
@@ -656,6 +677,7 @@ func (s *agentSession) reapply(ctx context.Context, logger *zap.Logger) error {
 	s.mu.Lock()
 	s.gen++
 	gen := s.gen
+	smGen := s.storedMocksGen
 	var steps, ready []sessionStep
 	for _, step := range s.steps {
 		if step.kind == stepAgentReady {
@@ -694,8 +716,18 @@ func (s *agentSession) reapply(ctx context.Context, logger *zap.Logger) error {
 				continue
 			}
 			if step.kind == stepStoreMocks && errors.Is(err, models.ErrPayloadFileReplaced) {
-				// The mock file was rewritten or removed after its mocks were
-				// indexed, so the restarted agent cannot be sent the set's
+				s.mu.Lock()
+				retired := s.storedMocksGen != smGen
+				s.mu.Unlock()
+				if retired {
+					// The test set ended and retired its stored mocks while
+					// this reapply was in flight; its mock file was rewritten
+					// once it ended, and the next set stores its own.
+					logger.Debug("keploy's restarted agent: not storing the mocks of a test set that has run; the next set stores its own", zap.Error(err))
+					continue
+				}
+				// The mock file was rewritten or removed while the test set was
+				// still active, so the restarted agent cannot be sent the set's
 				// mocks again; surface the failure instead of continuing
 				// without mocks.
 				logger.Error("keploy's restarted agent: cannot send the mocks again because the mock file was replaced or removed", zap.Error(err))

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -88,12 +89,13 @@ func cgroupMemoryLimitAt(procCgroup, root string) int64 {
 		case f[0] == "0" && f[1] == "":
 			dir, file = root, "memory.max"
 		case hasCgroupController(f[1], "memory"):
-			dir, file = path.Join(root, "memory"), "memory.limit_in_bytes"
+			dir, file = filepath.Join(root, "memory"), "memory.limit_in_bytes"
 		default:
 			continue
 		}
 		for p := path.Clean("/" + f[2]); ; p = path.Dir(p) {
-			if n := readCgroupLimitFile(path.Join(dir, p, file)); n > 0 && (least == 0 || n < least) {
+			rel := strings.TrimPrefix(p, "/")
+			if n := readCgroupLimitFile(filepath.Join(dir, filepath.FromSlash(rel), file)); n > 0 && (least == 0 || n < least) {
 				least = n
 			}
 			if p == "/" {

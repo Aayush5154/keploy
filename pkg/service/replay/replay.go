@@ -2521,10 +2521,28 @@ func (r *Replayer) teardownDrain(name string, g *errgroup.Group, bound time.Dura
 	return err
 }
 
+type storedMocksRetirer interface {
+	RetireStoredMocks()
+}
+
+func (r *Replayer) retireStoredMocks() {
+	if r == nil || r.instrumentation == nil {
+		return
+	}
+	if ret, ok := r.instrumentation.(storedMocksRetirer); ok {
+		ret.RetireStoredMocks()
+	}
+}
+
 func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID string, serveTest bool) (models.TestSetStatus, error) {
 	// The in-process fields kept of this set's results are read back within
 	// this run of it, and only then (inProcessResults).
 	defer r.inProcess.forget(testRunID, testSetID)
+	// Retire this set's recorded StoreMocks step on the restart session when
+	// the set ends (and explicitly before any post-set mock rewrite below) so
+	// a multi-set Docker Compose agent restart never re-reads a finished set's
+	// rewritten mocks.yaml.
+	defer r.retireStoredMocks()
 	// Whether this run of the set is judged is this run's to say: a mark left
 	// by an earlier attempt, or an earlier Start, says nothing about it.
 	r.forgetNotJudged(testSetID)
@@ -8626,6 +8644,10 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				zap.String("testSetID", testSetID))
 		}
 	}
+	// Retire this test set's recorded StoreMocks step before UpdateMocks or
+	// PersistMockNoise rewrites mocks.yaml on disk so an agent restart between
+	// sets under Docker Compose reuse does not fail with ErrPayloadFileReplaced.
+	r.retireStoredMocks()
 	if prune {
 		// Keep every recording that answered a cold-cache READ in this set
 		// (unbounded by any notice cap, never counted as consumed).

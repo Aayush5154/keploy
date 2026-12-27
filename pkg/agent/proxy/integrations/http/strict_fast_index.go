@@ -585,9 +585,6 @@ func (c *dynamicPoolIndexCache) noteConsumed(mockDb integrations.MockMemDb, ix *
 	if ix == nil || m == nil {
 		return
 	}
-	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate || m.TestModeInfo.Lifetime != models.LifetimePerTest {
-		return
-	}
 	afterGen, ok := integrations.StagingGenerationOf(mockDb, models.HTTP)
 	if !ok || !integrations.KeptGeneration(afterGen) {
 		return

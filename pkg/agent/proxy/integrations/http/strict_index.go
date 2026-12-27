@@ -851,6 +851,11 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			}
 		}
 	}
+	if !verifying && !envActive && len(withVars) == 0 && look.ownedIx != nil {
+		if served, retry, fErr := h.tryStrictOwnedEarlyStop(ctx, input, db, look.ownedIx, look.ownedAll, own, sieve, n, statefulMocks, mayAdmit, hasTurn, setTurn); fErr != nil || retry || served != nil {
+			return outCtx, served, retry, 0, 0, fErr
+		}
+	}
 	cands, spentSeen, err := look.candidates(ctx, sieve, input, n, envActive, declaresSources, livePrintFn, mockSpent, spent)
 	if err != nil {
 		return outCtx, nil, false, 0, 0, err
@@ -870,7 +875,6 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 	var (
 		firstFit        *models.Mock
 		firstFitOwn     bool
-		firstFitSame    bool
 		firstFitCan     bool
 		uniformHit      bool
 		markExcusedSeen int
@@ -971,15 +975,13 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 			if !verifying && firstFit == nil && m != nil && m.Spec.HTTPReq != nil {
 				firstFit = m
 				firstFitOwn = own != nil && own(m)
-				firstFitSame = sameDestination(live, recordedDestination(m))
 				firstFitCan = firstFitOwn && m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
 					len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
 					(!hasURLRedaction() || len(m.Noise) == 0)
 				// Unbeatable fit: open test's own, same host, non-cursor, non-redacted
-				// URL, and bidirectional exact header match (no missing, changed, or
-				// extra live headers including login/non-meaning headers) ->
-				// no later candidate can outrank firstFit.
-				if firstFitCan && firstFitSame && !pathHasRedactedSegment(m) && !mockMayHaveMaskedURL(m) && headersExactBidirectional(input.header, m.Spec.HTTPReq.Header, n) {
+				// URL, and bidirectional exact header match -> ask the shared
+				// integrations.CanStopExactWalk contract.
+				if httpCanStopExactOwnWalk(ctx, input, live, m, own, n, true, verifying) {
 					break
 				}
 			}
@@ -1200,6 +1202,11 @@ func (h *HTTP) tryStrictOwnedFast(
 			}
 			return nil, false, nil
 		}
+		if !envActive && len(ownIx.vars) == 0 {
+			if served, retry, fErr := h.tryStrictOwnedEarlyStop(ctx, input, db, ownIx, curOwned, own, sieve, n, statefulMocks, mayAdmit, hasTurn, setTurn); fErr != nil || retry || served != nil {
+				return served, retry, fErr
+			}
+		}
 		at, err := ownIx.atBody(ctx, sieve, curOwned, input, n, envActive, declaresSources, livePrintFn)
 		if err != nil || len(at) == 0 {
 			return nil, false, err
@@ -1271,6 +1278,131 @@ func (h *HTTP) tryStrictOwnedFast(
 		return served, false, nil
 	}
 	if answered != nil {
+		return nil, false, nil
+	}
+	return nil, false, nil
+}
+
+// tryStrictOwnedEarlyStop uses the shared integrations.WalkExactKey +
+// ExactKeyCursor + CanStopExactWalk contract to serve an open test's own
+// empty-body exact HTTP recording in O(1) visits on >16-entry buckets without
+// allocating full candidate slices or scanning all copies on concurrent
+// contention. Any repeatable mock, variable mock, body request, or first
+// fitting mock that cannot early-stop ends the shortcut immediately and falls
+// through unchanged.
+func (h *HTTP) tryStrictOwnedEarlyStop(
+	ctx context.Context,
+	input *req,
+	db integrations.MockMemDb,
+	ownIx *strictOwned,
+	ownedAll []*models.Mock,
+	own func(*models.Mock) bool,
+	sieve strictSieve,
+	n strictNoise,
+	statefulMocks, mayAdmit bool,
+	hasTurn func() bool,
+	setTurn func(context.Context, func()),
+) (*models.Mock, bool, error) {
+	if ownIx == nil || isDryMatch(ctx) || n.noiseStrict ||
+		hasGlobalNoiseMarkings(n) || hasURLRedaction() ||
+		(n.noiseEngine != nil && n.noiseEngine.DetectionEnabled()) ||
+		requestHasClockDateOrTime(input) || len(input.body) != 0 ||
+		len(ownIx.vars) != 0 || len(ownIx.byURL[sieve.method]) != 0 {
+		return nil, false, nil
+	}
+	pk := sieve.method + " " + sieve.masked
+	bucketPos := ownIx.byKey[pk]
+	if len(bucketPos) <= 16 {
+		return nil, false, nil
+	}
+	cur := ownIx.exactCursorFor(pk)
+	mockSpent := mockSpentOf(db)
+	spent := spentReaderOf(db)
+	live := liveDestination(ctx, input)
+	ctx = context.WithValue(ctx, ownedKey{}, own)
+	isUsedPos := func(pos int) bool {
+		if pos < 0 || pos >= len(ownedAll) {
+			return true
+		}
+		m := ownedAll[pos]
+		if m == nil {
+			return true
+		}
+		if httpMockMayRepeat(m, own) {
+			return false
+		}
+		return mockSpent(m.Name) || spent(m)
+	}
+	for attempt := 0; attempt < len(bucketPos); attempt++ {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		var (
+			picked    *models.Mock
+			pickedIdx int
+		)
+		integrations.WalkExactKey(
+			cur,
+			bucketPos,
+			isUsedPos,
+			integrations.UsedNone,
+			false,
+			func(pos int, idx int, unused bool, _ bool) integrations.ExactWalkAction {
+				m := ownedAll[pos]
+				if m == nil || m.Spec.HTTPReq == nil || !sieve.mayBe(m) {
+					return integrations.WalkContinue
+				}
+				if hasVariables(m) {
+					picked = nil
+					return integrations.WalkStop
+				}
+				strictVisits.Add(1)
+				if !strictFitsMock(ctx, input, live, m, n) {
+					return integrations.WalkContinue
+				}
+				if httpCanStopExactOwnWalk(ctx, input, live, m, own, n, unused, false) {
+					picked, pickedIdx = m, idx
+					return integrations.WalkStop
+				}
+				// The first fitting candidate cannot stop early (e.g.
+				// ConsumeCursorSaturate, m.Noise, m.Spec.Clocks, or
+				// login/host tie-break): end the shortcut immediately
+				// so a later candidate can never overtake it.
+				picked = nil
+				return integrations.WalkStop
+			},
+		)
+		if picked == nil {
+			return nil, false, nil
+		}
+		if mayAdmit && !hasTurn() {
+			if weight := int64(len(input.body)) + int64(len(recordedBody(picked.Spec.HTTPReq))); weight > heavyCallBytes {
+				turn, end, aErr := admit(ctx, input.client, weight)
+				if aErr != nil {
+					return nil, false, aErr
+				}
+				setTurn(turn, end)
+				ctx = turn
+			}
+		}
+		// Pass uniformPlain=false on the 1-element slice so recordLiveServedRead
+		// and all single-fit post-processing remain identical to the full path.
+		served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, []*models.Mock{picked}, own, db, n, statefulMocks, false)
+		if err != nil {
+			return nil, false, err
+		}
+		if answered != nil {
+			return nil, false, nil
+		}
+		if served != nil {
+			if !httpMockMayRepeat(served, own) && (mockSpent(served.Name) || spent(served)) {
+				cur.MarkUsedAt(pickedIdx)
+			}
+			return served, false, nil
+		}
+		if retry {
+			continue
+		}
 		return nil, false, nil
 	}
 	return nil, false, nil

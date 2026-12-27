@@ -247,7 +247,7 @@ func outsideRuleASecondLookWithMeta(
 			isEqualOrMasked = sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) ||
 				sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)
 		}
-		if !isEqualOrMasked && !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
+		if !isRead && !isGenericOutsideHandshakeOrLogin(liveRaw) &&
 			integrations.S12Background(mockDb) &&
 			cand.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest &&
 			integrations.IsRecordingUsed(mockDb, cand) {

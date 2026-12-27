@@ -7908,6 +7908,51 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 	}
+	if !opts.IndexIncomplete && compositeFixedWordMismatch(recSeg, liveSeg) {
+		return s.refuse(refuseDynamicValDifferent, fieldPath)
+	}
+	if recTmpl, recParts := extractCompositeDynamicParts(recSeg); len(recParts) >= 2 {
+		if liveTmpl, liveParts := extractCompositeDynamicParts(liveSeg); liveTmpl == recTmpl && len(liveParts) == len(recParts) {
+			partOpts := opts
+			partOpts.FieldName = fieldPath
+			allApproved := true
+			anyDiff := false
+			for i := range recParts {
+				if recParts[i] == liveParts[i] {
+					continue
+				}
+				anyDiff = true
+				if !opts.MockReplay && isAppMintedIDToken(recParts[i]) && isAppMintedIDToken(liveParts[i]) {
+					bound, conflict := bindings.lookup(recParts[i], liveParts[i])
+					if conflict {
+						return s.refuse(refuseDynamicValDifferent, fieldPath)
+					}
+					if bound {
+						continue
+					}
+				}
+				v, _, _ := dynamicval.MatchValueVerdict(recParts[i], liveParts[i], partOpts)
+				if v != dynamicval.VerdictAppMinted {
+					allApproved = false
+					break
+				}
+			}
+			if anyDiff && allApproved {
+				for i := range recParts {
+					if recParts[i] == liveParts[i] {
+						continue
+					}
+					if !s.evalValuePair(fieldPath, recParts[i], liveParts[i], opts, bindings) {
+						return false
+					}
+				}
+				if !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
+		}
+	}
 	fullOpts := opts
 	fullOpts.FieldName = fieldPath
 	fullVerdict, _, _ := dynamicval.MatchValueVerdict(recSeg, liveSeg, fullOpts)
@@ -7956,6 +8001,25 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 			s.writePathDigitsDiff = true
 			s.addField(fieldPath, recSeg)
 			return true
+		}
+		if recCore, liveCore, stripped := stripMatchingSegmentAffixes(recSeg, liveSeg); stripped &&
+			recCore != "" && liveCore != "" && recCore != liveCore &&
+			isAppMintedIDToken(recCore) && isAppMintedIDToken(liveCore) {
+			coreBound, coreConflict := bindings.lookup(recCore, liveCore)
+			if coreConflict {
+				return s.refuse(refuseDynamicValDifferent, fieldPath)
+			}
+			coreVerdict, _, _ := dynamicval.MatchValueVerdict(recCore, liveCore, fullOpts)
+			if coreBound || coreVerdict == dynamicval.VerdictAppMinted {
+				pairsBefore := len(s.pairs)
+				if !s.evalValuePair(fieldPath, recCore, liveCore, opts, bindings) {
+					return false
+				}
+				if len(s.pairs) > pairsBefore && !dynamicval.IsCredentialFieldName(fieldPath) {
+					s.addPair(recSeg, liveSeg)
+				}
+				return true
+			}
 		}
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}

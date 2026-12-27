@@ -203,8 +203,8 @@ func allowHTTPChangedDiffInPhase(
 		isOutsideCallInGap(mockDb) && !responseEchoesRecordedDiffValue(m, diffs) {
 		return true
 	}
-	if isOutsideCallInGap(mockDb) && !dataFreeWrite {
-		return false
+	if isOutsideCallInGap(mockDb) {
+		return dataFreeWrite
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,
@@ -1190,12 +1190,252 @@ func soleOutsideCandidateForSingleValue(mockDb integrations.MockMemDb, m *models
 	return true
 }
 
-// pathHasAppMintedIDSegment reports whether any segment of path is a
-// structured app-minted identifier (UUID, ObjectId, or ULID). Plain numeric
+// segmentHasEmbeddedAppMintedID reports whether seg is or embeds a structured
+// app-minted identifier (UUID, ObjectId, ULID, or 32-hex ID). Plain numeric
 // entity IDs (e.g. /own/2000000) return false.
+func segmentHasEmbeddedAppMintedID(seg string) bool {
+	if isAppMintedIDToken(seg) {
+		return true
+	}
+	n := len(seg)
+	if n < 24 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		if i > 0 && isASCIIAlnum(rune(seg[i-1])) {
+			continue
+		}
+		if i+36 <= n && (i+36 == n || !isASCIIAlnum(rune(seg[i+36]))) && dynamicval.IsUUID(seg[i:i+36]) {
+			return true
+		}
+		for _, l := range []int{32, 26, 24} {
+			if i+l <= n && (i+l == n || !isASCIIAlnum(rune(seg[i+l]))) && isAppMintedIDToken(seg[i:i+l]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizeEmbeddedAppMintedIDSegment replaces any embedded UUID, ObjectId,
+// ULID, or 32-hex ID inside a compound path segment (e.g. "idx_<uuid>") with
+// "\x00id" while keeping the surrounding prefix/suffix intact. Returns "" when
+// seg carries no embedded app-made ID (standalone ID segments are handled by
+// urlSegmentTypeClass).
+func normalizeEmbeddedAppMintedIDSegment(seg string) string {
+	n := len(seg)
+	if n <= 36 && isAppMintedIDToken(seg) {
+		return ""
+	}
+	if n < 25 {
+		return ""
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i < n; {
+		if i > 0 && isASCIIAlnum(rune(seg[i-1])) {
+			i++
+			continue
+		}
+		matchedLen := 0
+		if i+36 <= n && (i+36 == n || !isASCIIAlnum(rune(seg[i+36]))) && dynamicval.IsUUID(seg[i:i+36]) {
+			matchedLen = 36
+		} else {
+			for _, l := range []int{32, 26, 24} {
+				if i+l <= n && (i+l == n || !isASCIIAlnum(rune(seg[i+l]))) && isAppMintedIDToken(seg[i:i+l]) {
+					matchedLen = l
+					break
+				}
+			}
+		}
+		if matchedLen > 0 {
+			b.WriteString(seg[last:i])
+			b.WriteString("\x00id")
+			i += matchedLen
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return ""
+	}
+	b.WriteString(seg[last:])
+	return b.String()
+}
+
+// extractCompositeDynamicParts scans a compound path segment once left-to-right,
+// replacing each delimiter-bounded embedded app-minted ID (UUID/ObjectId/ULID/
+// 32-hex), calendar date/month (matchDatedTokenAt), or 10/13-digit epoch
+// timestamp with a typed placeholder ("\x00id", "\x00cal", "\x00ym", "\x00ts")
+// and returning the normalized template alongside the extracted raw tokens.
+// Returns ("", nil) for standalone app-minted IDs, standalone numbers, or plain
+// segments with no embedded dynamic token.
+func extractCompositeDynamicParts(seg string) (string, []string) {
+	n := len(seg)
+	if n < 6 {
+		return "", nil
+	}
+	if n <= 36 && isAppMintedIDToken(seg) {
+		return "", nil
+	}
+	var b strings.Builder
+	var parts []string
+	last := 0
+	for i := 0; i < n; {
+		if i > 0 && isASCIIAlnum(rune(seg[i-1])) {
+			i++
+			continue
+		}
+		matchedLen := 0
+		placeholder := ""
+		if i+36 <= n && (i+36 == n || !isASCIIAlnum(rune(seg[i+36]))) && dynamicval.IsUUID(seg[i:i+36]) {
+			matchedLen = 36
+			placeholder = "\x00id"
+		} else {
+			for _, l := range []int{32, 26, 24} {
+				if i+l <= n && (i+l == n || !isASCIIAlnum(rune(seg[i+l]))) && isAppMintedIDToken(seg[i:i+l]) {
+					matchedLen = l
+					placeholder = "\x00id"
+					break
+				}
+			}
+		}
+		if matchedLen == 0 {
+			if dn, ph, ok := matchDatedTokenAt(seg, i); ok {
+				matchedLen = dn
+				placeholder = ph
+			}
+		}
+		if matchedLen == 0 {
+			for _, l := range []int{13, 10} {
+				if l < n && i+l <= n && (i+l == n || !isASCIIAlnum(rune(seg[i+l]))) && seg[i] >= '1' && seg[i] <= '9' {
+					allDig := true
+					for j := 0; j < l; j++ {
+						if seg[i+j] < '0' || seg[i+j] > '9' {
+							allDig = false
+							break
+						}
+					}
+					if allDig {
+						matchedLen = l
+						placeholder = "\x00ts"
+						break
+					}
+				}
+			}
+		}
+		if matchedLen > 0 {
+			if last == 0 {
+				b.Grow(n)
+			}
+			b.WriteString(seg[last:i])
+			b.WriteString(placeholder)
+			parts = append(parts, seg[i:i+matchedLen])
+			i += matchedLen
+			last = i
+			continue
+		}
+		i++
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	b.WriteString(seg[last:])
+	return b.String(), parts
+}
+
+// normalizeCompositeDynamicSegment folds embedded app-minted IDs, calendar
+// dates/months, and embedded 10/13-digit epoch timestamps within a single
+// path segment while preserving fixed literal words and delimiters (so
+// "quota:<uuid>:2026-12-24" becomes "quota:\x00id:\x00cal" and
+// "1735214400123-<uuid>.jpg" becomes "\x00ts-\x00id.jpg"). Returns "" when no
+// embedded dynamic token is present.
+func normalizeCompositeDynamicSegment(seg string) string {
+	tmpl, _ := extractCompositeDynamicParts(seg)
+	return tmpl
+}
+
+// compositeLeadingLabelWords extracts delimiter-bounded pure-ASCII-letter words
+// (length >= 2) appearing BEFORE the first dynamic placeholder ("\x00id",
+// "\x00cal", "\x00ym", "\x00ts") in a normalized composite segment. Trailing
+// file extensions (e.g. ".txt" vs ".png" in "<uuid>.txt") sit after the
+// placeholder and are intentionally excluded so dynamicval handles extension
+// changes normally.
+func compositeLeadingLabelWords(norm string) []string {
+	cut := strings.IndexByte(norm, 0)
+	if cut <= 0 {
+		return nil
+	}
+	prefix := norm[:cut]
+	var words []string
+	n := len(prefix)
+	for i := 0; i < n; {
+		if !isASCIIAlnum(rune(prefix[i])) {
+			i++
+			continue
+		}
+		start := i
+		allAlpha := true
+		for i < n && isASCIIAlnum(rune(prefix[i])) {
+			if !isASCIIAlpha(rune(prefix[i])) {
+				allAlpha = false
+			}
+			i++
+		}
+		if allAlpha && i-start >= 2 {
+			words = append(words, strings.ToLower(prefix[start:i]))
+		}
+	}
+	return words
+}
+
+// compositeFixedWordMismatch reports whether recSeg and liveSeg involve an
+// embedded app-minted ID inside a named segment whose leading fixed alphabetic
+// resource-name prefixes both exist and differ (for example "idx_<uuid>" vs
+// "other_<uuid>", or "audit_2026-12-26" vs "other_<uuid>"). Segments without
+// leading prefixes (such as "<uuid>.txt" vs "<uuid>.png" or "<ms>-<uuid>.jpg")
+// and segments with matching prefixes (such as "quota:<uuid>:2026-12-24" vs
+// "quota:<uuid>:2026-12-25") return false so dynamicval judges them normally.
+func compositeFixedWordMismatch(recSeg, liveSeg string) bool {
+	recEmb := normalizeEmbeddedAppMintedIDSegment(recSeg)
+	liveEmb := normalizeEmbeddedAppMintedIDSegment(liveSeg)
+	if recEmb == "" && liveEmb == "" {
+		return false
+	}
+	recNorm := normalizeCompositeDynamicSegment(recSeg)
+	if recNorm == "" {
+		recNorm = recSeg
+	}
+	liveNorm := normalizeCompositeDynamicSegment(liveSeg)
+	if liveNorm == "" {
+		liveNorm = liveSeg
+	}
+	if recNorm == liveNorm {
+		return false
+	}
+	rw := compositeLeadingLabelWords(recNorm)
+	lw := compositeLeadingLabelWords(liveNorm)
+	if len(rw) == 0 || len(lw) == 0 {
+		return false
+	}
+	if len(rw) != len(lw) {
+		return true
+	}
+	for i := range rw {
+		if rw[i] != lw[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// pathHasAppMintedIDSegment reports whether any segment of path is or embeds
+// a structured app-minted identifier (UUID, ObjectId, ULID, or 32-hex ID).
+// Plain numeric entity IDs (e.g. /own/2000000) return false.
 func pathHasAppMintedIDSegment(p string) bool {
 	for _, seg := range pathSegments(p) {
-		if isAppMintedIDToken(seg) {
+		if segmentHasEmbeddedAppMintedID(seg) {
 			return true
 		}
 	}

@@ -79,8 +79,10 @@ type testSetSetup struct {
 	totalConsumed map[string]models.MockState
 	// perTestRegion names the per-test mocks the set handed the agent, the
 	// only ones whose consumed entries an agent that says so reads
-	// (keployPkg.ConsumedForAgent).
-	perTestRegion map[string]struct{}
+	// (keployPkg.ConsumedForAgent). Prefer perTestRegionMatch when set so
+	// setupTestSet does not allocate a duplicate map of all per-test names.
+	perTestRegion      map[string]struct{}
+	perTestRegionMatch func(string) bool
 }
 
 func (s *testSetSetup) mergeConsumed(mocks []models.MockState) {
@@ -103,8 +105,13 @@ func (s *testSetSetup) mergeConsumed(mocks []models.MockState) {
 func (s *testSetSetup) snapshotConsumed(perTestOnly bool) map[string]models.MockState {
 	s.consumedMu.Lock()
 	defer s.consumedMu.Unlock()
-	if perTestOnly && s.perTestRegion != nil {
-		return keployPkg.ConsumedForAgent(s.totalConsumed, s.perTestRegion)
+	if perTestOnly {
+		if s.perTestRegion != nil {
+			return keployPkg.ConsumedForAgent(s.totalConsumed, s.perTestRegion)
+		}
+		if s.perTestRegionMatch != nil {
+			return keployPkg.ConsumedForAgentFunc(s.totalConsumed, s.perTestRegionMatch)
+		}
 	}
 	out := make(map[string]models.MockState, len(s.totalConsumed))
 	for k, v := range s.totalConsumed {
@@ -607,17 +614,53 @@ func (r *Runner) setupTestSet(parentCtx context.Context, testSetID string, backd
 		zap.Int("filtered", len(filtered)), zap.Int("unfiltered", len(unfiltered)),
 		zap.Bool("useMappingBased", useMappingBased))
 
+	var perTestMatch func(string) bool
+	if len(filtered) > len(unfiltered)+len(skipped) {
+		var excluded map[string]struct{}
+		if len(unfiltered)+len(skipped) > 0 {
+			excluded = make(map[string]struct{}, len(unfiltered)+len(skipped))
+			for _, m := range unfiltered {
+				if m != nil {
+					excluded[m.Name] = struct{}{}
+				}
+			}
+			for name := range skipped {
+				excluded[name] = struct{}{}
+			}
+		}
+		for _, m := range filtered {
+			if m != nil && len(excluded) > 0 {
+				delete(excluded, m.Name)
+			}
+		}
+		perTestMatch = func(name string) bool {
+			if len(excluded) > 0 {
+				if _, excl := excluded[name]; excl {
+					return false
+				}
+			}
+			kind, ok := mockKindByName[name]
+			return ok && kind != models.ConnectionFailure
+		}
+	} else {
+		region := keployPkg.PerTestRegion(filtered)
+		perTestMatch = func(name string) bool {
+			_, ok := region[name]
+			return ok
+		}
+	}
+
 	success = true
 	return &testSetSetup{
-		id:               testSetID,
-		mappings:         mappings,
-		startupMockNames: startupMockNames,
-		workerMockNames:  workerMockSet,
-		mockKindByName:   mockKindByName,
-		useMappingBased:  useMappingBased,
-		totalConsumed:    map[string]models.MockState{},
-		perTestRegion:    keployPkg.PerTestRegion(filtered),
-		cleanup:          cleanup,
+		id:                 testSetID,
+		mappings:           mappings,
+		startupMockNames:   startupMockNames,
+		workerMockNames:    workerMockSet,
+		mockKindByName:     mockKindByName,
+		useMappingBased:    useMappingBased,
+		totalConsumed:      map[string]models.MockState{},
+		perTestRegionMatch: perTestMatch,
+		cleanup:            cleanup,
 	}, nil
 }
 

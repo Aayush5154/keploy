@@ -50,9 +50,16 @@ type consumedSend struct {
 func (c *consumedSync) request(params models.MockFilterParams, perTest bool) (models.UpdateMockParamsReq, consumedSend) {
 	h := params.ConsumedHistory
 	params.ConsumedHistory = nil
+	hasRegion := params.ConsumedRegion != nil || params.ConsumedRegionMatch != nil
+	narrowConsumed := func(total map[string]models.MockState) map[string]models.MockState {
+		if params.ConsumedRegionMatch != nil {
+			return pkg.ConsumedForAgentFunc(total, params.ConsumedRegionMatch)
+		}
+		return pkg.ConsumedForAgent(total, params.ConsumedRegion)
+	}
 	if h == nil || params.TotalConsumedMocks == nil {
-		if perTest && params.ConsumedRegion != nil && params.TotalConsumedMocks != nil {
-			params.TotalConsumedMocks = pkg.ConsumedForAgent(params.TotalConsumedMocks, params.ConsumedRegion)
+		if perTest && hasRegion && params.TotalConsumedMocks != nil {
+			params.TotalConsumedMocks = narrowConsumed(params.TotalConsumedMocks)
 		}
 		return models.UpdateMockParamsReq{FilterParams: params}, consumedSend{}
 	}
@@ -65,9 +72,9 @@ func (c *consumedSync) request(params models.MockFilterParams, perTest bool) (mo
 				consumedSend{sync: cs, next: consumedHeld{history: h, stream: held.stream, seq: end}}
 		}
 	}
-	narrowed := perTest && params.ConsumedRegion != nil && !c.keeps
+	narrowed := perTest && hasRegion && !c.keeps
 	if narrowed {
-		params.TotalConsumedMocks = pkg.ConsumedForAgent(params.TotalConsumedMocks, params.ConsumedRegion)
+		params.TotalConsumedMocks = narrowConsumed(params.TotalConsumedMocks)
 	}
 	req := models.UpdateMockParamsReq{FilterParams: params}
 	s := consumedSend{next: consumedHeld{history: h, stream: newConsumedStream(), seq: h.Pos(), narrowed: narrowed}}

@@ -1379,7 +1379,7 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 		seen[w.Name] = true
 		mocks = append(mocks, w)
 	}
-	derived := models.DeriveWindowMappings(windows, mocks)
+	derived := models.DeriveWindowMappingsWith(windows, mocks, models.DeriveOptions{OmitTimestamps: true})
 	out := make(map[string][]models.MockEntry, len(derived.Tests))
 	mapped := 0
 	for _, tc := range derived.Tests {
@@ -1397,6 +1397,8 @@ func (r *Replayer) windowOwnershipOf(testSetID string, cases []*models.TestCase,
 	for _, m := range mocks {
 		if !m.Place.IsZero() {
 			placed[m.Name] = m.Place
+		} else if !m.At.IsZero() {
+			placed[m.Name] = m.At
 		}
 	}
 	models.MarkAtStop(derived.Worker, placed, models.LastWindowEnd(windows))

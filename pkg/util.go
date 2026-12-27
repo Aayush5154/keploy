@@ -4602,6 +4602,9 @@ func ConsumedForAgent(total map[string]models.MockState, region map[string]struc
 	if region == nil || total == nil {
 		return total
 	}
+	if len(total) == 0 {
+		return map[string]models.MockState{}
+	}
 	out := make(map[string]models.MockState, min(len(total), len(region)))
 	if len(region) < len(total) {
 		for name := range region {
@@ -4613,6 +4616,24 @@ func ConsumedForAgent(total map[string]models.MockState, region map[string]struc
 	}
 	for name, st := range total {
 		if _, ok := region[name]; ok {
+			out[name] = st
+		}
+	}
+	return out
+}
+
+// ConsumedForAgentFunc narrows a test set's consumed-mock history to the
+// entries for which inRegion returns true. A nil inRegion returns total as is.
+func ConsumedForAgentFunc(total map[string]models.MockState, inRegion func(string) bool) map[string]models.MockState {
+	if inRegion == nil || total == nil {
+		return total
+	}
+	if len(total) == 0 {
+		return map[string]models.MockState{}
+	}
+	out := make(map[string]models.MockState, len(total))
+	for name, st := range total {
+		if inRegion(name) {
 			out[name] = st
 		}
 	}

@@ -2926,11 +2926,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// attempt's (markUnmadeRepeats).
 	replayStarts := map[string]time.Time{}
 	var passingTotalConsumedMocks = map[string]models.MockState{}
-	// perTestRegion names the per-test mocks this set hands the agent, the
-	// only ones an agent that says so reads consumed entries for
-	// (models.MockFilterParams.ConsumedRegion). nil until StoreMocks: then
+	// perTestRegionMatch identifies the per-test mocks this set hands the
+	// agent, the only ones an agent that says so reads consumed entries for
+	// (models.MockFilterParams.ConsumedRegionMatch). nil until StoreMocks: then
 	// everything is sent.
-	var perTestRegion map[string]struct{}
+	var perTestRegionMatch func(string) bool
 
 	testSetStatus := models.TestSetStatusPassed
 	// Each selected test case not on disk failed when the set loaded. It is
@@ -3339,7 +3339,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		if obs, ok := r.hookImpl.(MocksStoredHook); ok {
 			obs.AfterMocksStored(ctx, testSetID)
 		}
-		perTestRegion = pkg.PerTestRegion(filtered)
+		perTestRegionMatch = perTestRegionMatcher(mockLookup, skipped.lookupExact, filtered, unfiltered)
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
 			if !s12Background && !fromWindows {
@@ -3640,7 +3640,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 
 		// Send initial filtering parameters to set up mocks for test set
-		err = r.SendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, perTestRegion, useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil)
+		err = r.sendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, nil, perTestRegionMatch, useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil)
 		if err != nil {
 			if errors.Is(err, models.ErrExactServingAgentReplaced) {
 				r.markNotJudged(testSetID)
@@ -3842,7 +3842,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		}
 
 		// Send initial filtering parameters to set up mocks for test set
-		err = r.SendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, perTestRegion, useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil)
+		err = r.sendMockFilterParamsToAgent(ctx, []string{}, models.BaseTime, time.Now(), totalConsumedMocks, nil, perTestRegionMatch, useMappingBased, r.recordedSetShape(ctx, testSetID, testCases), nil)
 		if err != nil {
 			if errors.Is(err, models.ErrExactServingAgentReplaced) {
 				r.markNotJudged(testSetID)
@@ -4883,7 +4883,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.exact != nil {
 				err = r.serveExactTest(runTestSetCtx, r.exact, testCase.Name, opening)
 			} else {
-				err = r.SendMockFilterParamsToAgent(runTestSetCtx, expectedNames, reqTime, respTime, totalConsumedMocks, perTestRegion, useMappingBased, recordedSetShape{}, &opening)
+				err = r.sendMockFilterParamsToAgent(runTestSetCtx, expectedNames, reqTime, respTime, totalConsumedMocks, nil, perTestRegionMatch, useMappingBased, recordedSetShape{}, &opening)
 			}
 			if err != nil {
 				if errors.Is(err, models.ErrExactServingAgentReplaced) {
@@ -6219,7 +6219,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			if r.exact != nil {
 				err = r.serveExactTest(runTestSetCtx, r.exact, tc.Name, opening)
 			} else {
-				err = r.SendMockFilterParamsToAgent(runTestSetCtx, streamExpected, streamReqTime, streamRespTime, totalConsumedMocks, perTestRegion, useMappingBased, recordedSetShape{}, &opening)
+				err = r.sendMockFilterParamsToAgent(runTestSetCtx, streamExpected, streamReqTime, streamRespTime, totalConsumedMocks, nil, perTestRegionMatch, useMappingBased, recordedSetShape{}, &opening)
 			}
 			if err != nil {
 				if errors.Is(err, models.ErrExactServingAgentReplaced) {
@@ -9492,14 +9492,15 @@ func (r *Replayer) loadTestSetMocks(ctx context.Context, testSetID string, mocks
 				allSession = nil
 			}
 		}
-		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{}, nil
+		return filtered, unfiltered, nil, newMockLookup(filtered, allSession), skippedDocs{lookupExact: len(mocksThatHaveMappings) == 0}, nil
 	}
 	if err != nil {
 		// The pass that failed is the one the per-test pool was read in.
 		utils.LogError(r.logger, err, "failed to get filtered mocks")
 		return nil, nil, nil, nil, skippedDocs{}, err
 	}
-	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed}, nil
+	lookupExact := len(set.AllPerTest) == len(set.Filtered) && len(set.AllSession) == len(set.Unfiltered)
+	return set.Filtered, set.Unfiltered, set.Payloads, newMockLookup(set.AllPerTest, set.AllSession), skippedDocs{kinds: set.Skipped, windowed: set.SkippedWindowed, lookupExact: lookupExact}, nil
 }
 
 // errWholeSetMockMutator refuses a run whose hooks still implement
@@ -9583,8 +9584,62 @@ func (r *Replayer) mutatePayloads(ctx context.Context, payloads models.PayloadSo
 // skipped: their kinds by name, and those whose request time could be read as
 // test windows see them (models.TestSetMocks).
 type skippedDocs struct {
-	kinds    map[string]models.Kind
-	windowed []models.WindowedMock
+	kinds       map[string]models.Kind
+	windowed    []models.WindowedMock
+	lookupExact bool
+}
+
+// perTestRegionMatcher returns a membership predicate equivalent to
+// pkg.PerTestRegion(filtered) without allocating a duplicate map of all
+// per-test mock names when mockLookup already holds exactly filtered U
+// unfiltered (the common full-set replay case). It never retains the filtered
+// or unfiltered slices.
+func perTestRegionMatcher(lookup map[string]mockDisplayInfo, lookupExact bool, filtered, unfiltered []*models.Mock) func(string) bool {
+	if !lookupExact || len(lookup) == 0 || len(filtered) <= len(unfiltered) {
+		region := pkg.PerTestRegion(filtered)
+		return func(name string) bool {
+			_, ok := region[name]
+			return ok
+		}
+	}
+	var unfilteredOnly map[string]struct{}
+	if len(unfiltered) > 0 {
+		unfilteredOnly = make(map[string]struct{}, len(unfiltered))
+		for _, m := range unfiltered {
+			if m != nil {
+				unfilteredOnly[m.Name] = struct{}{}
+			}
+		}
+	}
+	var extraIncluded map[string]struct{}
+	for _, m := range filtered {
+		if m == nil {
+			continue
+		}
+		if len(unfilteredOnly) > 0 {
+			delete(unfilteredOnly, m.Name)
+		}
+		if info, ok := lookup[m.Name]; !ok || info.protocol == string(models.ConnectionFailure) {
+			if extraIncluded == nil {
+				extraIncluded = make(map[string]struct{})
+			}
+			extraIncluded[m.Name] = struct{}{}
+		}
+	}
+	return func(name string) bool {
+		if len(extraIncluded) > 0 {
+			if _, ok := extraIncluded[name]; ok {
+				return true
+			}
+		}
+		if len(unfilteredOnly) > 0 {
+			if _, excl := unfilteredOnly[name]; excl {
+				return false
+			}
+		}
+		info, ok := lookup[name]
+		return ok && info.protocol != string(models.ConnectionFailure)
+	}
 }
 
 // readMockLookup reads the report's mock lookup for a test set whose mocks
@@ -10336,6 +10391,10 @@ func (r *Replayer) workerRuleMockNames(ctx context.Context, testSetID string) []
 // models.ConsumedScopeHeader). shape is only meaningful on the set's staging
 // call (see recordedSetShape); pass the zero value on per-test calls.
 func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMockMapping []string, afterTime, beforeTime time.Time, consumed *models.ConsumedHistory, region map[string]struct{}, useMappingBased bool, shape recordedSetShape, open *testOpening) error {
+	return r.sendMockFilterParamsToAgent(ctx, expectedMockMapping, afterTime, beforeTime, consumed, region, nil, useMappingBased, shape, open)
+}
+
+func (r *Replayer) sendMockFilterParamsToAgent(ctx context.Context, expectedMockMapping []string, afterTime, beforeTime time.Time, consumed *models.ConsumedHistory, region map[string]struct{}, regionMatch func(string) bool, useMappingBased bool, shape recordedSetShape, open *testOpening) error {
 	if !r.instrument {
 		r.logger.Debug("Keploy will not filter and set mocks when base path is provided", zap.String("base path", targetLogName(ctx, r.config.Test.BasePath)))
 		return nil
@@ -10395,6 +10454,7 @@ func (r *Replayer) SendMockFilterParamsToAgent(ctx context.Context, expectedMock
 		ConsumedRewinds:             consumed.Rewinds(),
 		ConsumedHistory:             history,
 		ConsumedRegion:              region,
+		ConsumedRegionMatch:         regionMatch,
 		StrictMockWindow:            strictMockWindow,
 	}
 	// A test case's opening: the values its request gives, its absent

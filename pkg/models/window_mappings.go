@@ -143,11 +143,30 @@ func (m WindowedMock) entryIn(group string) MockEntry {
 	}
 }
 
+// entryInNoTS is entryIn without formatting RFC3339 timestamp strings, used by
+// in-memory replay derivations that never serialize mappings.yaml.
+func (m WindowedMock) entryInNoTS(group string) MockEntry {
+	return MockEntry{
+		Group:     group,
+		Name:      m.Name,
+		Kind:      string(m.Kind),
+		Timestamp: m.At.Unix(),
+	}
+}
+
 // placedAfter is the mock as the worker scope lists it: placed after the
 // window that began last before it, ws[began-1] (began is how many of ws, in
 // start order, had begun), or at the set's start when none had.
 func (m WindowedMock) placedAfter(ws []TestWindow, began int) MockEntry {
 	e := m.entry()
+	if began > 0 {
+		e.Place = ws[began-1].TestCase
+	}
+	return e
+}
+
+func (m WindowedMock) placedAfterNoTS(ws []TestWindow, began int) MockEntry {
+	e := m.entryInNoTS("")
 	if began > 0 {
 		e.Place = ws[began-1].TestCase
 	}
@@ -206,6 +225,11 @@ type DeriveOptions struct {
 	// sets it only for a set it marks for the background rules
 	// (RecordedWithS12Routing), which only those rules serve.
 	RouteInFlightWrites bool
+	// OmitTimestamps skips formatting ReqTimestampMock and ResTimestampMock
+	// RFC3339 strings on Worker and normal in-window entries for in-memory
+	// replay derivations that never write mappings.yaml. In-flight test entries
+	// still retain formatted timestamps so ahead-of-window checks stay exact.
+	OmitTimestamps bool
 }
 
 // routes reports whether m, in flight into w, is routed to the worker scope
@@ -382,9 +406,15 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 		for ending.Len() > 0 && ws[ending.idx[0]].End.Before(at) {
 			heap.Pop(ending)
 		}
+		mkWorkerEntry := func(m WindowedMock, began int) MockEntry {
+			if opts.OmitTimestamps {
+				return m.placedAfterNoTS(ws, began)
+			}
+			return m.placedAfter(ws, began)
+		}
 		if m.Idle {
 			// An idle answer: the worker scope's, inside a window or not.
-			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			out.Worker = append(out.Worker, mkWorkerEntry(m, next))
 			continue
 		}
 		if bgConsumers[consumerKey{m.Kind, m.ConsumerClient}] && m.ConsumerLoop == ConsumerLoopBookkeeping {
@@ -395,7 +425,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			// stalls set end. Data polls stay placed at their answer and
 			// required there (in-window owned by that test, outside-window
 			// required in Worker).
-			e := m.placedAfter(ws, next)
+			e := mkWorkerEntry(m, next)
 			e.Optional = true
 			out.Worker = append(out.Worker, e)
 			continue
@@ -410,7 +440,11 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 				if opts.routes(m, ws[next]) {
 					// Sent before the test began, on its window's clock:
 					// not the test's.
-					out.Worker = append(out.Worker, m.entry())
+					if opts.OmitTimestamps {
+						out.Worker = append(out.Worker, m.entryInNoTS(""))
+					} else {
+						out.Worker = append(out.Worker, m.entry())
+					}
 					out.Routed = append(out.Routed, RoutedWrite{Mock: m, Test: ws[next].TestCase})
 					continue
 				}
@@ -419,7 +453,7 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 			}
 			// No test's: the worker scope's, from the place it was recorded
 			// at.
-			out.Worker = append(out.Worker, m.placedAfter(ws, next))
+			out.Worker = append(out.Worker, mkWorkerEntry(m, next))
 			continue
 		}
 		owner := open[0]
@@ -443,7 +477,11 @@ func DeriveWindowMappingsWith(windows []TestWindow, mocks []WindowedMock, opts D
 				concurrent[i] = true
 			}
 		}
-		out.Tests[owner].Mocks = append(out.Tests[owner].Mocks, m.entryIn(group))
+		if opts.OmitTimestamps {
+			out.Tests[owner].Mocks = append(out.Tests[owner].Mocks, m.entryInNoTS(group))
+		} else {
+			out.Tests[owner].Mocks = append(out.Tests[owner].Mocks, m.entryIn(group))
+		}
 	}
 	for i, c := range concurrent {
 		if c {

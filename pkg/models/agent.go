@@ -1005,6 +1005,10 @@ type MockFilterParams struct {
 	// (ConsumedScopeHeader) is sent, when it is sent the whole history. Never
 	// on the wire.
 	ConsumedRegion map[string]struct{} `json:"-"`
+	// ConsumedRegionMatch, when set, is a membership predicate equivalent to
+	// ConsumedRegion without allocating a duplicate map of all per-test mock
+	// names. Never on the wire.
+	ConsumedRegionMatch func(string) bool `json:"-"`
 	// StrictMockWindow controls whether out-of-window non-config mocks are
 	// dropped rather than being promoted into the cross-test config pool.
 	// Default TRUE (see config.Test default) — out-of-window per-test

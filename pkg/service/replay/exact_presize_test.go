@@ -154,6 +154,86 @@ func TestNewExactPlanConsumingWorker_ReusesBackingArrayAndClearsTail(t *testing.
 	}
 }
 
+func TestExactPlanStaged_ZeroCopyWhenAllHeldAndPresizedWhenUnheld(t *testing.T) {
+	cases, stored := buildLargeReplayExactFixture(30000)
+	r := &Replayer{logger: zap.NewNop()}
+	mappings, worker, _ := r.windowOwnershipOf("set-30k", cases, "staged-test", nil, stored)
+	p := newExactPlanConsumingWorker(mappings, worker, nil, stored)
+	p.order = []string{"test-01"}
+
+	// All 30,000 entries held -> staged() returns p.worker with zero copy and
+	// clamped cap, and stagedOrder() allocates zero worker copies.
+	allocsStaged := testing.AllocsPerRun(5, func() {
+		got := p.staged()
+		if len(got) != 30000 || cap(got) != 30000 || &got[0] != &p.worker[0] {
+			t.Fatalf("staged() unexpected len/cap/addr: len=%d cap=%d", len(got), cap(got))
+		}
+	})
+	if allocsStaged != 0 {
+		t.Fatalf("staged() allocs/run = %v, want 0 when len(p.unheld)==0", allocsStaged)
+	}
+	order := p.stagedOrder()
+	if !reflect.DeepEqual(order, []string{"test-01"}) {
+		t.Fatalf("stagedOrder() = %v, want [test-01]", order)
+	}
+
+	// With unheld entries present -> staged() pre-sizes to exact held count.
+	pMix := &exactPlan{
+		worker: []models.MockEntry{{Name: "a", Place: "t1"}, {Name: "u1"}, {Name: "b"}, {Name: "u2"}},
+		unheld: map[string]bool{"u1": true, "u2": true},
+		order:  []string{"t1"},
+	}
+	gotMix := pMix.staged()
+	if len(gotMix) != 2 || cap(gotMix) != 2 || gotMix[0].Name != "a" || gotMix[1].Name != "b" {
+		t.Fatalf("mixed staged() = %+v (cap=%d), want [a b] cap 2", gotMix, cap(gotMix))
+	}
+	if !reflect.DeepEqual(pMix.stagedOrder(), []string{"t1"}) {
+		t.Fatalf("mixed stagedOrder() = %v, want [t1]", pMix.stagedOrder())
+	}
+
+	// All entries unheld -> nil staged() and nil stagedOrder().
+	pNone := &exactPlan{
+		worker: []models.MockEntry{{Name: "u1", Place: "t1"}},
+		unheld: map[string]bool{"u1": true},
+		order:  []string{"t1"},
+	}
+	if got := pNone.staged(); got != nil {
+		t.Fatalf("all-unheld staged() = %+v, want nil", got)
+	}
+	if got := pNone.stagedOrder(); got != nil {
+		t.Fatalf("all-unheld stagedOrder() = %v, want nil", got)
+	}
+}
+
+func BenchmarkExactPlanStaged_Worker30k(b *testing.B) {
+	r := &Replayer{logger: zap.NewNop()}
+	cases, stored := buildLargeReplayExactFixture(30000)
+	mappings, worker, _ := r.windowOwnershipOf("set-30k", cases, "bench", nil, stored)
+	p := newExactPlanConsumingWorker(mappings, worker, nil, stored)
+	p.order = []string{"test-01"}
+
+	b.Run("staged", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got := p.staged()
+			if len(got) != 30000 {
+				b.Fatalf("len=%d", len(got))
+			}
+		}
+	})
+	b.Run("stagedOrder", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			got := p.stagedOrder()
+			if len(got) != 1 {
+				b.Fatalf("len=%d", len(got))
+			}
+		}
+	})
+}
+
 func BenchmarkWindowOwnershipAndExactPlan_Worker30k(b *testing.B) {
 	r := &Replayer{logger: zap.NewNop()}
 	cases, stored := buildLargeReplayExactFixture(30000)

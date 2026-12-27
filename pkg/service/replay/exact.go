@@ -786,8 +786,11 @@ func deferredStreaming(tc *models.TestCase) bool {
 // case, the one thing the agent reads it for; nil otherwise, and with no plan
 // (staged is then empty).
 func (p *exactPlan) stagedOrder() []string {
-	for _, e := range p.staged() {
-		if e.Place != "" {
+	if p == nil {
+		return nil
+	}
+	for _, e := range p.worker {
+		if !p.unheld[e.Name] && e.Place != "" {
 			return append([]string(nil), p.order...)
 		}
 	}
@@ -849,10 +852,22 @@ func (p *exactPlan) stagedOwners() map[string]string {
 // staged is the worker scope the agent stages: the entries of the mocks it
 // holds, in order.
 func (p *exactPlan) staged() []models.MockEntry {
-	if p == nil {
+	if p == nil || len(p.worker) == 0 {
 		return nil
 	}
-	var out []models.MockEntry
+	if len(p.unheld) == 0 {
+		return p.worker[:len(p.worker):len(p.worker)]
+	}
+	n := 0
+	for _, e := range p.worker {
+		if !p.unheld[e.Name] {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]models.MockEntry, 0, n)
 	for _, e := range p.worker {
 		if !p.unheld[e.Name] {
 			out = append(out, e)

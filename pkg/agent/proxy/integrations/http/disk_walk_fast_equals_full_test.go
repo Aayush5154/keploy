@@ -778,7 +778,10 @@ func TestHTTPDiskWalk_2000RandomSets_MemoryAndDisk_FastEqualsFull(t *testing.T) 
 			// Keep nRecs >= 17 so resident sets also cross the len(rawPathBucket) > 16
 			// resident fast-path gate at match.go:1777.
 			nRecs := 17 + rng.Intn(8) // 17..24 recordings per set
-			shapeKind := rng.Intn(5)  // 0=single-URL GET, 1=multi-query GET, 2=mixed GET+POST, 3=POST bodies, 4=two logins & two hosts
+			// 0=single-URL GET, 1=multi-query GET, 2=mixed GET+POST, 3=POST bodies,
+			// 4=two logins & two hosts GET, 5=GET with nested JSON body,
+			// 6=POST /graphql nested JSON bodies, 7=two logins + two hosts + JSON body.
+			shapeKind := rng.Intn(8)
 
 			var queries []string
 			switch shapeKind {
@@ -852,7 +855,7 @@ func TestHTTPDiskWalk_2000RandomSets_MemoryAndDisk_FastEqualsFull(t *testing.T) 
 						url:    "http://same6000.internal/v1/events",
 						body:   fmt.Sprintf(`{"k":%d}`, k),
 					}
-				default:
+				case 4:
 					// Two logins and two tenants/hosts on the same path (INBOX 21:15 #3).
 					auths := []string{"Bearer tok-alice-111111", "Bearer tok-bob-222222"}
 					hosts := []string{"tenant-a.internal", "tenant-b.internal"}
@@ -861,12 +864,46 @@ func TestHTTPDiskWalk_2000RandomSets_MemoryAndDisk_FastEqualsFull(t *testing.T) 
 						url:    "http://" + hosts[rng.Intn(len(hosts))] + "/v1/profile",
 						auth:   auths[rng.Intn(len(auths))],
 					}
+				case 5:
+					// Read (GET) carrying a nested JSON body (INBOX 00:10 #1: body reads keep base path).
+					k := rng.Intn(2)
+					cs = callSpec{
+						method: http.MethodGet,
+						url:    "http://same6000.internal/v1/search",
+						body:   fmt.Sprintf(`{"filter":{"tenant":"t%d","page":%d},"flags":["a","b"]}`, k, k+1),
+					}
+				case 6:
+					// POST /graphql with nested JSON bodies (operationName + variables).
+					op := "GetUser"
+					if rng.Intn(2) == 1 {
+						op = "ListOrders"
+					}
+					idNum := rng.Intn(2)
+					cs = callSpec{
+						method: http.MethodPost,
+						url:    "http://same6000.internal/graphql",
+						body:   fmt.Sprintf(`{"operationName":%q,"variables":{"id":"u-%d","limit":10},"query":"query %s($id:ID!){node(id:$id){id}}"}`, op, idNum, op),
+					}
+				default:
+					// Two logins and two hosts with JSON request bodies.
+					auths := []string{"Bearer tok-alice-111111", "Bearer tok-bob-222222"}
+					hosts := []string{"tenant-a.internal", "tenant-b.internal"}
+					scope := rng.Intn(2)
+					cs = callSpec{
+						method: http.MethodPost,
+						url:    "http://" + hosts[rng.Intn(len(hosts))] + "/v1/query",
+						body:   fmt.Sprintf(`{"op":"fetch","scope":%d,"meta":{"v":1}}`, scope),
+						auth:   auths[rng.Intn(len(auths))],
+					}
 				}
 
 				replyVer := (i * 3) / nRecs
 				respBody := fmt.Sprintf(`{"v":%d,"s":%d,"i":%d}`, replyVer, setIdx, i)
 				ts := base.Add(time.Duration(i+1) * time.Millisecond)
 				m := makeSame6000HTTPMock(nm, cs.method, cs.url, cs.body, respBody, ts, cm)
+				if cs.body != "" {
+					m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+				}
 				if urlParams != nil {
 					m.Spec.HTTPReq.URLParams = urlParams
 				}
@@ -944,6 +981,38 @@ func TestHTTPDiskWalk_2000RandomSets_MemoryAndDisk_FastEqualsFull(t *testing.T) 
 			need := remTarget + 2 - seenTarget
 			for i := 0; i < need && len(calls) < nRecs+4; i++ {
 				calls = append(calls, exhaustTarget)
+			}
+			// Extra JSON-body & login-boundary probes (INBOX 00:10 #1):
+			// - shape 5: reordered JSON keys on GET with body
+			// - shape 6: reordered JSON keys + unknown-id POST /graphql
+			// - shape 7: unrecorded fresh login token with JSON body
+			switch shapeKind {
+			case 5:
+				calls = append(calls, callSpec{
+					method: http.MethodGet,
+					url:    "http://same6000.internal/v1/search",
+					body:   `{"flags":["a","b"],"filter":{"page":1,"tenant":"t0"}}`,
+				})
+			case 6:
+				calls = append(calls,
+					callSpec{
+						method: http.MethodPost,
+						url:    "http://same6000.internal/graphql",
+						body:   `{"variables":{"limit":10,"id":"u-0"},"operationName":"GetUser","query":"query GetUser($id:ID!){node(id:$id){id}}"}`,
+					},
+					callSpec{
+						method: http.MethodPost,
+						url:    "http://same6000.internal/graphql",
+						body:   `{"operationName":"GetUser","variables":{"id":"u-999","limit":10},"query":"query GetUser($id:ID!){node(id:$id){id}}"}`,
+					},
+				)
+			case 7:
+				calls = append(calls, callSpec{
+					method: http.MethodPost,
+					url:    "http://tenant-a.internal/v1/query",
+					body:   `{"op":"fetch","scope":0,"meta":{"v":1}}`,
+					auth:   fmt.Sprintf("Bearer tok-fresh-%04d", setIdx),
+				})
 			}
 
 			batch[bi] = &setFixture{
@@ -1208,4 +1277,204 @@ func TestHTTPDiskWalk_Giant5000_TwoLogins_MemoryEqualsDisk(t *testing.T) {
 	if diskFastBob != memBob || diskFullBob != memBob {
 		t.Fatalf("two-login giant ExactPoolWindow divergence: memBob=%q diskFastBob=%q diskFullBob=%q", memBob, diskFastBob, diskFullBob)
 	}
+}
+
+// TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull proves on unmodified
+// production ExactPoolWindow giant off-heap cohorts (6,000 recordings, > 4,096
+// giantCohortThreshold, zero test wrapper) that GET-with-JSON-body and
+// POST /graphql nested JSON-body requests (exact, reordered JSON keys,
+// unknown-id, and past-end) return identical answers across mem-fast, mem-full,
+// disk-fast, and disk-full (INBOX 00:10 #1, question 17 receipt).
+func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
+	t.Cleanup(func() {
+		httpparser.SetCompareBypassFastPathsForTest(false)
+		httpparser.SetURLRedaction(nil)
+	})
+	httpparser.SetURLRedaction(func(_ httpparser.URLRedactionSite, _ string) (string, bool) {
+		return "", false
+	})
+
+	base := time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC)
+	testStart := base.Add(10 * time.Minute)
+	testEnd := testStart.Add(2 * time.Minute)
+	wins := []models.TestWindow{{TestCase: "test-1", Start: testStart, End: testEnd}}
+
+	type probe struct {
+		method string
+		url    string
+		body   string
+	}
+
+	runGiantJSONCase := func(t *testing.T, mocks []*models.Mock, names []string, preServe int, probes []probe) {
+		t.Helper()
+
+		runMem := func(bypass bool) []string {
+			httpparser.SetCompareBypassFastPathsForTest(bypass)
+			copies := make([]*models.Mock, len(mocks))
+			for i, m := range mocks {
+				copies[i] = m.DeepCopy()
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SeedRecordedWindows(wins)
+			mm.SetMocksWithWindow(nil, copies, models.BaseTime, testEnd.Add(time.Hour))
+			mm.ServeExactPool("gap-0", names)
+			for i := 0; i < preServe; i++ {
+				mm.AdvanceMockCursor("served\x00"+names[i], 0, 2)
+			}
+			out := make([]string, len(probes))
+			for i, p := range probes {
+				out[i] = matchHTTPForProof(t, mm, p.method, p.url, p.body, "")
+			}
+			return out
+		}
+
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = disk.Close() }()
+		disk.SetIndexBudget(16 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range mocks {
+			if err := disk.Add(m.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		disk.Finalize()
+
+		runDisk := func(bypass bool) ([]string, int64) {
+			httpparser.SetCompareBypassFastPathsForTest(bypass)
+			pw, err := proxy.NewExactPoolWindow(disk, 32<<20, names, false, testStart, zap.NewNop())
+			if err != nil {
+				t.Fatal(err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			defer mm.Close()
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				return disk.RangeAll(visit)
+			})
+			mm.SetRecordedAllRequestsOnly(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				return disk.RangeAllRequestsOnly(visit)
+			})
+			mm.SeedRecordedWindows(wins)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, testEnd.Add(time.Hour))
+			mm.ServeExactPool("gap-0", names)
+			for i := 0; i < preServe; i++ {
+				mm.AdvanceMockCursor("served\x00"+names[i], 0, 2)
+			}
+			l0 := disk.DiskLoads()
+			out := make([]string, len(probes))
+			for i, p := range probes {
+				out[i] = matchHTTPForProof(t, mm, p.method, p.url, p.body, "")
+			}
+			return out, disk.DiskLoads() - l0
+		}
+
+		memFast := runMem(false)
+		memFull := runMem(true)
+		diskFast, fastLoads := runDisk(false)
+		diskFull, fullLoads := runDisk(true)
+		for i, p := range probes {
+			if memFast[i] != memFull[i] {
+				t.Fatalf("probe[%d] (%s %s body=%s) mem-fast != mem-full: fast=%q full=%q", i, p.method, p.url, p.body, memFast[i], memFull[i])
+			}
+			if diskFast[i] != diskFull[i] {
+				t.Fatalf("probe[%d] (%s %s body=%s) disk-fast != disk-full: fast=%q full=%q (mem=%q)", i, p.method, p.url, p.body, diskFast[i], diskFull[i], memFull[i])
+			}
+			if diskFull[i] != memFull[i] {
+				t.Fatalf("probe[%d] (%s %s body=%s) disk != mem: disk=%q mem=%q", i, p.method, p.url, p.body, diskFull[i], memFull[i])
+			}
+		}
+		t.Logf("GIANT6000_JSON probes=%d fastLoads=%d fullLoads=%d parity=OK", len(probes), fastLoads, fullLoads)
+	}
+
+	t.Run("get_with_json_body_6000", func(t *testing.T) {
+		const total = 6000
+		bodyAlpha := `{"filter":{"tenant":"alpha","page":1},"flags":["fast"]}`
+		bodyBeta := `{"filter":{"tenant":"beta","page":2},"flags":["full"]}`
+		bodyBetaReordered := `{"flags":["full"],"filter":{"page":2,"tenant":"beta"}}`
+
+		mocks := make([]*models.Mock, 0, total)
+		names := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			nm := fmt.Sprintf("gj-%04d", i)
+			reqBody := bodyAlpha
+			which := "alpha"
+			if i%2 == 1 {
+				reqBody = bodyBeta
+				which = "beta"
+			}
+			m := makeSame6000HTTPMock(
+				nm,
+				http.MethodGet,
+				"http://same6000.internal/v1/search",
+				reqBody,
+				fmt.Sprintf(`{"which":%q,"i":%d}`, which, i),
+				base.Add(time.Duration(i+1)*time.Millisecond),
+				models.ConsumeCursorSaturate,
+			)
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mocks = append(mocks, m)
+			names = append(names, nm)
+		}
+
+		probes := []probe{
+			{http.MethodGet, "http://same6000.internal/v1/search", bodyBeta},
+			{http.MethodGet, "http://same6000.internal/v1/search", bodyAlpha},
+			{http.MethodGet, "http://same6000.internal/v1/search", bodyBetaReordered},
+			{http.MethodGet, "http://same6000.internal/v1/search", bodyBeta},
+			{http.MethodGet, "http://same6000.internal/v1/search", bodyAlpha},
+		}
+		runGiantJSONCase(t, mocks, names, total-6, probes)
+	})
+
+	t.Run("post_graphql_json_body_6000", func(t *testing.T) {
+		const total = 6000
+		gqlUser0 := `{"operationName":"GetUser","variables":{"id":"u-0","limit":10},"query":"query GetUser($id:ID!){node(id:$id){id}}"}`
+		gqlOrders1 := `{"operationName":"ListOrders","variables":{"id":"u-1","limit":25},"query":"query ListOrders($id:ID!){orders(id:$id){id}}"}`
+		gqlOrders1Reordered := `{"variables":{"limit":25,"id":"u-1"},"query":"query ListOrders($id:ID!){orders(id:$id){id}}","operationName":"ListOrders"}`
+		gqlUnknown := `{"operationName":"GetUser","variables":{"id":"u-999","limit":10},"query":"query GetUser($id:ID!){node(id:$id){id}}"}`
+
+		mocks := make([]*models.Mock, 0, total)
+		names := make([]string, 0, total)
+		for i := 0; i < total; i++ {
+			nm := fmt.Sprintf("gql-%04d", i)
+			reqBody := gqlUser0
+			which := "user0"
+			if i%2 == 1 {
+				reqBody = gqlOrders1
+				which = "orders1"
+			}
+			m := makeSame6000HTTPMock(
+				nm,
+				http.MethodPost,
+				"http://same6000.internal/graphql",
+				reqBody,
+				fmt.Sprintf(`{"data":{"which":%q,"i":%d}}`, which, i),
+				base.Add(time.Duration(i+1)*time.Millisecond),
+				models.ConsumeCursorSaturate,
+			)
+			m.Spec.HTTPReq.Header["Content-Type"] = "application/json"
+			mocks = append(mocks, m)
+			names = append(names, nm)
+		}
+
+		probes := []probe{
+			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1},
+			{http.MethodPost, "http://same6000.internal/graphql", gqlUser0},
+			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1Reordered},
+			{http.MethodPost, "http://same6000.internal/graphql", gqlUnknown},
+			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1},
+			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1},
+		}
+		runGiantJSONCase(t, mocks, names, total-4, probes)
+	})
 }

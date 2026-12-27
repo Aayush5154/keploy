@@ -937,12 +937,13 @@ func TestHTTPDiskWalk_2000RandomSets_MemoryAndDisk_FastEqualsFull(t *testing.T) 
 
 			preServeMask := make([]bool, nRecs)
 			preMode := rng.Intn(3) // 0=none, 1=prefix, 2=scattered
-			if preMode == 1 {
+			switch preMode {
+			case 1:
 				preN := 1 + rng.Intn(nRecs-2)
 				for i := 0; i < preN; i++ {
 					preServeMask[i] = true
 				}
-			} else if preMode == 2 {
+			case 2:
 				for i := 0; i < nRecs; i++ {
 					if rng.Intn(3) == 0 {
 						preServeMask[i] = true

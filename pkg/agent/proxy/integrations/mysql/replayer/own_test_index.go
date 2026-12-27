@@ -2800,6 +2800,84 @@ func lookupOrBuildMySQLExecExactStmtEntry(
 	return entry, true
 }
 
+type mysqlSetExactKeyedCacheSlot struct{}
+
+type mysqlSetExactKeyedCacheKey struct {
+	atAppStart   bool
+	outsideView  bool
+	exactServing bool
+	checkDB      bool
+	reqType      string
+	dbKey        [32]byte
+	noDBKey      [32]byte
+}
+
+type mysqlSetExactKeyedCacheVal struct {
+	anyMatch    bool
+	noTestMatch bool
+}
+
+type mysqlSetExactKeyedInflight struct {
+	done        chan struct{}
+	anyMatch    bool
+	noTestMatch bool
+	ok          bool
+}
+
+type mysqlSetExactKeyedCache struct {
+	mu       sync.Mutex
+	builtKey uint64
+	entries  map[mysqlSetExactKeyedCacheKey]mysqlSetExactKeyedCacheVal
+	inflight map[mysqlSetExactKeyedCacheKey]*mysqlSetExactKeyedInflight
+}
+
+const maxMySQLSetExactKeyedCacheEntries = 4096
+
+func (c *mysqlSetExactKeyedCache) invalidateIfStale(db integrations.MockMemDb) bool {
+	cur, ok := mysqlKnownSetKey(db)
+	c.mu.Lock()
+	if c.builtKey == 0 && len(c.entries) == 0 {
+		c.mu.Unlock()
+		return true
+	}
+	if !ok || cur == 0 || !integrations.KeptGeneration(cur) || cur != c.builtKey {
+		c.builtKey = 0
+		c.entries = nil
+		c.mu.Unlock()
+		return true
+	}
+	c.mu.Unlock()
+	return false
+}
+
+func (c *mysqlSetExactKeyedCache) armWhenRestaged(db integrations.MockMemDb) {
+	target := unwrapMySQLRootMockDb(db)
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(target, mysqlSetExactKeyedCacheSlot{}, func() {
+		if !c.invalidateIfStale(target) && !inArm.Load() {
+			c.armWhenRestaged(target)
+		}
+	})
+	inArm.Store(false)
+	c.invalidateIfStale(target)
+}
+
+func getMySQLSetExactKeyedCache(mockDb integrations.MockMemDb) *mysqlSetExactKeyedCache {
+	target := unwrapMySQLRootMockDb(mockDb)
+	if target == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(target, mysqlSetExactKeyedCacheSlot{}, func() any {
+		return &mysqlSetExactKeyedCache{}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*mysqlSetExactKeyedCache)
+	return c
+}
+
 // mysqlSetExactRecordedMatchForDB reports whether an exact matching MySQL
 // recording for req exists anywhere in the staged set for the live connection's
 // database (anyMatch) and whether at least one such exact recording belongs to
@@ -2882,6 +2960,47 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 			if execParamKeyed {
 				lookupKeys = paramExecKeys
 			}
+			cache := getMySQLSetExactKeyedCache(mockDb)
+			curKey, curOK := mysqlKnownSetKey(mockDb)
+			canCache := cache != nil && curOK && curKey != 0 && integrations.KeptGeneration(curKey)
+			var cacheKey mysqlSetExactKeyedCacheKey
+			var ownFlight *mysqlSetExactKeyedInflight
+			if canCache {
+				cacheKey = mysqlSetExactKeyedCacheKey{
+					atAppStart:   isMySQLAtAppStart(mockDb),
+					outsideView:  integrations.OutsideTestView(mockDb) || integrations.IsOutsideTest(mockDb),
+					exactServing: integrations.ExactServing(mockDb),
+					checkDB:      checkDB,
+					reqType:      req.Header.Type,
+					dbKey:        dbKey,
+					noDBKey:      noDBKey,
+				}
+				cache.mu.Lock()
+				if cache.builtKey != curKey {
+					cache.builtKey = curKey
+					cache.entries = nil
+					cache.inflight = nil
+				}
+				if val, hit := cache.entries[cacheKey]; hit {
+					cache.mu.Unlock()
+					return val.anyMatch, val.noTestMatch
+				}
+				if inf, busy := cache.inflight[cacheKey]; busy {
+					cache.mu.Unlock()
+					<-inf.done
+					if inf.ok {
+						return inf.anyMatch, inf.noTestMatch
+					}
+					// Leader failed or fell back to full lookup; run directly.
+				} else {
+					ownFlight = &mysqlSetExactKeyedInflight{done: make(chan struct{})}
+					if cache.inflight == nil {
+						cache.inflight = make(map[mysqlSetExactKeyedCacheKey]*mysqlSetExactKeyedInflight, 8)
+					}
+					cache.inflight[cacheKey] = ownFlight
+					cache.mu.Unlock()
+				}
+			}
 			var keyedAny, keyedNoTest bool
 			checkOne := func(m *models.Mock) {
 				if m == nil || m.Kind != models.MySQL || mysqlMockAllRecordedParamsNull(m) {
@@ -2919,6 +3038,36 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 				}
 				return !keyedAny || !keyedNoTest
 			})
+			if ownFlight != nil {
+				afterKey, afterOK := mysqlKnownSetKey(mockDb)
+				valid := usedIdx && keyErr == nil && afterOK && afterKey == curKey && integrations.KeptGeneration(curKey)
+				shouldArm := false
+				cache.mu.Lock()
+				if cache.inflight[cacheKey] == ownFlight {
+					delete(cache.inflight, cacheKey)
+				}
+				if valid && cache.builtKey == curKey {
+					if len(cache.entries) >= maxMySQLSetExactKeyedCacheEntries {
+						cache.entries = nil
+					}
+					if cache.entries == nil {
+						cache.entries = make(map[mysqlSetExactKeyedCacheKey]mysqlSetExactKeyedCacheVal, 32)
+						shouldArm = true
+					}
+					cache.entries[cacheKey] = mysqlSetExactKeyedCacheVal{
+						anyMatch:    keyedAny,
+						noTestMatch: keyedNoTest,
+					}
+				}
+				ownFlight.anyMatch = keyedAny
+				ownFlight.noTestMatch = keyedNoTest
+				ownFlight.ok = valid
+				cache.mu.Unlock()
+				close(ownFlight.done)
+				if shouldArm {
+					cache.armWhenRestaged(mockDb)
+				}
+			}
 			if usedIdx && keyErr == nil {
 				return keyedAny, keyedNoTest
 			}

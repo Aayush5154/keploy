@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -1214,6 +1215,44 @@ type mysqlWindowRevReader interface {
 	RevisionByKind(models.Kind) uint64
 }
 
+type mysqlGiantCohortLockSlot struct{}
+
+type mysqlGiantCohortLocks struct {
+	stripes [64]sync.Mutex
+}
+
+// lockMySQLGiantCohort serializes concurrent callers targeting the same
+// deferred off-heap cohort key so only one reader streams disk chunks and
+// claims an unused recording at a time. The lock table holds only mutexes
+// (zero mock pointers) and is reclaimed with the root store.
+func lockMySQLGiantCohort(mockDb integrations.MockMemDb, key string) func() {
+	root := unwrapMySQLRootMockDb(mockDb)
+	if root == nil {
+		root = mockDb
+	}
+	if root == nil {
+		return func() {}
+	}
+	v, ok := integrations.Keep(root, mysqlGiantCohortLockSlot{}, func() any {
+		return &mysqlGiantCohortLocks{}
+	})
+	if !ok {
+		return func() {}
+	}
+	locks, _ := v.(*mysqlGiantCohortLocks)
+	if locks == nil {
+		return func() {}
+	}
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	mu := &locks.stripes[h&63]
+	mu.Lock()
+	return mu.Unlock
+}
+
 func mysqlWindowRevision(mockDb integrations.MockMemDb) [2]uint64 {
 	root := unwrapMySQLRootMockDb(mockDb)
 	if root == nil {
@@ -1317,6 +1356,16 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 	}
 
+	// Serialize concurrent readers on a deferred giant cohort BEFORE reading
+	// window/exact/outside/used state so each caller observes the prior
+	// caller's consume and only one reader streams disk chunks at a time.
+	lockedGiant := false
+	if giantMySQL && !opts.wholeWalk && !opts.fullScan && opts.probed == nil && opts.examined == nil && len(mysqlWinKeys) > 0 {
+		unlockGiant := lockMySQLGiantCohort(mockDb, mysqlWinKeys[0])
+		defer unlockGiant()
+		lockedGiant = true
+	}
+
 	connID := ""
 	if v := ctx.Value(models.ClientConnectionIDKey); v != nil {
 		if s, ok := v.(string); ok {
@@ -1357,7 +1406,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	var outsideCache *mysqlOutsideCache
 	var outsideAheadMocks []*models.Mock
 	var outsideAheadSet map[string]struct{}
-	if !opts.outsideSet {
+	if !opts.outsideSet || lockedGiant {
 		outsideSnap, outsideCache, outside, useOutsidePool = mysqlOutsidePool(mockDb)
 	} else if useOutsidePool {
 		if opts.hasInitOutsideSnap && len(mysqlWinKeys) == 0 {
@@ -2283,11 +2332,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				// unused residents and resident used mocks, and phase 2 decodes
 				// only those deferred indexes so each off-heap mock is decoded
 				// at most once.
+				streamChunk := 64
+				if exactGiantMySQL && !opts.wholeWalk && !opts.fullScan {
+					streamChunk = 8
+				} else if opts.wholeWalk || opts.fullScan {
+					streamChunk = 512
+				}
 				if err := integrations.StreamWindowOffHeapCohortPartitioned(
 					mockDb,
 					models.MySQL,
 					mysqlWinKeys,
-					2048,
+					streamChunk,
 					isGiantOutsideUsedName,
 					func(chunk []*models.Mock) bool {
 						for _, om := range chunk {
@@ -3152,7 +3207,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	execDecided := false
 	decidedGapRank := 2
 	if gapsKnown {
-		decidedGapRank = 0
+		if pastFirstTest && outsideWindowIdx == 0 {
+			decidedGapRank = 1
+		} else {
+			decidedGapRank = 0
+		}
 	}
 	betterWaiting := func(curMock *models.Mock, curOnBound, curTxOk bool, curRank, curAuthRank int, candOnBound, candTxOk bool, candRank, candAuthRank int) bool {
 		if curMock == nil {
@@ -3733,6 +3792,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 							if rank := outsideGapEffRank(mock); betterOutsideGapPick(queryExactMock, queryExactRank, mock, rank) {
 								queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, rank
+								if !opts.wholeWalk && rank <= decidedGapRank {
+									queryUnowned = true
+								}
 							}
 						case exactServing && !testsOwn(mock):
 							if queryAuthFallbackMock != nil {

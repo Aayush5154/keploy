@@ -2054,6 +2054,7 @@ func (d *DiskMocks) resetKeyCache() {
 	d.keyCacheMu.Lock()
 	d.keyCache = nil
 	d.keyCacheBytes = 0
+	d.keyInFlight = nil
 	d.keyCacheGen++
 	d.keyCacheMu.Unlock()
 }
@@ -2105,16 +2106,25 @@ func (d *DiskMocks) getKeyCandidates(kind models.Kind, k string) ([]keyCandidate
 	d.keyCacheMu.Unlock()
 
 	var (
-		cs  []keyCandidate
-		err error
+		cs    []keyCandidate
+		err   error
+		built bool
 	)
 	defer func() {
+		if !built && err == nil {
+			err = fmt.Errorf("disk mocks: key candidate build aborted")
+		}
 		d.keyCacheMu.Lock()
-		delete(d.keyInFlight, lookupKey)
-		if err == nil && !d.closedFlag.Load() && d.keyCacheGen == gen {
-			var estBytes int64
+		if d.keyInFlight != nil && d.keyInFlight[lookupKey] == fl {
+			delete(d.keyInFlight, lookupKey)
+		}
+		// Never cache empty misses (len(cs) == 0): dynamic/unrecorded keys
+		// must retain 0 bytes in keyCache. Charge key string + map slot +
+		// per-candidate overhead for cached hits.
+		if err == nil && len(cs) > 0 && !d.closedFlag.Load() && d.keyCacheGen == gen {
+			estBytes := int64(len(lookupKey)) + 128
 			for i := range cs {
-				estBytes += int64(len(cs[i].name)) + 96
+				estBytes += int64(len(cs[i].name)) + 128
 			}
 			if estBytes <= maxKeyCacheBytes {
 				if d.keyCacheBytes+estBytes > maxKeyCacheBytes {
@@ -2137,16 +2147,27 @@ func (d *DiskMocks) getKeyCandidates(kind models.Kind, k string) ([]keyCandidate
 	}()
 
 	cs, err = d.buildKeyCandidates(kind, lookupKey)
+	built = true
 	return cs, err
 }
 
-func toDiskEntryFromCompact(ce compactEntry, spilledMeta map[int64]spilledRespMeta) diskEntry {
+func (d *DiskMocks) lookupSpilledMeta(respOff int64) *spilledRespMeta {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.compact == nil || d.compact.spilledMeta == nil {
+		return nil
+	}
+	if m, ok := d.compact.spilledMeta[respOff]; ok {
+		cp := m
+		return &cp
+	}
+	return nil
+}
+
+func (d *DiskMocks) toDiskEntryFromCompactSafe(ce compactEntry) diskEntry {
 	var meta *spilledRespMeta
-	if ce.flags&compactFlagSpilledMeta != 0 && spilledMeta != nil {
-		if m, ok := spilledMeta[ce.respOff]; ok {
-			cp := m
-			meta = &cp
-		}
+	if ce.flags&compactFlagSpilledMeta != 0 {
+		meta = d.lookupSpilledMeta(ce.respOff)
 	}
 	return diskEntry{
 		reqTsNano:       ce.reqTsNano,
@@ -2162,7 +2183,7 @@ func toDiskEntryFromCompact(ce compactEntry, spilledMeta map[int64]spilledRespMe
 	}
 }
 
-func findFlatCompactMetaByName(entries []compactEntry, nameOffs []uint32, nameSlab []byte, flatNameHashes []uint64, flatNameIdx []int32, spilledMeta map[int64]spilledRespMeta, name string) (int, compactEntry, diskEntry, bool) {
+func (d *DiskMocks) findFlatCompactMetaByName(entries []compactEntry, nameOffs []uint32, nameSlab []byte, flatNameHashes []uint64, flatNameIdx []int32, name string) (int, compactEntry, diskEntry, bool) {
 	if len(entries) == 0 {
 		return -1, compactEntry{}, diskEntry{}, false
 	}
@@ -2175,7 +2196,7 @@ func findFlatCompactMetaByName(entries []compactEntry, nameOffs []uint32, nameSl
 			if int(ce.nameLen) == len(name) {
 				off := nameOffs[idx]
 				if string(nameSlab[off:off+uint32(len(name))]) == name {
-					return idx, ce, toDiskEntryFromCompact(ce, spilledMeta), true
+					return idx, ce, d.toDiskEntryFromCompactSafe(ce), true
 				}
 			}
 		}
@@ -2186,7 +2207,7 @@ func findFlatCompactMetaByName(entries []compactEntry, nameOffs []uint32, nameSl
 		if ce.nameHash == h && int(ce.nameLen) == len(name) {
 			off := nameOffs[i]
 			if string(nameSlab[off:off+uint32(len(name))]) == name {
-				return i, ce, toDiskEntryFromCompact(ce, spilledMeta), true
+				return i, ce, d.toDiskEntryFromCompactSafe(ce), true
 			}
 		}
 	}
@@ -2253,7 +2274,6 @@ func (d *DiskMocks) buildKeyCandidates(kind models.Kind, lookupKey string) ([]ke
 		entries := d.compact.entries
 		nameOffs := d.compact.nameOffs
 		nameSlab := d.compact.nameSlab
-		spilledMeta := d.compact.spilledMeta
 		hasDup := d.compact.flatHasDupName
 		flatNameHashes := d.compact.flatNameHashes
 		flatNameIdx := d.compact.flatNameIdx
@@ -2280,7 +2300,7 @@ func (d *DiskMocks) buildKeyCandidates(kind models.Kind, lookupKey string) ([]ke
 			entryCE := ce
 			var de diskEntry
 			if hasDup {
-				latIdx, latCE, latest, ok := findFlatCompactMetaByName(entries, nameOffs, nameSlab, flatNameHashes, flatNameIdx, spilledMeta, name)
+				latIdx, latCE, latest, ok := d.findFlatCompactMetaByName(entries, nameOffs, nameSlab, flatNameHashes, flatNameIdx, name)
 				if !ok {
 					continue
 				}
@@ -2288,7 +2308,7 @@ func (d *DiskMocks) buildKeyCandidates(kind models.Kind, lookupKey string) ([]ke
 				entryCE = latCE
 				de = latest
 			} else {
-				de = toDiskEntryFromCompact(entryCE, spilledMeta)
+				de = d.toDiskEntryFromCompactSafe(entryCE)
 			}
 			cs = append(cs, keyCandidate{
 				name:     name,
@@ -2302,10 +2322,9 @@ func (d *DiskMocks) buildKeyCandidates(kind models.Kind, lookupKey string) ([]ke
 	}
 
 	// Segmented compact index: snapshot immutable segment metadata and release
-	// d.mu; acquire d.mu only briefly once per segment load, never for walking
-	// entries or sorting.
+	// d.mu; acquire d.mu only briefly once per segment load (and per entry if
+	// duplicate names exist), never for sorting.
 	segments := d.compact.segments
-	spilledMeta := d.compact.spilledMeta
 	hasDup := d.compact.segHasDupNames
 	d.mu.Unlock()
 
@@ -2369,7 +2388,7 @@ func (d *DiskMocks) buildKeyCandidates(kind models.Kind, lookupKey string) ([]ke
 			entryCE = latCE
 			de = latest
 		} else {
-			de = toDiskEntryFromCompact(entryCE, spilledMeta)
+			de = d.toDiskEntryFromCompactSafe(entryCE)
 		}
 		cs = append(cs, keyCandidate{
 			name:     name,

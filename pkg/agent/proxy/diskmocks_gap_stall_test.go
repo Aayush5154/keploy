@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"math/rand"
 	"runtime"
 	"sync"
 	"testing"
@@ -417,5 +418,331 @@ func TestDiskMocks_RangeKeys_CacheInvalidationDupAndMultiKey(t *testing.T) {
 	}
 	if err := disk.RangeKeys(models.HTTP2, []string{"k1"}, func(string, func() (*models.Mock, error)) bool { return true }); err != ErrDiskMocksClosed {
 		t.Fatalf("RangeKeys after Close: got %v, want ErrDiskMocksClosed", err)
+	}
+}
+
+// TestDiskMocks_RangeKeys_100kUnknownKeys_ZeroCacheRetention verifies INBOX 09:00 #3,
+// memtwo A1, and cc2 mem Finding #1: 100,000 distinct unknown keys must NOT be
+// stored in keyCache (0 entries, 0 bytes accounted, flat live heap after GC).
+func TestDiskMocks_RangeKeys_100kUnknownKeys_ZeroCacheRetention(t *testing.T) {
+	unregReq := models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m == nil || m.Kind != models.HTTP2 || m.Spec.HTTP2Req == nil {
+			return nil
+		}
+		return []string{m.Spec.HTTP2Req.URL}
+	})
+	t.Cleanup(unregReq)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+	disk.SetSortByReqTime()
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < 64; i++ {
+		if err := disk.Add(makeGapStallTestMock(fmt.Sprintf("known-%03d", i), models.HTTP2, "/known", base.Add(time.Duration(i)*time.Millisecond))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+
+	const unknownKeys = 100000
+	for i := 0; i < unknownKeys; i++ {
+		k := fmt.Sprintf("/orders/unknown-uuid-%08d-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", i)
+		visited := 0
+		if err := disk.RangeKeys(models.HTTP2, []string{k}, func(string, func() (*models.Mock, error)) bool {
+			visited++
+			return true
+		}); err != nil {
+			t.Fatalf("RangeKeys(%s): %v", k, err)
+		}
+		if visited != 0 {
+			t.Fatalf("unknown key %s visited %d entries", k, visited)
+		}
+	}
+
+	disk.keyCacheMu.RLock()
+	cacheLen := len(disk.keyCache)
+	cacheBytes := disk.keyCacheBytes
+	disk.keyCacheMu.RUnlock()
+	if cacheLen != 0 || cacheBytes != 0 {
+		t.Fatalf("100k unknown keys must retain 0 cache entries/bytes, got len=%d bytes=%d", cacheLen, cacheBytes)
+	}
+
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	deltaKB := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) / 1024
+	if deltaKB > 4096 {
+		t.Fatalf("100k unknown keys retained too much live heap: delta=%d KB (before=%d KB after=%d KB)", deltaKB, before.HeapAlloc/1024, after.HeapAlloc/1024)
+	}
+	t.Logf("UNKNOWN_100K_RECEIPT keys=%d cacheLen=%d cacheBytes=%d heapBeforeKB=%d heapAfterKB=%d heapDeltaKB=%d",
+		unknownKeys, cacheLen, cacheBytes, before.HeapAlloc/1024, after.HeapAlloc/1024, deltaKB)
+}
+
+// TestDiskMocks_RangeKeys_CacheCapSingleEntryKeys_BoundedHeap verifies cc2 mem
+// Finding #1 (second half): filling keyCache past maxKeyCacheBytes with many
+// distinct 1-recording keys keeps accounted bytes <= maxKeyCacheBytes and live
+// heap bounded.
+func TestDiskMocks_RangeKeys_CacheCapSingleEntryKeys_BoundedHeap(t *testing.T) {
+	unregReq := models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m == nil || m.Kind != models.HTTP2 || m.Spec.HTTP2Req == nil {
+			return nil
+		}
+		return []string{m.Spec.HTTP2Req.URL}
+	})
+	t.Cleanup(unregReq)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetSortByReqTime()
+
+	const totalKeys = 2000
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	keys := make([]string, totalKeys)
+	for i := 0; i < totalKeys; i++ {
+		k := fmt.Sprintf("/single-key-%05d-%064d", i, i)
+		keys[i] = k
+		if err := disk.Add(makeGapStallTestMock(fmt.Sprintf("sk-%05d", i), models.HTTP2, k, base.Add(time.Duration(i)*time.Microsecond))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	for _, k := range keys {
+		seen := 0
+		if err := disk.RangeKeys(models.HTTP2, []string{k}, func(string, func() (*models.Mock, error)) bool {
+			seen++
+			return true
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if seen != 1 {
+			t.Fatalf("key %s: seen=%d want 1", k, seen)
+		}
+	}
+
+	disk.keyCacheMu.RLock()
+	cacheLen := len(disk.keyCache)
+	cacheBytes := disk.keyCacheBytes
+	disk.keyCacheMu.RUnlock()
+	if cacheLen == 0 || cacheBytes <= int64(cacheLen)*256 {
+		t.Fatalf("expected realistic key+candidate accounting (>=256 B/entry), got len=%d bytes=%d", cacheLen, cacheBytes)
+	}
+	if cacheBytes > maxKeyCacheBytes {
+		t.Fatalf("keyCacheBytes=%d exceeded cap=%d", cacheBytes, maxKeyCacheBytes)
+	}
+}
+
+// TestDiskMocks_RangeKeys_ResetKeyCacheDropsOldInFlightAfterAdd verifies
+// memtwo A2: resetKeyCache clears keyInFlight so post-Add callers never join
+// a stale pre-Add flight or have their new flight deleted by the old flight.
+func TestDiskMocks_RangeKeys_ResetKeyCacheDropsOldInFlightAfterAdd(t *testing.T) {
+	const exactKey = "h2:inflight-invalidation"
+	unregReq := models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m != nil && m.Kind == models.HTTP2 {
+			return []string{exactKey}
+		}
+		return nil
+	})
+	t.Cleanup(unregReq)
+
+	disk, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(8 << 20)
+	disk.SetSortByReqTime()
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	if err := disk.Add(makeGapStallTestMock("m1", models.HTTP2, "/a", base.Add(1*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	lookupKey := diskKey(models.HTTP2, exactKey)
+	staleFlight := &keyCandidatesFlight{
+		done: make(chan struct{}),
+		cs:   []keyCandidate{{name: "stale-only"}},
+	}
+	disk.keyCacheMu.Lock()
+	disk.keyInFlight = map[string]*keyCandidatesFlight{lookupKey: staleFlight}
+	disk.keyCacheMu.Unlock()
+
+	// Add invalidates keyCache and clears keyInFlight so callers after Add
+	// never join staleFlight (which isn't even closed yet).
+	if err := disk.Add(makeGapStallTestMock("m2", models.HTTP2, "/a", base.Add(2*time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	gotDone := make(chan []string, 1)
+	go func() {
+		var names []string
+		_ = disk.RangeKeys(models.HTTP2, []string{exactKey}, func(name string, _ func() (*models.Mock, error)) bool {
+			names = append(names, name)
+			return true
+		})
+		gotDone <- names
+	}()
+
+	select {
+	case got := <-gotDone:
+		if len(got) != 2 || got[0] != "m1" || got[1] != "m2" {
+			t.Fatalf("post-Add RangeKeys got %v, want [m1 m2]", got)
+		}
+	case <-time.After(500 * time.Millisecond):
+		close(staleFlight.done)
+		t.Fatalf("post-Add RangeKeys joined stale pre-Add keyInFlight")
+	}
+	close(staleFlight.done)
+}
+
+// TestDiskMocks_RangeKeys_RandomParity_CachedVsUncached closes cc2 mem Finding #2
+// (Q17): compares cached vs uncached results across seeded random keys, multi-key
+// queries, mixed lifetimes, RangeKeys, RangeKeysTimed, RangeKeysSessionOnly, and
+// RangeKeysAppStartTimed with changing residency on both flat and segmented indexes.
+func TestDiskMocks_RangeKeys_RandomParity_CachedVsUncached(t *testing.T) {
+	unregReq := models.RegisterRequestKeys(models.HTTP2, func(m *models.Mock) []string {
+		if m == nil || m.Kind != models.HTTP2 || m.Spec.HTTP2Req == nil {
+			return nil
+		}
+		return []string{m.Spec.HTTP2Req.URL, "coarse:" + m.Spec.HTTP2Req.Authority}
+	})
+	t.Cleanup(unregReq)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		budget int64
+	}{
+		{name: "flat", budget: 8 << 20},
+		{name: "segmented", budget: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng := rand.New(rand.NewSource(20261227))
+			diskCached, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = diskCached.Close() })
+			diskCached.SetIndexBudget(tc.budget)
+			diskCached.SetSortByReqTime()
+
+			diskFresh, err := NewDiskMocksWithBudget(zap.NewNop(), 32<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = diskFresh.Close() })
+			diskFresh.SetIndexBudget(tc.budget)
+			diskFresh.SetSortByReqTime()
+
+			const nMocks = 300
+			names := make([]string, nMocks)
+			for i := 0; i < nMocks; i++ {
+				nm := fmt.Sprintf("rp-%04d", i)
+				names[i] = nm
+				key := fmt.Sprintf("/k/%d", rng.Intn(12))
+				ts := base.Add(time.Duration(rng.Intn(5000)) * time.Millisecond)
+				mk := makeGapStallTestMock(nm, models.HTTP2, key, ts)
+				mk.Spec.HTTP2Req.Authority = fmt.Sprintf("auth-%d", rng.Intn(3))
+				if rng.Intn(4) == 0 {
+					mk.TestModeInfo.Lifetime = models.LifetimeSession
+					mk.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+				}
+				cp := *mk
+				if err := diskCached.Add(mk); err != nil {
+					t.Fatal(err)
+				}
+				if err := diskFresh.Add(&cp); err != nil {
+					t.Fatal(err)
+				}
+			}
+			diskCached.Finalize()
+			diskFresh.Finalize()
+
+			query := func(d *DiskMocks, mode int, keys []string, res map[string]bool) []string {
+				var out []string
+				isRes := func(nm string) bool { return res[nm] }
+				switch mode {
+				case 0:
+					_ = d.RangeKeys(models.HTTP2, keys, func(nm string, _ func() (*models.Mock, error)) bool {
+						out = append(out, nm)
+						return true
+					})
+				case 1:
+					_ = d.RangeKeysTimed(models.HTTP2, keys, func(nm string, ts int64, _ func() (*models.Mock, error)) bool {
+						out = append(out, fmt.Sprintf("%s@%d", nm, ts))
+						return true
+					})
+				case 2:
+					_ = d.RangeKeysSessionOnly(models.HTTP2, keys, func(nm string, _ func() (*models.Mock, error)) bool {
+						out = append(out, nm)
+						return true
+					})
+				case 3:
+					_ = d.RangeKeysAppStartTimed(models.HTTP2, keys, true, isRes, func(nm string, ts int64, _ func() (*models.Mock, error)) bool {
+						out = append(out, fmt.Sprintf("%s@%d", nm, ts))
+						return true
+					})
+				default:
+					_ = d.RangeKeysAppStartTimed(models.HTTP2, keys, false, isRes, func(nm string, ts int64, _ func() (*models.Mock, error)) bool {
+						out = append(out, fmt.Sprintf("%s@%d", nm, ts))
+						return true
+					})
+				}
+				return out
+			}
+
+			// 300 seeded random queries across all 5 doors + changing residency.
+			for q := 0; q < 300; q++ {
+				var keys []string
+				switch rng.Intn(4) {
+				case 0:
+					keys = []string{fmt.Sprintf("/k/%d", rng.Intn(15))} // includes misses
+				case 1:
+					keys = []string{fmt.Sprintf("/k/%d", rng.Intn(12)), fmt.Sprintf("/k/%d", rng.Intn(12))}
+				case 2:
+					keys = []string{fmt.Sprintf("coarse:auth-%d", rng.Intn(3))}
+				default:
+					keys = []string{fmt.Sprintf("/k/%d", rng.Intn(12)), fmt.Sprintf("coarse:auth-%d", rng.Intn(3))}
+				}
+				res := make(map[string]bool, 32)
+				for j := 0; j < 40; j++ {
+					res[names[rng.Intn(len(names))]] = true
+				}
+				mode := rng.Intn(5)
+				// Force uncached rebuild on diskFresh for every call.
+				diskFresh.ShrinkCaches()
+				gotCached := query(diskCached, mode, keys, res)
+				gotFresh := query(diskFresh, mode, keys, res)
+				if len(gotCached) != len(gotFresh) {
+					t.Fatalf("q=%d mode=%d keys=%v len mismatch: cached=%d fresh=%d", q, mode, keys, len(gotCached), len(gotFresh))
+				}
+				for i := range gotCached {
+					if gotCached[i] != gotFresh[i] {
+						t.Fatalf("q=%d mode=%d keys=%v idx=%d mismatch: cached=%q fresh=%q", q, mode, keys, i, gotCached[i], gotFresh[i])
+					}
+				}
+			}
+		})
 	}
 }

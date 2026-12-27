@@ -1649,7 +1649,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
-			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true) {
+			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 				continue
 			}
 			candOpts := baseOpts
@@ -1722,7 +1722,10 @@ func pickReorderedMySQLWriteMockWithStop(
 				continue
 			}
 			if v == dynamicval.VerdictAppMinted {
-				if (lastEvalRank.diffLeaves > 0 || isWrite) && !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, lastEvalOutsideKind, masked, isWrite) {
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
+					continue
+				}
+				if lastEvalRank.diffLeaves > 0 && !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, lastEvalOutsideKind, masked, isWrite) {
 					continue
 				}
 				better := firstApp == nil || (firstAppMasked && !masked)
@@ -6272,7 +6275,7 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 				if isOutsideWrite && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
-				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true) {
+				if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 					continue
 				}
 				candOpts := baseOpts
@@ -6336,7 +6339,7 @@ func pickMySQLClockDistanceMockWithOutsideCore(
 			if isOutsideWrite && (isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) || mysqlOutsideWriteBelongsToAnyTest(mockDb, m)) {
 				continue
 			}
-			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true) {
+			if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 				continue
 			}
 			candOpts := baseOpts
@@ -6679,7 +6682,7 @@ func pickMySQLUnusedOwnMovedDateMock(
 		if isMySQLMockServedInReplay(mockDb, m.Name) {
 			continue
 		}
-		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true) {
+		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		unusedOwn = append(unusedOwn, m)
@@ -7160,6 +7163,7 @@ func filterOwnCalendarDateCands(
 // recording rather than missing or borrowing another test's row.
 func pickMySQLOrderOnlyOwnMock(
 	ctx context.Context,
+	mockDb integrations.MockMemDb,
 	gate *strictGate,
 	verdicts *map[*models.Mock]gateVerdict,
 	leftOut []string,
@@ -7171,6 +7175,7 @@ func pickMySQLOrderOnlyOwnMock(
 	if len(cands) == 0 || gate == nil || liveSQL == "" {
 		return nil
 	}
+	isWrite := !sqlIsReadOnly(liveSQL)
 	mayHaveJSON := mysqlRequestMayHaveJSON(req, liveSQL)
 	mayHaveInList := hasSQLInKeyword(liveSQL)
 	mayHaveRowGroups := hasSQLValuesKeyword(liveSQL)
@@ -7192,6 +7197,9 @@ func pickMySQLOrderOnlyOwnMock(
 			return nil
 		}
 		if m == nil || (testsOwn != nil && !testsOwn(m)) {
+			continue
+		}
+		if isWrite && !mysqlChangedWriteAllowedBySharedGuard(mockDb, m, true) {
 			continue
 		}
 		fit, v, _, _ := gate.allowsExcusedDriftVerdict(ctx, m, verdicts, leftOut, mayHaveJSON, true, inPtr, nil, nil)

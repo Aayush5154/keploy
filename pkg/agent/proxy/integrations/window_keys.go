@@ -362,3 +362,8 @@ func RecordCallOutcome(db MockMemDb, ev CallOutcomeEvent) {
 		r.RecordCallOutcome(ev)
 	}
 }
+
+func init() {
+	RegisterExactPoolRequestKeyKind(models.Kind("Memcached"))
+	RegisterExactPoolRequestKeyKind(models.Kind("Couchbase"))
+}

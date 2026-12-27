@@ -2231,17 +2231,17 @@ func (a *Agent) appStartDiskSource() (func(kind models.Kind, keys []string, isRe
 	}, allOnDisk
 }
 
-// recordedSetByKeysSource returns a COMPLETE keyed source over the entire
-// staged set (both unfilteredDisk and per-test diskMocks via RangeKeysTimed
-// skipping no per-test entries, plus any agent-memory-only recordings kept in
-// filtered/unfiltered due to missing timestamps or failed disk writes),
-// merged stably in ascending ReqTimestampMock order. Used by
-// MockManager.RangeRecordedSetByKeys.
-func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+// recordedSetByKeysSources builds the complete keyed source and its
+// metadata-filtering companion sharing a single snapshot of the resident
+// slices and a single lazily built resident key index.
+func (a *Agent) recordedSetByKeysSources() (
+	func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error,
+	proxyPkg.RecordingMetaSource,
+) {
 	v, ok := a.clientMocks.Load(uint64(0))
 	s, _ := v.(*ClientMockStorage)
 	if !ok || s == nil {
-		return nil
+		return nil, nil
 	}
 	s.mu.RLock()
 	disk := s.diskMocks
@@ -2254,17 +2254,17 @@ func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, 
 	}
 	s.mu.RUnlock()
 	if disk == nil && unf == nil && len(resident) == 0 {
-		return nil
+		return nil, nil
 	}
 	if disk == nil && len(resident) == 0 {
-		return unf.RangeKeys
+		return unf.RangeKeys, unf.RangeKeysSkippingMeta
 	}
 	if unf == nil && len(resident) == 0 {
-		return disk.RangeKeys
+		return disk.RangeKeys, disk.RangeKeysSkippingMeta
 	}
 	var resOnce sync.Once
 	var resIdx map[models.Kind]map[string][]*models.Mock
-	return func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	metaSrc := func(kind models.Kind, keys []string, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
 		type entry struct {
 			name      string
 			reqTsNano int64
@@ -2276,7 +2276,7 @@ func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, 
 			if d == nil {
 				return nil
 			}
-			return d.RangeKeysTimed(kind, keys, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
+			return d.RangeKeysTimedSkippingMeta(kind, keys, skipMeta, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
 				if name != "" {
 					if _, dup := seen[name]; dup {
 						return true
@@ -2338,6 +2338,10 @@ func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, 
 		}
 		return nil
 	}
+	plainSrc := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return metaSrc(kind, keys, nil, visit)
+	}
+	return plainSrc, metaSrc
 }
 
 // stagedDisks returns every non-nil on-disk store of the staged set (per-test

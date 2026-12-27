@@ -3980,20 +3980,30 @@ type RecordingSource func(kind models.Kind, keys []string, visit func(name strin
 // decoding non-resident per-test entries or scanning large resident trees.
 type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
 
+// RecordingMetaSource is like RecordingSource with an optional compact-index
+// skip predicate evaluated before decoding entries (used at app start to skip
+// later-pause per-test recordings in zero gob decodes and zero extra name
+// lookups on both flat and segmented indexes).
+type RecordingMetaSource func(kind models.Kind, keys []string, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
+
 // recordingSource is the manager's RecordingSource for the current staging:
 // src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
 // handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
-// every disk staging path), appStartDiskSrc / appStartAllOnDisk as handed by
-// SetAppStartDiskSource (for O(1) key-indexed resolution across resident and
-// on-disk stores), and staged / stagedDisk / stagedAllOnDisk as installed
-// atomically under swapMu by installRecordedOfKindLocked / syncRecordedSources.
+// every disk staging path), appStartMetaSrc as handed by
+// SetAppStartRecordingMetaSource (metadata-filtering companion), appStartDiskSrc
+// / appStartAllOnDisk as handed by SetAppStartDiskSource (for O(1) key-indexed
+// resolution across resident and on-disk stores), and staged / stagedMeta /
+// stagedDisk / stagedAllOnDisk as installed atomically under swapMu by
+// installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
 	mu                sync.Mutex
 	src               RecordingSource
 	appStartSrc       RecordingSource
+	appStartMetaSrc   RecordingMetaSource
 	appStartDiskSrc   AppStartDiskSource
 	appStartAllOnDisk bool
 	staged            RecordingSource
+	stagedMeta        RecordingMetaSource
 	stagedDisk        AppStartDiskSource
 	stagedAllOnDisk   bool
 	resIdx            *appStartResidentCache
@@ -4023,8 +4033,18 @@ func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	m.exact.recorded.mu.Lock()
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.appStartSrc = src
+	m.exact.recorded.appStartMetaSrc = nil
 	m.exact.recorded.appStartDiskSrc = nil
 	m.exact.recorded.appStartAllOnDisk = false
+}
+
+// SetAppStartRecordingMetaSource sets the metadata-filtering companion to
+// SetAppStartRecordingSource staged atomically into recorded.stagedMeta for
+// zero-decode app-start skipping on both flat and segmented compact indexes.
+func (m *MockManager) SetAppStartRecordingMetaSource(src RecordingMetaSource) {
+	m.exact.recorded.mu.Lock()
+	defer m.exact.recorded.mu.Unlock()
+	m.exact.recorded.appStartMetaSrc = src
 }
 
 // SetAppStartDiskSource sets an app-start-only residency-aware keyed disk
@@ -8560,6 +8580,56 @@ func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
 		return false
 	}
 	return isLaterPauseAtCutoff(mk, v.startSchedule.Window(0).Start)
+}
+
+// testDisableAppStartPreDecodeSkip disables the pre-decode app-start metadata
+// skip in differential parity tests (fastpathtest.CompareWithOptions) so skip
+// ON can be compared call-for-call against skip OFF on identical stores.
+var testDisableAppStartPreDecodeSkip atomic.Bool
+
+// isLaterPauseMetaAtAppStart reports whether an off-heap entry described only
+// by compact index metadata is guaranteed to be hidden at app start by
+// !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk), allowing
+// ExactPoolWindow and RangeRecordedSetByKeys to skip it before decoding from
+// disk. Per-recording exemptions (Fault.OpenAtStop, models.IsStagedAtStaging,
+// models.IsCarryOver) are captured once at disk ingest in meta.AppStartExempt
+// so globally registered protocol init() hooks (HTTP/2, Pulsar, Redis) never
+// disable the skip. Returns false conservatively whenever any exemption
+// (reusable worker, non-PerTest lifetime, protocol phase, AppStartExempt,
+// declared sessionCalls, untimed, or pre-cutoff timestamp) might apply.
+func (v *exactView) isLaterPauseMetaAtAppStart(meta OffHeapEntryMeta) bool {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || testDisableAppStartPreDecodeSkip.Load() {
+		return false
+	}
+	if meta.OrigLifetime != models.LifetimePerTest || meta.ProtocolPhase || meta.AppStartExempt {
+		return false
+	}
+	if meta.Name != "" {
+		if _, ok := v.reusableWorkerRules[meta.Name]; ok {
+			return false
+		}
+		if v.isReusableWorker(meta.Name) {
+			return false
+		}
+	}
+	if models.SessionCallsDeclared() {
+		return false
+	}
+	firstStart := v.startSchedule.Window(0).Start
+	if firstStart.IsZero() {
+		return false
+	}
+	if meta.ReqTsNano == 0 && meta.ResTsNano == 0 {
+		return false
+	}
+	firstNano := firstStart.UnixNano()
+	if meta.ReqTsNano != 0 && meta.ReqTsNano < firstNano && (meta.ResTsNano == 0 || meta.ResTsNano < firstNano) {
+		return false
+	}
+	if meta.PlaceTsNano == 0 {
+		return false
+	}
+	return meta.PlaceTsNano >= firstNano
 }
 
 // isPostStartAtAppStart reports whether mk is a timed non-protocol-phase

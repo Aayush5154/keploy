@@ -103,6 +103,7 @@ type ExactPoolWindow struct {
 	mu                                sync.Mutex
 	beforeResetAdmittedBumpLockedHook func() // test-only hook invoked under w.mu before publishGen bump in ResetAdmitted
 	beforeEqualGiantDecodeHook        func() // test-only hook invoked after reserving equalGiantKey and before chunk decode
+	beforeAppStartDecodeHook          func() // test-only hook invoked before app-start chunk decode (B1 race test)
 	pendingReset                      bool
 	pendingResetMgr                   *MockManager
 	pinnedKinds                       map[models.Kind]bool
@@ -112,6 +113,8 @@ type ExactPoolWindow struct {
 	residentBytes                     int64
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
+	appStartCompleteView              *exactView
+	appStartCompleteKeys              map[string]struct{}
 	giantKeys                         map[string]struct{}
 	// openTestPartialGiantView / openTestPartialGiantKeys hold the third state
 	// ("on disk, ask by stream") for keys with >4,096 outside recordings that
@@ -192,6 +195,7 @@ func NewExactPoolWindow(store *DiskMocks, budgetBytes int64, poolNames []string,
 		residentByName:         make(map[string]uint32),
 		residentByKind:         make(map[models.Kind]int),
 		completeKeys:           make(map[string]struct{}),
+		appStartCompleteKeys:   make(map[string]struct{}),
 		giantKeys:              make(map[string]struct{}),
 		rejectedEqualGiantKeys: make(map[string]struct{}),
 	}, nil
@@ -526,6 +530,11 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 		}
 		setGen = m.setGen.Load()
 		pubGen = w.publishGen.Load()
+		if !v.atAppStart && w.appStartCompleteView != nil {
+			w.appStartCompleteView = nil
+			w.appStartCompleteKeys = nil
+		}
+		appStartCacheActive := v.atAppStart && w.appStartCompleteView == v && len(w.appStartCompleteKeys) > 0 && !models.SessionCallsDeclared()
 		missingKeys = missingKeys[:0]
 		missingComposite = missingComposite[:0]
 		var waitCh chan struct{}
@@ -538,6 +547,11 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 			ck := string(kind) + "\x00" + k
 			if _, done := w.completeKeys[ck]; done {
 				continue
+			}
+			if appStartCacheActive {
+				if _, done := w.appStartCompleteKeys[ck]; done {
+					continue
+				}
 			}
 			if _, giant := w.giantKeys[ck]; giant {
 				continue
@@ -619,6 +633,7 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 	var preDecoded []IndexedMock
 	var equalGiantEligible []uint32
 	var admittedComposite []string
+	var admittedAppStartComposite []string
 	var admittedEqualGiant string
 	var reservedEqualGiantOwned bool
 	var reservedEqualGiantGen uint64
@@ -675,6 +690,7 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 		// giant path, while genuine >4,096 outside-pool cohorts defer once in
 		// w.giantKeys without bulk-admitting thousands of gap mocks mid-test.
 		keyPartial := false
+		keyAppStartPartial := false
 		poolCount := 0
 		keyGiant := false
 		var keyIdxs []uint32
@@ -687,6 +703,10 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 				continue
 			}
 			if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+				continue
+			}
+			if v.isLaterPauseMetaAtAppStart(meta) {
+				keyAppStartPartial = true
 				continue
 			}
 			poolCount++
@@ -722,8 +742,10 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 					admittedEqualGiant = missingComposite[i]
 					reservedEqualGiantOwned = eqReserved
 					reservedEqualGiantGen = eqResGen
-					if !eqPartial {
+					if !eqPartial && !keyAppStartPartial {
 						admittedComposite = append(admittedComposite, missingComposite[i])
+					} else if v.atAppStart {
+						admittedAppStartComposite = append(admittedAppStartComposite, missingComposite[i])
 					}
 					continue
 				}
@@ -745,7 +767,11 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 		}
 		unionIdxs = append(unionIdxs, keyIdxs...)
 		if !keyPartial {
-			admittedComposite = append(admittedComposite, missingComposite[i])
+			if keyAppStartPartial && v.atAppStart {
+				admittedAppStartComposite = append(admittedAppStartComposite, missingComposite[i])
+			} else {
+				admittedComposite = append(admittedComposite, missingComposite[i])
+			}
 		}
 	}
 
@@ -799,7 +825,12 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 			toDecode = append(toDecode, g)
 		}
 	}
+	appStartDecodeHook := w.beforeAppStartDecodeHook
 	w.mu.Unlock()
+
+	if v.atAppStart && appStartDecodeHook != nil {
+		appStartDecodeHook()
+	}
 
 	var decoded []IndexedMock
 	if len(toDecode) > 0 {
@@ -930,6 +961,20 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 		delete(w.giantKeys, ck)
 		delete(w.openTestPartialGiantKeys, ck)
 		w.completeKeys[ck] = struct{}{}
+	}
+	if len(admittedAppStartComposite) > 0 && v.atAppStart && !models.SessionCallsDeclared() {
+		// Allocate a fresh map if Test 1 already cleared appStartCompleteKeys
+		// (nil) while this app-start call was decoding off-lock (cc2 mem B1).
+		if w.appStartCompleteView != v || w.appStartCompleteKeys == nil {
+			w.appStartCompleteView = v
+			w.appStartCompleteKeys = make(map[string]struct{}, len(admittedAppStartComposite))
+		}
+		for _, ck := range admittedAppStartComposite {
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			w.appStartCompleteKeys[ck] = struct{}{}
+		}
 	}
 	w.mu.Unlock()
 	return retryAfterWait, nil
@@ -1110,6 +1155,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	w.mu.Unlock()
 
 	keyPartial := false
+	appStartHidden := false
 	eligible := make([]uint32, 0, len(idxs))
 	toDecode := make([]uint32, 0, len(idxs))
 	for _, g := range idxs {
@@ -1122,6 +1168,10 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 			continue
 		}
 		if !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+			continue
+		}
+		if v.isLaterPauseMetaAtAppStart(meta) {
+			appStartHidden = true
 			continue
 		}
 		eligible = append(eligible, g)
@@ -1194,7 +1244,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 
 	if len(missingIdxs) == 0 {
 		admitted = true
-		return nil, eligible, keyPartial, false, reservedNow, myResGen, true, nil
+		return nil, eligible, appStartHidden, false, reservedNow, myResGen, true, nil
 	}
 	slices.Sort(missingIdxs)
 	missingIdxs = slices.Compact(missingIdxs)
@@ -1246,7 +1296,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		}
 	}
 	admitted = true
-	return decoded, eligible, keyPartial, false, reservedNow, myResGen, true, nil
+	return decoded, eligible, appStartHidden, false, reservedNow, myResGen, true, nil
 }
 
 // sameEqualCohortRequest reports whether a and b carry the exact same
@@ -1478,6 +1528,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			return nil, 0, 0, false, err
 		}
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+			continue
+		}
+		if v.isLaterPauseMetaAtAppStart(meta) {
 			continue
 		}
 		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
@@ -1899,6 +1952,8 @@ func (w *ExactPoolWindow) resetAdmittedStateLocked() {
 	w.residentBytesAtom.Store(0)
 	w.admitOrder = w.admitOrder[:0]
 	clear(w.completeKeys)
+	w.appStartCompleteView = nil
+	w.appStartCompleteKeys = nil
 	clear(w.giantKeys)
 	w.openTestPartialGiantView = nil
 	w.openTestPartialGiantKeys = nil
@@ -2259,6 +2314,8 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 			}
 		}
 		w.completeKeys = make(map[string]struct{})
+		w.appStartCompleteView = nil
+		w.appStartCompleteKeys = nil
 		if keptGiantKey != "" {
 			w.completeKeys[keptGiantKey] = struct{}{}
 		}

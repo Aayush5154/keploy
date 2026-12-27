@@ -7692,6 +7692,13 @@ func (p *Proxy) SetAppStartRecordingSource(src func(kind models.Kind, keys []str
 	return p.stageOn("appStartRecordingSource", func(m *MockManager) { m.SetAppStartRecordingSource(src) })
 }
 
+// SetAppStartRecordingMetaSource installs the metadata-filtering companion to
+// SetAppStartRecordingSource so app-start walks skip later-pause per-test
+// entries in zero gob decodes on both flat and segmented compact indexes.
+func (p *Proxy) SetAppStartRecordingMetaSource(src RecordingMetaSource) error {
+	return p.stageOn("appStartRecordingMetaSource", func(m *MockManager) { m.SetAppStartRecordingMetaSource(src) })
+}
+
 // SetAppStartDiskSource implements agent.AppStartDiskSourceSetter (exact.go).
 func (p *Proxy) SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error {
 	return p.stageOn("appStartDiskSource", func(m *MockManager) { m.SetAppStartDiskSource(src, allStagedOnDisk) })

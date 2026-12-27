@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"runtime/debug"
@@ -136,9 +137,10 @@ type UnfilteredWindow struct {
 
 	// admitOrder tracks FIFO/LRU eviction order for non-pinned, non-mapped
 	// W_admit members; evicted ONLY at test boundaries when inFlight == 0.
-	admitOrder   []uint32
-	completeKeys map[string]struct{}
-	giantKeys    map[string]struct{}
+	admitOrder     []uint32
+	completeKeys   map[string]struct{}
+	giantKeys      map[string]struct{}
+	ensureInFlight map[string]*ensureFlight
 
 	// published is true once this UnfilteredWindow has published its initial
 	// resident trees onto MockManager; a brand-new window (e.g. LoadGen refresh
@@ -167,6 +169,9 @@ type UnfilteredWindow struct {
 	// lastSlideRemoved reports whether the most recent slideForTest evicted or
 	// dropped any entry from m.unfiltered (read under MockManager.swapMu).
 	lastSlideRemoved bool
+
+	streamGen     atomic.Uint64
+	cohortStreams sharedOffHeapStreamHub[*models.Mock]
 }
 
 // NewUnfilteredWindow creates a Pass-2 unfiltered window backed by store with
@@ -282,6 +287,7 @@ func (w *UnfilteredWindow) SetReplaced(replaced map[string]struct{}) {
 		next[k] = true
 	}
 	w.replacedNames = next
+	w.streamGen.Add(1)
 }
 
 // estimateDecodedMockBytes returns a conservative Go-heap estimate for one
@@ -705,6 +711,7 @@ func (w *UnfilteredWindow) buildInitialResident(setGen uint64, applyMapping bool
 // Caller holds MockManager.swapMu.
 func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockMapping []string, start, end, firstStart time.Time, setGen uint64, readThroughOut *[]readThroughStaged) (map[models.Kind]struct{}, error) {
 	w.slideCount.Add(1)
+	w.streamGen.Add(1)
 	touched := make(map[models.Kind]struct{})
 
 	// Compute hard floor [floorLo, floorHi) = [start-EdgeSkew, end+EdgeSkew].
@@ -1372,31 +1379,72 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil
 	}
-	w.mu.Lock()
-	if w.pinnedKinds[kind] {
-		w.mu.Unlock()
-		return nil
-	}
 	var missingKeys []string
 	var missingComposite []string
-	for _, k := range keys {
-		if k == "" {
+	var myFlight *ensureFlight
+	for {
+		w.mu.Lock()
+		if w.pinnedKinds[kind] {
+			w.mu.Unlock()
+			return nil
+		}
+		missingKeys = missingKeys[:0]
+		missingComposite = missingComposite[:0]
+		var waitFlights []*ensureFlight
+		seenKey := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			if _, dup := seenKey[k]; dup {
+				continue
+			}
+			seenKey[k] = struct{}{}
+			ck := string(kind) + "\x00" + k
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			if _, giant := w.giantKeys[ck]; giant {
+				continue
+			}
+			if fl := w.ensureInFlight[ck]; fl != nil {
+				waitFlights = append(waitFlights, fl)
+				continue
+			}
+			missingKeys = append(missingKeys, k)
+			missingComposite = append(missingComposite, ck)
+		}
+		if len(waitFlights) > 0 {
+			w.mu.Unlock()
+			for _, fl := range waitFlights {
+				<-fl.done
+			}
 			continue
 		}
-		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; done {
-			continue
+		if len(missingKeys) == 0 {
+			w.mu.Unlock()
+			return nil
 		}
-		if _, giant := w.giantKeys[ck]; giant {
-			continue
+		myFlight = &ensureFlight{done: make(chan struct{})}
+		if w.ensureInFlight == nil {
+			w.ensureInFlight = make(map[string]*ensureFlight, len(missingComposite))
 		}
-		missingKeys = append(missingKeys, k)
-		missingComposite = append(missingComposite, ck)
+		for _, ck := range missingComposite {
+			w.ensureInFlight[ck] = myFlight
+		}
+		w.mu.Unlock()
+		break
 	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil
-	}
+	defer func() {
+		w.mu.Lock()
+		for _, ck := range missingComposite {
+			if w.ensureInFlight[ck] == myFlight {
+				delete(w.ensureInFlight, ck)
+			}
+		}
+		w.mu.Unlock()
+		close(myFlight.done)
+	}()
 
 	// Evaluate each missing key independently using O(log bucket) WindowKeySummary
 	// first: small/normal cohorts (<= giantCohortThreshold) are admitted into
@@ -1592,11 +1640,17 @@ type unfilteredDeferredStream struct {
 	tsStrict     bool
 }
 
-// StreamOffHeapCohort streams off-heap mocks for keys in bounded chunks of
-// chunkSize as transient matcher input (never inserted into m.unfiltered) when
-// EnsureCohort deferred a giant cohort (> giantCohortThreshold).
+// StreamOffHeapCohort streams off-heap mocks for keys in progressive bounded
+// chunks (64 -> 128 -> ... -> chunkSize) as transient matcher input (never
+// inserted into m.unfiltered) when EnsureCohort deferred a giant cohort.
 func (w *UnfilteredWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	_, _, err := w.streamOffHeapCohortPrimary(m, kind, keys, chunkSize, nil, visit)
+	return w.StreamOffHeapCohortCtx(context.Background(), m, kind, keys, chunkSize, visit)
+}
+
+// StreamOffHeapCohortCtx streams off-heap mocks like StreamOffHeapCohort while
+// honoring ctx cancellation.
+func (w *UnfilteredWindow) StreamOffHeapCohortCtx(ctx context.Context, m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, err := w.streamOffHeapCohortPrimaryCtx(ctx, m, kind, keys, chunkSize, nil, visit)
 	return err
 }
 
@@ -1608,11 +1662,26 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 	deferName func(name string) bool,
 	visit func(chunk []*models.Mock) bool,
 ) (*unfilteredDeferredStream, bool, error) {
+	return w.streamOffHeapCohortPrimaryCtx(context.Background(), m, kind, keys, chunkSize, deferName, visit)
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortPrimaryCtx(
+	ctx context.Context,
+	m *MockManager,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) (*unfilteredDeferredStream, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, true, ctx.Err()
+	}
 	if !w.published.Load() || len(keys) == 0 || !integrations.WindowKindEvictable(kind) {
 		return nil, false, nil
 	}
 	if chunkSize <= 0 {
-		chunkSize = 2048
+		chunkSize = sharedStreamMaxChunkCap
 	}
 	w.mu.Lock()
 	if w.pinnedKinds[kind] {
@@ -1627,34 +1696,6 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 		ck := string(kind) + "\x00" + k
 		if _, done := w.completeKeys[ck]; !done {
 			missingKeys = append(missingKeys, k)
-		}
-	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil, false, nil
-	}
-
-	var unionIdxs []uint32
-	for _, k := range missingKeys {
-		idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
-		if err != nil {
-			return nil, false, err
-		}
-		unionIdxs = append(unionIdxs, idxs...)
-	}
-	if len(unionIdxs) == 0 {
-		return nil, false, nil
-	}
-	if len(unionIdxs) > 1 {
-		slices.Sort(unionIdxs)
-		unionIdxs = slices.Compact(unionIdxs)
-	}
-
-	w.mu.Lock()
-	var offIdxs []uint32
-	for _, g := range unionIdxs {
-		if _, ok := w.resident[g]; !ok {
-			offIdxs = append(offIdxs, g)
 		}
 	}
 	applyMapping := w.applyMapping
@@ -1673,31 +1714,72 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 			replacedCopy[k] = v
 		}
 	}
+	streamGen := w.streamGen.Load()
 	w.mu.Unlock()
-	if len(offIdxs) == 0 {
+	if len(missingKeys) == 0 {
 		return nil, false, nil
 	}
-
-	primaryIdxs := offIdxs
-	var deferredIdxs []uint32
-	if deferName != nil {
-		primaryIdxs = make([]uint32, 0, len(offIdxs))
-		for _, g := range offIdxs {
-			meta, ok, err := w.store.LookupEntryMetaAt(int(g))
-			if err != nil {
-				return nil, false, err
-			}
-			if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
-				continue
-			}
-			if meta.Name != "" && deferName(meta.Name) {
-				deferredIdxs = append(deferredIdxs, g)
-				continue
-			}
-			primaryIdxs = append(primaryIdxs, g)
-		}
-	}
 	setGen := m.setGen.Load()
+	canonKeys := canonicalSharedKeys(missingKeys)
+
+	lookupOffIdxs := func() ([]uint32, error) {
+		var unionIdxs []uint32
+		for _, k := range missingKeys {
+			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+			if err != nil {
+				return nil, err
+			}
+			unionIdxs = append(unionIdxs, idxs...)
+		}
+		if len(unionIdxs) == 0 {
+			return nil, nil
+		}
+		if len(unionIdxs) > 1 {
+			slices.Sort(unionIdxs)
+			unionIdxs = slices.Compact(unionIdxs)
+		}
+		w.mu.Lock()
+		var offIdxs []uint32
+		for _, g := range unionIdxs {
+			if _, ok := w.resident[g]; !ok {
+				offIdxs = append(offIdxs, g)
+			}
+		}
+		w.mu.Unlock()
+		return offIdxs, nil
+	}
+
+	if deferName == nil {
+		stopped, err := w.streamOffHeapSharedLookup(ctx, kind, canonKeys, "all", streamGen, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, lookupOffIdxs, visit)
+		if err != nil {
+			return nil, false, err
+		}
+		return nil, stopped, nil
+	}
+
+	offIdxs, err := lookupOffIdxs()
+	if err != nil || len(offIdxs) == 0 {
+		return nil, false, err
+	}
+	primaryIdxs := make([]uint32, 0, len(offIdxs))
+	var deferredIdxs []uint32
+	for _, g := range offIdxs {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok || meta.Kind != kind || replacedCopy[meta.Name] {
+			continue
+		}
+		if meta.Name != "" && deferName(meta.Name) {
+			deferredIdxs = append(deferredIdxs, g)
+			continue
+		}
+		primaryIdxs = append(primaryIdxs, g)
+	}
 	var defState *unfilteredDeferredStream
 	if len(deferredIdxs) > 0 {
 		defState = &unfilteredDeferredStream{
@@ -1711,7 +1793,14 @@ func (w *UnfilteredWindow) streamOffHeapCohortPrimary(
 			tsStrict:     tsStrict,
 		}
 	}
-	stopped, err := w.streamOffHeapIdxs(kind, primaryIdxs, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, visit)
+	if len(primaryIdxs) == 0 {
+		return defState, false, nil
+	}
+	phase := "all"
+	if len(deferredIdxs) > 0 {
+		phase = "part:" + fingerprintUint32s(primaryIdxs)
+	}
+	stopped, err := w.streamOffHeapIdxsCtx(ctx, kind, canonKeys, phase, streamGen, primaryIdxs, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, visit)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1724,14 +1813,81 @@ func (w *UnfilteredWindow) streamOffHeapCohortDeferred(
 	chunkSize int,
 	visit func(chunk []*models.Mock) bool,
 ) (bool, error) {
+	return w.streamOffHeapCohortDeferredCtx(context.Background(), kind, def, chunkSize, visit)
+}
+
+func (w *UnfilteredWindow) streamOffHeapCohortDeferredCtx(
+	ctx context.Context,
+	kind models.Kind,
+	def *unfilteredDeferredStream,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return true, ctx.Err()
+	}
 	if !w.published.Load() || def == nil || len(def.idxs) == 0 || !integrations.WindowKindEvictable(kind) {
 		return false, nil
 	}
-	return w.streamOffHeapIdxs(kind, def.idxs, chunkSize, def.setGen, def.applyMapping, def.mappingCopy, def.tsStart, def.tsEnd, def.tsFirstStart, def.tsStrict, visit)
+	return w.streamOffHeapIdxsCtx(ctx, kind, "deferred", "def:"+fingerprintUint32s(def.idxs), w.streamGen.Load(), def.idxs, chunkSize, def.setGen, def.applyMapping, def.mappingCopy, def.tsStart, def.tsEnd, def.tsFirstStart, def.tsStrict, visit)
 }
 
-func (w *UnfilteredWindow) streamOffHeapIdxs(
+func (w *UnfilteredWindow) streamOffHeapSharedLookup(
+	ctx context.Context,
 	kind models.Kind,
+	canonKeys, phase string,
+	streamGen uint64,
+	chunkSize int,
+	setGen uint64,
+	applyMapping bool,
+	mappingCopy map[string]bool,
+	tsStart, tsEnd, tsFirstStart time.Time,
+	tsStrict bool,
+	lookupOffIdxs func() ([]uint32, error),
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if chunkSize <= 0 {
+		chunkSize = sharedStreamMaxChunkCap
+	}
+	avgBytes := w.estimateAvgMockBytes()
+	runPass := func(filterPass int) (bool, error) {
+		sKey := sharedStreamKey{
+			setGen: setGen,
+			pubGen: streamGen,
+			kind:   kind,
+			keys:   canonKeys,
+			scope:  fmt.Sprintf("uf:map=%t:st=%t:%d:%d", applyMapping, tsStrict, tsStart.UnixNano(), tsEnd.UnixNano()),
+			phase:  fmt.Sprintf("%s:p%d", phase, filterPass),
+		}
+		return w.cohortStreams.run(ctx, sKey, chunkSize, func(
+			stopCh <-chan struct{},
+			emit func(items []*models.Mock, estBytes int64) (bool, error),
+			acquire func(wantBytes int64) (int64, error),
+			adjust func(reserved, actual int64) int64,
+			release func(held int64),
+		) error {
+			idxs, err := lookupOffIdxs()
+			if err != nil || len(idxs) == 0 {
+				return err
+			}
+			return w.produceOffHeapIdxs(stopCh, kind, idxs, filterPass, setGen, avgBytes, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, emit, acquire, adjust, release)
+		}, visit)
+	}
+	if applyMapping {
+		return runPass(0)
+	}
+	stopped, err := runPass(1)
+	if err != nil || stopped {
+		return stopped, err
+	}
+	return runPass(2)
+}
+
+func (w *UnfilteredWindow) streamOffHeapIdxsCtx(
+	ctx context.Context,
+	kind models.Kind,
+	canonKeys, phase string,
+	streamGen uint64,
 	idxs []uint32,
 	chunkSize int,
 	setGen uint64,
@@ -1744,56 +1900,82 @@ func (w *UnfilteredWindow) streamOffHeapIdxs(
 	if len(idxs) == 0 {
 		return false, nil
 	}
-	if chunkSize <= 0 {
-		chunkSize = 2048
-	}
-	streamPass := func(filterPass int) (bool, error) {
-		for pos := 0; pos < len(idxs); pos += chunkSize {
-			end := pos + chunkSize
-			if end > len(idxs) {
-				end = len(idxs)
-			}
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
-			if err != nil {
-				return false, err
-			}
-			chunk := make([]*models.Mock, 0, len(decoded))
-			w.mu.Lock()
-			for _, im := range decoded {
-				if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
-					continue
-				}
-				mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
-				if !ok {
-					continue
-				}
-				if filterPass == 1 && mk.TestModeInfo.SortOrder >= 0 {
-					continue
-				}
-				if filterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
-					continue
-				}
-				chunk = append(chunk, mk)
-			}
-			w.mu.Unlock()
-			if len(chunk) > 0 && !visit(chunk) {
-				return true, nil
-			}
+	return w.streamOffHeapSharedLookup(ctx, kind, canonKeys, phase, streamGen, chunkSize, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, func() ([]uint32, error) {
+		return idxs, nil
+	}, visit)
+}
+
+func (w *UnfilteredWindow) produceOffHeapIdxs(
+	stopCh <-chan struct{},
+	kind models.Kind,
+	idxs []uint32,
+	filterPass int,
+	setGen uint64,
+	avgBytes int64,
+	applyMapping bool,
+	mappingCopy map[string]bool,
+	tsStart, tsEnd, tsFirstStart time.Time,
+	tsStrict bool,
+	emit func(items []*models.Mock, estBytes int64) (bool, error),
+	acquire func(wantBytes int64) (int64, error),
+	adjust func(reserved, actual int64) int64,
+	release func(held int64),
+) error {
+	step := 0
+	for pos := 0; pos < len(idxs); {
+		select {
+		case <-stopCh:
+			return errSharedStreamStopped
+		default:
 		}
-		return false, nil
+		sz := progressiveChunkSize(step, sharedStreamMaxChunkCap)
+		end := pos + sz
+		if end > len(idxs) {
+			end = len(idxs)
+		}
+		want := int64(end-pos) * avgBytes
+		reserved, aErr := acquire(want)
+		if aErr != nil {
+			return aErr
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
+		pos = end
+		if err != nil {
+			release(reserved)
+			return err
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		w.mu.Lock()
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind || w.replacedNames[im.Mock.Name] {
+				continue
+			}
+			mk, _, _, ok := w.stampAdmittedMockLocked(im, setGen, applyMapping, mappingCopy, tsStart, tsEnd, tsFirstStart, tsStrict, true)
+			if !ok {
+				continue
+			}
+			if filterPass == 1 && mk.TestModeInfo.SortOrder >= 0 {
+				continue
+			}
+			if filterPass == 2 && mk.TestModeInfo.SortOrder < 0 {
+				continue
+			}
+			mk.MarkPooled()
+			chunk = append(chunk, mk)
+		}
+		w.mu.Unlock()
+		actual := adjust(reserved, estimateDecodedMocksChunkBytes(chunk))
+		if len(chunk) == 0 {
+			release(actual)
+			continue
+		}
+		step++
+		keep, eErr := emit(chunk, actual)
+		if eErr != nil || !keep {
+			return eErr
+		}
 	}
-	if applyMapping {
-		return streamPass(0)
-	}
-	// In timestamp mode, filtered-partition mocks carry negative SortOrder
-	// (g - N) and sort strictly ahead of unfiltered-partition mocks (g + 1).
-	// Stream in two O(chunkSize) passes so callers (MySQL giant-cohort merge,
-	// DNS giant-cohort cap) observe exact canonical (SortOrder, ID) order.
-	stopped, err := streamPass(1)
-	if err != nil || stopped {
-		return stopped, err
-	}
-	return streamPass(2)
+	return nil
 }
 
 // AdmitServedMock inserts ONE served mock (selected from a transient
@@ -1828,22 +2010,23 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		return nil
 	}
 	_, isPin := w.pinnedIdxs[ug]
-	est := estimateDecodedMockBytes(mk)
-	mk.MarkPooled()
+	admitted := *mk
+	est := estimateDecodedMockBytes(&admitted)
+	admitted.MarkPooled()
 	w.resident[ug] = windowResidentRec{
 		globalIdx:       ug,
-		name:            mk.Name,
-		kind:            mk.Kind,
-		key:             mk.TestModeInfo,
+		name:            admitted.Name,
+		kind:            admitted.Kind,
+		key:             admitted.TestModeInfo,
 		preSetSortOrder: meta.PreSetSortOrder,
 		origLifetime:    origLifetime,
 		estBytes:        est,
 		isPinned:        isPin,
 	}
-	if mk.Name != "" {
-		w.residentByName[mk.Name] = ug
+	if admitted.Name != "" {
+		w.residentByName[admitted.Name] = ug
 	}
-	w.residentByKind[mk.Kind]++
+	w.residentByKind[admitted.Kind]++
 	w.residentBytes += est
 	w.residentBytesAtom.Store(w.residentBytes)
 	if !isPin {
@@ -1858,7 +2041,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		w.warnOverrunLocked("giant_cohort_served_admit")
 	}
 	w.noteMidTestHeapPressure()
-	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	entry := []treeBatchEntry{{key: admitted.TestModeInfo, mk: &admitted}}
 	m.treesMu.Lock()
 	if m.unfiltered == nil {
 		m.unfiltered = NewTreeDb(customComparator)
@@ -1873,14 +2056,14 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		m.unfiltered.insertBatchIncremental(entry)
 	}
 	m.noteWindowAdmitted(entry)
-	kt := m.unfilteredByKind[mk.Kind]
+	kt := m.unfilteredByKind[admitted.Kind]
 	if kt == nil {
 		kt = newTreeDbUnindexed(customComparator)
-		m.unfilteredByKind[mk.Kind] = kt
+		m.unfilteredByKind[admitted.Kind] = kt
 	}
 	kt.insertBatchIncremental(entry)
-	if mk.Kind == models.DNS {
-		m.appendStatelessDNSLocked(mk)
+	if admitted.Kind == models.DNS {
+		m.appendStatelessDNSLocked(&admitted)
 	}
 	m.treesMu.Unlock()
 	w.mu.Unlock()
@@ -2195,6 +2378,7 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 		w.evictCount.Add(int64(len(evictKeysGlobal)))
 		w.completeKeys = make(map[string]struct{})
 		w.giantKeys = make(map[string]struct{})
+		w.streamGen.Add(1)
 		w.overrunWarnedThisTest = false
 		m.treesMu.Lock()
 		if m.activeUnfilteredWindow() == w {
@@ -2242,6 +2426,9 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 		}
 	}
 	w.mu.Unlock()
+	if len(evictKeysGlobal) > 0 {
+		w.cohortStreams.cancelAll()
+	}
 }
 
 // KindActive reports whether kind currently has active Pass-2 windowing

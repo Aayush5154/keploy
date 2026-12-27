@@ -83,6 +83,14 @@ type ExactPoolWindow struct {
 	admitOrder                        []uint32
 	completeKeys                      map[string]struct{}
 	giantKeys                         map[string]struct{}
+	ensureInFlight                    map[string]*ensureFlight
+
+	cohortStreams sharedOffHeapStreamHub[*models.Mock]
+	bgStreams     sharedOffHeapStreamHub[models.BackgroundRecording]
+}
+
+type ensureFlight struct {
+	done chan struct{}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -367,33 +375,80 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 	if v == nil {
 		return nil
 	}
-	w.mu.Lock()
-	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
-		w.mu.Unlock()
-		return nil
-	}
-	setGen := m.setGen.Load()
-	pubGen := w.publishGen.Load()
+	scopeTag := v.test
+	var setGen, pubGen uint64
 	var missingKeys []string
 	var missingComposite []string
-	for _, k := range keys {
-		if k == "" {
+	var flightKeys []string
+	var myFlight *ensureFlight
+	for {
+		w.mu.Lock()
+		if !w.isActiveFor(m) || w.pinnedKinds[kind] {
+			w.mu.Unlock()
+			return nil
+		}
+		setGen = m.setGen.Load()
+		pubGen = w.publishGen.Load()
+		missingKeys = missingKeys[:0]
+		missingComposite = missingComposite[:0]
+		flightKeys = flightKeys[:0]
+		var waitFlights []*ensureFlight
+		seenKey := make(map[string]struct{}, len(keys))
+		for _, k := range keys {
+			if k == "" {
+				continue
+			}
+			if _, dup := seenKey[k]; dup {
+				continue
+			}
+			seenKey[k] = struct{}{}
+			ck := string(kind) + "\x00" + k
+			if _, done := w.completeKeys[ck]; done {
+				continue
+			}
+			if _, giant := w.giantKeys[ck]; giant {
+				continue
+			}
+			fk := scopeTag + "\x00" + ck
+			if fl := w.ensureInFlight[fk]; fl != nil {
+				waitFlights = append(waitFlights, fl)
+				continue
+			}
+			missingKeys = append(missingKeys, k)
+			missingComposite = append(missingComposite, ck)
+			flightKeys = append(flightKeys, fk)
+		}
+		if len(waitFlights) > 0 {
+			w.mu.Unlock()
+			for _, fl := range waitFlights {
+				<-fl.done
+			}
 			continue
 		}
-		ck := string(kind) + "\x00" + k
-		if _, done := w.completeKeys[ck]; done {
-			continue
+		if len(missingKeys) == 0 {
+			w.mu.Unlock()
+			return nil
 		}
-		if _, giant := w.giantKeys[ck]; giant {
-			continue
+		myFlight = &ensureFlight{done: make(chan struct{})}
+		if w.ensureInFlight == nil {
+			w.ensureInFlight = make(map[string]*ensureFlight, len(flightKeys))
 		}
-		missingKeys = append(missingKeys, k)
-		missingComposite = append(missingComposite, ck)
+		for _, fk := range flightKeys {
+			w.ensureInFlight[fk] = myFlight
+		}
+		w.mu.Unlock()
+		break
 	}
-	w.mu.Unlock()
-	if len(missingKeys) == 0 {
-		return nil
-	}
+	defer func() {
+		w.mu.Lock()
+		for _, fk := range flightKeys {
+			if w.ensureInFlight[fk] == myFlight {
+				delete(w.ensureInFlight, fk)
+			}
+		}
+		w.mu.Unlock()
+		close(myFlight.done)
+	}()
 
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
 	var unionIdxs []uint32
@@ -587,27 +642,53 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 }
 
 // StreamOffHeapCohort streams off-heap outside-pool mocks for deferred giant
-// cohorts (or coarse-key fallback scans) in bounded chunks using
+// cohorts (or coarse-key fallback scans) in bounded progressive chunks using
 // m.activeReadView() without inserting them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return w.StreamOffHeapCohortCtx(context.Background(), m, kind, keys, chunkSize, visit)
+}
+
+// StreamOffHeapCohortCtx streams off-heap outside-pool mocks like
+// StreamOffHeapCohort while honoring ctx cancellation.
+func (w *ExactPoolWindow) StreamOffHeapCohortCtx(ctx context.Context, m *MockManager, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
 	if m == nil {
 		return nil
 	}
-	return w.StreamOffHeapCohortIn(m, m.activeReadView(), kind, keys, chunkSize, visit)
+	return w.StreamOffHeapCohortInCtx(ctx, m, m.activeReadView(), kind, keys, chunkSize, visit)
 }
 
 // StreamOffHeapCohortIn streams off-heap outside-pool mocks visible in v (the
-// call's read view) for deferred giant cohorts in bounded chunks without
-// inserting them into m.startup.
+// call's read view) for deferred giant cohorts in bounded progressive chunks
+// without inserting them into m.startup.
 func (w *ExactPoolWindow) StreamOffHeapCohortIn(m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	_, _, err := w.streamOffHeapCohortPrimaryIn(m, v, kind, keys, chunkSize, nil, visit)
+	return w.StreamOffHeapCohortInCtx(context.Background(), m, v, kind, keys, chunkSize, visit)
+}
+
+// StreamOffHeapCohortInCtx streams off-heap outside-pool mocks visible in v
+// while honoring ctx cancellation.
+func (w *ExactPoolWindow) StreamOffHeapCohortInCtx(ctx context.Context, m *MockManager, v *exactView, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	_, _, _, _, err := w.streamOffHeapCohortPrimaryInCtx(ctx, m, v, kind, keys, chunkSize, nil, visit)
 	return err
 }
 
-// streamOffHeapCohortPrimaryIn streams non-deferred off-heap outside-pool mocks
-// visible in v (the call's read view) in bounded chunks while recording the
-// exact global indexes of any mocks whose metadata name matches deferName
-// without decoding them.
+func (w *ExactPoolWindow) estimateAvgMockBytes() int64 {
+	if w == nil || w.totalCount <= 0 || w.store == nil {
+		return 3072
+	}
+	avg := w.store.EstimatedDecodedBytes() / int64(w.totalCount)
+	if avg < 3072 {
+		return 3072
+	}
+	return avg
+}
+
+func exactPoolScopeTag(v *exactView) string {
+	if v == nil || v.test == "" {
+		return "outside"
+	}
+	return fmt.Sprintf("test:%s:%p", v.test, v)
+}
+
 func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	m *MockManager,
 	v *exactView,
@@ -616,20 +697,41 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	chunkSize int,
 	deferName func(name string) bool,
 	visit func(chunk []*models.Mock) bool,
-) ([]uint32, bool, error) {
+) ([]uint32, uint64, uint64, bool, error) {
+	return w.streamOffHeapCohortPrimaryInCtx(context.Background(), m, v, kind, keys, chunkSize, deferName, visit)
+}
+
+// streamOffHeapCohortPrimaryInCtx streams non-deferred off-heap outside-pool
+// mocks visible in v in progressive shared chunks (64 -> 128 -> ... -> 2048)
+// bounded by the process-wide decoded-bytes budget while recording the exact
+// global indexes of any mocks whose metadata name matches deferName without
+// decoding them.
+func (w *ExactPoolWindow) streamOffHeapCohortPrimaryInCtx(
+	ctx context.Context,
+	m *MockManager,
+	v *exactView,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visit func(chunk []*models.Mock) bool,
+) ([]uint32, uint64, uint64, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, 0, true, ctx.Err()
+	}
 	if !w.isActiveFor(m) || len(keys) == 0 || !ExactPoolKeyPagedKind(kind) {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	if v == nil {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	if chunkSize <= 0 {
-		chunkSize = 2048
+		chunkSize = sharedStreamMaxChunkCap
 	}
 	w.mu.Lock()
 	if !w.isActiveFor(m) || w.pinnedKinds[kind] {
 		w.mu.Unlock()
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 	setGen := m.setGen.Load()
 	pubGen := w.publishGen.Load()
@@ -645,55 +747,168 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 	}
 	w.mu.Unlock()
 	if len(missingKeys) == 0 {
-		return nil, false, nil
+		return nil, 0, 0, false, nil
 	}
 
+	canonKeys := canonicalSharedKeys(missingKeys)
+	scopeTag := exactPoolScopeTag(v)
 	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
-	var unionIdxs []uint32
-	if useReqKeys {
-		idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
-		if err != nil {
-			return nil, false, err
-		}
-		unionIdxs = idxs
-	} else {
-		for _, k := range missingKeys {
-			idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+	avgBytes := w.estimateAvgMockBytes()
+
+	lookupOffIdxs := func() ([]uint32, error) {
+		var unionIdxs []uint32
+		if useReqKeys {
+			idxs, err := w.store.LookupRequestKeyGlobalIdxs(kind, missingKeys)
 			if err != nil {
-				return nil, false, err
+				return nil, err
 			}
-			unionIdxs = append(unionIdxs, idxs...)
+			unionIdxs = idxs
+		} else {
+			for _, k := range missingKeys {
+				idxs, err := w.store.LookupWindowKeyGlobalIdxs(k)
+				if err != nil {
+					return nil, err
+				}
+				unionIdxs = append(unionIdxs, idxs...)
+			}
 		}
-	}
-	if len(unionIdxs) == 0 {
-		return nil, false, nil
-	}
-	if len(unionIdxs) > 1 {
-		slices.Sort(unionIdxs)
-		unionIdxs = slices.Compact(unionIdxs)
+		if len(unionIdxs) == 0 {
+			return nil, nil
+		}
+		if len(unionIdxs) > 1 {
+			slices.Sort(unionIdxs)
+			unionIdxs = slices.Compact(unionIdxs)
+		}
+		w.mu.Lock()
+		var offIdxs []uint32
+		for _, g := range unionIdxs {
+			if _, ok := w.resident[g]; !ok {
+				offIdxs = append(offIdxs, g)
+			}
+		}
+		w.mu.Unlock()
+		return offIdxs, nil
 	}
 
-	w.mu.Lock()
-	var offIdxs []uint32
-	for _, g := range unionIdxs {
-		if _, ok := w.resident[g]; !ok {
-			offIdxs = append(offIdxs, g)
+	if deferName == nil {
+		sKey := sharedStreamKey{
+			setGen: setGen,
+			pubGen: pubGen,
+			kind:   kind,
+			keys:   canonKeys,
+			scope:  scopeTag,
+			phase:  "all",
 		}
-	}
-	w.mu.Unlock()
-	if len(offIdxs) == 0 {
-		return nil, false, nil
+		stopped, err := w.cohortStreams.run(ctx, sKey, chunkSize, func(
+			stopCh <-chan struct{},
+			emit func(items []*models.Mock, estBytes int64) (bool, error),
+			acquire func(wantBytes int64) (int64, error),
+			adjust func(reserved, actual int64) int64,
+			release func(held int64),
+		) error {
+			offIdxs, err := lookupOffIdxs()
+			if err != nil || len(offIdxs) == 0 {
+				return err
+			}
+			step := 0
+			target := progressiveChunkSize(step, sharedStreamMaxChunkCap)
+			batch := make([]uint32, 0, target)
+			flush := func() (bool, error) {
+				if len(batch) == 0 {
+					return true, nil
+				}
+				if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+					batch = batch[:0]
+					return false, nil
+				}
+				want := int64(len(batch)) * avgBytes
+				reserved, aErr := acquire(want)
+				if aErr != nil {
+					batch = batch[:0]
+					return false, aErr
+				}
+				decoded, dErr := w.store.LoadGlobalIdxsWithIdx(batch)
+				batch = batch[:0]
+				if dErr != nil {
+					release(reserved)
+					return false, dErr
+				}
+				if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+					release(reserved)
+					return false, nil
+				}
+				chunk := make([]*models.Mock, 0, len(decoded))
+				for _, im := range decoded {
+					if im.Mock == nil || im.Mock.Kind != kind {
+						continue
+					}
+					stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+					chunk = append(chunk, im.Mock)
+				}
+				actual := adjust(reserved, estimateDecodedMocksChunkBytes(chunk))
+				if len(chunk) == 0 {
+					release(actual)
+					return true, nil
+				}
+				step++
+				target = progressiveChunkSize(step, sharedStreamMaxChunkCap)
+				return emit(chunk, actual)
+			}
+			for _, g := range offIdxs {
+				select {
+				case <-stopCh:
+					return errSharedStreamStopped
+				default:
+				}
+				if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+					return nil
+				}
+				meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+				if mErr != nil {
+					return mErr
+				}
+				if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
+					continue
+				}
+				if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+					continue
+				}
+				if startupHasName(m, meta.Name) {
+					continue
+				}
+				batch = append(batch, g)
+				if len(batch) >= target {
+					keep, fErr := flush()
+					if fErr != nil || !keep {
+						return fErr
+					}
+				}
+			}
+			_, fErr := flush()
+			return fErr
+		}, visit)
+		return nil, setGen, pubGen, stopped, err
 	}
 
-	var batch []uint32
+	// Partitioned path (deferName != nil): classify metadata without decoding so
+	// deferred mocks incur 0 decodes if phase 1 stops early, while still sharing
+	// the primary decode walk across concurrent callers.
+	offIdxs, err := lookupOffIdxs()
+	if err != nil || len(offIdxs) == 0 {
+		return nil, 0, 0, false, err
+	}
+	primaryIdxs := make([]uint32, 0, len(offIdxs))
 	var deferred []uint32
 	for _, g := range offIdxs {
-		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil, false, nil
+		if ctx != nil && ctx.Err() != nil {
+			return nil, 0, 0, true, ctx.Err()
 		}
-		meta, ok, err := w.store.LookupEntryMetaAt(int(g))
-		if err != nil {
-			return nil, false, err
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return nil, 0, 0, false, nil
+		}
+		meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+		if mErr != nil {
+			return nil, 0, 0, false, mErr
 		}
 		if !ok || meta.Kind != kind || !w.hasPoolEntry(meta.Name, meta.PlaceTsNano) {
 			continue
@@ -704,19 +919,87 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		if startupHasName(m, meta.Name) {
 			continue
 		}
-		if deferName != nil && meta.Name != "" && deferName(meta.Name) {
+		if meta.Name != "" && deferName(meta.Name) {
 			deferred = append(deferred, g)
 			continue
 		}
-		batch = append(batch, g)
-		if len(batch) >= chunkSize {
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
-			batch = batch[:0]
-			if err != nil {
-				return nil, false, err
+		primaryIdxs = append(primaryIdxs, g)
+	}
+	if len(primaryIdxs) == 0 {
+		return deferred, setGen, pubGen, false, nil
+	}
+	phase := "all"
+	if len(deferred) > 0 {
+		phase = "part:" + fingerprintUint32s(primaryIdxs)
+	}
+	stopped, err := w.streamOffHeapIdxsShared(ctx, m, setGen, pubGen, kind, canonKeys, scopeTag, phase, primaryIdxs, chunkSize, visit)
+	return deferred, setGen, pubGen, stopped, err
+}
+
+func (w *ExactPoolWindow) streamOffHeapIdxsShared(
+	ctx context.Context,
+	m *MockManager,
+	setGen, pubGen uint64,
+	kind models.Kind,
+	canonKeys, scopeTag, phase string,
+	idxs []uint32,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
+		return false, nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = sharedStreamMaxChunkCap
+	}
+	avgBytes := w.estimateAvgMockBytes()
+	sKey := sharedStreamKey{
+		setGen: setGen,
+		pubGen: pubGen,
+		kind:   kind,
+		keys:   canonKeys,
+		scope:  scopeTag,
+		phase:  phase,
+	}
+	return w.cohortStreams.run(ctx, sKey, chunkSize, func(
+		stopCh <-chan struct{},
+		emit func(items []*models.Mock, estBytes int64) (bool, error),
+		acquire func(wantBytes int64) (int64, error),
+		adjust func(reserved, actual int64) int64,
+		release func(held int64),
+	) error {
+		step := 0
+		for pos := 0; pos < len(idxs); {
+			select {
+			case <-stopCh:
+				return errSharedStreamStopped
+			default:
 			}
 			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-				return nil, false, nil
+				return nil
+			}
+			sz := progressiveChunkSize(step, sharedStreamMaxChunkCap)
+			end := pos + sz
+			if end > len(idxs) {
+				end = len(idxs)
+			}
+			want := int64(end-pos) * avgBytes
+			reserved, aErr := acquire(want)
+			if aErr != nil {
+				return aErr
+			}
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
+			pos = end
+			if err != nil {
+				release(reserved)
+				return err
+			}
+			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				release(reserved)
+				return nil
 			}
 			chunk := make([]*models.Mock, 0, len(decoded))
 			for _, im := range decoded {
@@ -726,79 +1009,49 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
 				chunk = append(chunk, im.Mock)
 			}
-			if len(chunk) > 0 && !visit(chunk) {
-				return deferred, true, nil
-			}
-		}
-	}
-	if len(batch) > 0 {
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
-		if err != nil {
-			return nil, false, err
-		}
-		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil, false, nil
-		}
-		chunk := make([]*models.Mock, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
+			actual := adjust(reserved, estimateDecodedMocksChunkBytes(chunk))
+			if len(chunk) == 0 {
+				release(actual)
 				continue
 			}
-			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-			chunk = append(chunk, im.Mock)
+			step++
+			keep, eErr := emit(chunk, actual)
+			if eErr != nil || !keep {
+				return eErr
+			}
 		}
-		if len(chunk) > 0 && !visit(chunk) {
-			return deferred, true, nil
-		}
-	}
-	return deferred, false, nil
+		return nil
+	}, visit)
 }
 
 // streamOffHeapCohortIdxs decodes and yields only the specific off-heap global
-// indexes deferred by streamOffHeapCohortPrimaryIn in bounded chunks.
+// indexes deferred by streamOffHeapCohortPrimaryIn in bounded progressive
+// chunks, stopping cleanly if the window becomes inactive or setGen/pubGen
+// moved since phase 1.
 func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	m *MockManager,
+	setGen, pubGen uint64,
 	kind models.Kind,
 	idxs []uint32,
 	chunkSize int,
 	visit func(chunk []*models.Mock) bool,
 ) (bool, error) {
-	if !w.isActiveFor(m) || len(idxs) == 0 || !ExactPoolKeyPagedKind(kind) {
+	return w.streamOffHeapCohortIdxsCtx(context.Background(), m, setGen, pubGen, kind, idxs, chunkSize, visit)
+}
+
+func (w *ExactPoolWindow) streamOffHeapCohortIdxsCtx(
+	ctx context.Context,
+	m *MockManager,
+	setGen, pubGen uint64,
+	kind models.Kind,
+	idxs []uint32,
+	chunkSize int,
+	visit func(chunk []*models.Mock) bool,
+) (bool, error) {
+	if len(idxs) == 0 {
 		return false, nil
 	}
-	if chunkSize <= 0 {
-		chunkSize = 2048
-	}
-	setGen := m.setGen.Load()
-	pubGen := w.publishGen.Load()
-	for pos := 0; pos < len(idxs); pos += chunkSize {
-		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return false, nil
-		}
-		end := pos + chunkSize
-		if end > len(idxs) {
-			end = len(idxs)
-		}
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(idxs[pos:end])
-		if err != nil {
-			return false, err
-		}
-		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return false, nil
-		}
-		chunk := make([]*models.Mock, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
-				continue
-			}
-			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-			chunk = append(chunk, im.Mock)
-		}
-		if len(chunk) > 0 && !visit(chunk) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return w.streamOffHeapIdxsShared(ctx, m, setGen, pubGen, kind, "deferred", "idxs", "def:"+fingerprintUint32s(idxs), idxs, chunkSize, visit)
 }
 
 // AdmitServedMock inserts one giant-cohort served mock into m.startup so
@@ -848,25 +1101,28 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		w.mu.Unlock()
 		return nil
 	}
-	stampPoolWindowMock(mk, g, setGen)
-	est := estimateDecodedMockBytes(mk)
+	// Copy mk before stamping and inserting into m.startup so shared read-only
+	// chunks streamed to concurrent callers are never mutated in place.
+	admitted := *mk
+	stampPoolWindowMock(&admitted, g, setGen)
+	est := estimateDecodedMockBytes(&admitted)
 	w.resident[ug] = poolWindowRec{
 		globalIdx: ug,
-		name:      mk.Name,
-		kind:      mk.Kind,
-		key:       mk.TestModeInfo,
+		name:      admitted.Name,
+		kind:      admitted.Kind,
+		key:       admitted.TestModeInfo,
 		estBytes:  est,
 	}
-	if mk.Name != "" {
-		w.residentByName[mk.Name] = ug
+	if admitted.Name != "" {
+		w.residentByName[admitted.Name] = ug
 	}
-	w.residentByKind[mk.Kind]++
+	w.residentByKind[admitted.Kind]++
 	w.residentBytes += est
 	w.residentBytesAtom.Store(w.residentBytes)
 	w.admitOrder = append(w.admitOrder, ug)
 	w.admitCount.Add(1)
 
-	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	entry := []treeBatchEntry{{key: admitted.TestModeInfo, mk: &admitted}}
 	if m.startup == nil {
 		m.startup = NewTreeDb(customComparator)
 	}
@@ -874,8 +1130,8 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		m.startup.enableNameIndex()
 	}
 	m.startup.insertBatchIncremental(entry)
-	if mk.Kind == models.DNS {
-		m.appendStatelessDNSLocked(mk)
+	if admitted.Kind == models.DNS {
+		m.appendStatelessDNSLocked(&admitted)
 	}
 	m.notePoolWindowAdmitted(entry)
 	m.treesMu.Unlock()
@@ -1094,6 +1350,8 @@ func (w *ExactPoolWindow) ResetAdmittedStateOnly() {
 	w.resetAdmittedStateLocked()
 	w.publishGen.Add(1)
 	w.mu.Unlock()
+	w.cohortStreams.cancelAll()
+	w.bgStreams.cancelAll()
 }
 
 // ResetAdmitted drops all lazily admitted mocks from m.startup, DNS
@@ -1184,6 +1442,8 @@ func (w *ExactPoolWindow) ResetAdmitted(m *MockManager) {
 		m.treesMu.Unlock()
 	}
 	w.mu.Unlock()
+	w.cohortStreams.cancelAll()
+	w.bgStreams.cancelAll()
 
 	if removedFromMgr {
 		for k := range touched {
@@ -1227,10 +1487,21 @@ func (w *ExactPoolWindow) prevReqTimeBefore(globalIdx int, cur time.Time) time.T
 // StreamBackgroundRecordingsByKeys streams off-heap background recordings of
 // kind matching any of keys (or all off-heap entries of kind when keys is
 // empty, e.g. under urlNoise or envrewrite) whose name passes allowName in
-// bounded chunks of chunkSize (default 256), populating BackgroundRecording.From
-// without mutating MockManager trees or retaining decoded mocks in RAM. Stops
-// immediately when ctx is cancelled or visit returns false.
+// bounded progressive chunks (64 -> 128 -> ... -> chunkSize), bounded by the
+// process-wide decoded-bytes cap. Stops immediately when ctx is cancelled or
+// visit returns false.
 func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, kind models.Kind, keys []string, chunkSize int, allowName func(string) bool, visit func([]models.BackgroundRecording) bool) {
+	scopeTag := "bg:all"
+	if allowName != nil {
+		// Arbitrary caller filter closure: isolate scope so distinct filters
+		// never cross-contaminate, while still enforcing progressive chunks,
+		// process-wide byte budget, and ctx cancellation.
+		scopeTag = fmt.Sprintf("bg:fn:%d", time.Now().UnixNano())
+	}
+	w.streamBackgroundRecordingsByKeysScoped(ctx, kind, keys, chunkSize, scopeTag, allowName, visit)
+}
+
+func (w *ExactPoolWindow) streamBackgroundRecordingsByKeysScoped(ctx context.Context, kind models.Kind, keys []string, chunkSize int, scopeTag string, allowName func(string) bool, visit func([]models.BackgroundRecording) bool) {
 	if w == nil || w.store == nil || !ExactPoolKeyPagedKind(kind) || visit == nil {
 		return
 	}
@@ -1240,104 +1511,143 @@ func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, 
 	if chunkSize <= 0 {
 		chunkSize = defaultKeyedBackgroundChunk
 	}
-	batch := make([]uint32, 0, chunkSize)
-	flush := func() bool {
-		if len(batch) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
+	avgBytes := w.estimateAvgMockBytes()
+	pubGen := w.publishGen.Load()
+	sKey := sharedStreamKey{
+		setGen: 0,
+		pubGen: pubGen,
+		kind:   kind,
+		keys:   canonicalSharedKeys(keys),
+		scope:  scopeTag,
+		phase:  "bg",
+	}
+	_, _ = w.bgStreams.run(ctx, sKey, chunkSize, func(
+		stopCh <-chan struct{},
+		emit func(items []models.BackgroundRecording, estBytes int64) (bool, error),
+		acquire func(wantBytes int64) (int64, error),
+		adjust func(reserved, actual int64) int64,
+		release func(held int64),
+	) error {
+		step := 0
+		target := progressiveChunkSize(step, chunkSize)
+		batch := make([]uint32, 0, target)
+		flush := func() (bool, error) {
+			if len(batch) == 0 {
+				return true, nil
+			}
+			select {
+			case <-stopCh:
+				batch = batch[:0]
+				return false, errSharedStreamStopped
+			default:
+			}
+			slices.Sort(batch)
+			want := int64(len(batch)) * avgBytes
+			reserved, aErr := acquire(want)
+			if aErr != nil {
+				batch = batch[:0]
+				return false, aErr
+			}
+			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
 			batch = batch[:0]
-			return false
+			if err != nil {
+				release(reserved)
+				return false, err
+			}
+			chunk := make([]models.BackgroundRecording, 0, len(decoded))
+			for _, im := range decoded {
+				if im.Mock == nil || im.Mock.Kind != kind {
+					continue
+				}
+				chunk = append(chunk, models.BackgroundRecording{
+					Mock: im.Mock,
+					From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
+				})
+			}
+			actual := adjust(reserved, estimateDecodedBackgroundChunkBytes(chunk))
+			if len(chunk) == 0 {
+				release(actual)
+				return true, nil
+			}
+			step++
+			target = progressiveChunkSize(step, chunkSize)
+			return emit(chunk, actual)
 		}
-		slices.Sort(batch)
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
-		batch = batch[:0]
-		if err != nil || len(decoded) == 0 {
-			return true
+		if len(keys) == 0 {
+			for g := 0; g < w.totalCount; g++ {
+				select {
+				case <-stopCh:
+					return errSharedStreamStopped
+				default:
+				}
+				meta, ok, mErr := w.store.LookupEntryMetaAt(g)
+				if mErr != nil || !ok || meta.Kind != kind {
+					continue
+				}
+				if allowName != nil && !allowName(meta.Name) {
+					continue
+				}
+				batch = append(batch, uint32(g))
+				if len(batch) >= target {
+					keep, fErr := flush()
+					if fErr != nil || !keep {
+						return fErr
+					}
+				}
+			}
+			_, fErr := flush()
+			return fErr
 		}
-		chunk := make([]models.BackgroundRecording, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
+		useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
+		seenIdx := make(map[uint32]struct{})
+		for _, k := range keys {
+			select {
+			case <-stopCh:
+				return errSharedStreamStopped
+			default:
+			}
+			if k == "" {
 				continue
 			}
-			chunk = append(chunk, models.BackgroundRecording{
-				Mock: im.Mock,
-				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
-			})
-		}
-		if len(chunk) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return false
-		}
-		return visit(chunk)
-	}
-	if len(keys) == 0 {
-		for g := 0; g < w.totalCount; g++ {
-			if ctx != nil && ctx.Err() != nil {
-				return
+			var idxs []uint32
+			var err error
+			if useReqKeys {
+				idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
+			} else {
+				idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
 			}
-			meta, ok, mErr := w.store.LookupEntryMetaAt(g)
-			if mErr != nil || !ok || meta.Kind != kind {
+			if err != nil || len(idxs) == 0 {
 				continue
 			}
-			if allowName != nil && !allowName(meta.Name) {
-				continue
-			}
-			batch = append(batch, uint32(g))
-			if len(batch) >= chunkSize {
-				if !flush() {
-					return
+			for _, g := range idxs {
+				select {
+				case <-stopCh:
+					return errSharedStreamStopped
+				default:
+				}
+				if _, dup := seenIdx[g]; dup {
+					continue
+				}
+				meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
+				if mErr != nil || !ok || meta.Kind != kind {
+					continue
+				}
+				if allowName != nil && !allowName(meta.Name) {
+					continue
+				}
+				seenIdx[g] = struct{}{}
+				batch = append(batch, g)
+				if len(batch) >= target {
+					keep, fErr := flush()
+					if fErr != nil || !keep {
+						return fErr
+					}
 				}
 			}
 		}
-		_ = flush()
-		return
-	}
-	useReqKeys := !ExactPoolWindowKeyKind(kind) && integrations.ExactPoolRequestKeyKind(kind)
-	seenIdx := make(map[uint32]struct{})
-	for _, k := range keys {
-		if ctx != nil && ctx.Err() != nil {
-			return
-		}
-		if k == "" {
-			continue
-		}
-		var idxs []uint32
-		var err error
-		if useReqKeys {
-			idxs, err = w.store.LookupRequestKeyGlobalIdxs(kind, []string{k})
-		} else {
-			idxs, err = w.store.LookupWindowKeyGlobalIdxs(k)
-		}
-		if err != nil || len(idxs) == 0 {
-			continue
-		}
-		for _, g := range idxs {
-			if ctx != nil && ctx.Err() != nil {
-				return
-			}
-			if _, dup := seenIdx[g]; dup {
-				continue
-			}
-			meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
-			if mErr != nil || !ok || meta.Kind != kind {
-				continue
-			}
-			if allowName != nil && !allowName(meta.Name) {
-				continue
-			}
-			seenIdx[g] = struct{}{}
-			batch = append(batch, g)
-			if len(batch) >= chunkSize {
-				if !flush() {
-					return
-				}
-			}
-		}
-	}
-	_ = flush()
+		_, fErr := flush()
+		return fErr
+	}, visit)
 }
 
 // EvictOverBudget runs at view boundaries (outside round.mu) to LRU-evict
@@ -1426,6 +1736,8 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 		m.treesMu.Unlock()
 	}
 	w.mu.Unlock()
+	w.cohortStreams.cancelAll()
+	w.bgStreams.cancelAll()
 
 	if removedFromMgr {
 		for k := range touched {

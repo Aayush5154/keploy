@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"context"
 	"math"
 	"sync"
 	"time"
@@ -394,6 +395,105 @@ func StreamWindowOffHeapCohortPartitioned(
 		}
 		return true
 	})
+}
+
+// WindowOffHeapContextStreamer is an optional extension of WindowBackstop
+// implemented by MockManager and its production wrappers (*heldScope,
+// *roundScope, *scopedMockDb) so callers can pass a context that immediately
+// detaches and cancels the off-heap walk when the caller goes away.
+type WindowOffHeapContextStreamer interface {
+	StreamWindowOffHeapCohortCtx(ctx context.Context, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error
+	StreamWindowOffHeapCohortPartitionedCtx(
+		ctx context.Context,
+		kind models.Kind,
+		keys []string,
+		chunkSize int,
+		deferName func(name string) bool,
+		visitPrimary func(chunk []*models.Mock) bool,
+		between func() bool,
+		visitDeferred func(chunk []*models.Mock) bool,
+	) error
+}
+
+// StreamWindowOffHeapCohortCtx streams off-heap mocks for a giant cohort like
+// StreamWindowOffHeapCohort while honoring ctx cancellation: when ctx is
+// cancelled, this caller detaches immediately and stops the shared walk if no
+// other callers remain.
+func StreamWindowOffHeapCohortCtx(ctx context.Context, db MockMemDb, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	wrap := func(chunk []*models.Mock) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if hasFilter && len(chunk) > 0 {
+			chunk = filter.FilterWindowChunk(chunk)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	}
+	if cs, ok := wb.(WindowOffHeapContextStreamer); ok {
+		return cs.StreamWindowOffHeapCohortCtx(ctx, kind, keys, chunkSize, wrap)
+	}
+	return wb.StreamWindowOffHeapCohort(kind, keys, chunkSize, wrap)
+}
+
+// StreamWindowOffHeapCohortPartitionedCtx streams a giant cohort in two
+// single-decode phases like StreamWindowOffHeapCohortPartitioned while
+// honoring ctx cancellation.
+func StreamWindowOffHeapCohortPartitionedCtx(
+	ctx context.Context,
+	db MockMemDb,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		if between != nil {
+			between()
+		}
+		return nil
+	}
+	filter, hasFilter := db.(WindowChunkFilter)
+	wrapChunk := func(fn func([]*models.Mock) bool) func([]*models.Mock) bool {
+		if fn == nil {
+			return func([]*models.Mock) bool { return ctx == nil || ctx.Err() == nil }
+		}
+		return func(chunk []*models.Mock) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			if hasFilter && len(chunk) > 0 {
+				chunk = filter.FilterWindowChunk(chunk)
+				if len(chunk) == 0 {
+					return true
+				}
+			}
+			return fn(chunk)
+		}
+	}
+	wp := wrapChunk(visitPrimary)
+	wd := wrapChunk(visitDeferred)
+	if cs, ok := wb.(WindowOffHeapContextStreamer); ok {
+		return cs.StreamWindowOffHeapCohortPartitionedCtx(ctx, kind, keys, chunkSize, deferName, wp, between, wd)
+	}
+	return StreamWindowOffHeapCohortPartitioned(db, kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
 }
 
 // StreamWindowOffHeapCohortStaged streams raw off-heap staged mocks for a giant

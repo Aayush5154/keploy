@@ -1324,6 +1324,59 @@ func (s *scopedMockDb) FilterWindowChunk(chunk []*models.Mock) []*models.Mock {
 	return out
 }
 
+// StreamWindowOffHeapCohortCtx forwards context-aware giant-cohort streaming
+// through s's wrapped store while applying s's worker scope filter (Q15).
+func (s *scopedMockDb) StreamWindowOffHeapCohortCtx(ctx context.Context, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	wrap := func(chunk []*models.Mock) bool {
+		if len(chunk) > 0 {
+			chunk, _ = s.keep(chunk, nil)
+			if len(chunk) == 0 {
+				return true
+			}
+		}
+		return visit(chunk)
+	}
+	if cs, ok := s.MockMemDb.(integrations.WindowOffHeapContextStreamer); ok {
+		return cs.StreamWindowOffHeapCohortCtx(ctx, kind, keys, chunkSize, wrap)
+	}
+	return integrations.StreamWindowOffHeapCohortCtx(ctx, s.MockMemDb, kind, keys, chunkSize, wrap)
+}
+
+// StreamWindowOffHeapCohortPartitionedCtx forwards context-aware partitioned
+// giant-cohort streaming through s's wrapped store while applying s's worker
+// scope filter (Q15).
+func (s *scopedMockDb) StreamWindowOffHeapCohortPartitionedCtx(
+	ctx context.Context,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	wrap := func(fn func([]*models.Mock) bool) func([]*models.Mock) bool {
+		if fn == nil {
+			return nil
+		}
+		return func(chunk []*models.Mock) bool {
+			if len(chunk) > 0 {
+				chunk, _ = s.keep(chunk, nil)
+				if len(chunk) == 0 {
+					return true
+				}
+			}
+			return fn(chunk)
+		}
+	}
+	if cs, ok := s.MockMemDb.(integrations.WindowOffHeapContextStreamer); ok {
+		return cs.StreamWindowOffHeapCohortPartitionedCtx(ctx, kind, keys, chunkSize, deferName, wrap(visitPrimary), between, wrap(visitDeferred))
+	}
+	return integrations.StreamWindowOffHeapCohortPartitionedCtx(ctx, s.MockMemDb, kind, keys, chunkSize, deferName, wrap(visitPrimary), between, wrap(visitDeferred))
+}
+
+var _ integrations.WindowOffHeapContextStreamer = (*scopedMockDb)(nil)
+
 func (s *scopedMockDb) GetSessionMocks() ([]*models.Mock, error) {
 	return s.keep(s.MockMemDb.GetSessionMocks())
 }

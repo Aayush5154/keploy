@@ -2005,7 +2005,13 @@ func (h *heldScope) HasDeferredGiantCohort(kind models.Kind, keys ...string) boo
 // StreamWindowOffHeapCohort implements integrations.WindowBackstop against
 // h.readView so giant-cohort streaming matches the view the call reads.
 func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
-	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
+	return h.streamWindowOffHeapCohortIn(context.Background(), h.readView(), kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapCohortCtx implements
+// integrations.WindowOffHeapContextStreamer against h.readView.
+func (h *heldScope) StreamWindowOffHeapCohortCtx(ctx context.Context, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return h.streamWindowOffHeapCohortIn(ctx, h.readView(), kind, keys, chunkSize, visit)
 }
 
 // StreamWindowOffHeapCohortPartitioned implements
@@ -2020,12 +2026,50 @@ func (h *heldScope) StreamWindowOffHeapCohortPartitioned(
 	between func() bool,
 	visitDeferred func(chunk []*models.Mock) bool,
 ) error {
-	return h.streamWindowOffHeapCohortPartitionedIn(h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+	return h.streamWindowOffHeapCohortPartitionedIn(context.Background(), h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+}
+
+// StreamWindowOffHeapCohortPartitionedCtx implements
+// integrations.WindowOffHeapContextStreamer against h.readView.
+func (h *heldScope) StreamWindowOffHeapCohortPartitionedCtx(
+	ctx context.Context,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return h.streamWindowOffHeapCohortPartitionedIn(ctx, h.readView(), kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
+}
+
+// StreamWindowOffHeapCohortCtx implements
+// integrations.WindowOffHeapContextStreamer on roundScope explicitly (Q15).
+func (s *roundScope) StreamWindowOffHeapCohortCtx(ctx context.Context, kind models.Kind, keys []string, chunkSize int, visit func(chunk []*models.Mock) bool) error {
+	return s.MockManager.StreamWindowOffHeapCohortCtx(ctx, kind, keys, chunkSize, visit)
+}
+
+// StreamWindowOffHeapCohortPartitionedCtx implements
+// integrations.WindowOffHeapContextStreamer on roundScope explicitly (Q15).
+func (s *roundScope) StreamWindowOffHeapCohortPartitionedCtx(
+	ctx context.Context,
+	kind models.Kind,
+	keys []string,
+	chunkSize int,
+	deferName func(name string) bool,
+	visitPrimary func(chunk []*models.Mock) bool,
+	between func() bool,
+	visitDeferred func(chunk []*models.Mock) bool,
+) error {
+	return s.MockManager.StreamWindowOffHeapCohortPartitionedCtx(ctx, kind, keys, chunkSize, deferName, visitPrimary, between, visitDeferred)
 }
 
 var (
-	_ integrations.WindowBackstop                  = (*heldScope)(nil)
+	_ integrations.WindowBackstop                   = (*heldScope)(nil)
 	_ integrations.WindowOffHeapPartitionedStreamer = (*heldScope)(nil)
+	_ integrations.WindowOffHeapContextStreamer     = (*heldScope)(nil)
+	_ integrations.WindowOffHeapContextStreamer     = (*roundScope)(nil)
 )
 
 func (h *heldScope) GetSessionMocks() ([]*models.Mock, error) {

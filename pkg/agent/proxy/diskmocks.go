@@ -159,6 +159,8 @@ type DiskMocks struct {
 	kindCache      map[models.Kind][]kindCandidate
 	kindCacheBytes int64
 	kindCacheGen   uint64
+	allCache       []kindCandidate
+	allCacheBytes  int64
 
 	// compact, when non-nil (enabled by SetIndexBudget before Add), replaces
 	// d.entries, d.byName, and the PROVEN auxiliary maps (byKind/kindOf/phase/
@@ -823,6 +825,8 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	d.beforeCache = beforeBandCache{}
 	d.kindCache = nil
 	d.kindCacheBytes = 0
+	d.allCache = nil
+	d.allCacheBytes = 0
 	d.kindCacheGen++
 	return nil
 }
@@ -2371,7 +2375,7 @@ func (d *DiskMocks) rangeKind(kind models.Kind, visit func(name string, load fun
 	}
 	if estBytes <= maxKindCacheBytes {
 		d.mu.Lock()
-		if !d.closed && d.kindCacheGen == cacheGen && d.kindCacheBytes+estBytes <= maxKindCacheBytes {
+		if !d.closed && d.kindCacheGen == cacheGen && d.kindCacheBytes+d.allCacheBytes+estBytes <= maxKindCacheBytes {
 			if d.kindCache == nil {
 				d.kindCache = make(map[models.Kind][]kindCandidate, 4)
 			}
@@ -2425,10 +2429,6 @@ func (d *DiskMocks) rangeAll(visit func(name string, load func() (*models.Mock, 
 	if requestsOnly {
 		decodeEntry = d.readAtRequestsOnly
 	}
-	type candidate struct {
-		name string
-		e    diskEntry
-	}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -2440,10 +2440,22 @@ func (d *DiskMocks) rangeAll(visit func(name string, load func() (*models.Mock, 
 			return err
 		}
 	}
-	var cs []candidate
+	if d.allCache != nil {
+		cs := d.allCache
+		d.mu.Unlock()
+		for _, c := range cs {
+			e := c.e
+			if !visit(c.name, func() (*models.Mock, error) { return decodeEntry(e) }) {
+				return nil
+			}
+		}
+		return nil
+	}
+	cacheGen := d.kindCacheGen
+	var cs []kindCandidate
 	if d.compact != nil {
 		err := d.compact.rangeAllEntries(func(name string, de diskEntry) bool {
-			cs = append(cs, candidate{name: name, e: de})
+			cs = append(cs, kindCandidate{name: name, e: de})
 			return true
 		})
 		if err != nil {
@@ -2454,16 +2466,24 @@ func (d *DiskMocks) rangeAll(visit func(name string, load func() (*models.Mock, 
 		// Emit every named mock once (using byName's latest entry) plus every
 		// truly unnamed entry (tracked explicitly in unnamedEntries so
 		// superseded duplicates of named mocks can never leak out).
-		cs = make([]candidate, 0, len(d.byName)+len(d.unnamedEntries))
+		cs = make([]kindCandidate, 0, len(d.byName)+len(d.unnamedEntries))
 		for name, e := range d.byName {
 			if name == "" {
 				continue
 			}
-			cs = append(cs, candidate{name: name, e: e})
+			cs = append(cs, kindCandidate{name: name, e: e})
 		}
 		for _, e := range d.unnamedEntries {
-			cs = append(cs, candidate{name: fmt.Sprintf("__disk_%d", e.off), e: e})
+			cs = append(cs, kindCandidate{name: fmt.Sprintf("__disk_%d", e.off), e: e})
 		}
+	}
+	var estBytes int64
+	for _, c := range cs {
+		estBytes += int64(len(c.name)) + 96
+	}
+	if !d.closed && d.kindCacheGen == cacheGen && d.allCache == nil && d.kindCacheBytes+d.allCacheBytes+estBytes <= maxKindCacheBytes {
+		d.allCache = cs
+		d.allCacheBytes = estBytes
 	}
 	d.mu.Unlock()
 	for _, c := range cs {
@@ -3629,6 +3649,7 @@ func (d *DiskMocks) IndexBytes() int64 {
 	defer d.mu.Unlock()
 	aux := d.byKeyBytes +
 		d.kindCacheBytes +
+		d.allCacheBytes +
 		int64(len(d.kindOf))*64 +
 		int64(len(d.phase))*48 +
 		int64(len(d.clockOf))*48
@@ -3709,6 +3730,8 @@ func (d *DiskMocks) ShrinkCaches() {
 	d.beforeCache = beforeBandCache{}
 	d.kindCache = nil
 	d.kindCacheBytes = 0
+	d.allCache = nil
+	d.allCacheBytes = 0
 	d.kindCacheGen++
 	if d.compact != nil {
 		d.compact.shrinkCache()
@@ -3775,6 +3798,8 @@ func (d *DiskMocks) Close() error {
 	d.beforeCache = beforeBandCache{}
 	d.kindCache = nil
 	d.kindCacheBytes = 0
+	d.allCache = nil
+	d.allCacheBytes = 0
 	d.kindCacheGen++
 	if d.compact != nil {
 		d.compact.close()

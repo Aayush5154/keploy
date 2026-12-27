@@ -6,13 +6,16 @@ import "go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 // a candidate outside-of-test recording, carrying the dynamicval judge result
 // so every protocol uses one shared definition of "changed".
 //
-// Changed (causes a used data-bearing outside write to be refused):
+// Changed (triggers the outside changed-write guard when answerHasData is true):
 //   - VerdictDifferent
 //   - VerdictUnclear (when neither MarkedOrMasked nor ListOrderOnly)
 //   - VerdictAppMinted with a new app-made id/token (Kind != KindTimestamp)
+//   - A moved timestamp (VerdictAppMinted with KindTimestamp) when the shape's
+//     recorded answers differ in more than their times (answerHasData == true)
 //
-// NOT changed (allowed to reuse like released Keploy):
-//   - A moved timestamp (VerdictAppMinted with KindTimestamp)
+// NOT changed (stays as in released Keploy):
+//   - A moved timestamp when recorded answers are equal apart from times
+//     (answerHasData == false, e.g. heartbeats answered N+1 times)
 //   - A marked or masked field (MarkedOrMasked)
 //   - List-order-only difference (ListOrderOnly)
 type OutsideWriteDiff struct {
@@ -22,41 +25,49 @@ type OutsideWriteDiff struct {
 	ListOrderOnly  bool
 }
 
+// IsOutsideWriteDiffTimeOnly reports whether diff is solely a moved timestamp
+// (neither marked/masked nor list-order-only).
+func IsOutsideWriteDiffTimeOnly(diff OutsideWriteDiff) bool {
+	return !diff.MarkedOrMasked && !diff.ListOrderOnly &&
+		diff.Verdict == dynamicval.VerdictAppMinted && diff.Kind == dynamicval.KindTimestamp
+}
+
 // IsOutsideWriteDiffChanged reports whether diff counts as a real request
-// change for outside-of-test used-write reuse.
+// change for an outside-of-test write given whether the shape's recorded
+// answers carry data (differ in more than their times).
 //
-// A moved timestamp, a marked or masked field, and list-order-only
-// differences are not considered changed. Any VerdictDifferent,
-// VerdictUnclear, or new app-made id/token is considered changed.
-func IsOutsideWriteDiffChanged(diff OutsideWriteDiff) bool {
+// Marked/masked fields and list-order-only differences are never considered
+// changed. A moved timestamp is NOT changed when answerHasData is false
+// (heartbeat / pure ack), and IS treated under the changed-write rule when
+// answerHasData is true. Any VerdictDifferent, VerdictUnclear, or new app-made
+// id/token is always considered changed.
+func IsOutsideWriteDiffChanged(diff OutsideWriteDiff, answerHasData bool) bool {
 	if diff.MarkedOrMasked || diff.ListOrderOnly {
 		return false
 	}
 	if diff.Verdict == dynamicval.VerdictAppMinted && diff.Kind == dynamicval.KindTimestamp {
-		return false
+		return answerHasData
 	}
 	return true
 }
 
 // AllowOutsideChangedWriteReuse reports whether an outside-of-test write
 // recording may be reused for a live call whose differences from the recording
-// are given by diffs (judged by dynamicval).
+// are given by diffs (judged by dynamicval), where answerHasData reports
+// whether the shape's recorded answers differ in more than their times.
 //
-// It decides itself whether diffs contain any real change via
-// IsOutsideWriteDiffChanged:
 //   - Returns false ONLY when isWrite && used && answerHasData AND at least
-//     one entry in diffs is a real change (VerdictDifferent, VerdictUnclear,
-//     or a new app-made id/token).
-//   - Returns true when the call is not a write, the recording is unused, the
-//     recorded answer carries no data (pure ack/receipt), diffs is empty, or
-//     every diff is only a moved timestamp, a marked/masked field, or list
-//     order only.
+//     one entry in diffs is changed under IsOutsideWriteDiffChanged.
+//   - Returns true when the call is not a write, the recording is unused,
+//     recorded answers carry no data (equal apart from times, e.g. heartbeats
+//     reused N+1 times), diffs is empty, or every diff is only a marked/masked
+//     field or list order only.
 func AllowOutsideChangedWriteReuse(isWrite, used, answerHasData bool, diffs ...OutsideWriteDiff) bool {
 	if !isWrite || !used || !answerHasData {
 		return true
 	}
 	for _, d := range diffs {
-		if IsOutsideWriteDiffChanged(d) {
+		if IsOutsideWriteDiffChanged(d, answerHasData) {
 			return false
 		}
 	}

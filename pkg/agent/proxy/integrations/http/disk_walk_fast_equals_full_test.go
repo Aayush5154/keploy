@@ -118,9 +118,16 @@ func (f *forcedGiantDiskDB) streamIdxs(idxs []uint32, chunkSize int, visit func(
 			if rec.Mock == nil {
 				continue
 			}
-			// Stamp GlobalIdx so ExactPoolWindow.AdmitServedMock resolves this
-			// off-heap mock cleanly on claim without looping on retry.
+			// Stamp GlobalIdx and poolWindowSortBase SortOrder (matching
+			// ExactPoolWindow.stampPoolWindowMock) so ExactPoolWindow.AdmitServedMock
+			// and canonical (SortOrder, ID) merge behave identically to production.
 			rec.Mock.TestModeInfo.ID = rec.GlobalIdx
+			const poolSortBase int64 = 1 << 40
+			if rec.Mock.TestModeInfo.SortOrder <= 0 {
+				rec.Mock.TestModeInfo.SortOrder = poolSortBase + int64(rec.GlobalIdx) + 1
+			} else if rec.Mock.TestModeInfo.SortOrder < poolSortBase {
+				rec.Mock.TestModeInfo.SortOrder += poolSortBase
+			}
 			chunk = append(chunk, rec.Mock)
 		}
 		if len(chunk) > 0 && !visit(chunk) {
@@ -1306,7 +1313,7 @@ func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
 		body   string
 	}
 
-	runGiantJSONCase := func(t *testing.T, mocks []*models.Mock, names []string, preServe int, probes []probe) {
+	runGiantJSONCase := func(t *testing.T, mocks []*models.Mock, names []string, probes []probe) {
 		t.Helper()
 
 		runMem := func(bypass bool) []string {
@@ -1320,9 +1327,6 @@ func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
 			mm.SeedRecordedWindows(wins)
 			mm.SetMocksWithWindow(nil, copies, models.BaseTime, testEnd.Add(time.Hour))
 			mm.ServeExactPool("gap-0", names)
-			for i := 0; i < preServe; i++ {
-				mm.AdvanceMockCursor("served\x00"+names[i], 0, 2)
-			}
 			out := make([]string, len(probes))
 			for i, p := range probes {
 				out[i] = matchHTTPForProof(t, mm, p.method, p.url, p.body, "")
@@ -1368,9 +1372,6 @@ func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
 			mm.SeedRecordedWindows(wins)
 			mm.SetMocksWithWindow(nil, nil, models.BaseTime, testEnd.Add(time.Hour))
 			mm.ServeExactPool("gap-0", names)
-			for i := 0; i < preServe; i++ {
-				mm.AdvanceMockCursor("served\x00"+names[i], 0, 2)
-			}
 			l0 := disk.DiskLoads()
 			out := make([]string, len(probes))
 			for i, p := range probes {
@@ -1434,7 +1435,7 @@ func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
 			{http.MethodGet, "http://same6000.internal/v1/search", bodyBeta},
 			{http.MethodGet, "http://same6000.internal/v1/search", bodyAlpha},
 		}
-		runGiantJSONCase(t, mocks, names, total-6, probes)
+		runGiantJSONCase(t, mocks, names, probes)
 	})
 
 	t.Run("post_graphql_json_body_6000", func(t *testing.T) {
@@ -1476,6 +1477,6 @@ func TestHTTPDiskWalk_Giant6000_JSONBodies_FastEqualsFull(t *testing.T) {
 			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1},
 			{http.MethodPost, "http://same6000.internal/graphql", gqlOrders1},
 		}
-		runGiantJSONCase(t, mocks, names, total-4, probes)
+		runGiantJSONCase(t, mocks, names, probes)
 	})
 }

@@ -248,7 +248,10 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 	var (
 		dynIx        *dynamicPoolBucketIndex
 		uniformPlain bool
+		pickedCur    *integrations.ExactKeyCursor
+		pickedCurIdx int
 	)
+	own := ownedBy(ctx)
 	if !knownNoFits || h.verifying() {
 		if !h.verifying() && allowDynamic && len(pool) > 16 {
 			if !isDryMatch(ctx) {
@@ -256,16 +259,41 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 			}
 			if dynIx != nil && !envrewrite.Active(ctx) && n.absent == nil && n.absentNames == nil && input != nil && input.url != nil && len(dynIx.wildBucket(input.method)) == 0 {
 				pk, _ := dynIx.exactPathBucket(input.method, input.url.Path, n)
-				if sortedBucket, ok := dynIx.uniformPlainBucket(pk); ok && uniformBucketSameOwner(sortedBucket, ownedBy(ctx)) {
+				if sortedBucket, ok := dynIx.uniformPlainBucket(pk); ok && uniformBucketSameOwner(sortedBucket, own) {
 					if strictFitsMock(ctx, input, live, sortedBucket[0], n) {
-						fits = sortedBucket
-						uniformPlain = true
+						if httpMockMayRepeat(sortedBucket[0], own) {
+							fits = sortedBucket
+						} else {
+							mockSpent := mockSpentOf(mockDb)
+							spent := spentReaderOf(mockDb)
+							cur := dynIx.exactCursorFor("up:" + pk)
+							isUsed := func(m *models.Mock) bool {
+								return m == nil || (!httpMockMayRepeat(m, own) && (dynIx.isConsumed(m) || mockSpent(m.Name) || spent(m)))
+							}
+							integrations.WalkExactKey(
+								cur,
+								sortedBucket,
+								isUsed,
+								integrations.UsedNone,
+								h.verifying(),
+								func(m *models.Mock, idx int, unused bool, _ bool) integrations.ExactWalkAction {
+									if len(fits) == 0 && httpCanStopExactOwnWalk(ctx, input, live, m, own, n, unused, h.verifying()) {
+										fits = []*models.Mock{m}
+										pickedCur, pickedCurIdx = cur, idx
+										return integrations.WalkStop
+									}
+									fits = append(fits, m)
+									return integrations.WalkMatchKeep
+								},
+							)
+						}
+						uniformPlain = len(fits) > 0
 					}
 				} else {
-					fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+					fits, pickedCur, pickedCurIdx, err = strictFitsFast(ctx, input, live, pool, mockDb, own, n, dynIx, h.verifying())
 				}
 			} else {
-				fits, err = strictFitsFast(ctx, input, live, pool, mockDb, n, dynIx)
+				fits, pickedCur, pickedCurIdx, err = strictFitsFast(ctx, input, live, pool, mockDb, own, n, dynIx, h.verifying())
 			}
 			if len(fits) == 0 && err == nil {
 				cachedDiffs = make(map[*models.Mock][]strictField)
@@ -745,6 +773,13 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 	served, answered, retry, err := h.strictServeFitsMode(ctx, input, live, fits, ownedBy(ctx), mockDb, n, statefulMocks, uniformPlain)
 	if answered != nil {
 		return nil, &matchDiag{phase: models.MatchPhaseExhausted, candidates: len(comparedPool), pool: comparedPool, live: &live, answered: answered}, false, nil
+	}
+	if served != nil && pickedCur != nil && !httpMockMayRepeat(served, own) {
+		mockSpent := mockSpentOf(mockDb)
+		spent := spentReaderOf(mockDb)
+		if mockSpent(served.Name) || spent(served) {
+			pickedCur.MarkUsedAt(pickedCurIdx)
+		}
 	}
 	return served, nil, retry, err
 }
@@ -1845,35 +1880,155 @@ func strictFits(ctx context.Context, input *req, live destination, pool []*model
 	return fits, nil
 }
 
+// httpMockMayRepeat reports whether m may legitimately answer more than one
+// call (stateful cursor-saturating mocks, session/connection/startup mocks, or
+// mocks not owned by the open test). Such mocks must never be filtered out as
+// used by dynPoolIx.consumed or an ExactKeyCursor, and never trigger
+// single-use early-stop.
+func httpMockMayRepeat(m *models.Mock, own func(*models.Mock) bool) bool {
+	if m == nil {
+		return false
+	}
+	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+		return true
+	}
+	if m.TestModeInfo.Lifetime != models.LifetimePerTest {
+		return true
+	}
+	if own == nil || !own(m) {
+		return true
+	}
+	return false
+}
+
+// httpCanStopExactOwnWalk consults the shared integrations.CanStopExactWalk
+// contract for an exact HTTP/1.1 candidate owned by the open test. Returning
+// true guarantees no later candidate in the current walk can outrank m.
+func httpCanStopExactOwnWalk(ctx context.Context, input *req, live destination, m *models.Mock, own func(*models.Mock) bool, n strictNoise, unused, wholeWalk bool) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	exactMatch := len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
+		!hasGlobalNoiseMarkings(n) && !pathHasRedactedSegment(m) && !mockMayHaveMaskedURL(m) && !hasURLRedaction()
+	bestScope := !httpMockMayRepeat(m, own)
+	loginOK := headersExactBidirectional(input.header, m.Spec.HTTPReq.Header, n)
+	connOK := sameDestination(live, recordedDestination(m))
+	wholeReq := wholeWalk || envrewrite.Active(ctx) || isDryMatch(ctx) || n.noiseStrict ||
+		(n.noiseEngine != nil && n.noiseEngine.DetectionEnabled())
+	laterTie := requestHasClockDateOrTime(input)
+	return integrations.CanStopExactWalk(integrations.ExactWalkStopInput{
+		ExactMatch:            exactMatch,
+		Unused:                unused,
+		BestScope:             bestScope,
+		RecordedOrder:         true,
+		LoginSatisfied:        loginOK,
+		ConnectionSatisfied:   connOK,
+		WholeWalkRequired:     wholeReq,
+		LaterTieBreakerActive: laterTie,
+	})
+}
+
 // strictFitsFast returns exact strictFits over a large pool (>16) using a
-// single livePrint + per-mock plainPrint pre-screen before calling
-// strictFitsMock, avoiding O(N) full JSON DOM unmarshaling of input.body on
-// every non-matching candidate when dynamic-value fallback will handle misses.
-func strictFitsFast(ctx context.Context, input *req, live destination, pool []*models.Mock, db integrations.MockMemDb, n strictNoise, dynIx *dynamicPoolBucketIndex) ([]*models.Mock, error) {
+// single livePrint + per-mock plainPrint pre-screen and the shared
+// integrations.WalkExactKey + ExactKeyCursor + CanStopExactWalk early-stop
+// contract before calling strictFitsMock, avoiding O(N) full scans and full
+// JSON DOM unmarshaling on repeated or concurrent equal calls.
+func strictFitsFast(ctx context.Context, input *req, live destination, pool []*models.Mock, db integrations.MockMemDb, own func(*models.Mock) bool, n strictNoise, dynIx *dynamicPoolBucketIndex, wholeWalk bool) ([]*models.Mock, *integrations.ExactKeyCursor, int, error) {
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
+	mockSpent := mockSpentOf(db)
+	spent := spentReaderOf(db)
+	isUsed := func(m *models.Mock) bool {
+		if m == nil {
+			return true
+		}
+		if httpMockMayRepeat(m, own) {
+			return false
+		}
+		return (dynIx != nil && dynIx.isConsumed(m)) || mockSpent(m.Name) || spent(m)
+	}
 	if !hasEnv && dynIx != nil && input != nil && input.url != nil {
 		if cands, ok := dynIx.exactPrintCandidates(input.method, input.url.Path, input.body, n, db); ok {
-			strictVisits.Add(int64(len(cands)))
-			var fits []*models.Mock
-			for _, m := range cands {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				if m == nil || m.Spec.HTTPReq == nil {
-					continue
-				}
-				if !sieve.mayBe(m) {
-					continue
-				}
-				if strictFitsMock(ctx, input, live, m, n) {
+			var (
+				fits      []*models.Mock
+				walkErr   error
+				pickedCur *integrations.ExactKeyCursor
+				pickedIdx int
+			)
+			integrations.WalkExactKey(
+				nil,
+				cands,
+				isUsed,
+				integrations.UsedNone,
+				wholeWalk,
+				func(m *models.Mock, idx int, unused bool, _ bool) integrations.ExactWalkAction {
+					if ctx.Err() != nil {
+						walkErr = ctx.Err()
+						return integrations.WalkStop
+					}
+					if m == nil || m.Spec.HTTPReq == nil || !sieve.mayBe(m) {
+						return integrations.WalkContinue
+					}
+					strictVisits.Add(1)
+					if !strictFitsMock(ctx, input, live, m, n) {
+						return integrations.WalkContinue
+					}
 					fits = append(fits, m)
-				}
+					if len(fits) == 1 && httpCanStopExactOwnWalk(ctx, input, live, m, own, n, unused, wholeWalk) {
+						pickedIdx = idx
+						return integrations.WalkStop
+					}
+					return integrations.WalkMatchKeep
+				},
+			)
+			if walkErr != nil {
+				return nil, nil, 0, walkErr
 			}
-			return fits, nil
+			return fits, pickedCur, pickedIdx, nil
+		}
+		if len(input.body) == 0 && len(dynIx.wildBucket(input.method)) == 0 {
+			pk, bucket := dynIx.exactPathBucket(input.method, input.url.Path, n)
+			if len(bucket) > 0 {
+				cur := dynIx.exactCursorFor("path:" + pk)
+				var (
+					fits      []*models.Mock
+					walkErr   error
+					pickedCur *integrations.ExactKeyCursor
+					pickedIdx int
+				)
+				integrations.WalkExactKey(
+					cur,
+					bucket,
+					isUsed,
+					integrations.UsedNone,
+					wholeWalk,
+					func(m *models.Mock, idx int, unused bool, _ bool) integrations.ExactWalkAction {
+						if ctx.Err() != nil {
+							walkErr = ctx.Err()
+							return integrations.WalkStop
+						}
+						if m == nil || m.Spec.HTTPReq == nil || !sieve.mayBe(m) {
+							return integrations.WalkContinue
+						}
+						strictVisits.Add(1)
+						if !strictFitsMock(ctx, input, live, m, n) {
+							return integrations.WalkContinue
+						}
+						fits = append(fits, m)
+						if len(fits) == 1 && httpCanStopExactOwnWalk(ctx, input, live, m, own, n, unused, wholeWalk) {
+							pickedCur, pickedIdx = cur, idx
+							return integrations.WalkStop
+						}
+						return integrations.WalkMatchKeep
+					},
+				)
+				if walkErr != nil {
+					return nil, nil, 0, walkErr
+				}
+				return fits, pickedCur, pickedIdx, nil
+			}
 		}
 	}
-	strictVisits.Add(int64(len(pool)))
 	var (
 		liveSum     uint64
 		livePrinted bool
@@ -1894,7 +2049,7 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 	var fits []*models.Mock
 	for _, m := range pool {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, 0, ctx.Err()
 		}
 		if m == nil || m.Spec.HTTPReq == nil {
 			continue
@@ -1904,6 +2059,7 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 				continue
 			}
 		}
+		strictVisits.Add(1)
 		if livePrinted && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
 			var rSum uint64
 			var rOK bool
@@ -1918,9 +2074,12 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 		}
 		if strictFitsMock(ctx, input, live, m, n) {
 			fits = append(fits, m)
+			if len(fits) == 1 && httpCanStopExactOwnWalk(ctx, input, live, m, own, n, !isUsed(m), wholeWalk) {
+				break
+			}
 		}
 	}
-	return fits, nil
+	return fits, nil, 0, nil
 }
 
 // strictFitsAndNear is strictFits while also retaining the closest

@@ -327,6 +327,9 @@ type dynamicPoolBucketIndex struct {
 	// buckets so byMethodPath is never mutated after construction.
 	uniformPlain  map[string]bool
 	uniformSorted map[string][]*models.Mock
+	// exactCursors holds one lock-free ExactKeyCursor per immutable cached
+	// bucket slice in this generation (allocated fresh per KeptGeneration).
+	exactCursors map[string]*integrations.ExactKeyCursor
 	// noKnownLogins lazily caches whether byMethodPath[pk] contains zero
 	// recordings with a known (unmasked) login identity under a given header
 	// noise set.
@@ -373,10 +376,26 @@ type shrinkPoolLoginMeta struct {
 	exactLoginOverf bool
 }
 
+type dynPoolFlightKey struct {
+	base         integrations.MockMemDb
+	gen          uint64
+	urlKey       string
+	exactServing bool
+	hasSharedGen bool
+	sharedGen    integrations.SharedGen
+	totalCount   int
+}
+
+type dynPoolFlight struct {
+	done chan struct{}
+	ix   *dynamicPoolBucketIndex
+}
+
 type dynamicPoolIndexCache struct {
 	mu         sync.Mutex
 	byDB       map[integrations.MockMemDb]*dynamicPoolBucketIndex
 	shrinkMeta map[integrations.MockMemDb]*shrinkPoolLoginMeta
+	inflight   map[dynPoolFlightKey]*dynPoolFlight
 }
 
 func (c *dynamicPoolIndexCache) release(base integrations.MockMemDb) {
@@ -603,33 +622,74 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 	urlKey := urlNoiseKey(n.url)
 	firstM := pool[0]
 	lastM := pool[len(pool)-1]
-
-	c.mu.Lock()
-	ix := c.byDB[base]
-	c.mu.Unlock()
-
-	if ix != nil {
+	matchesCached := func(ix *dynamicPoolBucketIndex) bool {
+		if ix == nil {
+			return false
+		}
 		ix.mu.Lock()
 		same := false
 		sameScope := mockDb == base || ix.ownerDB == mockDb
-		if ix.urlKey == urlKey && sameScope {
-			if ix.gen == gen && ix.totalCount == len(pool) && ix.firstMock == firstM && ix.lastMock == lastM {
+		if ix.urlKey == urlKey {
+			if ix.gen == gen && ix.totalCount == len(pool) && ix.firstMock == firstM && ix.lastMock == lastM &&
+				(sameScope || (exactServing && ix.hasSharedGen == hasSharedGen && ix.sharedGen == sharedGen)) {
 				same = true
-			} else if exactServing && mockDb == base && ix.gen == gen && ix.hasSharedGen == hasSharedGen && ix.sharedGen == sharedGen &&
-				len(pool) <= ix.totalCount {
+			} else if sameScope && exactServing && ix.gen == gen && ix.hasSharedGen == hasSharedGen && ix.sharedGen == sharedGen &&
+				mockDb == base && len(pool) <= ix.totalCount {
 				_, okFirst := ix.members[firstM]
 				_, okLast := ix.members[lastM]
 				same = okFirst && okLast
-			} else if !exactServing && ix.lastGen == gen && ix.lastCount == len(pool) {
+			} else if sameScope && !exactServing && ix.lastGen == gen && ix.lastCount == len(pool) {
 				_, okFirst := ix.members[firstM]
 				_, okLast := ix.members[lastM]
 				same = okFirst && okLast
 			}
 		}
 		ix.mu.Unlock()
-		if same {
+		return same
+	}
+
+	fkey := dynPoolFlightKey{
+		base:         base,
+		gen:          gen,
+		urlKey:       urlKey,
+		exactServing: exactServing,
+		hasSharedGen: hasSharedGen,
+		sharedGen:    sharedGen,
+		totalCount:   len(pool),
+	}
+	var flight *dynPoolFlight
+	c.mu.Lock()
+	ix := c.byDB[base]
+	if ix != nil {
+		c.mu.Unlock()
+		if matchesCached(ix) {
 			return ix
 		}
+		c.mu.Lock()
+	}
+	if f := c.inflight[fkey]; f != nil {
+		c.mu.Unlock()
+		<-f.done
+		if matchesCached(f.ix) {
+			return f.ix
+		}
+	} else {
+		flight = &dynPoolFlight{done: make(chan struct{})}
+		if c.inflight == nil {
+			c.inflight = make(map[dynPoolFlightKey]*dynPoolFlight, 4)
+		}
+		c.inflight[fkey] = flight
+		c.mu.Unlock()
+	}
+	if flight != nil {
+		defer func() {
+			c.mu.Lock()
+			if c.inflight[fkey] == flight {
+				delete(c.inflight, fkey)
+			}
+			c.mu.Unlock()
+			close(flight.done)
+		}()
 	}
 
 	built := buildDynamicPoolBucketIndex(gen, urlKey, pool, n)
@@ -638,6 +698,9 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 	built.hasSharedGen = hasSharedGen
 	built.lastGen = gen
 	built.lastCount = len(pool)
+	if flight != nil {
+		flight.ix = built
+	}
 	afterGen, afterOK := integrations.StagingGenerationOf(mockDb, models.HTTP)
 	if !afterOK || afterGen != gen || !integrations.KeptGeneration(afterGen) {
 		return built
@@ -669,6 +732,7 @@ func buildDynamicPoolBucketIndex(gen uint64, urlKey string, pool []*models.Mock,
 		exactPrints:      make(map[string]*exactPrintBucket),
 		uniformPlain:     make(map[string]bool),
 		uniformSorted:    make(map[string][]*models.Mock),
+		exactCursors:     make(map[string]*integrations.ExactKeyCursor),
 		noKnownLogins:    make(map[string]bool),
 		exactLoginVals:   make(map[string]map[string]struct{}),
 		noOwned:          make(map[string]bool),
@@ -749,6 +813,23 @@ func (ix *dynamicPoolBucketIndex) wildBucket(method string) []*models.Mock {
 		return nil
 	}
 	return ix.byMethodWild[method]
+}
+
+func (ix *dynamicPoolBucketIndex) exactCursorFor(key string) *integrations.ExactKeyCursor {
+	if ix == nil || key == "" {
+		return nil
+	}
+	ix.mu.Lock()
+	if ix.exactCursors == nil {
+		ix.exactCursors = make(map[string]*integrations.ExactKeyCursor, 4)
+	}
+	cur := ix.exactCursors[key]
+	if cur == nil {
+		cur = &integrations.ExactKeyCursor{}
+		ix.exactCursors[key] = cur
+	}
+	ix.mu.Unlock()
+	return cur
 }
 
 // uniformPlainBucket reports whether every recording in byMethodPath[pk] is an

@@ -3478,28 +3478,17 @@ func (h *HTTP) matchGiantLax(
 			totalShortListed += len(shortListed)
 
 			// Tier 2: sameCallBodies in exact memory order:
-			//  1. latest startup boot epoch (matching match.go:4333)
-			//  2. fewest redacted URL slots (matching laxPasses:5159; all tied
-			//     candidates, used and unused, feed ambiguousRedactedURLFits)
+			//  1. fewest redacted URL slots (matching laxPasses:5159; all tied
+			//     candidates across chunks, used and unused, feed
+			//     ambiguousRedactedURLFits)
+			//  2. best startup boot tier (matching filterBestStartupBootTier
+			//     in laxPasses, dropping strictly lower-boot recordings both
+			//     across chunks and within a chunk)
 			//  3. anchor matching live login/dest (else first, matching v3.13.23)
 			//  4. inside a test, earliest unused recording with the same call
 			//     identity (login/API-key/tenant, dest/host, URL, un-noised body)
 			//     as the anchor, falling back to the anchor when all are used.
 			if sc := h.sameCallBodies(shortListed, callBody.get(), userBodyNoise); len(sc) > 0 {
-				if !maxBootKnown || maxBootEpoch > 0 {
-					sc = preferLatestStartupBoot(sc, own, startupCutoff)
-				}
-				if sameCallBootRef != nil && betterStartupBootCandidate(sc[0], sameCallBootRef, own, startupCutoff) {
-					return true
-				}
-				if sameCallBootRef == nil || betterStartupBootCandidate(sameCallBootRef, sc[0], own, startupCutoff) {
-					sameCallBootRef = sc[0]
-					sameCallSlots = -1
-					sameCallTier = sameCallTier[:0]
-					sameCallAnchor = nil
-					sameCallAnchorRank = -1
-					sameCallBestUnused = nil
-				}
 				if redactOnGiant {
 					scBest, scSlots := preferFewerRedactedURLFits(input, sc, urlRes)
 					if sameCallSlots >= 0 && scSlots > sameCallSlots {
@@ -3508,6 +3497,7 @@ func (h *HTTP) matchGiantLax(
 					if sameCallSlots < 0 || scSlots < sameCallSlots {
 						sameCallSlots = scSlots
 						sameCallTier = sameCallTier[:0]
+						sameCallBootRef = nil
 						sameCallAnchor = nil
 						sameCallAnchorRank = -1
 						sameCallBestUnused = nil
@@ -3518,6 +3508,17 @@ func (h *HTTP) matchGiantLax(
 					sc = scBest
 				} else {
 					sameCallSlots = 0
+				}
+				checkMultiBoot := !maxBootKnown || maxBootEpoch > 0
+				sc = filterBestStartupBootTier(sc, own, startupCutoff, checkMultiBoot)
+				if sameCallBootRef != nil && sameCallBootTierBetter(sc[0], sameCallBootRef, own, startupCutoff, checkMultiBoot) {
+					return true
+				}
+				if sameCallBootRef == nil || sameCallBootTierBetter(sameCallBootRef, sc[0], own, startupCutoff, checkMultiBoot) {
+					sameCallBootRef = sc[0]
+					sameCallAnchor = nil
+					sameCallAnchorRank = -1
+					sameCallBestUnused = nil
 				}
 				for _, m := range sc {
 					if outsideCallGiant {
@@ -5181,6 +5182,8 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			sameCall = preferFewestRawQueryDiffsAndOverlap(input, sameCall)
 		}
 		if !outsideCall && !maskedBodySignIn && len(sameCall) > 1 {
+			cutoff := integrations.StartupCutoffOf(mockDb)
+			sameCall = filterBestStartupBootTier(sameCall, own, cutoff, anyStartupBootEpochPositive(sameCall, own, cutoff))
 			sameCall = h.preferUnusedSameCallCohort(ctx, input, sameCall, sameCallUsedOf(mockDb))
 		}
 		bestMatch = sameCall[0]
@@ -6194,6 +6197,55 @@ func preferLatestStartupBoot(candidates []*models.Mock, own func(*models.Mock) b
 		}
 		return false
 	})
+	return out
+}
+
+func anyStartupBootEpochPositive(candidates []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time) bool {
+	for _, m := range candidates {
+		if own != nil && own(m) {
+			continue
+		}
+		if isStartupBootCandidate(m, startupCutoff) && models.BootEpochOf(m) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func sameCallBootTierBetter(cur, cand *models.Mock, own func(*models.Mock) bool, startupCutoff time.Time, checkMultiBoot bool) bool {
+	if cand == nil {
+		return false
+	}
+	if cur == nil {
+		return true
+	}
+	ownCur := own != nil && own(cur)
+	ownCand := own != nil && own(cand)
+	if ownCur != ownCand {
+		return ownCand
+	}
+	if ownCur || !checkMultiBoot {
+		return false
+	}
+	return betterStartupBootCandidate(cur, cand, own, startupCutoff)
+}
+
+func filterBestStartupBootTier(candidates []*models.Mock, own func(*models.Mock) bool, startupCutoff time.Time, checkMultiBoot bool) []*models.Mock {
+	if len(candidates) <= 1 {
+		return candidates
+	}
+	best := candidates[0]
+	for _, m := range candidates[1:] {
+		if sameCallBootTierBetter(best, m, own, startupCutoff, checkMultiBoot) {
+			best = m
+		}
+	}
+	out := make([]*models.Mock, 0, len(candidates))
+	for _, m := range candidates {
+		if !sameCallBootTierBetter(m, best, own, startupCutoff, checkMultiBoot) {
+			out = append(out, m)
+		}
+	}
 	return out
 }
 
@@ -8469,7 +8521,7 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
 		return nil, false, nil
 	}
-	if !isDryMatch(ctx) {
+	if !isDryMatch(ctx) && !integrations.ExactServing(mockDb) {
 		if st := sameCallServedFor(mockDb); st != nil {
 			st.recordServed(m.Name)
 		}

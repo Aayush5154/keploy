@@ -467,7 +467,11 @@ func sameCallHeaderMapsEqual(a, b map[string]string) bool {
 		return false
 	}
 	for k, va := range a {
-		if vb, ok := b[k]; !ok || vb != va {
+		vb, ok := b[k]
+		if !ok || vb != va {
+			return false
+		}
+		if authid.IsMasked(va) || authid.IsMasked(vb) {
 			return false
 		}
 	}

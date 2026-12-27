@@ -11733,7 +11733,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			return refuseGeneric(reasonKeyMismatch, fieldName)
 		}
 		ls := lv.String()
-		if rs == ls {
+		if rs == ls || dynamicval.JSONNumbersEqual(rs, ls) {
 			sess.equalLeafCount++
 			return sameVerdict()
 		}
@@ -14088,6 +14088,9 @@ func canonicalJSONNodeKey(v any) string {
 		}
 		return "B0"
 	case json.Number:
+		if canon, ok := dynamicval.CanonicalJSONNumber(x.String()); ok {
+			return "D:" + canon
+		}
 		return "D:" + x.String()
 	case string:
 		return "S:" + strconv.Itoa(len(x)) + ":" + x

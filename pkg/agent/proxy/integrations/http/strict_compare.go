@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"math/big"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -15,6 +14,7 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -2953,18 +2953,13 @@ func scalarText(v interface{}) string {
 	return ""
 }
 
-// sameScalar compares two JSON scalars of one kind; numbers by their value
-// (1.50 is 1.5), exactly.
+// sameScalar compares two JSON scalars of one kind; numbers by their exact
+// mathematical value (1 is 1.0, 1.50 is 1.5) via dynamicval.JSONNumberValuesEqual.
 func sameScalar(r, l interface{}) bool {
 	rn, rok := r.(json.Number)
 	ln, lok := l.(json.Number)
 	if rok && lok {
-		if rn == ln {
-			return true
-		}
-		x, okX := new(big.Rat).SetString(rn.String())
-		y, okY := new(big.Rat).SetString(ln.String())
-		return okX && okY && x.Cmp(y) == 0
+		return dynamicval.JSONNumberValuesEqual(rn, ln)
 	}
 	return r == l
 }

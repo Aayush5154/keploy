@@ -12185,6 +12185,19 @@ func jsonValuesHaveDifferentLeaf(rv, lv any, fieldName string, opts Options, isT
 		return !ok || r != l
 	case nil:
 		return lv != nil
+	case json.Number:
+		if ln, ok := lv.(json.Number); ok && JSONNumberValuesEqual(r, ln) {
+			return false
+		}
+		rs := r.String()
+		ls, ok2 := jsonScalarToString(lv)
+		if !ok2 {
+			return true
+		}
+		subOpts := opts
+		subOpts.FieldName = fieldName
+		v, _, _ := matchValueVerdictDepth(rs, ls, subOpts, depth+1)
+		return v == VerdictDifferent
 	default:
 		rs, ok1 := jsonScalarToString(rv)
 		ls, ok2 := jsonScalarToString(lv)

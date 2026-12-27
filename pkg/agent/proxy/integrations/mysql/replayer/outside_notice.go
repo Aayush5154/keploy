@@ -1163,7 +1163,8 @@ func mysqlOutsideSnapshotUsed(db integrations.MockMemDb, name string) bool {
 		return false
 	}
 	return integrations.IsOutsidePoolUsed(db, name) ||
-		integrations.OutsideUsedBetween(db, name)
+		integrations.OutsideUsedBetween(db, name) ||
+		integrations.PoolOwnedClaimed(db, name)
 }
 
 // yieldOrdered yields a sorted-ascending bucket with unused recordings first
@@ -1331,7 +1332,8 @@ func getMySQLOutsideSnapshot(db integrations.MockMemDb) (*mysqlOutsideSnapshot, 
 	if ok {
 		_, canPoolUsed := db.(integrations.OutsidePoolUsedChecker)
 		_, canBetweenUsed := db.(integrations.OutsideUsedBetweenReader)
-		if canPoolUsed || canBetweenUsed {
+		_, canPoolOwned := db.(integrations.PoolOwnedClaimedReader)
+		if canPoolUsed || canBetweenUsed || canPoolOwned {
 			snap = buildMySQLOutsideSnapshot(pool, ahead, true, func(name string) bool {
 				return mysqlOutsideSnapshotUsed(db, name)
 			})

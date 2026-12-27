@@ -295,7 +295,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOptsReady = true
 						}
 						outDyn := findDynamicValMatchOutcomeWithOptsServed(ctx, ordered, reqBuff, mockDb, dynBaseOpts, logger, true, func(m *models.Mock) bool {
-							return m != nil && (cache.isUsed(m.Name) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m))
+							return m != nil && (cache.isUsed(m.Name) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || integrations.PoolOwnedClaimed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m))
 						})
 						if outDyn.index != -1 {
 							matched = ordered[outDyn.index]
@@ -349,7 +349,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOptsReady = true
 						}
 						outDyn := findDynamicValMatchOutcomeWithOptsServed(ctx, ordered, reqBuff, mockDb, dynBaseOpts, logger, true, func(m *models.Mock) bool {
-							return m != nil && (cache.isUsed(m.Name) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m))
+							return m != nil && (cache.isUsed(m.Name) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || integrations.PoolOwnedClaimed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m))
 						})
 						if outDyn.index != -1 {
 							matched = ordered[outDyn.index]

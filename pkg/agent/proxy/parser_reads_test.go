@@ -468,3 +468,52 @@ func TestParserReads_LeaveOutSaysTheWindowOfWhatItLeftOut(t *testing.T) {
 		})
 	}
 }
+
+// When stop retired the connection on a pass-through skipped call
+// (StopFromNextBytes, stoppedOnSkipped=true), parserReturned sets fromNext=true
+// and cutoff=stopAt. A chunk teed before parserReturned (through <= teedAt)
+// but delivered to carried after parserReturned -- including client or server
+// bytes arriving after stopAt -- must still call conn.Note(at) so
+// StopFromNextBytes opens the orphan span for traffic after the skipped call.
+func TestParserReads_StopOnSkippedNotesLateChunksTeedBeforeReturn(t *testing.T) {
+	r := newReadsUnderTest()
+	r.stopOnSkipped = func() bool { return true }
+
+	r.carry(fakeconn.FromClient, 0, 5) // read before stop
+	beforeStopUnread := r.tee(fakeconn.FromClient, 4)
+	r.stop(msAfter(50))
+	if r.conn.stops != 1 || !r.stoppedOnSkipped {
+		t.Fatalf("stop on skipped call: stops=%d stoppedOnSkipped=%v, want 1 and true", r.conn.stops, r.stoppedOnSkipped)
+	}
+
+	// Chunks teed after stopAt but before parserReturned, delivered to carried
+	// only after parserReturned (through <= teedAt).
+	afterStopClient := r.tee(fakeconn.FromClient, 4)
+	afterStopServer := r.tee(fakeconn.FromDest, 6)
+
+	r.streams.read.Store(5)
+	before := len(r.conn.notes)
+	r.parserReturned(nil)
+	if !r.fromNext {
+		t.Fatal("parserReturned after stopOnSkipped did not keep fromNext=true")
+	}
+
+	r.carried(fakeconn.FromClient, msAfter(10), true, beforeStopUnread)
+	r.carried(fakeconn.FromClient, msAfter(60), true, afterStopClient)
+	r.carried(fakeconn.FromDest, msAfter(65), true, afterStopServer)
+
+	wantSpans := []string{span(msAfter(10), msAfter(10).Add(readsIdleGrace))}
+	if fmt.Sprint(r.conn.spans) != fmt.Sprint(wantSpans) {
+		t.Errorf("left out %v, want %v (only unread client chunk before stopAt)", r.conn.spans, wantSpans)
+	}
+	gotNotes := notedSince(r.conn, before)
+	wantNotes := []time.Time{msAfter(10), msAfter(60), msAfter(65)}
+	if len(gotNotes) != len(wantNotes) {
+		t.Fatalf("noted %v after return, want %v (all late chunks teed before return must be noted after stopOnSkipped)", gotNotes, wantNotes)
+	}
+	for i := range wantNotes {
+		if !gotNotes[i].Equal(wantNotes[i]) {
+			t.Errorf("note[%d] = %v, want %v", i, gotNotes[i], wantNotes[i])
+		}
+	}
+}

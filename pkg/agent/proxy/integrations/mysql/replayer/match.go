@@ -760,6 +760,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			isWriteCmd := mysqlCommandIsWrite(req, decodeCtx)
 			if served.mock != nil {
 				markMySQLMockServedInReplay(held, served.mock, isWriteCmd, true, true)
+				markMySQLGiantSessionServed(held, served.mock)
 				if isWriteCmd && !mysqlOutsideWriteBelongsToAnyTest(held, served.mock) {
 					noteMySQLOutsideWriteTaker(held, req, decodeCtx, asResp)
 				}
@@ -1251,6 +1252,117 @@ func lockMySQLGiantCohort(mockDb integrations.MockMemDb, key string) func() {
 	mu := &locks.stripes[h&63]
 	mu.Lock()
 	return mu.Unlock
+}
+
+type mysqlGiantServedSlot struct{}
+
+type mysqlGiantServedState struct {
+	mu       sync.RWMutex
+	builtKey uint64
+	names    map[string]struct{}
+}
+
+func (s *mysqlGiantServedState) invalidateIfStale(db integrations.MockMemDb) bool {
+	cur, ok := mysqlKnownSetKey(db)
+	s.mu.Lock()
+	if s.builtKey == 0 && len(s.names) == 0 {
+		s.mu.Unlock()
+		return true
+	}
+	if !ok || cur == 0 || !integrations.KeptGeneration(cur) || cur != s.builtKey {
+		s.builtKey = 0
+		s.names = nil
+		s.mu.Unlock()
+		return true
+	}
+	s.mu.Unlock()
+	return false
+}
+
+func (s *mysqlGiantServedState) armWhenRestaged(db integrations.MockMemDb) {
+	target := unwrapMySQLRootMockDb(db)
+	var inArm atomic.Bool
+	inArm.Store(true)
+	integrations.WhenRestaged(target, mysqlGiantServedSlot{}, func() {
+		if !s.invalidateIfStale(target) && !inArm.Load() {
+			s.armWhenRestaged(target)
+		}
+	})
+	inArm.Store(false)
+	s.invalidateIfStale(target)
+}
+
+func getMySQLGiantServedState(mockDb integrations.MockMemDb) *mysqlGiantServedState {
+	root := unwrapMySQLRootMockDb(mockDb)
+	if root == nil {
+		root = mockDb
+	}
+	if root == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(root, mysqlGiantServedSlot{}, func() any {
+		return &mysqlGiantServedState{}
+	})
+	if !ok {
+		return nil
+	}
+	st, _ := v.(*mysqlGiantServedState)
+	return st
+}
+
+// markMySQLGiantSessionServed records a served session mock name for the
+// current staging generation so off-heap deferred giant cohort scans defer
+// already-served mocks across test boundaries, matching in-memory
+// UpdateUnFilteredMock SortOrder rotation. Holds only name strings (no mock
+// pointers) and clears on WhenRestaged.
+func markMySQLGiantSessionServed(mockDb integrations.MockMemDb, m *models.Mock) {
+	if mockDb == nil || m == nil || m.Name == "" || isProbeMockDb(mockDb) {
+		return
+	}
+	if m.TestModeInfo.Lifetime != models.LifetimeSession && m.TestModeInfo.Lifetime != models.LifetimeConnection {
+		return
+	}
+	st := getMySQLGiantServedState(mockDb)
+	if st == nil {
+		return
+	}
+	cur, ok := mysqlKnownSetKey(mockDb)
+	shouldArm := false
+	st.mu.Lock()
+	if ok && cur != 0 && st.builtKey != cur {
+		st.builtKey = cur
+		st.names = nil
+	}
+	if st.names == nil {
+		st.names = make(map[string]struct{}, 64)
+		shouldArm = ok && cur != 0 && integrations.KeptGeneration(cur)
+	}
+	if len(st.names) < 65536 {
+		st.names[m.Name] = struct{}{}
+	}
+	st.mu.Unlock()
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
+}
+
+func isMySQLGiantSessionServed(mockDb integrations.MockMemDb, name string) bool {
+	if mockDb == nil || name == "" {
+		return false
+	}
+	st := getMySQLGiantServedState(mockDb)
+	if st == nil {
+		return false
+	}
+	cur, ok := mysqlKnownSetKey(mockDb)
+	st.mu.RLock()
+	if ok && cur != 0 && st.builtKey != 0 && st.builtKey != cur {
+		st.mu.RUnlock()
+		return false
+	}
+	_, hit := st.names[name]
+	st.mu.RUnlock()
+	return hit
 }
 
 func mysqlWindowRevision(mockDb integrations.MockMemDb) [2]uint64 {
@@ -2155,7 +2267,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	keyedPass := keyReader != nil && scanKey != ""
+	keyedPass := keyReader != nil && scanKey != "" && !giantMySQL
 	// outsideKeyedPass uses the OutsidePoolRevision-cached per-command index
 	// so start-up and gap calls do not scan or merge a large pool per call.
 	outsideScanKey, outsideIdxKind := "", mysqlOutsideIdxNone
@@ -2214,11 +2326,16 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 			return func(yield func(*models.Mock) bool) {
 				sg, hasSG := mockDb.(integrations.StagingGenerations)
+				var probeMock models.Mock
 				isGiantOutsideUsedName := func(name string) bool {
-					if !outside || name == "" {
+					if name == "" {
 						return false
 					}
-					return isMySQLOutsideUsedByEitherLedger(mockDb, name) || (hasSG && sg.MockSpent(name))
+					if outside {
+						return isMySQLOutsideUsedByEitherLedger(mockDb, name) || (hasSG && sg.MockSpent(name))
+					}
+					probeMock.Name = name
+					return exactServing && (mysqlOutsideSnapshotUsed(mockDb, name) || isMySQLMockServedInReplay(mockDb, name) || integrations.IsRecordingUsed(mockDb, &probeMock) || isMySQLGiantSessionServed(mockDb, name))
 				}
 				isGiantOutsideUsed := func(mk *models.Mock) bool {
 					if mk == nil {
@@ -3816,7 +3933,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// bound transaction the test's own exact match
 							// that waited for the bound connection outranks
 							// it (the connection rule).
-							candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name)
+							candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || isMySQLGiantSessionServed(mockDb, mock.Name)
 							if betterUnownedExactPick(queryExactMock, queryExactUsed, mock, candUsed) {
 								queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 							}
@@ -4397,7 +4514,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							if exactServing && !testsOwn(mock) {
-								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name)
+								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name) || isMySQLMockServedInReplay(mockDb, mock.Name) || integrations.IsRecordingUsed(mockDb, mock) || isMySQLGiantSessionServed(mockDb, mock.Name)
 								if betterUnownedExactPick(defExecMock, defExecUsed, mock, candUsed) {
 									defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 								}
@@ -4762,7 +4879,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
+			if !useShapeCands && !giantMySQL && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
 				req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
@@ -6906,6 +7023,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 			isServedWrite := servedSQL != "" && !sqlIsReadOnly(servedSQL)
 			markMySQLMockServedInReplay(mockDb, matchedMock, isServedWrite, outside || !testsOwn(matchedMock), outside)
+			markMySQLGiantSessionServed(mockDb, matchedMock)
 			if !outside && !testsOwn(matchedMock) && isServedWrite {
 				if _, pureOK := mysqlPureOKReceipt(matchedMock); !pureOK {
 					markMySQLOutsideChangedUsed(mockDb, matchedMock.Name)

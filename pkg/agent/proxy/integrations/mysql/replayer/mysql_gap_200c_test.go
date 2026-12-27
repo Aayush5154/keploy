@@ -76,6 +76,7 @@ func TestMySQLDeferredGiantCohort_BetweenTests200Callers(t *testing.T) {
 
 	var diskLoads atomic.Int64
 	pair.disk.SetOnLoad(func(*models.Mock) { diskLoads.Add(1) })
+	pair.diskMM.SetRecordingSource(pair.disk.RangeKeys)
 	wrapped := &countingKeyedMockDb{MockManager: pair.diskMM}
 
 	var (
@@ -255,7 +256,7 @@ func TestMySQLSetExactRecordedMatchCache_AppStartAndRestageIsolation(t *testing.
 	}
 	disk.Finalize()
 
-	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, recBase, zap.NewNop())
+	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, w1Start, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewExactPoolWindow: %v", err)
 	}
@@ -454,6 +455,7 @@ func TestMySQLDeferredGiantCohort_RandomDiskVsMemoryParity(t *testing.T) {
 	t.Cleanup(memMM.Close)
 	memMM.SetExactMatching(true)
 	memMM.SetAppClock(func(time.Time) (time.Time, bool) { return liveAt, true })
+	memMM.SeedStartupCutoff(w1Start)
 	memMM.SeedRecordedWindows(wins)
 	memMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range memAll {
@@ -483,7 +485,7 @@ func TestMySQLDeferredGiantCohort_RandomDiskVsMemoryParity(t *testing.T) {
 	}
 	disk.Finalize()
 
-	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, recBase, zap.NewNop())
+	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, poolNames, false, w1Start, zap.NewNop())
 	if err != nil {
 		t.Fatalf("NewExactPoolWindow: %v", err)
 	}
@@ -491,8 +493,11 @@ func TestMySQLDeferredGiantCohort_RandomDiskVsMemoryParity(t *testing.T) {
 	t.Cleanup(diskMM.Close)
 	diskMM.SetExactMatching(true)
 	diskMM.SetAppClock(func(time.Time) (time.Time, bool) { return liveAt, true })
+	diskMM.SeedStartupCutoff(w1Start)
 	diskMM.SeedRecordedWindows(wins)
 	diskMM.SetExactPoolWindow(pw)
+	diskMM.SetRecordedOfKind(disk.RangeKind)
+	diskMM.SetRecordingSource(disk.RangeKeys)
 	diskMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range allMocks {
 			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
@@ -554,7 +559,7 @@ func TestMySQLDeferredGiantCohort_RandomDiskVsMemoryParity(t *testing.T) {
 			t.Fatalf("phase=%s step=%d err mismatch: mem=%v disk=%v", phase, step, mErr, dErr)
 		}
 		if mOK != dOK {
-			t.Fatalf("phase=%s step=%d ok mismatch: mem=%v disk=%v", phase, step, mOK, dOK)
+			t.Fatalf("phase=%s step=%d req=%s ok mismatch: mem=%v disk=%v", phase, step, req.Header.Type, mOK, dOK)
 		}
 		mPay, dPay := "", ""
 		if mResp != nil {
@@ -573,9 +578,11 @@ func TestMySQLDeferredGiantCohort_RandomDiskVsMemoryParity(t *testing.T) {
 		}
 	}
 
-	// Phase 1: app-start.
+	// Phase 1: app-start (Reached == 0, ExactServing + OutsideTestView).
 	memMM.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
 	diskMM.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+	memMM.ServeExactPool(models.PoolKeyNone, poolNames)
+	diskMM.ServeExactPool(models.PoolKeyNone, poolNames)
 	for i := 0; i < 25; i++ {
 		runStep("start", reqs[rng.Intn(len(reqs))])
 	}

@@ -315,6 +315,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if outsideRefusePause {
 						return false, nil, nil
 					}
+					if outsideExhausted && matched != nil && integrations.ExactServing(mockDb) &&
+						matched.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
+						return false, nil, nil
+					}
 					if matched != nil {
 						if err := ctx.Err(); err != nil {
 							return false, nil, err
@@ -2574,6 +2578,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 				}
 				if outsideRefusePause {
+					return false, nil, nil
+				}
+				if outsideExhausted && matched != nil && integrations.ExactServing(mockDb) &&
+					matched.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
 					return false, nil, nil
 				}
 				if matched != nil {

@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -137,49 +137,61 @@ func (e *TestCaseRefusal) Error() string {
 
 func (e *TestCaseRefusal) Unwrap() error { return e.Err }
 
+// payloadOnDisk flag bits stored in payloadOnDisk.flags.
+const (
+	payloadFlagLongSummary uint8 = 1 << iota
+	payloadFlagLongTarget
+	payloadFlagMySQLStatementLifecycle
+	payloadFlagMySQLSessionReusable
+	payloadFlagAuthored
+	payloadFlagMessageDelivery
+)
+
 // payloadOnDisk is where a mock's payload was left, and what the replay asks
-// of the payload, answered before it was.
+// of the payload, answered before it was. Hot fields stay inline; rare and
+// protocol-specific fields live behind extra (nil when every rare field is
+// zero, which is the common case for Postgres, MySQL, Mongo, Redis, and gRPC
+// recordings).
 type payloadOnDisk struct {
 	src PayloadSource
 	at  PayloadAt
 	// summary and target are MockSummaryFromSpec's and MockTargetFromSpec's,
 	// when no longer than maxKeptDisplay. A longer one (a Mongo mock's carries
-	// its whole recorded command) is not kept (longSummary, longTarget): it
-	// is worked out again from the payload when it is asked for, which only
-	// a report naming the mock does.
-	summary, target         string
-	longSummary, longTarget bool
-	// fingerprint is RequestFingerprint's.
-	fingerprint string
+	// its whole recorded command) is not kept (payloadFlagLongSummary /
+	// payloadFlagLongTarget): it is worked out again from the payload when it
+	// is asked for, which only a report naming the mock does.
+	summary string
+	target  string
+	// extra holds protocol-specific and rare metadata; nil when none is set.
+	extra *payloadOnDiskExtra
+	// asRead is stateDigest of the mock when its payload was left on disk:
+	// RecordedDocument tells by it whether the mock is still as recorded.
+	asRead uint64
 	// matched has the bit of each registry in onDiskPredicates that matched
 	// the mock.
 	matched uint8
-	// mysqlStatementLifecycle and mysqlSessionReusable are
-	// IsMySQLStatementLifecycle's and mysqlIsSessionReusableCommand's.
-	mysqlStatementLifecycle bool
-	mysqlSessionReusable    bool
-	// authored is IsAuthored's: whether the mock's Spec.Authored was set.
-	authored bool
-	// messageDelivery is isBuiltInMessageDelivery's: whether the mock carries
-	// a built-in broker message delivery (SQS ReceiveMessage with Messages,
-	// Kafka Fetch with records), answered before the payload was dropped.
-	messageDelivery bool
+	// flags packs payloadFlag* booleans.
+	flags uint8
+}
+
+// payloadOnDiskExtra holds protocol-specific and rare on-disk metadata that is
+// zero on most mocks. It is immutable after LeavePayloadOnDiskForOverlap and
+// may be safely shared by IndexEntryFrom copies.
+type payloadOnDiskExtra struct {
+	// fingerprint is RequestFingerprint's (HTTP-only).
+	fingerprint string
 	// replaces is Replaces': the recording a derived mock replaces in its
 	// own test.
 	replaces string
-	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
-	// a replay's summary names when the mock was served (FaultServed).
-	fault *Fault
-	// httpPassThrough keeps the minimal HTTP request metadata (host, port,
-	// method, path, and fingerprint headers only) needed to run
-	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
-	httpPassThrough *httpPassThroughMeta
+	// writeKind is WriteKindOf's, worked out before the payload is dropped so
+	// CLI-side window derivation and background write accounting see the
+	// registered write kind on slim mocks loaded from mocks.yaml.
+	writeKind string
 	// httpMethod, httpHost, httpPath retain httpCallOf(m) for HTTP and HTTP/2
 	// mocks so sessionCalls predicates keep working after Spec is cleared.
-	httpMethod  string
-	httpHost    string
-	httpPath    string
-	hasHTTPCall bool
+	httpMethod string
+	httpHost   string
+	httpPath   string
 	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
 	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
 	// rest (whether the mock is a cursor recording, and its lifetime class)
@@ -187,33 +199,131 @@ type payloadOnDisk struct {
 	// can change that state either way (curation re-classing a mock as
 	// background config). hasHTTPSequence is false for a mock with no HTTP
 	// request.
-	httpSequence    string
-	hasHTTPSequence bool
+	httpSequence string
+	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
+	// a replay's summary names when the mock was served (FaultServed).
+	fault *Fault
+	// httpPassThrough keeps the minimal HTTP request metadata (host, port,
+	// method, path, and fingerprint headers only) needed to run
+	// AnsweredByPassThrough after Spec.HTTPReq is dropped.
+	httpPassThrough *httpPassThroughMeta
 	// overlapShape, overlapExact, and overlapCoarse are the compact 24-byte
 	// overlap identity computed once while the payload is in memory
 	// (LeavePayloadOnDiskForOverlap) ONLY for recordings inside an overlap
-	// component. Zero extra heap allocations.
-	overlapShape   uint64
-	overlapExact   uint64
-	overlapCoarse  uint64
-	hasOverlapKeys bool
-	overlapIsRead  bool
-	overlapClass   OutsideCallClass
+	// component.
+	overlapShape  uint64
+	overlapExact  uint64
+	overlapCoarse uint64
 	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
 	// Fetch/OffsetCommit) reads the payload's requests.
 	consumerLoop ConsumerLoopInfo
-	// writeKind is WriteKindOf's, worked out before the payload is dropped so
-	// CLI-side window derivation and background write accounting see the
-	// registered write kind on slim mocks loaded from mocks.yaml.
-	writeKind string
-	// asRead is stateDigest of the mock when its payload was left on disk:
-	// RecordedDocument tells by it whether the mock is still as recorded.
-	asRead uint64
 	// deps is DepsOf's for a kind other than HTTP whose kind registers a
 	// MockDepsFunc (MySQL's prepared statements), worked out while the
 	// payload was in memory: those read only the payload and the metadata
 	// kept with the mock.
-	deps MockDeps
+	deps            MockDeps
+	overlapClass    OutsideCallClass
+	hasHTTPCall     bool
+	hasHTTPSequence bool
+	hasOverlapKeys  bool
+	overlapIsRead   bool
+}
+
+func (d *payloadOnDisk) ensureExtra() *payloadOnDiskExtra {
+	if d.extra == nil {
+		d.extra = &payloadOnDiskExtra{}
+	}
+	return d.extra
+}
+
+func (d *payloadOnDisk) hasFlag(bit uint8) bool { return d.flags&bit != 0 }
+
+func (d *payloadOnDisk) setFlag(bit uint8, on bool) {
+	if on {
+		d.flags |= bit
+	}
+}
+
+func (d *payloadOnDisk) longSummary() bool { return d.hasFlag(payloadFlagLongSummary) }
+func (d *payloadOnDisk) longTarget() bool  { return d.hasFlag(payloadFlagLongTarget) }
+func (d *payloadOnDisk) mysqlStatementLifecycle() bool {
+	return d.hasFlag(payloadFlagMySQLStatementLifecycle)
+}
+func (d *payloadOnDisk) mysqlSessionReusable() bool {
+	return d.hasFlag(payloadFlagMySQLSessionReusable)
+}
+func (d *payloadOnDisk) authored() bool        { return d.hasFlag(payloadFlagAuthored) }
+func (d *payloadOnDisk) messageDelivery() bool { return d.hasFlag(payloadFlagMessageDelivery) }
+
+func (d *payloadOnDisk) fingerprint() string {
+	if d.extra == nil {
+		return ""
+	}
+	return d.extra.fingerprint
+}
+
+func (d *payloadOnDisk) replaces() string {
+	if d.extra == nil {
+		return ""
+	}
+	return d.extra.replaces
+}
+
+func (d *payloadOnDisk) writeKind() (string, bool) {
+	if d.extra == nil || d.extra.writeKind == "" {
+		return "", false
+	}
+	return d.extra.writeKind, true
+}
+
+func (d *payloadOnDisk) fault() *Fault {
+	if d.extra == nil {
+		return nil
+	}
+	return d.extra.fault
+}
+
+func (d *payloadOnDisk) httpPassThrough() *httpPassThroughMeta {
+	if d.extra == nil {
+		return nil
+	}
+	return d.extra.httpPassThrough
+}
+
+func (d *payloadOnDisk) httpCall() (method, host, path string, ok bool) {
+	if d.extra == nil || !d.extra.hasHTTPCall {
+		return "", "", "", false
+	}
+	return d.extra.httpMethod, d.extra.httpHost, d.extra.httpPath, true
+}
+
+func (d *payloadOnDisk) httpSequence() (string, bool) {
+	if d.extra == nil || !d.extra.hasHTTPSequence {
+		return "", false
+	}
+	return d.extra.httpSequence, true
+}
+
+func (d *payloadOnDisk) overlapKeys() (uint64, uint64, uint64, bool, OutsideCallClass, bool) {
+	if d.extra == nil {
+		return 0, 0, 0, false, OutsideCallUnknown, false
+	}
+	e := d.extra
+	return e.overlapShape, e.overlapExact, e.overlapCoarse, e.overlapIsRead, e.overlapClass, e.hasOverlapKeys
+}
+
+func (d *payloadOnDisk) consumerLoop() ConsumerLoopInfo {
+	if d.extra == nil {
+		return ConsumerLoopInfo{}
+	}
+	return d.extra.consumerLoop
+}
+
+func (d *payloadOnDisk) deps() MockDeps {
+	if d.extra == nil {
+		return MockDeps{}
+	}
+	return d.extra.deps
 }
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
@@ -245,30 +355,53 @@ func (m *Mock) LeavePayloadOnDisk(src PayloadSource, at PayloadAt) {
 // payload is dropped from memory.
 func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, computeShape bool) {
 	d := &payloadOnDisk{
-		src:                     src,
-		at:                      at,
-		mysqlStatementLifecycle: m.IsMySQLStatementLifecycle(),
-		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
+		src: src,
+		at:  at,
 	}
+	d.setFlag(payloadFlagMySQLStatementLifecycle, m.IsMySQLStatementLifecycle())
+	d.setFlag(payloadFlagMySQLSessionReusable, mysqlIsSessionReusableCommand(m))
 	if computeShape {
-		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.overlapClass, d.hasOverlapKeys = computeOverlapKeysFull(m)
+		shape, exact, coarse, isRead, cls, ok := computeOverlapKeysFull(m)
+		if ok || shape != 0 || exact != 0 || coarse != 0 || isRead || cls != OutsideCallUnknown {
+			e := d.ensureExtra()
+			e.overlapShape = shape
+			e.overlapExact = exact
+			e.overlapCoarse = coarse
+			e.overlapIsRead = isRead
+			e.overlapClass = cls
+			e.hasOverlapKeys = ok
+		}
 	}
-	d.fingerprint = requestFingerprint(m)
-	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
-	d.target, d.longTarget = keptDisplay(MockTargetFromSpec(m))
-	d.authored = m.Spec.Authored != nil
-	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
-	d.replaces = m.Spec.Authored.replaces()
-	d.httpPassThrough = extractHTTPPassThrough(m)
+	if fp := requestFingerprint(m); fp != "" {
+		d.ensureExtra().fingerprint = fp
+	}
+	var longSummary, longTarget bool
+	d.summary, longSummary = keptDisplay(MockSummaryFromSpec(m))
+	d.target, longTarget = keptDisplay(MockTargetFromSpec(m))
+	d.setFlag(payloadFlagLongSummary, longSummary)
+	d.setFlag(payloadFlagLongTarget, longTarget)
+	d.setFlag(payloadFlagAuthored, m.Spec.Authored != nil)
+	if deliv, _ := isBuiltInMessageDelivery(m); deliv {
+		d.setFlag(payloadFlagMessageDelivery, true)
+	}
+	if rep := m.Spec.Authored.replaces(); rep != "" {
+		d.ensureExtra().replaces = rep
+	}
+	if pt := extractHTTPPassThrough(m); pt != nil {
+		d.ensureExtra().httpPassThrough = pt
+	}
 	if method, host, path, ok := httpCallOf(m); ok {
-		d.httpMethod = strings.Clone(method)
-		d.httpHost = strings.Clone(host)
-		d.httpPath = strings.Clone(path)
-		d.hasHTTPCall = true
+		e := d.ensureExtra()
+		e.httpMethod = strings.Clone(method)
+		e.httpHost = strings.Clone(host)
+		e.httpPath = strings.Clone(path)
+		e.hasHTTPCall = true
 	}
-	d.consumerLoop = consumerLoopHooks.lookup(m)
-	if wk, ok := WriteKindOf(m); ok {
-		d.writeKind = strings.Clone(wk)
+	if cl := consumerLoopHooks.lookup(m); cl != (ConsumerLoopInfo{}) {
+		d.ensureExtra().consumerLoop = cl
+	}
+	if wk, ok := WriteKindOf(m); ok && wk != "" {
+		d.ensureExtra().writeKind = strings.Clone(wk)
 	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
@@ -277,15 +410,18 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		// again, which the lax kind fallback makes a cursor recording), and
 		// it must then answer StatefulSequenceKey and DepsOf as the mock
 		// whole does. The cost is one body hash per HTTP mock on read.
-		d.httpSequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
-		d.hasHTTPSequence = true
+		e := d.ensureExtra()
+		e.httpSequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
+		e.hasHTTPSequence = true
 	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {
-		d.deps = fn(m)
+		if deps := fn(m); len(deps.Provides) > 0 || len(deps.Requires) > 0 {
+			d.ensureExtra().deps = deps
+		}
 	}
 	if f := m.Spec.Fault; f != nil {
 		kept := *f
 		kept.Observed = strings.Clone(f.Observed)
-		d.fault = &kept
+		d.ensureExtra().fault = &kept
 	}
 	for i, r := range onDiskPredicates {
 		if r.match(m) {
@@ -310,28 +446,95 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 // document besides the payload: its identity, its metadata (as kept: without
 // "operation") and its times and async block. A change to any of them since
 // the read makes the mock no longer the document as recorded.
+//
+// Uses inline FNV-1a and stack buffers so calling it for every mock on read
+// allocates zero heap bytes in the common case (<= 8 metadata keys).
 func stateDigest(m *Mock) uint64 {
-	h := fnv.New64a()
-	w := func(parts ...string) {
-		for _, p := range parts {
-			_, _ = h.Write([]byte(p))
-			_, _ = h.Write([]byte{0})
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 1099511628211
+	)
+	h := fnvOffset64
+	writeStr := func(s string) {
+		for i := 0; i < len(s); i++ {
+			h ^= uint64(s[i])
+			h *= fnvPrime64
+		}
+		h *= fnvPrime64 // separator byte 0 (h ^= 0 is a no-op)
+	}
+	var numBuf [32]byte
+	writeInt64 := func(v int64) {
+		b := strconv.AppendInt(numBuf[:0], v, 10)
+		for _, c := range b {
+			h ^= uint64(c)
+			h *= fnvPrime64
+		}
+		h *= fnvPrime64
+	}
+	writeTime := func(t time.Time) {
+		if t.IsZero() {
+			writeStr("Z")
+			return
+		}
+		writeInt64(t.Unix())
+		writeInt64(int64(t.Nanosecond()))
+		zoneName, zoneOff := t.Zone()
+		writeStr(zoneName)
+		writeInt64(int64(zoneOff))
+	}
+
+	writeStr(string(m.Version))
+	writeStr(m.Name)
+	writeStr(string(m.Kind))
+	writeStr(m.ConnectionID)
+
+	if n := len(m.Spec.Metadata); n > 0 {
+		var stackKeys [8]string
+		var keys []string
+		if n <= len(stackKeys) {
+			keys = stackKeys[:0]
+			for k := range m.Spec.Metadata {
+				keys = append(keys, k)
+			}
+			// Insertion sort avoids interface boxing and heap allocation.
+			for i := 1; i < len(keys); i++ {
+				cur := keys[i]
+				j := i - 1
+				for j >= 0 && keys[j] > cur {
+					keys[j+1] = keys[j]
+					j--
+				}
+				keys[j+1] = cur
+			}
+		} else {
+			keys = make([]string, 0, n)
+			for k := range m.Spec.Metadata {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+		}
+		for _, k := range keys {
+			writeStr(k)
+			writeStr(m.Spec.Metadata[k])
 		}
 	}
-	w(string(m.Version), m.Name, string(m.Kind), m.ConnectionID)
-	keys := make([]string, 0, len(m.Spec.Metadata))
-	for k := range m.Spec.Metadata {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		w(k, m.Spec.Metadata[k])
-	}
-	w(fmt.Sprint(m.Spec.Created), m.Spec.ReqTimestampMock.String(), m.Spec.ResTimestampMock.String())
+
+	writeInt64(m.Spec.Created)
+	writeTime(m.Spec.ReqTimestampMock)
+	writeTime(m.Spec.ResTimestampMock)
 	if a := m.Spec.Async; a != nil {
-		w("async", fmt.Sprintf("%+v", *a))
+		writeStr("async")
+		writeStr(a.Lane)
+		writeInt64(int64(a.Seq))
+		writeStr(a.AnchorAfter)
+		writeInt64(int64(a.AnchorPos))
+		if a.Poll {
+			writeStr("1")
+		} else {
+			writeStr("0")
+		}
 	}
-	return h.Sum64()
+	return h
 }
 
 // RecordedDocument is m's document as its file holds it, and that file's
@@ -424,7 +627,7 @@ func (v *OnDiskView) skeleton() *Mock {
 
 // Summary is MockSummaryFromSpec of the mock.
 func (v *OnDiskView) Summary() string {
-	if v.d.longSummary {
+	if v.d.longSummary() {
 		return v.d.display(v.skeleton(), MockSummaryFromSpec, string(v.kind))
 	}
 	return v.d.summary
@@ -432,7 +635,7 @@ func (v *OnDiskView) Summary() string {
 
 // Target is MockTargetFromSpec of the mock.
 func (v *OnDiskView) Target() string {
-	if v.d.longTarget {
+	if v.d.longTarget() {
 		return v.d.display(v.skeleton(), MockTargetFromSpec, "")
 	}
 	return v.d.target
@@ -754,7 +957,7 @@ func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID s
 }
 
 // RequestFingerprint is the mock's Mock.RequestFingerprint.
-func (v *OnDiskView) RequestFingerprint() string { return v.d.fingerprint }
+func (v *OnDiskView) RequestFingerprint() string { return v.d.fingerprint() }
 
 // RecordedAt is when the mock's request was recorded (its
 // Spec.ReqTimestampMock).
@@ -826,24 +1029,28 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind)
-	for _, k := range d.deps.Provides {
-		n += int(unsafe.Sizeof(k)) + str(k)
-	}
-	for _, r := range d.deps.Requires {
-		n += int(unsafe.Sizeof(r)) + str(r.Key)
-	}
-	if f := d.fault; f != nil {
-		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
-	}
-	if pt := d.httpPassThrough; pt != nil {
-		n += int(unsafe.Sizeof(*pt)) + str(pt.host) + str(pt.method) + str(pt.path)
-		if pt.header != nil {
-			n += 48 + max(1, (len(pt.header)+6)/7)*(8+8*slot)
-			for k, vs := range pt.header {
-				n += str(k)
-				for _, v := range vs {
-					n += str(v)
+	n += str(d.summary) + str(d.target)
+	if e := d.extra; e != nil {
+		n += int(unsafe.Sizeof(*e))
+		n += str(e.fingerprint) + str(e.replaces) + str(e.httpMethod) + str(e.httpHost) + str(e.httpPath) + str(e.httpSequence) + str(e.consumerLoop.ClientID) + str(e.writeKind)
+		for _, k := range e.deps.Provides {
+			n += int(unsafe.Sizeof(k)) + str(k)
+		}
+		for _, r := range e.deps.Requires {
+			n += int(unsafe.Sizeof(r)) + str(r.Key)
+		}
+		if f := e.fault; f != nil {
+			n += int(unsafe.Sizeof(*f)) + str(f.Observed)
+		}
+		if pt := e.httpPassThrough; pt != nil {
+			n += int(unsafe.Sizeof(*pt)) + str(pt.host) + str(pt.method) + str(pt.path)
+			if pt.header != nil {
+				n += 48 + max(1, (len(pt.header)+6)/7)*(8+8*slot)
+				for k, vs := range pt.header {
+					n += str(k)
+					for _, v := range vs {
+						n += str(v)
+					}
 				}
 			}
 		}

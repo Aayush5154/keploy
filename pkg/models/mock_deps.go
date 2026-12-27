@@ -87,7 +87,7 @@ func DepsOf(m *Mock) MockDeps {
 		// Its payload is on disk: its deps were worked out from it when it
 		// was left there (LeavePayloadOnDisk). An HTTP mock's are worked out
 		// now, from the request part kept then (StatefulSequenceKey).
-		return d.deps.clone()
+		return d.deps().clone()
 	}
 	fn := mockDepsFuncOf(m.Kind)
 	if fn == nil {

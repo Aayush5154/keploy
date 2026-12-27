@@ -240,7 +240,7 @@ func TestALongSummaryIsReadBackAsRecorded(t *testing.T) {
 	whole := src.recorded["mongo-long"]()
 	m := src.recorded["mongo-long"]()
 	m.LeavePayloadOnDisk(src, PayloadAt{Name: "mongo-long"})
-	if m.onDisk.summary != "" || !m.onDisk.longSummary {
+	if m.onDisk.summary != "" || !m.onDisk.longSummary() {
 		t.Fatalf("the mock kept a %d-byte summary", len(m.onDisk.summary))
 	}
 	if got, want := MockSummaryFromSpec(m), MockSummaryFromSpec(whole); got != want {

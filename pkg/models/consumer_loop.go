@@ -129,7 +129,7 @@ func RegisterConsumerLoop(kind Kind, fn func(*Mock) ConsumerLoopInfo) (unregiste
 // predicates said of it then.
 func ConsumerLoopOf(m *Mock) ConsumerLoopInfo {
 	if m != nil && m.onDisk != nil {
-		return m.onDisk.consumerLoop
+		return m.onDisk.consumerLoop()
 	}
 	return consumerLoopHooks.lookup(m)
 }

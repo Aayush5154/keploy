@@ -590,7 +590,7 @@ func kindsWithImplicitSessionLifetime(k Kind) bool {
 // doesn't need to import the mysql wire package.
 func mysqlIsSessionReusableCommand(m *Mock) bool {
 	if m != nil && m.onDisk != nil {
-		return m.onDisk.mysqlSessionReusable
+		return m.onDisk.mysqlSessionReusable()
 	}
 	if m == nil || len(m.Spec.MySQLRequests) != 1 {
 		return false
@@ -607,7 +607,7 @@ func mysqlIsSessionReusableCommand(m *Mock) bool {
 // recorded alone.
 func (m *Mock) IsMySQLStatementLifecycle() bool {
 	if m != nil && m.onDisk != nil {
-		return m.onDisk.mysqlStatementLifecycle
+		return m.onDisk.mysqlStatementLifecycle()
 	}
 	if m == nil || m.Kind != MySQL || len(m.Spec.MySQLRequests) != 1 {
 		return false

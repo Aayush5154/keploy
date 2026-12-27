@@ -37,7 +37,7 @@ func MockTargetFromSpec(mock *Mock) string {
 		return ""
 	}
 	if d := mock.onDisk; d != nil {
-		if d.longTarget {
+		if d.longTarget() {
 			return d.display(mock, MockTargetFromSpec, "")
 		}
 		return d.target

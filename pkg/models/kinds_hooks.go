@@ -239,7 +239,7 @@ func (r *mockNamers) of(m *Mock) (string, bool) {
 		return "", false
 	}
 	if m.onDisk != nil {
-		return m.onDisk.writeKind, m.onDisk.writeKind != ""
+		return m.onDisk.writeKind()
 	}
 	r.mu.RLock()
 	n := r.byKind[m.Kind]

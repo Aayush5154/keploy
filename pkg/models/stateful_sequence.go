@@ -43,7 +43,7 @@ func StatefulSequenceKey(m *Mock) (string, bool) {
 		return "", false
 	}
 	if d := m.onDisk; d != nil {
-		if !d.hasHTTPSequence {
+		if _, ok := d.httpSequence(); !ok {
 			return "", false
 		}
 	} else if m.Spec.HTTPReq == nil {
@@ -125,7 +125,8 @@ func forgetHTTPSeqKey(k httpSeqCleanupKey) {
 // one: from its payload when in memory, else what LeavePayloadOnDisk kept.
 func httpRequestSequenceKey(m *Mock) string {
 	if d := m.onDisk; d != nil {
-		return d.httpSequence
+		seq, _ := d.httpSequence()
+		return seq
 	}
 	if m.Pooled() {
 		r := m.Spec.HTTPReq

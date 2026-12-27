@@ -41,7 +41,7 @@ func (m *Mock) cacheMessageDeliveryState() {
 		return
 	}
 	if m.onDisk != nil {
-		if m.onDisk.messageDelivery {
+		if m.onDisk.messageDelivery() {
 			m.TestModeInfo.messageDeliveryState = deliveryYes
 		}
 		return
@@ -93,7 +93,7 @@ func IsMessageDelivery(m *Mock) bool {
 		return false
 	}
 	if m.onDisk != nil {
-		return m.onDisk.messageDelivery
+		return m.onDisk.messageDelivery()
 	}
 	isDeliv, _ := isBuiltInMessageDelivery(m)
 	return isDeliv

@@ -655,31 +655,28 @@ func (c *dynamicPoolIndexCache) get(mockDb integrations.MockMemDb, pool []*model
 		sharedGen:    sharedGen,
 	}
 	var flight *dynPoolFlight
-	for {
+	c.mu.Lock()
+	ix := c.byDB[base]
+	if ix != nil {
+		c.mu.Unlock()
+		if matchesCached(ix) {
+			return ix
+		}
 		c.mu.Lock()
-		ix := c.byDB[base]
-		if ix != nil {
-			c.mu.Unlock()
-			if matchesCached(ix) {
-				return ix
-			}
-			c.mu.Lock()
+	}
+	if f := c.inflight[fkey]; f != nil {
+		c.mu.Unlock()
+		<-f.done
+		if matchesCached(f.ix) {
+			return f.ix
 		}
-		if f := c.inflight[fkey]; f != nil {
-			c.mu.Unlock()
-			<-f.done
-			if matchesCached(f.ix) {
-				return f.ix
-			}
-			break
-		}
+	} else {
 		flight = &dynPoolFlight{done: make(chan struct{})}
 		if c.inflight == nil {
 			c.inflight = make(map[dynPoolFlightKey]*dynPoolFlight, 4)
 		}
 		c.inflight[fkey] = flight
 		c.mu.Unlock()
-		break
 	}
 	if flight != nil {
 		defer func() {

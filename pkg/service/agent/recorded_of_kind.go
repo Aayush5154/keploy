@@ -24,6 +24,12 @@ func (a *Agent) readKindFromDisk() {
 	if rs, ok := a.Proxy.(coreAgent.AppStartRecordingSourceSetter); ok {
 		_ = rs.SetAppStartRecordingSource(a.recordedSetByKeysSource())
 	}
+	type appStartRecordingMetaSourceSetter interface {
+		SetAppStartRecordingMetaSource(src proxyPkg.RecordingMetaSource) error
+	}
+	if rms, ok := a.Proxy.(appStartRecordingMetaSourceSetter); ok {
+		_ = rms.SetAppStartRecordingMetaSource(a.recordedSetByKeysMetaSource())
+	}
 	if ds, ok := a.Proxy.(coreAgent.AppStartDiskSourceSetter); ok {
 		src, allOnDisk := a.appStartDiskSource()
 		_ = ds.SetAppStartDiskSource(src, allOnDisk)

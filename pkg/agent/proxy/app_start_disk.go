@@ -338,6 +338,7 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 	m.swapMu.RLock()
 	m.exact.recorded.mu.Lock()
 	src := m.exact.recorded.staged
+	metaSrc := m.exact.recorded.stagedMeta
 	allOnDisk := m.exact.recorded.stagedAllOnDisk
 	m.exact.recorded.mu.Unlock()
 	epoch := m.stagingEpoch.Load()
@@ -391,12 +392,20 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 	}
 
 	atAppStart := v != nil && v.atAppStart
+	var flatDiskMeta *DiskMocks
+	if atAppStart && metaSrc == nil {
+		if pw := m.poolWin.Load(); pw != nil && pw.store != nil && !pw.store.IsSegmentedCompactIndex() {
+			flatDiskMeta = pw.store
+		} else if uw := m.unfilteredWin.Load(); uw != nil && uw.store != nil && !uw.store.IsSegmentedCompactIndex() {
+			flatDiskMeta = uw.store
+		}
+	}
 	skipAtAppStart := func(mk *models.Mock) bool {
 		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
 	}
 	seen := make(map[string]struct{})
 	stopped := false
-	err := src(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+	visitRec := func(name string, load func() (*models.Mock, error)) bool {
 		if name != "" {
 			if _, dup := seen[name]; dup {
 				return true
@@ -424,6 +433,11 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 				}
 				return true
 			}
+			if flatDiskMeta != nil {
+				if meta, ok, merr := flatDiskMeta.LookupEntryMetaByName(name); merr == nil && ok && v.isLaterPauseMetaAtAppStart(meta) {
+					return true
+				}
+			}
 		}
 		wrappedLoad := load
 		if atAppStart {
@@ -443,7 +457,13 @@ func (m *MockManager) rangeRecordedSetByKeysIn(v *exactView, kind models.Kind, k
 			return false
 		}
 		return true
-	})
+	}
+	var err error
+	if atAppStart && metaSrc != nil {
+		err = metaSrc(kind, keys, v.isLaterPauseMetaAtAppStart, visitRec)
+	} else {
+		err = src(kind, keys, visitRec)
+	}
 	if err != nil {
 		return false, err
 	}

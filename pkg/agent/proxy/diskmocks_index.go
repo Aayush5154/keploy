@@ -40,6 +40,13 @@ const (
 	// 1=Session, 2=Connection) at zero extra byte cost per entry.
 	compactFlagLifetimeShift       = 6
 	compactFlagLifetimeMask  uint8 = 0x3 << compactFlagLifetimeShift
+	// Bit 6 of compactEntry.protoFlags marks recordings exempt from app-start
+	// later-pause hiding (Spec.Fault.OpenAtStop, models.IsStagedAtStaging, or
+	// models.IsCarryOver), evaluated once per recording at disk ingest so
+	// off-heap app-start streamers and keyed walks can skip non-exempt
+	// later-pause PerTest entries without decoding even when protocol init()
+	// hooks (HTTP/2, Pulsar, Redis) are registered globally.
+	compactProtoFlagAppStartExempt uint8 = 1 << 6
 	// Bit 7 of compactEntry.protoFlags marks recordings excluded from
 	// ColdCacheReadPool (protocol-phase, undelivered, message delivery, async).
 	compactProtoFlagColdExcluded uint8 = 1 << 7
@@ -361,9 +368,12 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		name = name[:65535]
 	}
 	addSeq := uint32(c.totalCount)
-	protoFlags := meta.protoFlags &^ compactProtoFlagColdExcluded
+	protoFlags := meta.protoFlags &^ (compactProtoFlagColdExcluded | compactProtoFlagAppStartExempt)
 	if e.coldExcluded {
 		protoFlags |= compactProtoFlagColdExcluded
+	}
+	if (m.Spec.Fault != nil && m.Spec.Fault.OpenAtStop) || models.IsStagedAtStaging(m) || models.IsCarryOver(m) {
+		protoFlags |= compactProtoFlagAppStartExempt
 	}
 	ce := compactEntry{
 		reqTsNano:   e.reqTsNano,

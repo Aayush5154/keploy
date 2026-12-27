@@ -2340,6 +2340,113 @@ func (a *Agent) recordedSetByKeysSource() func(kind models.Kind, keys []string, 
 	}
 }
 
+// recordedSetByKeysMetaSource is the metadata-filtering companion to
+// recordedSetByKeysSource: evaluates skipMeta in-memory on compact index
+// entries before collecting or decoding candidates on both flat and segmented
+// compact indexes.
+func (a *Agent) recordedSetByKeysMetaSource() proxyPkg.RecordingMetaSource {
+	v, ok := a.clientMocks.Load(uint64(0))
+	s, _ := v.(*ClientMockStorage)
+	if !ok || s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	disk := s.diskMocks
+	unf := s.unfilteredDisk
+	var resident []*models.Mock
+	if n := len(s.filtered) + len(s.unfiltered); n > 0 {
+		resident = make([]*models.Mock, 0, n)
+		resident = append(resident, s.filtered...)
+		resident = append(resident, s.unfiltered...)
+	}
+	s.mu.RUnlock()
+	if disk == nil && unf == nil && len(resident) == 0 {
+		return nil
+	}
+	if disk == nil && len(resident) == 0 {
+		return unf.RangeKeysSkippingMeta
+	}
+	if unf == nil && len(resident) == 0 {
+		return disk.RangeKeysSkippingMeta
+	}
+	var resOnce sync.Once
+	var resIdx map[models.Kind]map[string][]*models.Mock
+	return func(kind models.Kind, keys []string, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		type entry struct {
+			name      string
+			reqTsNano int64
+			load      func() (*models.Mock, error)
+		}
+		var merged []entry
+		seen := make(map[string]struct{})
+		collect := func(d *proxyPkg.DiskMocks) error {
+			if d == nil {
+				return nil
+			}
+			return d.RangeKeysTimedSkippingMeta(kind, keys, skipMeta, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
+				if name != "" {
+					if _, dup := seen[name]; dup {
+						return true
+					}
+					seen[name] = struct{}{}
+				}
+				merged = append(merged, entry{name: name, reqTsNano: reqTsNano, load: load})
+				return true
+			})
+		}
+		if err := collect(unf); err != nil {
+			return err
+		}
+		if err := collect(disk); err != nil {
+			return err
+		}
+		if len(resident) > 0 {
+			resOnce.Do(func() { resIdx = buildAgentResidentKeyIndex(resident) })
+			if byKey := resIdx[kind]; len(byKey) > 0 {
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					for _, mk := range byKey[k] {
+						if mk == nil {
+							continue
+						}
+						if mk.Name != "" {
+							if _, dup := seen[mk.Name]; dup {
+								continue
+							}
+							seen[mk.Name] = struct{}{}
+						}
+						m := mk
+						merged = append(merged, entry{
+							name:      m.Name,
+							reqTsNano: m.Spec.ReqTimestampMock.UnixNano(),
+							load:      func() (*models.Mock, error) { return m, nil },
+						})
+					}
+				}
+			}
+		}
+		if len(merged) > 1 {
+			slices.SortStableFunc(merged, func(a, b entry) int {
+				if a.reqTsNano != b.reqTsNano {
+					if a.reqTsNano < b.reqTsNano {
+						return -1
+					}
+					return 1
+				}
+				return 0
+			})
+		}
+		for _, e := range merged {
+			if !visit(e.name, e.load) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
 // stagedDisks returns every non-nil on-disk store of the staged set (per-test
 // diskMocks and/or unfilteredDisk), empty when all mocks are resident.
 func (a *Agent) stagedDisks() []*proxyPkg.DiskMocks {

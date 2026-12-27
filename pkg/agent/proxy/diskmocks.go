@@ -198,6 +198,7 @@ type OffHeapEntryMeta struct {
 	OrigLifetime    models.Lifetime
 	Pinned          bool
 	ProtocolPhase   bool
+	AppStartExempt  bool
 	de              diskEntry
 }
 
@@ -1965,9 +1966,36 @@ var ErrDiskMocksClosed = errors.New("disk mocks: store closed")
 // recording of a test not begun yet (MockManager.FindStagedNotOwnedByKeys's
 // recording source).
 func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
 		return visit(name, load)
 	})
+}
+
+// RangeKeysSkippingMeta is RangeKeys with a compact-metadata skip predicate
+// evaluated in memory BEFORE decoding or sorting candidates, so app-start
+// walks skip later-pause per-test recordings in zero gob decodes and zero
+// extra name-bucket reads on both flat and segmented compact indexes.
+func (d *DiskMocks) RangeKeysSkippingMeta(kind models.Kind, keys []string, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, skipMeta, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+		return visit(name, load)
+	})
+}
+
+// RangeKeysTimedSkippingMeta is RangeKeysTimed with an optional compact-metadata
+// skip predicate evaluated before collecting candidates.
+func (d *DiskMocks) RangeKeysTimedSkippingMeta(kind models.Kind, keys []string, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, skipMeta, visit)
+}
+
+// IsSegmentedCompactIndex reports whether d holds a disk-spilled segmented
+// compact index (where name lookups read disk buckets).
+func (d *DiskMocks) IsSegmentedCompactIndex() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.compact != nil && d.compact.segmented
 }
 
 // RangeKeysTimed visits EVERY on-disk entry of kind indexed under any of keys
@@ -1975,7 +2003,7 @@ func (d *DiskMocks) RangeKeys(kind models.Kind, keys []string, visit func(name s
 // passing each entry's reqTsNano so multi-store callers can merge stores in
 // recorded order without decoding.
 func (d *DiskMocks) RangeKeysTimed(kind models.Kind, keys []string, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, visit)
+	return d.rangeKeysAppStartTimed(kind, keys, true, false, nil, nil, visit)
 }
 
 // RangeKeysSessionOnly is RangeKeys restricted to entries whose indexed
@@ -1983,7 +2011,7 @@ func (d *DiskMocks) RangeKeysTimed(kind models.Kind, keys []string, visit func(n
 // non-resident per-test recordings belonging to tests are skipped before
 // decoding).
 func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysAppStartTimed(kind, keys, true, true, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+	return d.rangeKeysAppStartTimed(kind, keys, true, true, nil, nil, func(name string, _ int64, load func() (*models.Mock, error)) bool {
 		return visit(name, load)
 	})
 }
@@ -2000,10 +2028,10 @@ func (d *DiskMocks) RangeKeysSessionOnly(kind models.Kind, keys []string, visit 
 // Non-resident per-test entries are skipped by compact metadata before any
 // disk decode.
 func (d *DiskMocks) RangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
-	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, visit)
+	return d.rangeKeysAppStartTimed(kind, keys, includeNonResidentSession, true, isResident, nil, visit)
 }
 
-func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
+func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, includeNonResidentSession, skipNonResidentPerTest bool, isResident func(string) bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool) error {
 	type candidate struct {
 		name string
 		gIdx int
@@ -2071,6 +2099,23 @@ func (d *DiskMocks) rangeKeysAppStartTimed(kind models.Kind, keys []string, incl
 						}
 					} else if skipNonResidentPerTest && entryCE.origLifetime() == models.LifetimePerTest && !resident {
 						continue
+					}
+					if skipMeta != nil {
+						entryMeta := OffHeapEntryMeta{
+							GlobalIdx:      idxOut,
+							Name:           name,
+							Kind:           kind,
+							ReqTsNano:      entryCE.reqTsNano,
+							ResTsNano:      entryCE.resTsNano,
+							PlaceTsNano:    entryCE.placeTsNano,
+							OrigLifetime:   entryCE.origLifetime(),
+							Pinned:         entryCE.flags&compactFlagPinned != 0,
+							ProtocolPhase:  entryCE.flags&compactFlagProtocolPhase != 0,
+							AppStartExempt: entryCE.protoFlags&compactProtoFlagAppStartExempt != 0,
+						}
+						if skipMeta(entryMeta) {
+							continue
+						}
 					}
 					cs = append(cs, candidate{name: name, gIdx: idxOut, e: de})
 				}
@@ -3306,6 +3351,7 @@ func (d *DiskMocks) LookupEntryMetaAt(globalIdx int) (OffHeapEntryMeta, bool, er
 		OrigLifetime:    ce.origLifetime(),
 		Pinned:          ce.flags&compactFlagPinned != 0,
 		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
+		AppStartExempt:  ce.protoFlags&compactProtoFlagAppStartExempt != 0,
 		de:              de,
 	}, true, nil
 }
@@ -3414,6 +3460,7 @@ func (d *DiskMocks) LookupEntryMetaByName(name string) (OffHeapEntryMeta, bool, 
 		OrigLifetime:    ce.origLifetime(),
 		Pinned:          ce.flags&compactFlagPinned != 0,
 		ProtocolPhase:   ce.flags&compactFlagProtocolPhase != 0,
+		AppStartExempt:  ce.protoFlags&compactProtoFlagAppStartExempt != 0,
 		de:              de,
 	}, true, nil
 }

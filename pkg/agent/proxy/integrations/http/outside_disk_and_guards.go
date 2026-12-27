@@ -222,6 +222,9 @@ func allowHTTPChangedDiffInPhase(
 		emitAPIKeyQueryNotice(mockDb, m, diffs)
 		return true
 	}
+	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+		return false
+	}
 	if markedNoise || nonEntity || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateOK || (cand.allMaskedURLUnclear && !provenswitch.On()) {
 		return true
 	}
@@ -301,6 +304,9 @@ func allowHTTPOutsideRecordingChangedValue(mockDb integrations.MockMemDb, input 
 func allowHTTPOutsideRecordingChangedValueMarked(mockDb integrations.MockMemDb, input *req, m *models.Mock, markedNoise bool) bool {
 	if !hasOutsideGuardPhaseInfo(mockDb) {
 		return true
+	}
+	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
+		return false
 	}
 	return integrations.AllowOutsideRecordingChangedValueWithKind(
 		mockDb,

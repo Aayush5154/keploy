@@ -4638,11 +4638,16 @@ func (m *MockManager) ownedByOpenTest(mk *models.Mock, read func()) bool {
 	if read != nil {
 		defer read()
 	}
-	if v := m.exactView(); v != nil {
+	if v := m.activeReadView(); v != nil {
 		// The open test's test mocks (ServeExactTest), by name: its index
-		// is fixed when the view is made.
-		_, owned := v.index[mk.Name]
-		return v.test != "" && owned
+		// is fixed when the view is made. Exclude later-pause Concurrent
+		// candidates (e.g. an in-flight background write recorded after this
+		// test's window ended and straddling the next test) so changed-write
+		// guards never treat them as the open test's own.
+		if v.test == "" || mk.Name == "" || !v.holds(mk.Name) {
+			return false
+		}
+		return !m.isLaterPauseConcurrentCandIn(v, mk)
 	}
 	m.windowMu.RLock()
 	active := m.windowActiveLocked()

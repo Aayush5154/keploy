@@ -249,6 +249,77 @@ func (m *MockManager) SetStrictMockWindowOptedOut(optedOut bool) {
 	m.strictMockWindowOptedOut.Store(optedOut)
 }
 
+// openTestPauseContextIn resolves the open test's present pause index (0-based
+// recorded window index) and recorded window end time for view v. Returns ok=false
+// when v is not an open test view or no recorded WindowSchedule is installed.
+func (m *MockManager) openTestPauseContextIn(v *exactView) (int, time.Time, bool) {
+	if m == nil || v == nil || v.test == "" {
+		return -1, time.Time{}, false
+	}
+	sched := m.testWindows.Load()
+	if sched == nil || sched.Len() == 0 {
+		return -1, time.Time{}, false
+	}
+	if idx, ok := sched.IndexOfTest(v.test); ok {
+		return idx, sched.Window(idx).End, true
+	}
+	cur, _, ok := integrations.CurrentPauseIndex(m)
+	if !ok {
+		return -1, time.Time{}, false
+	}
+	var end time.Time
+	if cur >= 0 && cur < sched.Len() {
+		end = sched.Window(cur).End
+	}
+	return cur, end, true
+}
+
+// isLaterPauseConcurrentCandIn reports whether mk is present in open test view v
+// solely via ExactServing.Concurrent (not directly owned by v.test) AND its
+// recorded place belongs to a pause strictly later than v's open test window.
+func (m *MockManager) isLaterPauseConcurrentCandIn(v *exactView, mk *models.Mock) bool {
+	if m == nil || v == nil || mk == nil || !v.isConcurrentCandName(mk.Name) {
+		return false
+	}
+	sched := m.testWindows.Load()
+	if sched == nil || sched.Len() == 0 {
+		return false
+	}
+	curPause, winEnd, ok := m.openTestPauseContextIn(v)
+	if !ok {
+		return false
+	}
+	recPause, placed := integrations.RecordingPauseIndex(sched, mk)
+	if !placed || recPause <= curPause {
+		return false
+	}
+	if !winEnd.IsZero() && !models.PlaceOf(mk).After(winEnd) {
+		return false
+	}
+	return true
+}
+
+// IsOpenTestConcurrentCandidate implements
+// integrations.OpenTestConcurrentCandidateChecker on MockManager.
+func (m *MockManager) IsOpenTestConcurrentCandidate(mk *models.Mock) bool {
+	if m == nil || mk == nil {
+		return false
+	}
+	if v := m.activeReadView(); v != nil {
+		return v.isConcurrentCandName(mk.Name)
+	}
+	return false
+}
+
+// OpenTestPauseContext implements integrations.OpenTestWindowIndexChecker on
+// MockManager.
+func (m *MockManager) OpenTestPauseContext() (int, time.Time, bool) {
+	if m == nil {
+		return -1, time.Time{}, false
+	}
+	return m.openTestPauseContextIn(m.activeReadView())
+}
+
 // StrictMockWindowOptedOut implements
 // integrations.StrictMockWindowOptOutChecker on MockManager.
 func (m *MockManager) StrictMockWindowOptedOut() bool {
@@ -259,11 +330,13 @@ func (m *MockManager) StrictMockWindowOptedOut() bool {
 }
 
 var (
-	_ integrations.OpenTestChecker                  = (*MockManager)(nil)
-	_ integrations.OutsideEveryTestRecordingChecker = (*MockManager)(nil)
-	_ integrations.BeforeFirstTestChecker           = (*MockManager)(nil)
-	_ integrations.RecordingUsedChecker             = (*MockManager)(nil)
-	_ integrations.StrictMockWindowOptOutChecker    = (*MockManager)(nil)
+	_ integrations.OpenTestChecker                    = (*MockManager)(nil)
+	_ integrations.OutsideEveryTestRecordingChecker   = (*MockManager)(nil)
+	_ integrations.BeforeFirstTestChecker             = (*MockManager)(nil)
+	_ integrations.RecordingUsedChecker               = (*MockManager)(nil)
+	_ integrations.StrictMockWindowOptOutChecker      = (*MockManager)(nil)
+	_ integrations.OpenTestConcurrentCandidateChecker = (*MockManager)(nil)
+	_ integrations.OpenTestWindowIndexChecker         = (*MockManager)(nil)
 )
 
 // InOpenTest implements integrations.OpenTestChecker on heldScope pinned to
@@ -289,9 +362,37 @@ func (h *heldScope) OwnedByOpenTest(mk *models.Mock) bool {
 		return false
 	}
 	if v := h.readView(); v != nil {
-		return v.test != "" && mk.Name != "" && v.holds(mk.Name)
+		if v.test == "" || mk.Name == "" || !v.holds(mk.Name) {
+			return false
+		}
+		return !h.isLaterPauseConcurrentCandIn(v, mk)
 	}
 	return h.MockManager.OwnedByOpenTest(mk)
+}
+
+// IsOpenTestConcurrentCandidate implements
+// integrations.OpenTestConcurrentCandidateChecker on heldScope pinned to the
+// call's held readView.
+func (h *heldScope) IsOpenTestConcurrentCandidate(mk *models.Mock) bool {
+	if h == nil || h.MockManager == nil || mk == nil {
+		return false
+	}
+	if v := h.readView(); v != nil {
+		return v.isConcurrentCandName(mk.Name)
+	}
+	return h.MockManager.IsOpenTestConcurrentCandidate(mk)
+}
+
+// OpenTestPauseContext implements integrations.OpenTestWindowIndexChecker on
+// heldScope pinned to the call's held readView.
+func (h *heldScope) OpenTestPauseContext() (int, time.Time, bool) {
+	if h == nil || h.MockManager == nil {
+		return -1, time.Time{}, false
+	}
+	if v := h.readView(); v != nil {
+		return h.openTestPauseContextIn(v)
+	}
+	return h.MockManager.OpenTestPauseContext()
 }
 
 // IsOutsideEveryTestRecording implements
@@ -348,13 +449,15 @@ func (h *heldScope) IsRecordingUsed(mk *models.Mock) bool {
 }
 
 var (
-	_ integrations.OpenTestChecker                  = (*heldScope)(nil)
-	_ integrations.TestOwner                        = (*heldScope)(nil)
-	_ integrations.OutsideEveryTestRecordingChecker = (*heldScope)(nil)
-	_ integrations.BeforeFirstTestChecker           = (*heldScope)(nil)
-	_ integrations.RecordingUsedChecker             = (*heldScope)(nil)
-	_ integrations.StrictMockWindowOptOutChecker    = (*heldScope)(nil)
-	_ integrations.StrictMockWindowOptOutChecker    = (*roundScope)(nil)
+	_ integrations.OpenTestChecker                    = (*heldScope)(nil)
+	_ integrations.TestOwner                          = (*heldScope)(nil)
+	_ integrations.OutsideEveryTestRecordingChecker   = (*heldScope)(nil)
+	_ integrations.BeforeFirstTestChecker             = (*heldScope)(nil)
+	_ integrations.RecordingUsedChecker               = (*heldScope)(nil)
+	_ integrations.StrictMockWindowOptOutChecker      = (*heldScope)(nil)
+	_ integrations.OpenTestConcurrentCandidateChecker = (*heldScope)(nil)
+	_ integrations.OpenTestWindowIndexChecker         = (*heldScope)(nil)
+	_ integrations.StrictMockWindowOptOutChecker      = (*roundScope)(nil)
 )
 
 // InOpenTest implements integrations.OpenTestChecker on scopedMockDb so
@@ -445,6 +548,27 @@ func (s *scopedMockDb) BeforeFirstTest() bool {
 		return b.BeforeFirstTest()
 	}
 	return false
+}
+
+// IsOpenTestConcurrentCandidate implements
+// integrations.OpenTestConcurrentCandidateChecker on scopedMockDb.
+func (s *scopedMockDb) IsOpenTestConcurrentCandidate(mk *models.Mock) bool {
+	if s == nil || mk == nil {
+		return false
+	}
+	return integrations.IsOpenTestConcurrentCandidate(s.MockMemDb, mk)
+}
+
+// OpenTestPauseContext implements integrations.OpenTestWindowIndexChecker on
+// scopedMockDb.
+func (s *scopedMockDb) OpenTestPauseContext() (int, time.Time, bool) {
+	if s == nil {
+		return -1, time.Time{}, false
+	}
+	if c, ok := s.MockMemDb.(integrations.OpenTestWindowIndexChecker); ok {
+		return c.OpenTestPauseContext()
+	}
+	return -1, time.Time{}, false
 }
 
 // IsRecordingUsed implements integrations.RecordingUsedChecker on scopedMockDb.

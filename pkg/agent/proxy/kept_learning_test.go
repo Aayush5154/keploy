@@ -119,7 +119,15 @@ func TestARetryCyclesStagedRecordingIsMatchedWithWhatTheFirstCycleLearned(t *tes
 // call through learning the round never writes: a false green.
 func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testing.T) {
 	t.Setenv(provenswitch.Env, "1")
-	const answered = `200 {"ok":true}`
+	const respBody = `{"id":42,"at":"alpha"}`
+	const answered = `200 ` + respBody
+	mkDataBeat := func(name, url string) *models.Mock {
+		m := beatMock(name)
+		m.Spec.HTTPReq.URL = url
+		m.Spec.HTTPResp.Body = respBody
+		m.Spec.HTTPResp.Header["Content-Length"] = strconv.Itoa(len(respBody))
+		return m
+	}
 	for _, tc := range []struct {
 		name string
 		kept *learn.KeptLearning
@@ -129,9 +137,13 @@ func TestARetryCycleIsNotServedWhatTheFirstCycleFiledOnATreesRecording(t *testin
 		{"the round keeps other learning of it", learn.NewKeptLearning([]models.MockState{{Name: "beat", ReqBodyNoise: map[string][]string{"body.key": {}}}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			beat := beatMock("beat")
-			mm := stagedManager(t, nil, []*models.Mock{beat, beatMock("other")})
+			beat := mkDataBeat("beat", "http://deps/beat")
+			other := mkDataBeat("other", "http://deps/other")
+			mm := stagedManager(t, nil, []*models.Mock{beat, other})
 			mm.ServeExactPool("-", []string{"beat", "other"})
+			if got := beatAt(t, mm, "gamma"); got == answered {
+				t.Fatalf("precondition: fresh pool without learning answered drifted call: %s", got)
+			}
 			// The first cycle: a matcher files its copy of the recording with
 			// what the learn step learned on it.
 			var tree *models.Mock

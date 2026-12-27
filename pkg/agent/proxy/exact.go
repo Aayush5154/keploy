@@ -3980,19 +3980,21 @@ type RecordingSource func(kind models.Kind, keys []string, visit func(name strin
 // decoding non-resident per-test entries or scanning large resident trees.
 type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
 
-// recordingSource is the manager's RecordingSource for the current staging:
-// src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
-// handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
-// every disk staging path), appStartDiskSrc / appStartAllOnDisk as handed by
-// SetAppStartDiskSource (for O(1) key-indexed resolution across resident and
-// on-disk stores), and staged / stagedDisk / stagedAllOnDisk as installed
-// atomically under swapMu by installRecordedOfKindLocked / syncRecordedSources.
 // RecordingMetaSource is like RecordingSource with an optional compact-index
 // skip predicate evaluated before decoding entries (used at app start to skip
 // later-pause per-test recordings in zero gob decodes and zero extra name
 // lookups on both flat and segmented indexes).
 type RecordingMetaSource func(kind models.Kind, keys []string, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
 
+// recordingSource is the manager's RecordingSource for the current staging:
+// src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
+// handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
+// every disk staging path), appStartMetaSrc as handed by
+// SetAppStartRecordingMetaSource (metadata-filtering companion), appStartDiskSrc
+// / appStartAllOnDisk as handed by SetAppStartDiskSource (for O(1) key-indexed
+// resolution across resident and on-disk stores), and staged / stagedMeta /
+// stagedDisk / stagedAllOnDisk as installed atomically under swapMu by
+// installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
 	mu                sync.Mutex
 	src               RecordingSource
@@ -8590,8 +8592,13 @@ func (v *exactView) isLaterPauseAtAppStart(mk *models.Mock) bool {
 // disable the skip. Returns false conservatively whenever any exemption
 // (reusable worker, non-PerTest lifetime, protocol phase, AppStartExempt,
 // declared sessionCalls, untimed, or pre-cutoff timestamp) might apply.
+// testDisableAppStartPreDecodeSkip disables the pre-decode app-start metadata
+// skip in differential parity tests (fastpathtest.CompareWithOptions) so skip
+// ON can be compared call-for-call against skip OFF on identical stores.
+var testDisableAppStartPreDecodeSkip atomic.Bool
+
 func (v *exactView) isLaterPauseMetaAtAppStart(meta OffHeapEntryMeta) bool {
-	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || testDisableAppStartPreDecodeSkip.Load() {
 		return false
 	}
 	if meta.OrigLifetime != models.LifetimePerTest || meta.ProtocolPhase || meta.AppStartExempt {

@@ -399,6 +399,10 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		}
 		setGen = m.setGen.Load()
 		pubGen = w.publishGen.Load()
+		if !v.atAppStart && w.appStartCompleteView != nil {
+			w.appStartCompleteView = nil
+			w.appStartCompleteKeys = nil
+		}
 		appStartCacheActive := v.atAppStart && w.appStartCompleteView == v && !models.SessionCallsDeclared()
 		missingKeys = missingKeys[:0]
 		missingComposite = missingComposite[:0]
@@ -554,18 +558,27 @@ func (w *ExactPoolWindow) EnsureCohortIn(m *MockManager, v *exactView, kind mode
 		}
 		if keyGiant {
 			if useReqKeys && len(admittedEqualGiant) == 0 {
-				eqDecoded, eqPartial, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, kind, missingComposite[i], idxs)
+				eqDecoded, eqOpenTestPartial, eqAppStartHidden, eqOK, eqErr := w.tryDecodeEqualGiantCohort(m, v, kind, missingComposite[i], idxs)
 				if eqErr != nil {
 					return eqErr
 				}
 				if eqOK {
 					preDecoded = append(preDecoded, eqDecoded...)
 					admittedEqualGiant = append(admittedEqualGiant, missingComposite[i])
-					if !eqPartial && !keyAppStartPartial {
+					hasAppStartSkip := keyAppStartPartial || eqAppStartHidden
+					if !eqOpenTestPartial && !hasAppStartSkip {
 						admittedComposite = append(admittedComposite, missingComposite[i])
-					} else if !eqPartial && keyAppStartPartial && v.atAppStart {
+					} else if !eqOpenTestPartial && hasAppStartSkip && v.atAppStart {
 						admittedAppStartComposite = append(admittedAppStartComposite, missingComposite[i])
 					}
+					continue
+				}
+				// When the only reason Way B declined admission is partial
+				// visibility inside an open test (e.g. later-pause copies
+				// counted before visibility check), do not permanently mark
+				// giantKeys so the subsequent pause can still admit the equal
+				// cohort into memory.
+				if eqOpenTestPartial {
 					continue
 				}
 			}
@@ -719,25 +732,26 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	kind models.Kind,
 	compositeKey string,
 	idxs []uint32,
-) ([]IndexedMock, bool, bool, error) {
+) ([]IndexedMock, bool, bool, bool, error) {
 	if len(idxs) > maxWayBEqualGiantCohort {
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	w.mu.Lock()
 	_, alreadyTracked := w.equalGiantKeys[compositeKey]
 	if !alreadyTracked && len(w.equalGiantKeys) > 0 {
 		w.mu.Unlock()
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	w.mu.Unlock()
 
-	keyPartial := false
+	openTestPartial := false
+	appStartHidden := false
 	eligible := make([]uint32, 0, len(idxs))
 	toDecode := make([]uint32, 0, len(idxs))
 	for _, g := range idxs {
 		meta, ok, mErr := w.store.LookupEntryMetaAt(int(g))
 		if mErr != nil {
-			return nil, false, false, mErr
+			return nil, false, false, false, mErr
 		}
 		if !ok || meta.Kind != kind {
 			continue
@@ -746,15 +760,15 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 			continue
 		}
 		if v.isLaterPauseMetaAtAppStart(meta) {
-			keyPartial = true
+			appStartHidden = true
 			continue
 		}
 		eligible = append(eligible, g)
 		if len(eligible) > maxWayBEqualGiantCohort {
-			return nil, false, false, nil
+			return nil, false, false, false, nil
 		}
 		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
-			keyPartial = true
+			openTestPartial = true
 			continue
 		}
 		if startupHasName(m, meta.Name) {
@@ -762,8 +776,8 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		}
 		toDecode = append(toDecode, g)
 	}
-	if len(eligible) <= giantCohortThreshold || keyPartial {
-		return nil, keyPartial, false, nil
+	if len(eligible) <= giantCohortThreshold || openTestPartial {
+		return nil, openTestPartial, appStartHidden, false, nil
 	}
 
 	// O(1) 4-sample fast reject before decoding the cohort so distinct
@@ -779,15 +793,15 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	sampleIdxs = slices.Compact(sampleIdxs)
 	samples, err := w.store.LoadGlobalIdxsWithIdx(sampleIdxs)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 	if len(samples) < 2 || samples[0].Mock == nil {
-		return nil, false, false, nil
+		return nil, false, false, false, nil
 	}
 	ref := samples[0].Mock
 	for _, s := range samples[1:] {
 		if !sameEqualCohortRequest(ref, s.Mock) {
-			return nil, false, false, nil
+			return nil, false, false, false, nil
 		}
 	}
 
@@ -805,7 +819,7 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 	w.mu.Unlock()
 
 	if len(missingIdxs) == 0 {
-		return nil, keyPartial, true, nil
+		return nil, false, appStartHidden, true, nil
 	}
 	slices.Sort(missingIdxs)
 	missingIdxs = slices.Compact(missingIdxs)
@@ -820,20 +834,20 @@ func (w *ExactPoolWindow) tryDecodeEqualGiantCohort(
 		}
 		chunk, cErr := w.store.LoadGlobalIdxsWithIdx(missingIdxs[pos:end])
 		if cErr != nil {
-			return nil, false, false, cErr
+			return nil, false, false, false, cErr
 		}
 		for _, im := range chunk {
 			if !sameEqualCohortRequest(ref, im.Mock) {
-				return nil, false, false, nil
+				return nil, false, false, false, nil
 			}
 			estTotal += estimateDecodedMockBytes(im.Mock)
 			if estTotal > maxWayBEqualGiantResidentBytes {
-				return nil, false, false, nil
+				return nil, false, false, false, nil
 			}
 			decoded = append(decoded, im)
 		}
 	}
-	return decoded, keyPartial, true, nil
+	return decoded, false, appStartHidden, true, nil
 }
 
 // sameEqualCohortRequest reports whether a and b carry the exact same

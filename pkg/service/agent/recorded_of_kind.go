@@ -21,14 +21,15 @@ import (
 // supplies the complete staged set (both resident and on-disk, every kind)
 // for set-wide origin indexing.
 func (a *Agent) readKindFromDisk() {
+	src, metaSrc := a.recordedSetByKeysSources()
 	if rs, ok := a.Proxy.(coreAgent.AppStartRecordingSourceSetter); ok {
-		_ = rs.SetAppStartRecordingSource(a.recordedSetByKeysSource())
+		_ = rs.SetAppStartRecordingSource(src)
 	}
 	type appStartRecordingMetaSourceSetter interface {
 		SetAppStartRecordingMetaSource(src proxyPkg.RecordingMetaSource) error
 	}
 	if rms, ok := a.Proxy.(appStartRecordingMetaSourceSetter); ok {
-		_ = rms.SetAppStartRecordingMetaSource(a.recordedSetByKeysMetaSource())
+		_ = rms.SetAppStartRecordingMetaSource(metaSrc)
 	}
 	if ds, ok := a.Proxy.(coreAgent.AppStartDiskSourceSetter); ok {
 		src, allOnDisk := a.appStartDiskSource()

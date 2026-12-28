@@ -7028,6 +7028,7 @@ type dynamicMatchResult struct {
 	opaqueBinaryDiff          bool
 	provenWrite               bool
 	usedUnnamedPlainNumber    bool
+	bareReceiptWriteRefused   bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 }
@@ -7079,6 +7080,7 @@ type dynamicMatchSession struct {
 	opaqueBinaryDiff          bool
 	provenWrite               bool
 	usedUnnamedPlainNumber    bool
+	bareReceiptWriteRefused   bool
 	cassExecDiff              bool
 	framedTextDiff            bool
 	budget                    *int
@@ -7225,6 +7227,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		opaqueBinaryDiff:          s.opaqueBinaryDiff,
 		provenWrite:               s.provenWrite,
 		usedUnnamedPlainNumber:    s.usedUnnamedPlainNumber,
+		bareReceiptWriteRefused:   s.bareReceiptWriteRefused,
 		cassExecDiff:              s.cassExecDiff,
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
@@ -7279,6 +7282,7 @@ func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
 	s.unclearReason = other.unclearReason
 	s.opaqueBinaryDiff = other.opaqueBinaryDiff
 	s.usedUnnamedPlainNumber = other.usedUnnamedPlainNumber
+	s.bareReceiptWriteRefused = other.bareReceiptWriteRefused
 	s.cassExecDiff = other.cassExecDiff
 	s.framedTextDiff = other.framedTextDiff
 }
@@ -7461,8 +7465,14 @@ func (s *dynamicMatchSession) markUnclearCore(field, reason string) genericMatch
 	switch reason {
 	case "binary_frame_diff":
 		s.opaqueBinaryDiff = true
+		s.bareReceiptWriteRefused = true
 	case "binary_framed_text":
 		s.framedTextDiff = true
+		s.bareReceiptWriteRefused = true
+	case "token_count_unclear", "unnamed_number_unclear", "token_limit_exceeded",
+		"depth_limit_exceeded", "work_limit_exceeded",
+		"quote_mismatch_unclear", "binary_object_diff":
+		s.bareReceiptWriteRefused = true
 	case genericReasonMostlyDifferentText:
 		s.mostlyDiffTextCount++
 	case genericReasonSameTemplateDiffDates:
@@ -7941,6 +7951,57 @@ func (s *dynamicMatchSession) noteEqualScalarLeaf(fieldName, val string) {
 	s.equalLeafCount++
 }
 
+func (s *dynamicMatchSession) bareReceiptScalarAdmitted(fieldName, recVal, liveVal string) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if s.noiseChecker != nil && s.noiseChecker.IsNoisy(recVal) {
+		return true
+	}
+	if recVal != "" && liveVal != "" && s.checkExistingBinding(recVal, liveVal) == bindingMatched {
+		return true
+	}
+	if sameCrossZoneClock(fieldName, recVal, liveVal, s.opts) {
+		return true
+	}
+	// Same-run full timestamp with time-of-day (e.g. heartbeat ts advancing by
+	// seconds within the same run window when replay wall clock is not shifted).
+	if !s.opts.MockReplay && !s.opts.RecordedAt.IsZero() {
+		if rt, ok1 := parseGenericTimestampForClockDist(recVal); ok1 && !isMidnightTimestamp(rt) {
+			if lt, ok2 := parseGenericTimestampForClockDist(liveVal); ok2 && !isMidnightTimestamp(lt) {
+				recDelta := rt.Sub(s.opts.RecordedAt)
+				if recDelta < 0 {
+					recDelta = -recDelta
+				}
+				stepDelta := lt.Sub(rt)
+				if stepDelta < 0 {
+					stepDelta = -stepDelta
+				}
+				if recDelta <= 5*time.Minute && stepDelta <= 5*time.Minute {
+					return true
+				}
+			}
+		}
+	}
+	opts := s.opts
+	opts.FieldName = fieldName
+	// Inside an open test or when no origin index was hydrated,
+	// DynamicValOptions sets IndexIncomplete=true. Keep MockReplay and all
+	// origin-index callbacks intact while clearing IndexIncomplete so the
+	// positive admit list still evaluates bare UUIDs, clock-anchored dates,
+	// and distributed lock-owner renewals.
+	opts.IndexIncomplete = false
+	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recVal, liveVal, opts)
+}
+
+func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveVal string) bool {
+	if s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+		return true
+	}
+	s.bareReceiptWriteRefused = true
+	return false
+}
+
 func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal string) genericMatchVerdict {
 	if recVal == liveVal {
 		s.noteEqualLeaf(fieldName, liveVal)
@@ -7984,6 +8045,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
+	recJSONOuter := looksLikeJSONContainerStr(recVal) && len(recVal) <= maxGenericDynamicValBytes && json.Valid([]byte(recVal))
+	liveJSONOuter := looksLikeJSONContainerStr(liveVal) && len(liveVal) <= maxGenericDynamicValBytes && json.Valid([]byte(liveVal))
+	if verdict != dynamicval.VerdictAppMinted && (!recJSONOuter || !liveJSONOuter) {
+		s.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
+	}
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
 		if s.tdsReadCommand && isTDSReadUUIDPair(kind, recVal, liveVal) && !s.allowTDSReadUnboundUUID(recVal, liveVal, false) {
@@ -8168,8 +8234,9 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 	}
 	if v.isRefused() {
 		return dynamicMatchResult{
-			verdict:                v,
-			usedUnnamedPlainNumber: sess.usedUnnamedPlainNumber,
+			verdict:                 v,
+			usedUnnamedPlainNumber:  sess.usedUnnamedPlainNumber,
+			bareReceiptWriteRefused: sess.bareReceiptWriteRefused,
 		}
 	}
 	if v.kind == verdictSame && (sess.anyUnclear || sess.usedDyn) {
@@ -8222,6 +8289,7 @@ func makeDynamicMatchResult(sess *dynamicMatchSession, v genericMatchVerdict, is
 		opaqueBinaryDiff:          sess.opaqueBinaryDiff,
 		provenWrite:               sess.provenWrite,
 		usedUnnamedPlainNumber:    sess.usedUnnamedPlainNumber,
+		bareReceiptWriteRefused:   sess.bareReceiptWriteRefused,
 		cassExecDiff:              sess.cassExecDiff,
 		framedTextDiff:            sess.framedTextDiff,
 	}
@@ -13103,6 +13171,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 				prevUnclearField := ordered.unclearField
 				prevUnclearReason := ordered.unclearReason
 				prevOpaqueBin := ordered.opaqueBinaryDiff
+				prevBareReceiptRefused := ordered.bareReceiptWriteRefused
 				prevCassExec := ordered.cassExecDiff
 				prevFramedText := ordered.framedTextDiff
 				v := matchJSONNodes(ordered, elemField, rv[i], lv[i], depth+1)
@@ -13135,6 +13204,7 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 					ordered.unclearField = prevUnclearField
 					ordered.unclearReason = prevUnclearReason
 					ordered.opaqueBinaryDiff = prevOpaqueBin
+					ordered.bareReceiptWriteRefused = prevBareReceiptRefused
 					ordered.cassExecDiff = prevCassExec
 					ordered.framedTextDiff = prevFramedText
 					if orderedOK {
@@ -14816,6 +14886,7 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 	// clock distance, and equal leaves rank identically to unmarked fields.
 	// Only a refusal is downgraded to unclear.
 	prevUnclear := s.unclearCount
+	prevBareRefused := s.bareReceiptWriteRefused
 	probe := s.clone()
 	probe.noiseChecker = nil
 	v := matchTokenOrSegmented(probe, fieldName, rv, lv)
@@ -14823,6 +14894,7 @@ func (s *dynamicMatchSession) matchInlineMaskedValue(fieldName, rv, lv string) (
 		s.aborted = true
 		return true, genericMatchVerdict{}
 	}
+	probe.bareReceiptWriteRefused = prevBareRefused
 	if !v.isRefused() {
 		s.adopt(probe)
 		if delta := s.unclearCount - prevUnclear; delta > 0 {
@@ -15240,6 +15312,17 @@ func matchTokenOrSegmented(sess *dynamicMatchSession, fieldName, rv, lv string) 
 	// Own structural units: URLs and slash-delimited paths/queries.
 	if handled, v := matchURLOrPathStructured(sess, fieldName, rv, lv); handled {
 		return v
+	}
+	// Check the whole token against the bare-receipt positive admit list BEFORE
+	// any ';', ':', or shared-prefix peeling so wrapped tokens like "sess:<uuid>"
+	// and prefixed codes like "order-N" are judged whole, while an admitted
+	// lock-owner token (e.g. "worker-1 -> worker-2") is not flipped by cut-piece
+	// sub-matching.
+	priorBareRefused := sess.bareReceiptWriteRefused
+	if sess.noteBareReceiptScalarDiff(fieldName, rv, lv) && !priorBareRefused {
+		defer func() {
+			sess.bareReceiptWriteRefused = false
+		}()
 	}
 	// Cut pieces below (';', ':', shared prefix/suffix) are used to find echo
 	// pairs and app-made parts, and guarded by guardCutPieceVerdict.

@@ -1956,7 +1956,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if m == nil || integrations.RefusesAnswer(mockDb, m) {
 			return
 		}
-		if spec.isWrite && isWriteSpent(m.Name) {
+		if spec.isWrite && m.TestModeInfo.Consume != models.ConsumeCursorSaturate && isWriteSpent(m.Name) {
 			return
 		}
 		if m.Name != "" {
@@ -1968,35 +1968,29 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 			undecidedSeen[m.Name] = struct{}{}
 		}
-		if len(undecidedCands) >= httpShapeBucketWindow64 {
+		if len(undecidedCands) >= httpShapeBucketBigShapeThreshold {
 			undecidedOverflow = true
 			return
 		}
 		undecidedCands = append(undecidedCands, m)
 	}
+	var runWindowEndedBatchedFallback func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string)
 	resolveUndecidedOrFallback := func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string) {
-		if undecidedOverflow {
-			httpShapeBucketSlowPathCount.Add(1)
-			return httpBucketFallback, nil, ""
-		}
 		if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
 			return claimFallbackOwnOrRefuse()
 		}
-		// M1: when only noise-marked candidates came back on a read with a
-		// moved date or weekday slot (and the live UUID is not owned), never
-		// let a single marked recording of another ID hide unmarked
-		// other-weekday/date recordings from the slow path.
-		if !spec.isWrite && !ownedByRecordedUUID && (spec.hasWeekdaySlot || dateChanged) {
-			httpShapeBucketSlowPathCount.Add(1)
-			return httpBucketFallback, nil, ""
-		}
-		if len(undecidedCands) > 0 {
+		if len(undecidedCands) > 0 && !undecidedOverflow {
 			return httpBucketNarrowed, undecidedCands, ""
+		}
+		if undecidedOverflow && runWindowEndedBatchedFallback != nil {
+			// >256 marked recordings: run ONE shared batched pass rather than
+			// per-caller slow-path scans.
+			return runWindowEndedBatchedFallback(ownedByRecordedUUID)
 		}
 		if ownedByRecordedUUID && (!beforeFirst || spec.isLockCall) {
 			return httpBucketRefuse, nil, ""
 		}
-		return httpBucketFallback, nil, ""
+		return refuseOrFallback()
 	}
 	liveHasTimeOfDayDate := func(slots []integrations.ShapeBucketSlot) bool {
 		for _, sl := range slots {
@@ -2023,7 +2017,17 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return false
 	}
 	candidateFitsLive := func(m *models.Mock, allowUUIDSameDay, allowEphemeralOnly, requireExactDate bool) (bool, bool) {
-		if m == nil || !httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath) {
+		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+			return false, false
+		}
+		if hasVariables(m) || httpNoiseAffectsRequest(m.Noise) ||
+			(len(m.Spec.ReqBodyNoise) > 0 && (!spec.isLockCall || !httpReqBodyNoiseAllLockDynamic(m.Spec.ReqBodyNoise))) ||
+			len(m.Spec.Correlations) > 0 || models.IsMessageDelivery(m) || httpMockHasPIIMasks(m) {
+			sawUndecided = true
+			recordUndecided(m)
+			return false, false
+		}
+		if !httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath) {
 			return false, false
 		}
 		recEx := extractHTTPShapeBucketRecord(m, spec, headerNoise)
@@ -2410,11 +2414,11 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			o == integrations.ShapeBucketClaimOutcomeSkippedAll
 	}
 
-	// Shared batched fallback for ShapeBucketClaimOutcomeWindowEnded: when
-	// MaxLooks:64 exhausts non-fitting recordings while a later recording
-	// (e.g. #150 of 300) fits, coalesce concurrent callers into one stream
-	// pass via RunShapeBucketBatchedFallback rather than refusing.
-	runWindowEndedBatchedFallback := func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string) {
+	// Shared batched fallback for ShapeBucketClaimOutcomeWindowEnded and
+	// >256 marked recordings: coalesces concurrent callers into one stream
+	// pass via RunShapeBucketBatchedFallback rather than refusing or running
+	// per-caller slow-path scans.
+	runWindowEndedBatchedFallback = func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string) {
 		var viewB strings.Builder
 		viewB.WriteString("we|")
 		viewB.WriteString(spec.winKey)
@@ -2438,13 +2442,145 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if dateChanged {
 			viewB.WriteString("|dc")
 		}
-		var zeroKey [32]byte
+		echoOnlyUndecided := spec.isWrite && idx.AllEchoID && !ownedByRecordedUUID && !hasUnsafeOrDroppedIDPos
+		var liveKey [32]byte
+		kh := sha256.New()
+		_, _ = kh.Write([]byte(spec.shape))
+		_, _ = kh.Write([]byte{0})
+		_, _ = kh.Write([]byte(strconv.FormatUint(spec.loginHash, 16)))
+		_, _ = kh.Write([]byte{0})
+		_, _ = kh.Write([]byte(livePerson))
+		if ownedByRecordedUUID {
+			_, _ = kh.Write([]byte{1})
+		} else {
+			_, _ = kh.Write([]byte{0})
+		}
+		if len(input.header) > 0 {
+			var selKeys []string
+			for k := range input.header {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if isHTTPBucketSelectorHeader(lk, headerNoise) {
+					selKeys = append(selKeys, k)
+				}
+			}
+			sort.Strings(selKeys)
+			for _, k := range selKeys {
+				_, _ = kh.Write([]byte{0, 'H'})
+				_, _ = kh.Write([]byte(strings.ToLower(strings.TrimSpace(k))))
+				for _, v := range input.header[k] {
+					_, _ = kh.Write([]byte{'='})
+					_, _ = kh.Write([]byte(strings.TrimSpace(v)))
+				}
+			}
+		}
+		for p, sl := range spec.liveSlots {
+			_, _ = kh.Write([]byte{0})
+			_, _ = kh.Write([]byte(sl.FieldName))
+			_, _ = kh.Write([]byte{byte(sl.Class)})
+			if sl.IsNullOrAbsent {
+				_, _ = kh.Write([]byte{1})
+			} else {
+				_, _ = kh.Write([]byte{0})
+				if echoOnlyUndecided &&
+					sl.Class == integrations.ShapeBucketSlotUUID &&
+					indexUsable && idx.PosPreferUUID(p) {
+					_, _ = kh.Write([]byte("\x01NEW_UUID"))
+				} else {
+					_, _ = kh.Write([]byte(sl.Value))
+				}
+			}
+		}
+		copy(liveKey[:], kh.Sum(nil))
+		var liveJSON *mocknoise.JSONBody
+		if len(input.body) > 0 {
+			liveJSON = mocknoise.NewJSONBody(input.body)
+		}
+		dateSlotFields := make(map[string]struct{}, 2)
+		for p, sl := range spec.liveSlots {
+			if (indexUsable && idx.PosIsDate(p)) || sl.Class == integrations.ShapeBucketSlotDate ||
+				isHTTPBucketWeekdayField(sl.FieldName) || isHTTPBucketWeekdayToken(sl.Value) {
+				dateSlotFields[sl.FieldName] = struct{}{}
+			}
+		}
+		markedJSONFits := func(m *models.Mock) bool {
+			if liveJSON == nil || len(m.Spec.ReqBodyNoise) == 0 ||
+				len(m.Noise) > 0 || hasVariables(m) || len(m.Spec.Correlations) > 0 ||
+				models.IsMessageDelivery(m) || httpMockHasPIIMasks(m) {
+				return true
+			}
+			recBody := recordedBody(m.Spec.HTTPReq)
+			if len(recBody) == 0 {
+				return false
+			}
+			// Fast sound pre-filter before JSON unmarshal: any non-date,
+			// non-noise-marked Plain body slot value must appear verbatim in
+			// an unescaped JSON recording body.
+			if bytes.IndexByte(recBody, '\\') < 0 {
+				for _, sl := range spec.liveSlots {
+					if sl.Class != integrations.ShapeBucketSlotPlain || sl.IsNullOrAbsent ||
+						!strings.HasPrefix(sl.FieldName, "body.") || sl.Value == "" ||
+						sl.Value == httpBucketNullSentinel || sl.Value == httpBucketEmptySentinel {
+						continue
+					}
+					if _, isDate := dateSlotFields[sl.FieldName]; isDate {
+						continue
+					}
+					if _, marked := m.Spec.ReqBodyNoise[sl.FieldName]; marked {
+						continue
+					}
+					if _, uMarked := userBodyNoise[sl.FieldName]; uMarked {
+						continue
+					}
+					if !bytes.Contains(recBody, []byte(sl.Value)) {
+						return false
+					}
+				}
+			}
+			recJSON := mocknoise.NewJSONBody(recBody)
+			drift := mocknoise.SameCallDrift(httpNoiseAdapter{}, m, recJSON, true, liveJSON, userBodyNoise)
+			if len(drift) == 0 {
+				return true
+			}
+			if !dateChanged {
+				return false
+			}
+			for field := range drift {
+				if _, isDate := dateSlotFields[field]; !isDate {
+					return false
+				}
+			}
+			return true
+		}
 		batchRes, fbErr := integrations.RunShapeBucketBatchedFallback(
-			ctx, rootDb, models.HTTP, spec.shape, viewB.String(), zeroKey, now, httpAppZoneOf(ctx), nil,
+			ctx, rootDb, models.HTTP, spec.shape, viewB.String(), liveKey, now, httpAppZoneOf(ctx), nil,
 			streamFn,
 			func(m *models.Mock) bool {
 				if m == nil {
 					return false
+				}
+				quickUndecided := hasVariables(m) || httpNoiseAffectsRequest(m.Noise) ||
+					(len(m.Spec.ReqBodyNoise) > 0 && (!spec.isLockCall || !httpReqBodyNoiseAllLockDynamic(m.Spec.ReqBodyNoise))) ||
+					len(m.Spec.Correlations) > 0 || models.IsMessageDelivery(m) || httpMockHasPIIMasks(m)
+				if echoOnlyUndecided {
+					if !quickUndecided || integrations.RefusesAnswer(mockDb, m) {
+						return false
+					}
+					return httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath)
+				}
+				if quickUndecided {
+					if integrations.RefusesAnswer(mockDb, m) || !markedJSONFits(m) {
+						return false
+					}
+					return httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath)
+				}
+				if !httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath) {
+					return false
+				}
+				if extractHTTPShapeBucketRecord(m, spec, headerNoise).Undecided {
+					if integrations.RefusesAnswer(mockDb, m) {
+						return false
+					}
+					return markedJSONFits(m)
 				}
 				if !spec.isWrite {
 					fits, allEq := candidateFitsLive(m, false, ephemeralEqualRead, false)
@@ -2461,16 +2597,38 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			httpShapeBucketSlowPathCount.Add(1)
 			return httpBucketFallback, nil, ""
 		}
+		// Reset undecided tracking to the exact batch-filtered results so a
+		// prior MaxLooks:64 overflow does not re-trigger another batched pass.
+		undecidedCands = undecidedCands[:0]
+		undecidedSeen = nil
+		undecidedOverflow = false
+		sawUndecided = false
+		decided := make([]*models.Mock, 0, min(len(batchRes.CandidateNames), 16))
+		for _, name := range batchRes.CandidateNames {
+			m, hErr := hydrateOne(name)
+			if hErr != nil {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
+			if m == nil {
+				continue
+			}
+			if extractHTTPShapeBucketRecord(m, spec, headerNoise).Undecided {
+				sawUndecided = true
+				recordUndecided(m)
+				continue
+			}
+			decided = append(decided, m)
+		}
 		if !spec.isWrite {
 			var lastUsedSat *models.Mock
-			for _, name := range batchRes.CandidateNames {
-				m, hErr := hydrateOne(name)
-				if hErr != nil || m == nil {
-					continue
-				}
-				if m.TestModeInfo.Consume == models.ConsumeCursorSaturate && integrations.IsRecordingUsed(mockDb, m) {
-					lastUsedSat = m
-					continue
+			for _, m := range decided {
+				if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
+					if integrations.IsRecordingUsed(mockDb, m) {
+						lastUsedSat = m
+						continue
+					}
+					return httpBucketNarrowed, []*models.Mock{m}, ""
 				}
 				return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
 			}
@@ -2479,12 +2637,8 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 		} else {
 			var lastSat *models.Mock
-			tryClaimNames := func(presentOnly bool) (*models.Mock, string) {
-				for _, name := range batchRes.CandidateNames {
-					m, hErr := hydrateOne(name)
-					if hErr != nil || m == nil {
-						continue
-					}
+			tryClaimDecided := func(presentOnly bool) (*models.Mock, string) {
+				for _, m := range decided {
 					if presentOnly && hasPause && pauseSched != nil {
 						if rp, placed := integrations.RecordingPauseIndex(pauseSched, m); placed && rp != curPause && rp != 0 {
 							continue
@@ -2493,33 +2647,35 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 						lastSat = m
 					}
-					if isWriteSpent(name) || integrations.IsRecordingUsed(mockDb, m) {
+					if isWriteSpent(m.Name) || integrations.IsRecordingUsed(mockDb, m) {
 						continue
 					}
-					if wClaims != nil && !wClaims.tryReserve(name) {
+					if wClaims != nil && !wClaims.tryReserve(m.Name) {
 						continue
 					}
-					return m, name
+					return m, m.Name
 				}
 				return nil, ""
 			}
 			if outsideTest {
-				if m, name := tryClaimNames(true); m != nil {
+				if m, name := tryClaimDecided(true); m != nil {
 					return httpBucketNarrowed, []*models.Mock{m}, name
 				}
 			}
-			if m, name := tryClaimNames(false); m != nil {
+			if m, name := tryClaimDecided(false); m != nil {
 				return httpBucketNarrowed, []*models.Mock{m}, name
 			}
 			if lastSat != nil {
-				return httpBucketNarrowed, []*models.Mock{lastSat}, ""
+				return httpBucketNarrowedRepeatableRead, []*models.Mock{lastSat}, ""
 			}
 		}
 		if ownedByRecordedUUID && (!beforeFirst || spec.isLockCall) {
 			return httpBucketRefuse, nil, ""
 		}
 		if sawUndecided {
-			return resolveUndecidedOrFallback(ownedByRecordedUUID)
+			if len(undecidedCands) > 0 {
+				return httpBucketNarrowed, undecidedCands, ""
+			}
 		}
 		if !beforeFirst || isLockRenewal {
 			return terminalParityDecision()
@@ -2659,18 +2815,6 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			return runUnusableSharedFallback()
 		}
 		if outcome == integrations.ShapeBucketClaimOutcomeWindowEnded {
-			// An echo-ID write with an unrecorded UUID and no non-UUID unsafe
-			// or dropped column can never match any unmarked recording; avoid
-			// scanning 15k+ mocks and hand any marked/undecided candidates
-			// straight to resolveUndecidedOrFallback / terminalParityDecision.
-			if spec.isWrite && idx.AllEchoID && !ownedByRecordedUUID && !hasUnsafeOrDroppedIDPos {
-				if sawUndecided {
-					return resolveUndecidedOrFallback(ownedByRecordedUUID)
-				}
-				if !beforeFirst || isLockRenewal {
-					return terminalParityDecision()
-				}
-			}
 			return runWindowEndedBatchedFallback(ownedByRecordedUUID)
 		}
 		// Pause wrap: if a gap bare-receipt or fixed-UUID write exhausted the

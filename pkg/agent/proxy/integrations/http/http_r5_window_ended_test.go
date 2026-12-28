@@ -350,77 +350,167 @@ func TestHTTP_R5_M1_MarkedOtherIDDoesNotHideOtherWeekday_1And200Callers(t *testi
 	}
 }
 
-// TestHTTP_R5_M2_FortyMarkedTenantsPollTenant7_1And200Callers verifies M2:
-// with >256 recordings (index ON) including 40 noise-marked recordings (>32
-// giant cutoff) for tenants 0..39, polling for tenant 7 NEVER hands out
-// tenant 0 without full comparison; all 1 and 200 concurrent callers receive
-// tenant 7's own response.
-func TestHTTP_R5_M2_FortyMarkedTenantsPollTenant7_1And200Callers(t *testing.T) {
+// TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates
+// verifies M2 + batched marked-overflow rules: with 40 and 300 noise-marked
+// recordings (index ON), both gap and open states:
+//   - 200 concurrent callers with never-recorded IDs are refused with no slow
+//     path per caller (<= 1s non-race),
+//   - 200 concurrent callers polling tenant-007 receive tenant-007's own row
+//     (never tenant-000 without full comparison, <= 1s non-race).
+func TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	for _, markedN := range []int{40, 300} {
+		for _, openTest := range []bool{false, true} {
+			state := "gap"
+			if openTest {
+				state = "open"
+			}
+			t.Run(fmt.Sprintf("marks=%d/%s", markedN, state), func(t *testing.T) {
+				fillerN := 260
+				if markedN > 256 {
+					fillerN = 20
+				}
+				outside := make([]*models.Mock, 0, markedN+fillerN)
+				for i := 0; i < markedN; i++ {
+					tenant := fmt.Sprintf("tenant-%03d", i)
+					ts := base.Add(45*time.Second + time.Duration(i)*5*time.Millisecond)
+					m := makeR5ProdMock(
+						fmt.Sprintf("marked-t%03d", i),
+						http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+						fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:00:%02dZ"}`, tenant, i%60),
+						fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
+					)
+					m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {}}
+					outside = append(outside, m)
+				}
+				for i := 0; i < fillerN; i++ {
+					tenant := fmt.Sprintf("filler-%03d", i)
+					ts := base.Add(47*time.Second + time.Duration(i)*5*time.Millisecond)
+					outside = append(outside, makeR5ProdMock(
+						fmt.Sprintf("unmarked-f%03d", i),
+						http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+						fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:01:00Z"}`, tenant),
+						fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
+					))
+				}
+
+				mm := buildR5MultiPauseEnv(t, base, base.Add(time.Hour), 2, outside, nil, 1, openTest)
+				h := httpparser.New(zap.NewNop())
+
+				// (a) 200 concurrent callers with never-recorded IDs: must refuse fast (<= 1s non-race).
+				var refCount, leakCount atomic.Int32
+				t0 := time.Now()
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				for i := 0; i < 200; i++ {
+					i := i
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						body := fmt.Sprintf(`{"tenant":"never-rec-%03d","ts":"2026-12-27T12:00:%02dZ"}`, i, i%60)
+						c, _, _ := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "", body)
+						if c != http.StatusOK {
+							refCount.Add(1)
+						} else {
+							leakCount.Add(1)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				neverWall := time.Since(t0)
+				if refCount.Load() != 200 || leakCount.Load() != 0 {
+					t.Fatalf("[marks=%d/%s never-rec 200c] want 200 refused, got ref=%d leak=%d",
+						markedN, state, refCount.Load(), leakCount.Load())
+				}
+				if !httpTestRaceOn && neverWall > time.Second {
+					t.Fatalf("[marks=%d/%s never-rec 200c] exceeded 1s: wall=%v", markedN, state, neverWall)
+				}
+
+				// (b) 200 concurrent callers polling tenant-007: all 200 get marked-t007 (<= 1s non-race).
+				wantBody := `{"tenant":"tenant-007","status":"ready"}`
+				var okCount, wrongCount atomic.Int32
+				t1 := time.Now()
+				start2 := make(chan struct{})
+				for i := 0; i < 200; i++ {
+					i := i
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start2
+						body := fmt.Sprintf(`{"tenant":"tenant-007","ts":"2026-12-27T12:00:%02dZ"}`, i%60)
+						c, mName, b := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "", body)
+						if c == http.StatusOK && mName == "marked-t007" && b == wantBody {
+							okCount.Add(1)
+						} else {
+							wrongCount.Add(1)
+						}
+					}()
+				}
+				close(start2)
+				wg.Wait()
+				t7Wall := time.Since(t1)
+				t.Logf("[M2 marks=%d/%s] neverRec200c=%v tenant7_200c=%v ok=%d wrong=%d",
+					markedN, state, neverWall, t7Wall, okCount.Load(), wrongCount.Load())
+				if okCount.Load() != 200 || wrongCount.Load() != 0 {
+					t.Fatalf("[marks=%d/%s tenant-007 200c] want 200/200 marked-t007, got ok=%d wrong=%d",
+						markedN, state, okCount.Load(), wrongCount.Load())
+				}
+				if !httpTestRaceOn && t7Wall > time.Second {
+					t.Fatalf("[marks=%d/%s tenant-007 200c] exceeded 1s: wall=%v", markedN, state, t7Wall)
+				}
+			})
+		}
+	}
+}
+
+// TestHTTP_R5_WindowEnded_SeventyMarkedEchoIDWrites_NeverRefused verifies that
+// when >=65 marked echo-ID writes sit behind >64 unmarked non-fitting writes
+// (MaxLooks:64 -> WindowEnded), the batched fallback overflows to the full
+// matcher rather than refusing and answers marked tenant #68 cleanly.
+func TestHTTP_R5_WindowEnded_SeventyMarkedEchoIDWrites_NeverRefused(t *testing.T) {
 	provenswitch.Pin(false)
 	t.Cleanup(provenswitch.Unpin)
 
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	outside := make([]*models.Mock, 0, 300)
 
-	// 40 marked recordings for tenants 0..39 (>32 giant bucket threshold).
-	for i := 0; i < 40; i++ {
-		tenant := fmt.Sprintf("tenant-%02d", i)
-		ts := base.Add(45*time.Second + time.Duration(i)*10*time.Millisecond)
-		m := makeR5ProdMock(
-			fmt.Sprintf("marked-t%02d", i),
-			http.MethodPost, "http://127.0.0.1:8097/v1/poll", "",
-			fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:00:%02dZ"}`, tenant, i),
-			fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
-		)
-		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {}}
-		outside = append(outside, m)
-	}
-	// 260 unmarked filler recordings of other tenants so total = 300 (>256, index ON).
-	for i := 0; i < 260; i++ {
-		tenant := fmt.Sprintf("filler-%03d", i)
-		ts := base.Add(46*time.Second + time.Duration(i)*5*time.Millisecond)
+	// 230 unmarked echo-ID writes first (exceeding MaxLooks:64).
+	for i := 0; i < 230; i++ {
+		uid := fmt.Sprintf("770e8400-e29b-41d4-a716-44665544%04x", i)
+		ts := base.Add(45*time.Second + time.Duration(i)*5*time.Millisecond)
 		outside = append(outside, makeR5ProdMock(
-			fmt.Sprintf("unmarked-f%03d", i),
-			http.MethodPost, "http://127.0.0.1:8097/v1/poll", "",
-			fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:01:00Z"}`, tenant),
-			fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
+			fmt.Sprintf("echo-unmarked-%03d", i),
+			http.MethodPost, "http://127.0.0.1:8097/v1/echo-marked", "",
+			fmt.Sprintf(`{"id":%q,"tag":"u-%03d"}`, uid, i),
+			fmt.Sprintf(`{"echo":%q}`, uid), ts, false,
 		))
+	}
+	// 70 marked echo-ID writes (>=65) for distinct tags; id is noise-marked.
+	for i := 0; i < 70; i++ {
+		uid := fmt.Sprintf("770e8400-e29b-41d4-a716-44665545%04x", i)
+		ts := base.Add(47*time.Second + time.Duration(i)*5*time.Millisecond)
+		m := makeR5ProdMock(
+			fmt.Sprintf("echo-marked-%02d", i),
+			http.MethodPost, "http://127.0.0.1:8097/v1/echo-marked", "",
+			fmt.Sprintf(`{"id":%q,"tag":"marked-tag-%02d"}`, uid, i),
+			fmt.Sprintf(`{"echo":%q,"tag":"marked-tag-%02d"}`, uid, i), ts, false,
+		)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.id": {}}
+		outside = append(outside, m)
 	}
 
 	mm := buildR5MultiPauseEnv(t, base, base.Add(time.Hour), 2, outside, nil, 1, false)
 	h := httpparser.New(zap.NewNop())
 
-	liveBody := `{"tenant":"tenant-07","ts":"2026-12-27T11:59:59Z"}`
-	wantBody := `{"tenant":"tenant-07","status":"ready"}`
-
-	// 1 caller.
-	st, mk, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/poll", "", liveBody)
-	if st != http.StatusOK || mk != "marked-t07" || rb != wantBody {
-		t.Fatalf("[M2 1c] want 200 marked-t07 %s, got status=%d mock=%q body=%q", wantBody, st, mk, rb)
-	}
-
-	// 200 concurrent callers.
-	var okCount, wrongCount atomic.Int32
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := 0; i < 200; i++ {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-start
-			body := fmt.Sprintf(`{"tenant":"tenant-07","ts":"2026-12-27T12:00:%02dZ"}`, i%60)
-			c, mName, b := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/poll", "", body)
-			if c == http.StatusOK && mName == "marked-t07" && b == wantBody {
-				okCount.Add(1)
-			} else {
-				wrongCount.Add(1)
-			}
-		}()
-	}
-	close(start)
-	wg.Wait()
-	if okCount.Load() != 200 || wrongCount.Load() != 0 {
-		t.Fatalf("[M2 200c] want 200/200 marked-t07, got ok=%d wrong=%d", okCount.Load(), wrongCount.Load())
+	liveBody := `{"id":"99999999-e29b-41d4-a716-446655459999","tag":"marked-tag-68"}`
+	st, mk, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/echo-marked", "", liveBody)
+	if st != http.StatusOK || mk != "echo-marked-68" || !strings.Contains(rb, `"marked-tag-68"`) {
+		t.Fatalf("[>=65 marked echo-ID writes] want 200 echo-marked-68, got status=%d mock=%q body=%q", st, mk, rb)
 	}
 }

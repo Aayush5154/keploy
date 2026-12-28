@@ -144,6 +144,8 @@ func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, cl
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
 	}
 	if fault.Kind == models.FaultDelay {
+		releaseIdle := integrations.MarkIdle(ctx)
+		defer releaseIdle()
 		held := time.NewTimer(fault.Delay)
 		defer held.Stop()
 		select {

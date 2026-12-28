@@ -7,15 +7,19 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	httpint "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 func TestWaitProxyInFlight_HeldHandshakeAndIdleAndCap(t *testing.T) {
 	p := &Proxy{}
 	p.setSession(&agent.Session{Mode: models.MODE_TEST})
 
-	if !p.tracksInFlight() {
-		t.Fatalf("MODE_TEST must track accepted connections for pre-jump in-flight wait even when KEPLOY_PROVEN is unset")
+	if !p.tracksClockInFlight() {
+		t.Fatalf("MODE_TEST must track accepted connections in clockInFlight for pre-jump in-flight wait even when KEPLOY_PROVEN is unset")
 	}
 
 	// 1. No connections: returns immediately (0ms).
@@ -33,7 +37,7 @@ func TestWaitProxyInFlight_HeldHandshakeAndIdleAndCap(t *testing.T) {
 	if tracked == nil {
 		t.Fatalf("acceptedConn in MODE_TEST must return trackedConn")
 	}
-	defer p.inflight.forget(tracked)
+	defer tracked.forget()
 
 	// Simulate an active TLS/protocol handshake holding tracked for 300ms while
 	// blocked in Read (matching handleConnection's Hold() around HandleTLSConnection).
@@ -75,7 +79,7 @@ func TestWaitProxyInFlight_HeldHandshakeAndIdleAndCap(t *testing.T) {
 		idleClosers = append(idleClosers, func() {
 			_ = ic.Close()
 			_ = is.Close()
-			p.inflight.forget(it)
+			it.forget()
 		})
 	}
 	// 1 blocking consumer / long poll / change stream (not blocked in Read,
@@ -90,7 +94,7 @@ func TestWaitProxyInFlight_HeldHandshakeAndIdleAndCap(t *testing.T) {
 		releaseIdle()
 		_ = cc.Close()
 		_ = cs.Close()
-		p.inflight.forget(consumerTracked)
+		consumerTracked.forget()
 		for _, fn := range idleClosers {
 			fn()
 		}
@@ -117,4 +121,301 @@ func TestWaitProxyInFlight_HeldHandshakeAndIdleAndCap(t *testing.T) {
 	if elapsed < 100*time.Millisecond || elapsed > 500*time.Millisecond {
 		t.Fatalf("cap wait duration %v outside expected [100ms, 500ms]", elapsed)
 	}
+}
+
+// TestWaitProxyInFlight_IntentionalLongWaitsZeroMs verifies INBOX 19:07 #2:
+// intentional waiting calls (Mongo awaitable hello / change stream, Kafka Fetch
+// waiting out MaxWait after unhold, open gRPC/HTTP2 streams, and recorded slow
+// FaultDelay waits) MUST NOT stall a pre-jump WaitProxyInFlight for 2s.
+func TestWaitProxyInFlight_IntentionalLongWaitsZeroMs(t *testing.T) {
+	t.Run("mongo_awaitable_hello_and_changestream", func(t *testing.T) {
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		// (a) Mongo awaitable hello: reply written immediately (MoreToCome cleared),
+		// connection back in Read() waiting for next cycle.
+		hc, hs := net.Pipe()
+		defer func() { _ = hc.Close(); _ = hs.Close() }()
+		_, helloTracked := p.acceptedConn(context.Background(), hs)
+		defer helloTracked.forget()
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = helloTracked.Read(buf)
+		}()
+
+		// (b) Mongo change stream getMore waiting on maxAwaitTimeMS via MarkIdle.
+		cc, cs := net.Pipe()
+		defer func() { _ = cc.Close(); _ = cs.Close() }()
+		_, csTracked := p.acceptedConn(context.Background(), cs)
+		defer csTracked.forget()
+		relCS := integrations.MarkIdle(integrations.WithRequestHolder(context.Background(), csTracked))
+		defer relCS()
+
+		time.Sleep(10 * time.Millisecond)
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 2*time.Second)
+		if n != 0 || timedOut || time.Since(start) > 50*time.Millisecond {
+			t.Fatalf("mongo awaitable hello + changestream: got (n=%d timedOut=%v dur=%v), want (0, false, ~0ms)", n, timedOut, time.Since(start))
+		}
+	})
+
+	t.Run("kafka_fetch_maxwait_unhold", func(t *testing.T) {
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		kc, ks := net.Pipe()
+		defer func() { _ = kc.Close(); _ = ks.Close() }()
+		_, kafkaTracked := p.acceptedConn(context.Background(), ks)
+		defer kafkaTracked.forget()
+		ctx := integrations.WithRequestHolder(context.Background(), kafkaTracked)
+
+		// Reader loop blocked reading next frame; Fetch took HoldRequest then called
+		// unhold() while waiting out MaxWait (kafka/replayer/replayer.go:2945).
+		holdRel := integrations.HoldRequest(ctx)
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = kafkaTracked.Read(buf)
+		}()
+		time.Sleep(10 * time.Millisecond)
+		holdRel() // unhold()
+
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 2*time.Second)
+		if n != 0 || timedOut || time.Since(start) > 50*time.Millisecond {
+			t.Fatalf("kafka fetch waiting out MaxWait after unhold: got (n=%d timedOut=%v dur=%v), want (0, false, ~0ms)", n, timedOut, time.Since(start))
+		}
+	})
+
+	t.Run("open_grpc_and_http2_streams", func(t *testing.T) {
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		// (a) Open gRPC server-streaming Watch: h2holds released HoldRequest after
+		// first DATA frame; connection reader stays blocked in Read().
+		gc, gs := net.Pipe()
+		defer func() { _ = gc.Close(); _ = gs.Close() }()
+		_, grpcTracked := p.acceptedConn(context.Background(), gs)
+		defer grpcTracked.forget()
+		grpcCtx := integrations.WithRequestHolder(context.Background(), grpcTracked)
+		grpcHold := integrations.HoldRequest(grpcCtx)
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = grpcTracked.Read(buf)
+		}()
+		time.Sleep(10 * time.Millisecond)
+		grpcHold()
+
+		// (b) Open HTTP/2 watch stream (OpenAtStop): marked idle via MarkIdle.
+		h2c, h2s := net.Pipe()
+		defer func() { _ = h2c.Close(); _ = h2s.Close() }()
+		_, h2Tracked := p.acceptedConn(context.Background(), h2s)
+		defer h2Tracked.forget()
+		relH2 := integrations.MarkIdle(integrations.WithRequestHolder(context.Background(), h2Tracked))
+		defer relH2()
+
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 2*time.Second)
+		if n != 0 || timedOut || time.Since(start) > 50*time.Millisecond {
+			t.Fatalf("open gRPC + HTTP/2 streams: got (n=%d timedOut=%v dur=%v), want (0, false, ~0ms)", n, timedOut, time.Since(start))
+		}
+	})
+
+	t.Run("slow_recorded_http_fault_delay", func(t *testing.T) {
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		fc, fs := net.Pipe()
+		defer func() { _ = fc.Close(); _ = fs.Close() }()
+		_, faultTracked := p.acceptedConn(context.Background(), fs)
+		defer faultTracked.forget()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		faultCtx := integrations.WithRequestHolder(ctx, faultTracked)
+
+		h := &httpint.HTTP{Logger: zap.NewNop()}
+		stub := &models.Mock{
+			Name: "slow-recorded-call",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				Fault: &models.Fault{Kind: models.FaultDelay, Delay: 3 * time.Second},
+			},
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = h.EnactFault(faultCtx, faultTracked, stub)
+		}()
+		// Wait for EnactFault to enter its FaultDelay timer wait.
+		time.Sleep(30 * time.Millisecond)
+
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 2*time.Second)
+		elapsed := time.Since(start)
+		cancel()
+		<-done
+		if n != 0 || timedOut || elapsed > 100*time.Millisecond {
+			t.Fatalf("slow recorded FaultDelay wait must NOT stall pre-jump wait: got (n=%d timedOut=%v dur=%v), want (0, false, ~0ms)", n, timedOut, elapsed)
+		}
+	})
+}
+
+// TestClockInFlight_ProvenUnsetDoesNotActivateWindowClose_50Tests proves that
+// when KEPLOY_PROVEN is unset and replay pre-jump clock tracking is active,
+// accepted connections use the clock's own counter and NEVER populate
+// p.inflight.conns or activate Agent.settleBeforeWindowClose /
+// waitProxyInFlight at test window close: across 50 tests with a live
+// background connection holding an unanswered call, answer-to-window-close time
+// matches baseline (without clock tracking) while WaitProxyInFlight still waits
+// for the active call before a monotonic clock jump.
+func TestClockInFlight_ProvenUnsetDoesNotActivateWindowClose_50Tests(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	if provenswitch.On() {
+		t.Fatalf("expected KEPLOY_PROVEN unset")
+	}
+
+	// Simulate the exact drain loop Agent.waitProxyInFlight runs inside
+	// CloseActiveTestWindow -> settleBeforeWindowClose, bounded per test so a
+	// regression fails fast instead of waiting out the 19.4s stall watchdog.
+	simulateWindowClose := func(p *Proxy, capPerTest time.Duration) (stalled bool) {
+		sc := p.InFlightScope()
+		deadline := time.NewTimer(capPerTest)
+		defer deadline.Stop()
+		for {
+			ch := p.InFlightChanged()
+			pending, _ := sc.State(true)
+			if pending == 0 {
+				return false
+			}
+			select {
+			case <-ch:
+			case <-deadline.C:
+				return true
+			}
+		}
+	}
+
+	// 1. Baseline without clock tracking (MODE_RECORD, keepsConnections=false):
+	//    exact Join 4x behavior across 50 test window closes.
+	baseProxy := &Proxy{}
+	baseProxy.setSession(&agent.Session{Mode: models.MODE_RECORD})
+	bc, bs := net.Pipe()
+	defer func() { _ = bc.Close(); _ = bs.Close() }()
+	_, baseTracked := baseProxy.acceptedConn(context.Background(), bs)
+	if baseTracked != nil {
+		t.Fatalf("baseline MODE_RECORD with KEPLOY_PROVEN unset must not wrap conn")
+	}
+	baseStart := time.Now()
+	for i := 0; i < 50; i++ {
+		if simulateWindowClose(baseProxy, 20*time.Millisecond) {
+			t.Fatalf("baseline test %d unexpectedly stalled", i)
+		}
+	}
+	baseDur := time.Since(baseStart)
+
+	// 2. Clock on (MODE_TEST) with KEPLOY_PROVEN unset and an active background
+	//    connection holding an unanswered call across all 50 tests.
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+	if p.keepsConnections() {
+		t.Fatalf("keepsConnections() must be false when KEPLOY_PROVEN is unset")
+	}
+	c1, s1 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = s1.Close() }()
+	_, tracked := p.acceptedConn(context.Background(), s1)
+	if tracked == nil {
+		t.Fatalf("acceptedConn in MODE_TEST must track connection for clock pre-jump wait")
+	}
+	defer func() {
+		if tracked.t != nil {
+			tracked.t.forget(tracked)
+		}
+	}()
+
+	bgHold := tracked.Hold()
+	defer func() {
+		if bgHold != nil {
+			bgHold()
+		}
+	}()
+
+	// p.inflight.conns MUST stay empty when KEPLOY_PROVEN is unset.
+	p.inflight.mu.Lock()
+	inflightCount := len(p.inflight.conns)
+	p.inflight.mu.Unlock()
+	if inflightCount != 0 {
+		t.Fatalf("p.inflight.conns has %d entries with KEPLOY_PROVEN unset; want 0 (clock must use its own counter)", inflightCount)
+	}
+	if pending, _ := p.InFlightState(true); pending != 0 {
+		t.Fatalf("p.InFlightState(true) = %d with KEPLOY_PROVEN unset; want 0", pending)
+	}
+
+	clockStart := time.Now()
+	stalledTests := 0
+	for i := 0; i < 50; i++ {
+		if simulateWindowClose(p, 20*time.Millisecond) {
+			stalledTests++
+		}
+	}
+	clockDur := time.Since(clockStart)
+	if stalledTests > 0 {
+		t.Fatalf("clock-on window close stalled on %d/50 tests (clockDur=%v vs baseline=%v); settleBeforeWindowClose must not activate without KEPLOY_PROVEN", stalledTests, clockDur, baseDur)
+	}
+	if clockDur > baseDur+25*time.Millisecond {
+		t.Fatalf("50-test window close time regressed: clockDur=%v vs baseline=%v", clockDur, baseDur)
+	}
+
+	// 3. Meanwhile, WaitProxyInFlight (used before monotonic clock jump) MUST
+	//    still observe the active call on the clock's own counter, and drop to 0
+	//    once the call is answered and the handler returns to Read().
+	if n, timedOut := p.WaitProxyInFlight(context.Background(), 60*time.Millisecond); n != 1 || !timedOut {
+		t.Fatalf("WaitProxyInFlight while call held: got (n=%d timedOut=%v), want (1, true)", n, timedOut)
+	}
+	bgHold()
+	bgHold = nil
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		buf := make([]byte, 16)
+		_, _ = tracked.Read(buf)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	if n, timedOut := p.WaitProxyInFlight(context.Background(), 500*time.Millisecond); n != 0 || timedOut {
+		t.Fatalf("WaitProxyInFlight after answer+Read: got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+	}
+	_ = c1.Close()
+	<-readDone
+
+	// 4. With KEPLOY_PROVEN=1, p.inflight.conns IS populated as before, and
+	//    WaitProxyInFlight still waits on it.
+	t.Setenv(provenswitch.Env, "1")
+	pProven := &Proxy{}
+	pProven.setSession(&agent.Session{Mode: models.MODE_TEST})
+	pc, ps := net.Pipe()
+	defer func() { _ = pc.Close(); _ = ps.Close() }()
+	_, pt := pProven.acceptedConn(context.Background(), ps)
+	if pt == nil {
+		t.Fatalf("acceptedConn with KEPLOY_PROVEN=1 must return trackedConn")
+	}
+	defer pProven.inflight.forget(pt)
+	pHold := pt.Hold()
+	if pending, _ := pProven.InFlightState(true); pending != 1 {
+		t.Fatalf("KEPLOY_PROVEN=1 InFlightState(true) = %d; want 1", pending)
+	}
+	if n, timedOut := pProven.WaitProxyInFlight(context.Background(), 60*time.Millisecond); n != 1 || !timedOut {
+		t.Fatalf("KEPLOY_PROVEN=1 WaitProxyInFlight while held: got (n=%d timedOut=%v), want (1, true)", n, timedOut)
+	}
+	pHold()
+	pReadDone := make(chan struct{})
+	go func() {
+		defer close(pReadDone)
+		buf := make([]byte, 16)
+		_, _ = pt.Read(buf)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	if n, timedOut := pProven.WaitProxyInFlight(context.Background(), 500*time.Millisecond); n != 0 || timedOut {
+		t.Fatalf("KEPLOY_PROVEN=1 WaitProxyInFlight after release: got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+	}
+	_ = pc.Close()
+	<-pReadDone
 }

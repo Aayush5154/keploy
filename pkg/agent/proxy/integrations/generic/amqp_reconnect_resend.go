@@ -22,9 +22,22 @@ type amqpServedPublish struct {
 }
 
 type amqpConnResendState struct {
-	mu     sync.Mutex
-	closed map[string]bool
-	served map[string]*amqpServedPublish
+	mu          sync.Mutex
+	curEpoch    uint64
+	curTest     string
+	servedConns map[string]bool
+	closed      map[string]bool
+	served      map[string]*amqpServedPublish
+}
+
+func (st *amqpConnResendState) resetIfTestChangedLocked(epoch uint64, testName string) {
+	if st.curEpoch != epoch || st.curTest != testName {
+		clear(st.served)
+		clear(st.servedConns)
+		clear(st.closed)
+		st.curEpoch = epoch
+		st.curTest = testName
+	}
 }
 
 func getAMQPConnResendState(db integrations.MockMemDb) *amqpConnResendState {
@@ -32,15 +45,27 @@ func getAMQPConnResendState(db integrations.MockMemDb) *amqpConnResendState {
 		return nil
 	}
 	kept, ok := integrations.Keep(db, amqpConnResendSlot{}, func() any {
-		return &amqpConnResendState{
-			closed: make(map[string]bool),
-			served: make(map[string]*amqpServedPublish),
-		}
+		return &amqpConnResendState{}
 	})
 	if !ok {
 		return nil
 	}
 	return kept.(*amqpConnResendState)
+}
+
+// ClearAMQPConnResendState frees all per-test AMQP reconnect resend entries
+// when a test window closes so no publish bodies or connection IDs remain
+// allocated between tests.
+func ClearAMQPConnResendState(db integrations.MockMemDb) {
+	st := getAMQPConnResendState(db)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	clear(st.served)
+	clear(st.servedConns)
+	clear(st.closed)
+	st.mu.Unlock()
 }
 
 func markGenericConnClosed(db integrations.MockMemDb, connID string) {
@@ -52,7 +77,12 @@ func markGenericConnClosed(db integrations.MockMemDb, connID string) {
 		return
 	}
 	st.mu.Lock()
-	st.closed[connID] = true
+	if st.servedConns[connID] {
+		if st.closed == nil {
+			st.closed = make(map[string]bool)
+		}
+		st.closed[connID] = true
+	}
 	st.mu.Unlock()
 }
 
@@ -150,6 +180,8 @@ func cloneByteSlices(in [][]byte) [][]byte {
 	return out
 }
 
+const maxAMQPResendEntries = 256
+
 func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call integrations.CallRound, reqBuff [][]byte, resps []models.Payload) {
 	if connID == "" {
 		return
@@ -163,6 +195,18 @@ func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call inte
 		return
 	}
 	st.mu.Lock()
+	st.resetIfTestChangedLocked(call.Epoch(), call.Test())
+	if _, exists := st.served[key]; !exists && len(st.served) >= maxAMQPResendEntries {
+		clear(st.served)
+		clear(st.servedConns)
+		clear(st.closed)
+	}
+	if st.served == nil {
+		st.served = make(map[string]*amqpServedPublish)
+	}
+	if st.servedConns == nil {
+		st.servedConns = make(map[string]bool)
+	}
 	st.served[key] = &amqpServedPublish{
 		connID:    connID,
 		epoch:     call.Epoch(),
@@ -170,6 +214,8 @@ func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call inte
 		reqSample: cloneByteSlices(reqBuff),
 		responses: cloneGenericPayloads(resps),
 	}
+	st.servedConns[connID] = true
+	delete(st.closed, connID)
 	st.mu.Unlock()
 }
 
@@ -191,6 +237,7 @@ func claimAMQPClosedConnResend(db integrations.MockMemDb, connID string, call in
 		return nil, false
 	}
 	st.mu.Lock()
+	st.resetIfTestChangedLocked(call.Epoch(), call.Test())
 	entry, ok := st.served[key]
 	if !ok || entry.usedResend || entry.connID == "" || entry.connID == connID ||
 		entry.epoch != call.Epoch() || entry.testName != call.Test() || !st.closed[entry.connID] {

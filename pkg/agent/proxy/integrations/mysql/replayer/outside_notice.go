@@ -842,7 +842,7 @@ func (b *mysqlOutsideQueryShapeBucket) canFastRejectSameTemplateRead(
 	if b == nil || len(b.mocks) < 16 || !exactByQueryMissed || liveReadsAttributes {
 		return false
 	}
-	if isWrite && isMySQLAtAppStart(mockDb) {
+	if isWrite && (isMySQLAtAppStart(mockDb) || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	if b.hasNoise || !b.allNoAttributes || b.litCount != 1 || !b.slot0AllPlainNonDateInt || !b.uniformRawSlot0 {
@@ -1222,7 +1222,19 @@ func (c *mysqlOutsideCache) yieldOrdered(db integrations.MockMemDb, sorted []*mo
 			unused = append(unused, m)
 		}
 	}
+	var changedUsed []*models.Mock
+	if len(unused) > 0 {
+		unused, changedUsed = mysqlOutsideFilterChangedUsed(db, unused)
+	}
 	for _, m := range unused {
+		if !yield(m) {
+			return false
+		}
+	}
+	// Yield changed-ledger used mocks in recorded chronological order after
+	// unused mocks so callers that reverse used candidates for repeat-last
+	// (such as filterMySQLOutsideUnownedCands) do not double-reverse them.
+	for _, m := range changedUsed {
 		if !yield(m) {
 			return false
 		}
@@ -1741,7 +1753,7 @@ func canFastRejectGiantMySQLQuery(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
+	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	var liveShape *queryShape
@@ -1961,7 +1973,7 @@ func canFastRejectGiantMySQLExec(
 		return false
 	}
 	atAppStart := isMySQLAtAppStart(mockDb)
-	if isWrite && atAppStart {
+	if isWrite && (atAppStart || integrations.IsOutsideTest(mockDb)) {
 		return false
 	}
 	ep, ok := req.Message.(*mysql.StmtExecutePacket)

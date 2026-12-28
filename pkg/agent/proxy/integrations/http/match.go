@@ -11844,19 +11844,6 @@ func outsideLoginLeafKey(diffPath string) (string, bool) {
 	return rest, rest != ""
 }
 
-func isOutsideLoginTokenValue(recVal, liveVal string) bool {
-	if liveVal == "" {
-		return false
-	}
-	if strings.Contains(recVal, "[REDACTED]") || authid.IsMasked(recVal) {
-		return true
-	}
-	if strings.Count(liveVal, ".") == 2 && len(liveVal) >= 24 {
-		return true
-	}
-	return len(liveVal) >= 16 && (len(recVal) >= 16 || recVal == "")
-}
-
 func isOutsideLoginEphemeralSessionPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {
 	if recVal == "" || liveVal == "" {
 		return false

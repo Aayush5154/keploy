@@ -3180,18 +3180,6 @@ func (memo *outsideReadPoolMemo) otherMockHasBodyValue(pool []*models.Mock, self
 	return exists && owner != self
 }
 
-func (h *HTTP) outsideDiffsAllowedForReadInGap(
-	ctx context.Context,
-	mockDb integrations.MockMemDb,
-	input *req,
-	live destination,
-	m *models.Mock,
-	n strictNoise,
-	pool []*models.Mock,
-) bool {
-	return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, nil)
-}
-
 func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

@@ -40,6 +40,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -439,6 +440,11 @@ type Proxy struct {
 	// its reads (settleReads), every accepted connection, so a test's end, or
 	// a read of its misses, can tell when none holds its calls (inflight.go).
 	inflight inflight
+	// clockInFlight is the clock's own in-flight call counter when
+	// keepsConnections is false (KEPLOY_PROVEN unset): WaitProxyInFlight reads
+	// it before monotonic clock jumps, while p.inflight stays empty so
+	// Agent.settleBeforeWindowClose / waitProxyInFlight never activate.
+	clockInFlight inflight
 	// settleReads is the agent's --settle-reads (models.SetupOptions.
 	// SettleReads), set at its start: a run that learns noise has its reads of
 	// a test's misses settle the test's calls first, with the switch off too.
@@ -3424,7 +3430,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				defer p.deleteAcceptedArrival(raw)
 				defer p.paired.remove(raw)
 				defer p.activeConns.Done()
-				defer p.inflight.forget(tracked)
+				defer tracked.forget()
 				// A connection's end is a step of the agent's teardown once it
 				// is stopping: the CLI that stopped it reads them as it drains
 				// (utils.TeardownStep). Before, it counts nothing anyone reads.
@@ -3467,7 +3473,7 @@ func (p *Proxy) acceptedConn(ctx context.Context, raw net.Conn) (clientConn net.
 	// the listener gave, for what keys or reads it (countAccept,
 	// pairKey, the paired bytes).
 	clientConn = relay.CountClientWrites(raw)
-	if p.tracksInFlight() {
+	if p.keepsConnections() {
 		tracked = p.inflight.trackTold(clientConn, p.flights())
 		clientConn = tracked
 	}
@@ -3486,6 +3492,15 @@ func (p *Proxy) acceptedConn(ctx context.Context, raw net.Conn) (clientConn net.
 		tracked.beforeClose = func() { p.pairClosing(ctx, raw, tracked) }
 		tracked.pairUse, tracked.pairRead = p.paired.useOf(raw), p.paired.readOf(raw)
 		tracked.pairHoldPastFIN = p.paired.holdPastFINOf(raw)
+	}
+	// When KEPLOY_PROVEN is unset (and the connection is not kept in
+	// p.inflight), track accepted replay connections in the clock's own
+	// counter (p.clockInFlight) so pre-jump waits see active handshakes and
+	// unanswered calls without populating p.inflight.conns or activating
+	// settleBeforeWindowClose / waitProxyInFlight.
+	if tracked == nil && p.tracksClockInFlight() {
+		tracked = p.clockInFlight.trackTold(clientConn, nil)
+		clientConn = tracked
 	}
 	return clientConn, tracked
 }
@@ -3699,7 +3714,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 	// A drain that gives up on the connection's close names where it went
 	// (PairedBytesDrain).
-	if tracked != nil {
+	if tracked != nil && tracked.t == &p.inflight {
 		p.paired.destined(tracked, dstAddr)
 	}
 
@@ -3710,7 +3725,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// and its client has not armed it): the agent's own mode decides.
 		// Nothing on the connection is captured, so its close is no loss
 		// (pairClosing).
-		if tracked != nil {
+		if tracked != nil && tracked.t == &p.inflight {
 			p.paired.servedWithoutSession(tracked)
 		}
 		return p.serveWithoutSession(ctx, srcConn, dstAddr, predialed)
@@ -8581,6 +8596,7 @@ func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbs
 func (p *Proxy) CloseActiveTestWindow(testName string) {
 	if m := p.getMockManager(); m != nil {
 		m.CloseActiveTestWindow()
+		generic.ClearAMQPConnResendState(m)
 	}
 	p.captureMu.Lock()
 	if testName != "" {

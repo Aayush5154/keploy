@@ -398,10 +398,62 @@ func TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates(t *te
 					))
 				}
 
-				mm := buildR5MultiPauseEnv(t, base, base.Add(time.Hour), 2, outside, nil, 1, openTest)
+				// Use a 1-byte RAM window so mocks are evicted off-heap and
+				// hydrated as fresh pointers (exercising the off-heap 200c
+				// repeatable-read path with tomorrow's +24h date).
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+				wins := []models.TestWindow{
+					{TestCase: "tc-1", Start: base.Add(20 * time.Second), End: base.Add(40 * time.Second)},
+					{TestCase: "tc-2", Start: base.Add(80 * time.Second), End: base.Add(100 * time.Second)},
+				}
+				tc1 := makeR5ProdMock("tc1-seed", http.MethodGet, "http://127.0.0.1:8097/tc/1", "", "", `{"tc":1}`, base.Add(25*time.Second), true)
+				if err := disk.Add(tc1); err != nil {
+					t.Fatal(err)
+				}
+				poolNames := make([]string, 0, len(outside))
+				for _, om := range outside {
+					if err := disk.Add(om); err != nil {
+						t.Fatal(err)
+					}
+					poolNames = append(poolNames, om.Name)
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 1, poolNames, false, time.Time{}, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedStartupCutoff(base.Add(20 * time.Second))
+				mm.SeedRecordedWindows(wins)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(24 * time.Hour), true })
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(200*time.Second))
+				mm.ServeExactWorker(poolNames)
+				mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+				if !openTest {
+					mm.CloseActiveTestWindow()
+					mm.ServeExactPool("gap-1", poolNames)
+				}
 				h := httpparser.New(zap.NewNop())
 
-				// (a) 200 concurrent callers with never-recorded IDs: must refuse fast (<= 1s non-race).
+				// (a) 200 concurrent callers with never-recorded IDs (+24h date): must refuse fast (<= 1s non-race).
 				var refCount, leakCount atomic.Int32
 				t0 := time.Now()
 				start := make(chan struct{})
@@ -412,7 +464,7 @@ func TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates(t *te
 					go func() {
 						defer wg.Done()
 						<-start
-						body := fmt.Sprintf(`{"tenant":"never-rec-%03d","ts":"2026-12-27T12:00:%02dZ"}`, i, i%60)
+						body := fmt.Sprintf(`{"tenant":"never-rec-%03d","ts":"2026-12-28T12:00:%02dZ"}`, i, i%60)
 						c, _, _ := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "", body)
 						if c != http.StatusOK {
 							refCount.Add(1)
@@ -432,7 +484,7 @@ func TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates(t *te
 					t.Fatalf("[marks=%d/%s never-rec 200c] exceeded 1s: wall=%v", markedN, state, neverWall)
 				}
 
-				// (b) 200 concurrent callers polling tenant-007: all 200 get marked-t007 (<= 1s non-race).
+				// (b) 200 concurrent callers polling tenant-007 with tomorrow's (+24h) date off-heap: all 200 get marked-t007 (<= 1s non-race).
 				wantBody := `{"tenant":"tenant-007","status":"ready"}`
 				var okCount, wrongCount atomic.Int32
 				t1 := time.Now()
@@ -443,7 +495,7 @@ func TestHTTP_R5_M2_FortyAnd300MarkedTenants_NeverRecAndTenant7_BothStates(t *te
 					go func() {
 						defer wg.Done()
 						<-start2
-						body := fmt.Sprintf(`{"tenant":"tenant-007","ts":"2026-12-27T12:00:%02dZ"}`, i%60)
+						body := fmt.Sprintf(`{"tenant":"tenant-007","ts":"2026-12-28T12:00:%02dZ"}`, i%60)
 						c, mName, b := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "", body)
 						if c == http.StatusOK && mName == "marked-t007" && b == wantBody {
 							okCount.Add(1)
@@ -512,5 +564,39 @@ func TestHTTP_R5_WindowEnded_SeventyMarkedEchoIDWrites_NeverRefused(t *testing.T
 	st, mk, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/echo-marked", "", liveBody)
 	if st != http.StatusOK || mk != "echo-marked-68" || !strings.Contains(rb, `"marked-tag-68"`) {
 		t.Fatalf("[>=65 marked echo-ID writes] want 200 echo-marked-68, got status=%d mock=%q body=%q", st, mk, rb)
+	}
+}
+
+// TestHTTP_R5_Marked300BareUUIDWriteAndSameDayTS verifies that >256 marked
+// bare-receipt writes carrying a new UUID and a same-day timestamp shift (with
+// ReqBodyNoise on body.nonce) are preserved by the batched marked pre-filter
+// rather than dropped.
+func TestHTTP_R5_Marked300BareUUIDWriteAndSameDayTS(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	outside := make([]*models.Mock, 0, 300)
+	for i := 0; i < 300; i++ {
+		uid := fmt.Sprintf("880e8400-e29b-41d4-a716-44665544%04x", i)
+		ts := base.Add(45*time.Second + time.Duration(i)*5*time.Millisecond)
+		m := makeR5ProdMock(
+			fmt.Sprintf("mwrite-%03d", i),
+			http.MethodPost, "http://127.0.0.1:8097/v1/events", "",
+			fmt.Sprintf(`{"id":%q,"tenant":"tenant-%03d","nonce":"n-%03d","ts":"2026-12-27T10:00:00Z"}`, uid, i, i),
+			`{"ok":true}`, ts, false,
+		)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.nonce": {}}
+		outside = append(outside, m)
+	}
+
+	mm := buildR5MultiPauseEnv(t, base, base.Add(2*time.Hour), 2, outside, nil, 1, false)
+	h := httpparser.New(zap.NewNop())
+
+	// Same-day timestamp shift (12:00:00Z vs 10:00:00Z) + brand-new UUID + changed nonce.
+	liveBody := `{"id":"99999999-e29b-41d4-a716-446655449999","tenant":"tenant-007","nonce":"live-nonce","ts":"2026-12-27T12:00:00Z"}`
+	st, mk, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/events", "", liveBody)
+	if st != http.StatusOK || mk != "mwrite-007" || rb != `{"ok":true}` {
+		t.Fatalf("[>256 marked UUID write + same-day ts] want 200 mwrite-007, got status=%d mock=%q body=%q", st, mk, rb)
 	}
 }

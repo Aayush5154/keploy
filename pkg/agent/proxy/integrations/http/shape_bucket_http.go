@@ -1975,12 +1975,18 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		undecidedCands = append(undecidedCands, m)
 	}
 	var runWindowEndedBatchedFallback func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string)
+	undecidedOutcome := func() httpShapeBucketOutcome {
+		if !spec.isWrite {
+			return httpBucketNarrowedRepeatableRead
+		}
+		return httpBucketNarrowed
+	}
 	resolveUndecidedOrFallback := func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string) {
 		if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
 			return claimFallbackOwnOrRefuse()
 		}
 		if len(undecidedCands) > 0 && !undecidedOverflow {
-			return httpBucketNarrowed, undecidedCands, ""
+			return undecidedOutcome(), undecidedCands, ""
 		}
 		if undecidedOverflow && runWindowEndedBatchedFallback != nil {
 			// >256 marked recordings: run ONE shared batched pass rather than
@@ -2495,12 +2501,38 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if len(input.body) > 0 {
 			liveJSON = mocknoise.NewJSONBody(input.body)
 		}
-		dateSlotFields := make(map[string]struct{}, 2)
+		allowedDriftFields := make(map[string]struct{}, len(spec.liveSlots))
 		for p, sl := range spec.liveSlots {
-			if (indexUsable && idx.PosIsDate(p)) || sl.Class == integrations.ShapeBucketSlotDate ||
+			if (indexUsable && idx.PosIsDate(p)) ||
+				sl.Class == integrations.ShapeBucketSlotDate ||
+				sl.Class == integrations.ShapeBucketSlotUnsafe ||
+				((spec.isWrite || !ownedByRecordedUUID) && sl.Class == integrations.ShapeBucketSlotUUID) ||
 				isHTTPBucketWeekdayField(sl.FieldName) || isHTTPBucketWeekdayToken(sl.Value) {
-				dateSlotFields[sl.FieldName] = struct{}{}
+				allowedDriftFields[sl.FieldName] = struct{}{}
 			}
+		}
+		noiseCoversField := func(noise map[string][]string, field string) bool {
+			if len(noise) == 0 {
+				return false
+			}
+			for f := field; f != ""; {
+				if _, ok := noise[f]; ok {
+					return true
+				}
+				dot := strings.LastIndexByte(f, '.')
+				if dot < 0 {
+					break
+				}
+				f = f[:dot]
+			}
+			return false
+		}
+		looksNumeric := func(s string) bool {
+			if s == "" {
+				return false
+			}
+			_, err := strconv.ParseFloat(s, 64)
+			return err == nil
 		}
 		markedJSONFits := func(m *models.Mock) bool {
 			if liveJSON == nil || len(m.Spec.ReqBodyNoise) == 0 ||
@@ -2512,23 +2544,22 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if len(recBody) == 0 {
 				return false
 			}
-			// Fast sound pre-filter before JSON unmarshal: any non-date,
-			// non-noise-marked Plain body slot value must appear verbatim in
-			// an unescaped JSON recording body.
+			// Fast sound pre-filter before JSON unmarshal: any non-dynamic,
+			// non-numeric, non-noise-marked Plain body slot value must appear
+			// verbatim in an unescaped JSON recording body.
 			if bytes.IndexByte(recBody, '\\') < 0 {
 				for _, sl := range spec.liveSlots {
 					if sl.Class != integrations.ShapeBucketSlotPlain || sl.IsNullOrAbsent ||
 						!strings.HasPrefix(sl.FieldName, "body.") || sl.Value == "" ||
-						sl.Value == httpBucketNullSentinel || sl.Value == httpBucketEmptySentinel {
+						sl.Value == httpBucketNullSentinel || sl.Value == httpBucketEmptySentinel ||
+						looksNumeric(sl.Value) {
 						continue
 					}
-					if _, isDate := dateSlotFields[sl.FieldName]; isDate {
+					if _, dynamic := allowedDriftFields[sl.FieldName]; dynamic {
 						continue
 					}
-					if _, marked := m.Spec.ReqBodyNoise[sl.FieldName]; marked {
-						continue
-					}
-					if _, uMarked := userBodyNoise[sl.FieldName]; uMarked {
+					if noiseCoversField(m.Spec.ReqBodyNoise, sl.FieldName) ||
+						noiseCoversField(userBodyNoise, sl.FieldName) {
 						continue
 					}
 					if !bytes.Contains(recBody, []byte(sl.Value)) {
@@ -2541,11 +2572,8 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if len(drift) == 0 {
 				return true
 			}
-			if !dateChanged {
-				return false
-			}
 			for field := range drift {
-				if _, isDate := dateSlotFields[field]; !isDate {
+				if _, ok := allowedDriftFields[field]; !ok {
 					return false
 				}
 			}
@@ -2674,7 +2702,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		if sawUndecided {
 			if len(undecidedCands) > 0 {
-				return httpBucketNarrowed, undecidedCands, ""
+				return undecidedOutcome(), undecidedCands, ""
 			}
 		}
 		if !beforeFirst || isLockRenewal {

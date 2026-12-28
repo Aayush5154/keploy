@@ -2325,6 +2325,8 @@ type mysqlSetExactReadsSlot struct{}
 
 type mysqlSetExactReadsState struct {
 	mu                  sync.Mutex
+	inFlight            chan struct{}
+	inFlightKey         uint64
 	built               bool
 	builtKey            uint64
 	keys                map[[32]byte]struct{}
@@ -2482,23 +2484,50 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	}
 
 	curKey, curOK := mysqlKnownSetKey(mockDb)
+	var flightCh chan struct{}
 	if st != nil {
-		st.mu.Lock()
-		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			out := mysqlSetExactLookup{
-				keys:                st.keys,
-				dbKeys:              st.dbKeys,
-				unknownDBKeys:       st.unknownDBKeys,
-				noTestKeys:          st.noTestKeys,
-				noTestDBKeys:        st.noTestDBKeys,
-				noTestUnknownDBKeys: st.noTestUnknownDBKeys,
-				shapeNoise:          st.shapeNoise,
-				scopedNoiseEntries:  st.scopedNoiseEntries,
+		for {
+			st.mu.Lock()
+			if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+				out := mysqlSetExactLookup{
+					keys:                st.keys,
+					dbKeys:              st.dbKeys,
+					unknownDBKeys:       st.unknownDBKeys,
+					noTestKeys:          st.noTestKeys,
+					noTestDBKeys:        st.noTestDBKeys,
+					noTestUnknownDBKeys: st.noTestUnknownDBKeys,
+					shapeNoise:          st.shapeNoise,
+					scopedNoiseEntries:  st.scopedNoiseEntries,
+				}
+				st.mu.Unlock()
+				return out
+			}
+			if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+				if st.inFlight != nil && st.inFlightKey == curKey {
+					wait := st.inFlight
+					st.mu.Unlock()
+					<-wait
+					curKey, curOK = mysqlKnownSetKey(mockDb)
+					continue
+				}
+				flightCh = make(chan struct{})
+				st.inFlight = flightCh
+				st.inFlightKey = curKey
 			}
 			st.mu.Unlock()
-			return out
+			break
 		}
-		st.mu.Unlock()
+		if flightCh != nil {
+			defer func() {
+				st.mu.Lock()
+				if st.inFlight == flightCh {
+					st.inFlight = nil
+					st.inFlightKey = 0
+				}
+				st.mu.Unlock()
+				close(flightCh)
+			}()
+		}
 	}
 
 	keys := make(map[[32]byte]struct{}, 64)
@@ -2727,10 +2756,12 @@ type mysqlExecExactStmtEntry struct {
 }
 
 type mysqlExecExactStmtCache struct {
-	mu       sync.Mutex
-	armed    bool
-	builtKey uint64
-	byStmt   map[string]*mysqlExecExactStmtEntry
+	mu          sync.Mutex
+	armed       bool
+	builtKey    uint64
+	byStmt      map[string]*mysqlExecExactStmtEntry
+	inFlightKey uint64
+	inFlight    map[string]chan struct{}
 }
 
 func lookupOrBuildMySQLExecExactStmtEntry(
@@ -2744,20 +2775,50 @@ func lookupOrBuildMySQLExecExactStmtEntry(
 	setKey, hasSet := mysqlKnownSetKey(mockDb)
 	cacheable := hasSet && setKey != 0 && integrations.KeptGeneration(setKey)
 	var st *mysqlExecExactStmtCache
+	var flightCh chan struct{}
 	if cacheable {
 		if v, kept := integrations.Keep(mockDb, mysqlExecExactStmtSlot{}, func() any {
 			return &mysqlExecExactStmtCache{}
 		}); kept {
 			st, _ = v.(*mysqlExecExactStmtCache)
 			if st != nil {
-				st.mu.Lock()
-				if st.builtKey == setKey && st.byStmt != nil {
-					if e, hit := st.byStmt[stmtKey]; hit {
-						st.mu.Unlock()
-						return e, true
+				for {
+					st.mu.Lock()
+					if st.builtKey == setKey && st.byStmt != nil {
+						if e, hit := st.byStmt[stmtKey]; hit {
+							st.mu.Unlock()
+							return e, true
+						}
 					}
+					if st.inFlightKey != setKey {
+						st.inFlightKey = setKey
+						st.inFlight = make(map[string]chan struct{}, 8)
+					}
+					if wait, busy := st.inFlight[stmtKey]; busy {
+						st.mu.Unlock()
+						<-wait
+						setKey, hasSet = mysqlKnownSetKey(mockDb)
+						cacheable = hasSet && setKey != 0 && integrations.KeptGeneration(setKey)
+						if !cacheable {
+							break
+						}
+						continue
+					}
+					flightCh = make(chan struct{})
+					st.inFlight[stmtKey] = flightCh
+					st.mu.Unlock()
+					break
 				}
-				st.mu.Unlock()
+				if flightCh != nil {
+					defer func() {
+						st.mu.Lock()
+						if st.inFlight != nil && st.inFlight[stmtKey] == flightCh {
+							delete(st.inFlight, stmtKey)
+						}
+						st.mu.Unlock()
+						close(flightCh)
+					}()
+				}
 			}
 		}
 	}
@@ -3864,6 +3925,8 @@ type mysqlScopedNoiseEntry struct {
 
 type mysqlShapeNoiseState struct {
 	mu            sync.Mutex
+	inFlight      chan struct{}
+	inFlightKey   uint64
 	armed         bool
 	built         bool
 	builtKey      uint64
@@ -3906,15 +3969,42 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 		st, _ = v.(*mysqlShapeNoiseState)
 	}
 	curKey, curOK := mysqlKnownSetKey(mockDb)
+	var flightCh chan struct{}
 	if st != nil {
-		st.mu.Lock()
-		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			out := st.shapeNoise
-			scoped := st.scopedEntries
+		for {
+			st.mu.Lock()
+			if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+				out := st.shapeNoise
+				scoped := st.scopedEntries
+				st.mu.Unlock()
+				return out, scoped, true
+			}
+			if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+				if st.inFlight != nil && st.inFlightKey == curKey {
+					wait := st.inFlight
+					st.mu.Unlock()
+					<-wait
+					curKey, curOK = mysqlKnownSetKey(mockDb)
+					continue
+				}
+				flightCh = make(chan struct{})
+				st.inFlight = flightCh
+				st.inFlightKey = curKey
+			}
 			st.mu.Unlock()
-			return out, scoped, true
+			break
 		}
-		st.mu.Unlock()
+		if flightCh != nil {
+			defer func() {
+				st.mu.Lock()
+				if st.inFlight == flightCh {
+					st.inFlight = nil
+					st.inFlightKey = 0
+				}
+				st.mu.Unlock()
+				close(flightCh)
+			}()
+		}
 	}
 
 	var shapeNoise map[mysqlWriteShapeKey]map[string][]string

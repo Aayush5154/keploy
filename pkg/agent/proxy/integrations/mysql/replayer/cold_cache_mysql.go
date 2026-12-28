@@ -318,6 +318,32 @@ func mysqlSetHasNoExactExecParamKey(mockDb integrations.MockMemDb, req mysql.Req
 	return err == nil && usedIdx && !anyCand
 }
 
+// mysqlSetHasNoExactQueryKey checks in O(1) (0 disk loads) whether the
+// recorded set's key index has zero entries for this COM_QUERY's exact SQL
+// statement identity. When true, no byte-equal COM_QUERY recording exists
+// anywhere in the recorded set.
+func mysqlSetHasNoExactQueryKey(mockDb integrations.MockMemDb, req mysql.Request, liveSQL string) bool {
+	if mockDb == nil || req.Header == nil || req.Header.Type != comQuery {
+		return false
+	}
+	q := liveSQL
+	if q == "" {
+		if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+			q = qp.Query
+		}
+	}
+	id := sqlStatementIdentity(q)
+	if id == "" {
+		return false
+	}
+	anyCand := false
+	usedIdx, err := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, []string{queryIndexKey(id)}, func(_ string, _ func() (*models.Mock, error)) bool {
+		anyCand = true
+		return false
+	})
+	return err == nil && usedIdx && !anyCand
+}
+
 // isMaskedLoginUser reports whether a recorded login username was replaced by
 // secret masking (redaction placeholder or matching the recording's noise
 // patterns). A masked login user is not a literal value to compare.

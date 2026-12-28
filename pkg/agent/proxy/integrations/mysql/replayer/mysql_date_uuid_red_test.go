@@ -126,7 +126,7 @@ func fmtUUID(prefix string, i int) string {
 // TestMySQL_DateAndUUID_CountedRedRows verifies the load/visit budgets for
 // MySQL date-bearing and UUID-bearing calls on a giant off-heap cohort
 // (4,200 recordings > 4,096 giant threshold), for 200 callers and 1 caller,
-// across reads and writes, between tests and inside an open test — including
+// across reads and writes, between tests and inside an open test -- including
 // the open-test new-UUID + new-amount/mail rows.
 func TestMySQL_DateAndUUID_CountedRedRows(t *testing.T) {
 	ctx := context.Background()
@@ -1548,26 +1548,41 @@ func TestMySQL_Heartbeat600_ClockAndNewPod_BothStates(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	liveBase := recBase.Add(24 * time.Hour)
+	// Real MySQL 8.4 OK_Packet.Info with CLIENT_SESSION_TRACK length prefix byte 0x28 ('(').
+	const mysql84UpdateOKInfo = "\x28Rows matched: 1  Changed: 1  Warnings: 0"
 
 	for _, tc := range []struct {
-		name      string
-		count     int
-		openTest  bool
-		sameClock bool
+		name       string
+		count      int
+		phase      string // "start", "gap", "open"
+		mode       string // "all", "pod", "time", "other"
+		wantAnswer bool
 	}{
-		{name: "small_gap", count: 40, openTest: false},
-		{name: "small_open", count: 40, openTest: true},
-		{name: "small_open_pod_only", count: 40, openTest: true, sameClock: true},
-		{name: "big600_gap", count: 600, openTest: false},
-		{name: "big600_open", count: 600, openTest: true},
-		{name: "big600_open_pod_only", count: 600, openTest: true, sameClock: true},
+		{name: "small_start_all", count: 40, phase: "start", mode: "all", wantAnswer: true},
+		{name: "small_start_wrong_job_refused", count: 40, phase: "start", mode: "other", wantAnswer: false},
+		{name: "small_gap_all", count: 40, phase: "gap", mode: "all", wantAnswer: true},
+		{name: "small_open_all", count: 40, phase: "open", mode: "all", wantAnswer: true},
+		{name: "small_gap_pod_only", count: 40, phase: "gap", mode: "pod", wantAnswer: true},
+		{name: "small_open_pod_only", count: 40, phase: "open", mode: "pod", wantAnswer: true},
+		{name: "small_gap_clock_only", count: 40, phase: "gap", mode: "time", wantAnswer: true},
+		{name: "small_open_clock_only", count: 40, phase: "open", mode: "time", wantAnswer: true},
+		{name: "small_gap_wrong_job_refused", count: 40, phase: "gap", mode: "other", wantAnswer: false},
+		{name: "small_open_wrong_job_refused", count: 40, phase: "open", mode: "other", wantAnswer: false},
+		{name: "big600_start_all", count: 600, phase: "start", mode: "all", wantAnswer: true},
+		{name: "big600_start_wrong_job_refused", count: 600, phase: "start", mode: "other", wantAnswer: false},
+		{name: "big600_gap_all", count: 600, phase: "gap", mode: "all", wantAnswer: true},
+		{name: "big600_open_all", count: 600, phase: "open", mode: "all", wantAnswer: true},
+		{name: "big600_gap_pod_only", count: 600, phase: "gap", mode: "pod", wantAnswer: true},
+		{name: "big600_open_pod_only", count: 600, phase: "open", mode: "pod", wantAnswer: true},
+		{name: "big600_gap_clock_only", count: 600, phase: "gap", mode: "time", wantAnswer: true},
+		{name: "big600_open_clock_only", count: 600, phase: "open", mode: "time", wantAnswer: true},
+		{name: "big600_gap_wrong_job_refused", count: 600, phase: "gap", mode: "other", wantAnswer: false},
+		{name: "big600_open_wrong_job_refused", count: 600, phase: "open", mode: "other", wantAnswer: false},
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			recTS := recBase.Add(15 * time.Second)
-			if tc.openTest {
-				// Recordings from pause 0 (before T1 opens at +8s) are eligible
-				// while T1 is open (rp=0 <= curPause=0).
+			if tc.phase == "open" || tc.phase == "start" {
 				recTS = recBase.Add(2 * time.Second)
 			}
 			pool := make([]*models.Mock, 0, tc.count)
@@ -1575,30 +1590,152 @@ func TestMySQL_Heartbeat600_ClockAndNewPod_BothStates(t *testing.T) {
 			for i := 0; i < tc.count; i++ {
 				m := mkPauseQueryMock(
 					fmt.Sprintf("shedlock-%d", i),
-					"UPDATE shedlock SET lock_until = '2026-12-27 10:01:02', locked_at = '2026-12-27 10:00:02', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
+					"UPDATE shedlock SET lock_until = '2026-12-27 10:01:02.000', locked_at = '2026-12-27 10:00:02.000', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
 					0, 1, 0x0002,
 					recTS.Add(time.Duration(i)*time.Millisecond),
 					nil,
 				)
+				if okp, ok := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); ok && okp != nil {
+					okp.Info = mysql84UpdateOKInfo
+				}
 				m.Spec.Metadata["type"] = "mocks"
 				m.TestModeInfo.SortOrder = int64(i + 1)
 				pool = append(pool, m)
 				names = append(names, m.Name)
 			}
 			runNow := liveBase
-			liveSQL := "UPDATE shedlock SET lock_until = '2026-12-28 10:01:02', locked_at = '2026-12-28 10:00:02', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job1'"
-			if tc.sameClock {
+			livePod := "shop-7d9f6c5b8-x2k4q"
+			liveUntil := "2026-12-28 10:01:02.000"
+			liveAt := "2026-12-28 10:00:02.000"
+			liveJob := "job1"
+			switch tc.mode {
+			case "pod":
 				runNow = recBase.Add(2 * time.Second)
-				liveSQL = "UPDATE shedlock SET lock_until = '2026-12-27 10:01:02', locked_at = '2026-12-27 10:00:02', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job1'"
+				liveUntil = "2026-12-27 10:01:02.000"
+				liveAt = "2026-12-27 10:00:02.000"
+			case "time":
+				livePod = "shop-5c8d7f9b4-m7n2p"
+			case "other":
+				liveJob = "job9"
 			}
-			env := setupCountedGiantMySQL(t, recBase, runNow, pool, names, tc.openTest)
+			liveSQL := fmt.Sprintf("UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = '%s' WHERE name = '%s'", liveUntil, liveAt, livePod, liveJob)
+
+			var mm *proxy.MockManager
+			if tc.phase == "start" {
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range pool {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add: %v", err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 2<<20, names, false, recBase, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm = proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return runNow, true })
+				mm.SeedRecordedWindows([]models.TestWindow{
+					{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+				})
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				mm.ServeExactPool(models.PoolKeyNone, names)
+			} else {
+				env := setupCountedGiantMySQL(t, recBase, runNow, pool, names, tc.phase == "open")
+				mm = env.mm
+			}
 			for i := 0; i < 8; i++ {
 				req, dc := mkPauseQueryLive(liveSQL)
-				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
-				if err != nil || !ok || resp == nil {
-					t.Fatalf("%s shedlock caller %d must be answered, got ok=%v err=%v miss=%s", tc.name, i, ok, err, miss)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("%s caller %d err: %v", tc.name, i, err)
+				}
+				got := ok && resp != nil
+				if got != tc.wantAnswer {
+					t.Fatalf("%s caller %d: got answered=%v, want %v (miss=%s)", tc.name, i, got, tc.wantAnswer, miss)
 				}
 			}
 		})
 	}
+}
+
+func TestMySQL_OrderNDataWriteRefused_AndNamedWeekdayReadAnswered(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // Monday
+	liveBase := recBase.Add(24 * time.Hour)                   // Tuesday
+	p1TS := recBase.Add(15 * time.Second)
+
+	t.Run("order_n_data_write_refused_both_states", func(t *testing.T) {
+		for _, openTest := range []bool{false, true} {
+			name := "gap"
+			if openTest {
+				name = "open"
+			}
+			t.Run(name, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, 320)
+				names := make([]string, 0, 320)
+				for i := 0; i < 320; i++ {
+					m := mkPauseQueryMock(
+						fmt.Sprintf("ordw-%d", i),
+						fmt.Sprintf("INSERT INTO orders(id, made) VALUES ('order-%06d', '2026-12-28')", 100000+i),
+						uint64(8000001+i), 1, 0x0002,
+						p1TS.Add(time.Duration(i)*time.Microsecond),
+						nil,
+					)
+					m.Spec.Metadata["type"] = "mocks"
+					m.TestModeInfo.SortOrder = int64(i + 1)
+					pool = append(pool, m)
+					names = append(names, m.Name)
+				}
+				env := setupCountedGiantMySQL(t, recBase, recBase.Add(5*time.Second), pool, names, openTest)
+				req, dc := mkPauseQueryLive("INSERT INTO orders(id, made) VALUES ('order-999999', '2026-12-28')")
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				if err != nil || (ok && resp != nil) {
+					t.Fatalf("%s order-N data write must be refused, got ok=%v err=%v", name, ok, err)
+				}
+			})
+		}
+	})
+
+	t.Run("named_weekday_read_recorded_uuid_own_row", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 320)
+		names := make([]string, 0, 320)
+		for i := 0; i < 320; i++ {
+			uid := fmtUUID("aaaaaaaa", i)
+			m := mkCountedSelectQueryMock(
+				fmt.Sprintf("wkday-%d", i),
+				fmt.Sprintf("SELECT v FROM sched WHERE id = '%s' AND day = '2026-12-28' AND weekday = 'Monday'", uid),
+				fmt.Sprintf("own-%d", i),
+				p1TS.Add(time.Duration(i)*time.Microsecond),
+				int64(i+1),
+			)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+		targetUID := fmtUUID("aaaaaaaa", 42)
+		req, dc := mkPauseQueryLive(fmt.Sprintf("SELECT v FROM sched WHERE id = '%s' AND day = '2026-12-29' AND weekday = 'Tuesday'", targetUID))
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+		if err != nil || !ok || resp == nil || !strings.Contains(fmt.Sprintf("%v", resp), "own-42") {
+			t.Fatalf("recorded UUID + today + fitting weekday name read must return own-42, got ok=%v err=%v resp=%v miss=%s", ok, err, resp, miss)
+		}
+	})
 }

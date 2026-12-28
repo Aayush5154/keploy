@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -391,6 +392,19 @@ func isMySQLPlainOKStatusInfo(info string) bool {
 		return true
 	}
 	s := strings.TrimSpace(info)
+	// MySQL 8.x with CLIENT_SESSION_TRACK encodes Info as a length-encoded
+	// string (optionally followed by a 0x00 empty session-state-changes byte);
+	// DecodeOk stores the raw bytes starting at the length prefix byte.
+	// Strip only a genuine MySQL length-encoded prefix that consumes the full
+	// payload (never blindly stripping a literal '(').
+	if raw, isNull, n, err := mysqlutils.ReadLengthEncodedString([]byte(info)); err == nil && !isNull {
+		if n == len(info) || (n+1 == len(info) && info[n] == 0x00) {
+			if len(raw) == 0 {
+				return true
+			}
+			s = strings.TrimSpace(string(raw))
+		}
+	}
 	if !strings.HasPrefix(s, "Rows matched:") && !strings.HasPrefix(s, "Records:") {
 		return false
 	}
@@ -702,6 +716,41 @@ func mysqlLooksLike12HexID(s string) bool {
 	return hasHexLetter
 }
 
+func mysqlLooksLikeOrderNID(s string) bool {
+	t := strings.TrimSpace(s)
+	dash := strings.IndexAny(t, "-_")
+	if dash <= 1 || dash >= len(t)-1 {
+		return false
+	}
+	prefix := strings.ToLower(t[:dash])
+	suffix := t[dash+1:]
+	if len(suffix) == 0 || !mysqlAllDigitsASCII(suffix) {
+		return false
+	}
+	switch prefix {
+	case "order", "ord", "item", "txn", "tx", "inv", "invoice",
+		"doc", "rec", "ticket", "case", "acct", "account",
+		"cust", "customer", "user", "usr", "prod", "product",
+		"sku", "ref", "code", "batch", "shipment", "payment", "pay":
+		return true
+	}
+	return false
+}
+
+func mysqlLooksLikeStrictWriteID(s string) bool {
+	return mysqlLooksLike12HexID(s) || mysqlLooksLikeOrderNID(s)
+}
+
+func isMySQLWorkerIdentityColName(col string) bool {
+	c := strings.ToLower(strings.Trim(col, "`\" "))
+	switch c {
+	case "worker", "worker_id", "node", "node_id", "instance", "instance_id",
+		"host", "hostname", "pod", "pod_name", "agent", "agent_id":
+		return true
+	}
+	return false
+}
+
 func mysqlQualifyTableCol(tableName, colName string) string {
 	c := strings.TrimSpace(colName)
 	if tableName == "" || c == "" || strings.Contains(c, ".") {
@@ -822,7 +871,7 @@ func mysqlClassifyOutsideSlotDiff(
 	if isWrite && (v == dynamicval.VerdictUnclear || (v == dynamicval.VerdictDifferent && mysqlMockIsPlainOKNoData(m))) {
 		if v == dynamicval.VerdictUnclear &&
 			!mysqlMockIsPlainOKNoData(m) &&
-			!mysqlLooksLike12HexID(rv) && !mysqlLooksLike12HexID(lv) {
+			!mysqlLooksLikeStrictWriteID(rv) && !mysqlLooksLikeStrictWriteID(lv) {
 			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
 		}
 		// Bare-receipt plain-OK writes and data-bearing ID / 12-hex writes:
@@ -1059,6 +1108,23 @@ func decideMySQLOutsidePauseMock(
 	}
 	trimmedLiveSQL := skipLeadingSQLSpaceAndComments(liveSQL)
 	isInsertSQL := hasLeadingKeywordFold(trimmedLiveSQL, "INSERT") || hasLeadingKeywordFold(trimmedLiveSQL, "REPLACE")
+	liveHasWorkerRowKeyCol := false
+	if isWrite && !isInsertSQL && liveSQL != "" {
+		lf := extractSQLValueFieldNames(liveSQL)
+		lroles, _, lrolesOK := classifyMySQLOutsideSlotRoles(liveSQL, reqType == comStmtExecute)
+		cols := lf.litCols
+		if reqType == comStmtExecute {
+			cols = lf.paramCols
+		}
+		if lrolesOK {
+			for idx, r := range lroles {
+				if r == mysqlSlotRoleRowKey && idx < len(cols) && isMySQLWorkerIdentityColName(cols[idx]) {
+					liveHasWorkerRowKeyCol = true
+					break
+				}
+			}
+		}
+	}
 
 	for i, m := range cands {
 		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
@@ -1290,7 +1356,7 @@ func decideMySQLOutsidePauseMock(
 								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
 								}
-								if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)) {
+								if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rv) || mysqlLooksLikeStrictWriteID(lv)) {
 									rowKeyMismatch = true
 									strictHexReject = true
 								}
@@ -1401,7 +1467,7 @@ func decideMySQLOutsidePauseMock(
 								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
 								}
-								if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)) {
+								if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rv) || mysqlLooksLikeStrictWriteID(lv)) {
 									rowKeyMismatch = true
 									strictHexReject = true
 								}
@@ -1607,7 +1673,7 @@ func decideMySQLOutsidePauseMock(
 					if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 						rowKeyMismatch = true
 					}
-					if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rs) || mysqlLooksLike12HexID(ls)) {
+					if isWrite && isInsertSQL && (mysqlLooksLikeStrictWriteID(rs) || mysqlLooksLikeStrictWriteID(ls)) {
 						rowKeyMismatch = true
 						strictHexReject = true
 					}
@@ -1726,12 +1792,19 @@ func decideMySQLOutsidePauseMock(
 		}
 		if !inOpenTest && isWrite && len(nonFitCands) > 0 && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
 			eligible := make([]mysqlOutsidePauseCand, 0, len(nonFitCands))
+			hasNonWorkerRowKeyReject := false
 			for i := range nonFitCands {
-				if !nonFitCands[i].rowKeyMismatch && !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
+				if nonFitCands[i].rowKeyMismatch {
+					if atAppStart && !isInsertSQL && mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
+						hasNonWorkerRowKeyReject = true
+					}
+					continue
+				}
+				if !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
 					eligible = append(eligible, nonFitCands[i])
 				}
 			}
-			if len(eligible) == 0 && strictHexReject {
+			if len(eligible) == 0 && (strictHexReject || (hasNonWorkerRowKeyReject && !liveHasWorkerRowKeyCol)) {
 				return nil, refusedOutcome
 			}
 			if len(eligible) > 0 {

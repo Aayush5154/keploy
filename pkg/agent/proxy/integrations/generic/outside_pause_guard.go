@@ -2954,8 +2954,13 @@ func matchOpenTestOutsideChangedRead(
 	sentReq := newSentRequest(reqBuff)
 
 	useShared := !outsideRuleABypassFastPathForTest.Load()
-	if useShared && tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRaw, baseOpts, "openread", bgUnf, ownUnf) {
-		return nil, nil, "", false, false, false
+	if useShared {
+		if sbeHandled, sbeResp, sbeChosen, sbeShape := tryGenericShapeBucketOpenRead(ctx, mockDb, reqBuff, liveRaw, bgUnf, ownUnf, refused, baseOpts, presentOnly); sbeHandled {
+			if sbeChosen == nil {
+				return nil, nil, "", false, false, false
+			}
+			return sbeResp, sbeChosen, sbeShape, true, false, true
+		}
 	}
 	var sharedIdx *sharedOutsideReadIndex
 	var candidates []*models.Mock

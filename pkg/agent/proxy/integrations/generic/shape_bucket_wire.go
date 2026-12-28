@@ -470,3 +470,115 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	res := idx.Query(live.Slots, qOpts)
 	return !res.UseSlowPath && res.NeverRecorded
 }
+
+func liveReadHasKnownRecordedUUID(slots []integrations.ShapeBucketSlot, opts dynamicval.Options) bool {
+	if opts.IsKnownRecordedValue == nil && opts.IsKnownValue == nil {
+		return false
+	}
+	for _, sl := range slots {
+		if sl.Class != integrations.ShapeBucketSlotUUID || sl.IsNullOrAbsent {
+			continue
+		}
+		v := strings.TrimSpace(sl.Value)
+		if v == "" {
+			continue
+		}
+		if opts.IsKnownRecordedValue != nil && opts.IsKnownRecordedValue(v) {
+			return true
+		}
+		if opts.IsKnownValue != nil && opts.IsKnownValue(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryGenericShapeBucketOpenRead handles O(1) safe-slot refusal AND O(1)
+// giant-bucket ClaimNextOrdered for open-test outside TDS reads where UUID is
+// unsafe in view (3.13.23 answers 200/200), avoiding per-caller O(N) mutex
+// contention in DecideInOpenTestOutsideChangedCall.
+func tryGenericShapeBucketOpenRead(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	liveRaw []byte,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
+	refused map[any]struct{},
+	baseOpts dynamicval.Options,
+	presentOnly bool,
+) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
+	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || baseOpts.IsInboundPair != nil {
+		return false, nil, nil, ""
+	}
+	if len(bgUnf)+len(ownUnf) < genericShapeBucketMinPool {
+		return false, nil, nil, ""
+	}
+	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb); echo != nil && echo.hasBindings(scopeKey, hasScope) {
+		return false, nil, nil, ""
+	}
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, 0)
+	if !ok || live.IsWrite {
+		return false, nil, nil, ""
+	}
+	viewTag := formatGenericShapeBucketViewTag("openread", bgUnf, ownUnf)
+	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, mockDb, viewTag, live, nil, bgUnf, ownUnf)
+	if !okIdx || idx.NumRecs == 0 {
+		return false, nil, nil, ""
+	}
+	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
+	res := idx.Query(live.Slots, qOpts)
+	if res.UseSlowPath {
+		return false, nil, nil, ""
+	}
+	if res.NeverRecorded {
+		return true, nil, nil, ""
+	}
+	if !res.GiantBucket || !live.IsTDS || liveReadHasKnownRecordedUUID(live.Slots, baseOpts) {
+		return false, nil, nil, ""
+	}
+	// Only fast-claim giant buckets without dates here so dated queries keep
+	// full clock-distance validation.
+	for p := range live.Slots {
+		if idx.PosIsDate(p) {
+			return false, nil, nil, ""
+		}
+	}
+	allMocks := bgUnf
+	if len(ownUnf) > 0 {
+		allMocks = make([]*models.Mock, 0, len(bgUnf)+len(ownUnf))
+		allMocks = append(allMocks, bgUnf...)
+		allMocks = append(allMocks, ownUnf...)
+	}
+	var byName map[string]int
+	var wonMock *models.Mock
+	isNameSpent := func(name string) bool {
+		return name != "" && integrations.IsOutsidePoolUsed(mockDb, name)
+	}
+	tryClaim := func(recIdx uint32, name string, _ integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
+		pos := resolveGenericPoolIdxByName(allMocks, &byName, recIdx, name)
+		if pos < 0 {
+			return integrations.ShapeBucketClaimAlreadySpent, nil
+		}
+		cand := allMocks[pos]
+		if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
+			return integrations.ShapeBucketClaimAlreadySpent, nil
+		}
+		if integrations.IsRecordingUsed(mockDb, cand) || integrations.IsOutsidePoolUsed(mockDb, cand.Name) || wasBgMockServed(mockDb, cand) {
+			return integrations.ShapeBucketClaimAlreadySpent, nil
+		}
+		if !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
+		noteGenericCandidateVisitForTest()
+		wonMock = cand
+		return integrations.ShapeBucketClaimWon, nil
+	}
+	won, _, err := idx.ClaimNextOrdered(ctx, res.BucketSig, live.Slots, qOpts, isNameSpent, tryClaim)
+	if err != nil || !won || wonMock == nil {
+		return false, nil, nil, ""
+	}
+	outResp := make([]models.Payload, len(wonMock.Spec.GenericResponses))
+	copy(outResp, wonMock.Spec.GenericResponses)
+	return true, outResp, wonMock, live.ShapeKey
+}

@@ -3268,6 +3268,17 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	if retainStartup && !m.canRetainStartupLocked(filtered, start, end, scope) {
 		return agent.ErrStartupNotRetained
 	}
+	// B2: Keep outsidePoolSwapping raised from disk-window unpublish through
+	// bumpOutsidePoolRevision so concurrent staging-scoped index builds cannot
+	// observe the new RecordedSetGen/StagingEpoch while reading unpublished or
+	// outgoing pools and cache an empty/stale index under the new set's key.
+	swapping := true
+	m.outsidePoolSwapping.Add(1)
+	defer func() {
+		if swapping {
+			m.outsidePoolSwapping.Add(-1)
+		}
+	}()
 	if detachPoolWin {
 		if old := m.poolWin.Swap(nil); old != nil {
 			old.published.Store(false)
@@ -4135,6 +4146,10 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		m.clearUnscopedSpent()
 	}
 	m.bumpOutsidePoolRevision()
+	if swapping {
+		swapping = false
+		m.outsidePoolSwapping.Add(-1)
+	}
 	// What the parsers built of the trees this staging replaced goes with
 	// them (WhenRestaged), once every generation moved. A store into the
 	// trees or a delete from them lets nothing go: it moves every kind's
@@ -6027,6 +6042,139 @@ func (m *MockManager) streamWindowOffHeapCohortPartitionedIn(
 	}
 	return nil
 }
+
+// exactViewShowsForHydrate enforces exact-view visibility for O(1) name
+// hydration across both open-test views (v.test != "") and between-tests/gap
+// views (v.test == ""), matching showsStaticTo without dropping spent mocks so
+// repeatable reads and released-choice fallbacks hydrate used recordings
+// uniformly. Under default mode (!provenswitch.On()) at app start, mirrors
+// filterWindowChunkIn's boot-pool rules.
+func exactViewShowsForHydrate(v *exactView, mk *models.Mock) bool {
+	if v == nil || mk == nil {
+		return mk != nil
+	}
+	if !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk) {
+		return false
+	}
+	if v.test == "" && v.atAppStart && !provenswitch.On() {
+		if mk.Name != "" {
+			if v.holds(mk.Name) {
+				return false
+			}
+			if _, rep := v.sourcesReplaced[mk.Name]; rep {
+				return false
+			}
+		}
+		return true
+	}
+	return v.showsStaticTo(mk, v.test != "")
+}
+
+// loadWindowMockByNameIn resolves one visible recording of (kind, name) in
+// O(1) -- checking resident memory first (open test owned slice, staged outside
+// map, and resident trees via their O(1) byName index) and then performing a
+// single LookupEntryMetaByName lookup on ExactPoolWindow / UnfilteredWindow
+// without walking cohort metadata. Does not drop spent mocks so repeatable
+// reads and released-choice fallbacks can hydrate used recordings uniformly.
+func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, name string) (*models.Mock, error) {
+	if m == nil || m.closed.Load() || name == "" {
+		return nil, nil
+	}
+	// 1. View's owned slice (open test owned recordings or gap ahead recordings).
+	if v != nil && v.index != nil {
+		if pos, ok := v.index[name]; ok && pos >= 0 && pos < len(v.owned) {
+			if cand := v.owned[pos]; cand != nil && (kind == "" || cand.Kind == kind) {
+				return v.learned(cand), nil
+			}
+		}
+	}
+
+	checkVisibleResident := func(cand *models.Mock) *models.Mock {
+		if cand == nil || (kind != "" && cand.Kind != kind) {
+			return nil
+		}
+		if v != nil {
+			if v.test != "" && !visibleInOpenTest(v, cand.Name) {
+				return nil
+			}
+			if !exactViewShowsForHydrate(v, cand) {
+				return nil
+			}
+			return v.learned(cand)
+		}
+		return cand
+	}
+
+	// 2. Resident outsideState staged map (O(1)).
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			return checkVisibleResident(cand), nil
+		}
+	}
+
+	// 3. Resident trees (O(1) via findByNameAndKind when indexed).
+	// When no test is open (v.test == ""), skip filteredTree so per-test
+	// recordings are never returned in either app-start or between-tests gaps.
+	var trees []*TreeDb
+	if v != nil && v.test == "" {
+		trees = []*TreeDb{m.startupTree(), m.unfilteredTree()}
+	} else {
+		trees = []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()}
+	}
+	for _, tr := range trees {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return checkVisibleResident(cand), nil
+			}
+			continue
+		}
+		for _, cand := range m.treeValues(tr, kind) {
+			if cand != nil && cand.Name == name && (kind == "" || cand.Kind == kind) {
+				return checkVisibleResident(cand), nil
+			}
+		}
+	}
+
+	// 4. Off-heap ExactPoolWindow (single LookupEntryMetaByName lookup).
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		mk, err := pw.loadByNameIn(m, v, kind, name)
+		if err != nil {
+			return nil, err
+		}
+		if mk != nil {
+			if v != nil {
+				return v.learned(mk), nil
+			}
+			return mk, nil
+		}
+	}
+
+	// 5. Off-heap UnfilteredWindow (single LookupEntryMetaByName lookup).
+	if uw := m.activeUnfilteredWindow(); uw != nil {
+		mk, err := uw.loadByNameIn(m, v, kind, name)
+		if err != nil {
+			return nil, err
+		}
+		if mk != nil {
+			if v != nil {
+				return v.learned(mk), nil
+			}
+			return mk, nil
+		}
+	}
+	return nil, nil
+}
+
+// LoadWindowMockByName implements integrations.WindowMockByNameLoader on
+// MockManager.
+func (m *MockManager) LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	return m.loadWindowMockByNameIn(m.activeReadView(), kind, name)
+}
+
+var _ integrations.WindowMockByNameLoader = (*MockManager)(nil)
 
 // StreamWindowOffHeapCohortPartitioned implements
 // integrations.WindowOffHeapPartitionedStreamer so callers can stream

@@ -3,7 +3,6 @@ package generic
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"sort"
 	"strconv"
 	"strings"
@@ -917,7 +916,11 @@ func runOutsideWriteBatchedFallback(
 	}
 	viewTag := "owb:" + scopeTag + "|" + openTag + "|" + startTag + "|" + nonExactTag + "|" + spentTag +
 		"|" + strconv.Itoa(curPause) + "|" + strconv.Itoa(len(candidates)) + "|" + extraTag
-	exactLiveKey := sha256.Sum256(liveRaw)
+	// Pass zero exactLiveKey so concurrent writers sending identical request
+	// bytes are NOT coalesced onto a single claimed mock; each writer runs
+	// match(m) in the one shared pass and atomically claims its own distinct
+	// unused recording via slot.bareAssigned + sc.claim(m).
+	var exactLiveKey [32]byte
 	nowAt := baseOpts.Now
 	if nowAt.IsZero() {
 		nowAt = integrations.AppClockNow(mockDb, time.Now())
@@ -932,10 +935,8 @@ func runOutsideWriteBatchedFallback(
 	// Waiter-local state (evaluated synchronously inside the wave leader or
 	// directly in runDirect, never mutated concurrently).
 	const maxBatchedFitsPerWaiter = 8
-	const maxOutsideWriteBatchedLooks = 64
 	var (
 		wWork            int
-		wLooks           int
 		wSatisfied       bool
 		wSkippedAssigned bool
 		wBackupAssigned  *models.Mock
@@ -979,9 +980,6 @@ func runOutsideWriteBatchedFallback(
 		}
 		noteGenericCandidateVisitForTest()
 		candIsUsed := isUsed(m)
-		if !candIsUsed {
-			wLooks++
-		}
 		opts := baseOpts
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &wWork)
@@ -1005,16 +1003,10 @@ func runOutsideWriteBatchedFallback(
 			if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
 				out.sawRefusedBareReceipt = true
 			}
-			if wLooks >= maxOutsideWriteBatchedLooks && len(out.fits) == 0 {
-				wSatisfied = true
-			}
 			return false
 		}
 		if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
 			out.sawRefusedBareReceipt = true
-			if wLooks >= maxOutsideWriteBatchedLooks && len(out.fits) == 0 {
-				wSatisfied = true
-			}
 			return false
 		}
 		if candIsUsed {
@@ -1070,11 +1062,10 @@ func runOutsideWriteBatchedFallback(
 	stream := func(sCtx context.Context, visit func(m *models.Mock) bool) error {
 		genericOutsideWriteFallbackPasses.Add(1)
 		prioritizePresent := !inOpenTest && !atAppStart && hasSched && sched != nil && curPause >= 0
-		var lastIdx = -1
 		var lastSlot *outsideWriteEphemeralSlot
 		defer func() {
 			if lastSlot != nil {
-				echo.clearEphemeralPrep(lastIdx, lastSlot)
+				echo.clearEphemeralPrep(lastSlot)
 			}
 		}()
 
@@ -1111,9 +1102,9 @@ func runOutsideWriteBatchedFallback(
 					}
 				}
 				if lastSlot != nil {
-					echo.clearEphemeralPrep(lastIdx, lastSlot)
+					echo.clearEphemeralPrep(lastSlot)
 				}
-				lastIdx, lastSlot = echo.putEphemeralPrep(m, rp)
+				lastSlot = echo.putEphemeralPrep(m, rp)
 				if !visit(m) {
 					return true, nil
 				}
@@ -1165,32 +1156,11 @@ func runOutsideWriteBatchedFallback(
 		return evalOne(m, rp, slot)
 	}
 
-	batchRes, batchErr := integrations.RunShapeBucketBatchedFallback(
+	_, batchErr := integrations.RunShapeBucketBatchedFallback(
 		ctx, mockDb, models.GENERIC, "ow_fb:"+shapeKey, viewTag, exactLiveKey, nowAt, appZone, nil, stream, match,
 	)
 	if batchErr != nil {
 		return out
-	}
-
-	// Deduplicated identical-bytes followers never ran match(m) directly:
-	// evaluate only the 1..8 CandidateNames returned by their wave leader.
-	if len(batchRes.CandidateNames) > 0 && len(out.fits) == 0 {
-		need := make(map[string]struct{}, len(batchRes.CandidateNames))
-		for _, nm := range batchRes.CandidateNames {
-			need[nm] = struct{}{}
-		}
-		for _, m := range candidates {
-			if m == nil {
-				continue
-			}
-			if _, ok := need[m.Name]; !ok {
-				continue
-			}
-			evalOne(m, nil, nil)
-			if len(out.fits) >= len(need) {
-				break
-			}
-		}
 	}
 
 	// If fewer unused bare-receipt recordings existed than concurrent callers

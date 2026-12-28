@@ -1402,6 +1402,160 @@ func TestSQLServer_ListWriteBetweenTests_200Callers_SingleSharedPass(t *testing.
 		}
 	})
 
+	t.Run("batched_fallback_b1_b2_b3_regressions", func(t *testing.T) {
+		prevBypass := shapeBucketBypassForTest.Swap(true)
+		defer shapeBucketBypassForTest.Store(prevBypass)
+		prevDisable := genericDisableSharedWriteScanForTest.Swap(true)
+		defer genericDisableSharedWriteScanForTest.Store(prevDisable)
+
+		// B1: recording #150 (past 64 non-matching siblings) must be found and
+		// served by the single shared pass, never refused at #64.
+		t.Run("b1_finds_recording_at_150_past_64", func(t *testing.T) {
+			resetGenericSharedOutsideWriteScanStats()
+			const total = 300
+			mocks := make([]*models.Mock, 0, total)
+			bgNames := make(map[string]bool, total)
+			for i := 0; i < total; i++ {
+				changed := i != 150
+				raw := mkListWrite(i+1, "2026-12-27", false, changed)
+				nm := fmt.Sprintf("b1-rec-%04d", i)
+				mocks = append(mocks, makeBinaryGenericMock(nm, raw, bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+				bgNames[nm] = true
+			}
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			liveRaw := mkListWrite(900150, "2026-12-28", true, false)
+			writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+				db.mu.Lock()
+				defer db.mu.Unlock()
+				if db.usedNames[cand.Name] {
+					return false
+				}
+				db.usedNames[cand.Name] = true
+				return true
+			})
+			matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+				writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", "b1-150", nil, nil, baseOpts,
+			)
+			if refusePause || matched == nil || matched.Name != "b1-rec-0150" || sbeClaim == nil || sbeClaim.claimed != matched {
+				t.Fatalf("expected recording b1-rec-0150 past #64, got matched=%v refuse=%v", matched, refusePause)
+			}
+			if passes := genericOutsideWriteFallbackPasses.Load(); passes != 1 {
+				t.Fatalf("expected 1 batched fallback pass for b1, got %d", passes)
+			}
+		})
+
+		// B2: 8 concurrent waves on 8 distinct shapes must never evict each
+		// other's ephemeral prep slots or abort prematurely, and leave 0
+		// retained entries after waves complete.
+		t.Run("b2_8_concurrent_waves_no_eviction", func(t *testing.T) {
+			const waves = 8
+			const perWave = 40
+			mocks := make([]*models.Mock, 0, waves*perWave)
+			bgNames := make(map[string]bool, waves*perWave)
+			mkShape := func(w, seq int, day string) []byte {
+				stmt := fmt.Sprintf("INSERT INTO log_tbl_%d(id, payload) VALUES (@p1, @p2)", w)
+				id := mkUUID("e3a19c20", w*1000+seq)
+				itemA := fmt.Sprintf(`{"id":%q,"name":"laptop","pad":%q}`, mkUUID("c94f82e1", w*2000+seq*2+1), pad)
+				itemB := fmt.Sprintf(`{"id":%q,"name":"mouse","pad":%q}`, mkUUID("7d2e61b4", w*2000+seq*2+2), pad)
+				payload := fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemA, itemB)
+				return buildTDSSpExecuteSQLListWriteRPC(stmt, paramDecl, []string{id, payload})
+			}
+			for w := 0; w < waves; w++ {
+				for i := 0; i < perWave; i++ {
+					nm := fmt.Sprintf("b2-w%d-%03d", w, i)
+					mocks = append(mocks, makeBinaryGenericMock(nm, mkShape(w, i+1, "2026-12-27"), bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+					bgNames[nm] = true
+				}
+			}
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			var wg sync.WaitGroup
+			gate := make(chan struct{})
+			var answered atomic.Int32
+			const callersPerWave = 10
+			for w := 0; w < waves; w++ {
+				for c := 0; c < callersPerWave; c++ {
+					wg.Add(1)
+					go func(wi, ci int) {
+						defer wg.Done()
+						liveRaw := mkShape(wi, 9000+ci, "2026-12-28")
+						writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+							db.mu.Lock()
+							defer db.mu.Unlock()
+							if db.usedNames[cand.Name] {
+								return false
+							}
+							db.usedNames[cand.Name] = true
+							return true
+						})
+						<-gate
+						matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+							writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", fmt.Sprintf("b2-w%d", wi), nil, nil, baseOpts,
+						)
+						if !refusePause && matched != nil && sbeClaim != nil && sbeClaim.claimed == matched {
+							answered.Add(1)
+						}
+					}(w, c)
+				}
+			}
+			close(gate)
+			wg.Wait()
+			if got := answered.Load(); got != waves*callersPerWave {
+				t.Fatalf("expected %d/%d distinct answers across 8 concurrent waves, got %d", waves*callersPerWave, waves*callersPerWave, got)
+			}
+			echo, _, _, _ := getGenericDynamicEcho(db)
+			echo.ephemeralPrepMu.Lock()
+			rem := len(echo.ephemeralPreps)
+			echo.ephemeralPrepMu.Unlock()
+			if rem != 0 {
+				t.Fatalf("expected 0 retained ephemeralPreps after waves finish, got %d", rem)
+			}
+		})
+
+		// B3: 50 concurrent writers sending byte-identical request payloads
+		// must claim 50 distinct unused recordings, not coalesce onto 1.
+		t.Run("b3_identical_writers_claim_distinct_recordings", func(t *testing.T) {
+			mocks, bgNames := buildPool(400)
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			identicalRaw := mkListWrite(999999, "2026-12-28", true, false)
+			const callers = 50
+			var wg sync.WaitGroup
+			gate := make(chan struct{})
+			claimed := make(chan string, callers)
+			for c := 0; c < callers; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+						db.mu.Lock()
+						defer db.mu.Unlock()
+						if db.usedNames[cand.Name] {
+							return false
+						}
+						db.usedNames[cand.Name] = true
+						return true
+					})
+					<-gate
+					matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+						writeCtx, zap.NewNop(), db, [][]byte{identicalRaw}, mocks, false, "direct", "b3-ident", nil, nil, baseOpts,
+					)
+					if !refusePause && matched != nil && sbeClaim != nil && sbeClaim.claimed == matched {
+						claimed <- matched.Name
+					}
+				}()
+			}
+			close(gate)
+			wg.Wait()
+			close(claimed)
+			distinct := make(map[string]struct{}, callers)
+			for nm := range claimed {
+				distinct[nm] = struct{}{}
+			}
+			if len(distinct) != callers {
+				t.Fatalf("expected %d distinct claimed recordings for identical concurrent writers, got %d", callers, len(distinct))
+			}
+		})
+	})
+
 	t.Run("refused_changed_static_200c_fast", func(t *testing.T) {
 		mocks, bgNames := buildPool(400)
 		ans, _, passes := runBurst(t, mocks, bgNames, true, 200, false, true, "listw-ref")

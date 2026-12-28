@@ -1556,8 +1556,7 @@ type genericDynamicEchoState struct {
 	ruleAMetaInFlight   map[sharedRuleAPoolMetaKey]*sharedRuleAPoolMetaCall
 
 	ephemeralPrepMu      sync.Mutex
-	ephemeralPreps       [4]*outsideWriteEphemeralSlot
-	ephemeralNext        int
+	ephemeralPreps       map[*models.Mock]*outsideWriteEphemeralSlot
 	truncatedWriteShapes map[string]struct{}
 	truncatedWriteEpoch  uint64
 }
@@ -1565,30 +1564,43 @@ type genericDynamicEchoState struct {
 type outsideWriteEphemeralSlot struct {
 	mock          *models.Mock
 	prep          *preparedGenericPayload
+	refs          int
 	bareAssigned  atomic.Bool
 	activeWaiters atomic.Int32
 }
 
-func (s *genericDynamicEchoState) putEphemeralPrep(m *models.Mock, prep *preparedGenericPayload) (int, *outsideWriteEphemeralSlot) {
-	slot := &outsideWriteEphemeralSlot{mock: m, prep: prep}
-	if s == nil {
-		return -1, slot
+func (s *genericDynamicEchoState) putEphemeralPrep(m *models.Mock, prep *preparedGenericPayload) *outsideWriteEphemeralSlot {
+	if s == nil || m == nil {
+		return &outsideWriteEphemeralSlot{mock: m, prep: prep, refs: 1}
 	}
 	s.ephemeralPrepMu.Lock()
-	idx := s.ephemeralNext & 3
-	s.ephemeralNext++
-	s.ephemeralPreps[idx] = slot
+	if s.ephemeralPreps == nil {
+		s.ephemeralPreps = make(map[*models.Mock]*outsideWriteEphemeralSlot, 4)
+	}
+	slot := s.ephemeralPreps[m]
+	if slot == nil {
+		slot = &outsideWriteEphemeralSlot{mock: m, prep: prep, refs: 1}
+		s.ephemeralPreps[m] = slot
+	} else {
+		slot.refs++
+		if slot.prep == nil && prep != nil {
+			slot.prep = prep
+		}
+	}
 	s.ephemeralPrepMu.Unlock()
-	return idx, slot
+	return slot
 }
 
-func (s *genericDynamicEchoState) clearEphemeralPrep(idx int, slot *outsideWriteEphemeralSlot) {
-	if s == nil || idx < 0 || idx >= len(s.ephemeralPreps) {
+func (s *genericDynamicEchoState) clearEphemeralPrep(slot *outsideWriteEphemeralSlot) {
+	if s == nil || slot == nil || slot.mock == nil {
 		return
 	}
 	s.ephemeralPrepMu.Lock()
-	if s.ephemeralPreps[idx] == slot {
-		s.ephemeralPreps[idx] = nil
+	if cur := s.ephemeralPreps[slot.mock]; cur == slot {
+		cur.refs--
+		if cur.refs <= 0 {
+			delete(s.ephemeralPreps, slot.mock)
+		}
 	}
 	s.ephemeralPrepMu.Unlock()
 }
@@ -1598,14 +1610,9 @@ func (s *genericDynamicEchoState) getEphemeralPrep(m *models.Mock) *outsideWrite
 		return nil
 	}
 	s.ephemeralPrepMu.Lock()
-	for i := range s.ephemeralPreps {
-		if sl := s.ephemeralPreps[i]; sl != nil && sl.mock == m {
-			s.ephemeralPrepMu.Unlock()
-			return sl
-		}
-	}
+	slot := s.ephemeralPreps[m]
 	s.ephemeralPrepMu.Unlock()
-	return nil
+	return slot
 }
 
 func (s *genericDynamicEchoState) isTruncatedWriteShape(epoch uint64, shape string) bool {

@@ -362,16 +362,23 @@ func extractTDSShapeBucket(
 		return "", false, nil, false
 	}
 
-	for _, rs := range rawSlots {
-		if rs.isNull {
+	for i := range rawSlots {
+		if rawSlots[i].isNull {
 			continue
 		}
-		tv := strings.TrimSpace(rs.val)
+		tv := strings.TrimSpace(rawSlots[i].val)
 		// Embedded JSON objects/arrays inside a TDS parameter (e.g.
 		// INSERT INTO t(payload) VALUES ('{"worker":...,"amt":12.5}')) are
 		// recursively parsed leaf-by-leaf by matchGenericDynamicPrepared;
 		// never treat the whole JSON blob as one opaque SAFE scalar slot.
+		// For writes, keep the SQL shape and sibling scalar/UUID/date slots in
+		// ShapeBucketIndex and mark the JSON param UNSAFE so the full matcher
+		// judges it (including reordered JSON lists) in O(1) via ClaimNext.
 		if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+			if isWrite {
+				rawSlots[i].forceUnsafe = true
+				continue
+			}
 			return "", false, nil, false
 		}
 	}
@@ -505,15 +512,15 @@ func extractGenericJSONShapeBucket(
 		return "", false, nil, false
 	}
 
+	isWrite = !isGenericReadRequest(reqBuff)
 	var (
 		discParts []string
 		rawSlots  []rawGenericSlot
 	)
-	if !flattenGenericJSONObject("", obj, 0, &discParts, &rawSlots) {
+	if !flattenGenericJSONObject("", obj, 0, isWrite, &discParts, &rawSlots) {
 		return "", false, nil, false
 	}
 
-	isWrite = !isGenericReadRequest(reqBuff)
 	slots = classifyRawGenericSlots(rawSlots, false, isWrite, false)
 
 	var sb strings.Builder
@@ -539,6 +546,7 @@ func flattenGenericJSONObject(
 	pathPrefix string,
 	obj map[string]any,
 	depth int,
+	allowUnsafeArrays bool,
 	discParts *[]string,
 	out *[]rawGenericSlot,
 ) bool {
@@ -576,12 +584,23 @@ func flattenGenericJSONObject(
 		case string:
 			*out = append(*out, rawGenericSlot{fieldName: fullKey, val: tv})
 		case map[string]any:
-			if !flattenGenericJSONObject(fullKey, tv, depth+1, discParts, out) {
+			if !flattenGenericJSONObject(fullKey, tv, depth+1, allowUnsafeArrays, discParts, out) {
 				return false
 			}
+		case []any:
+			// For writes, take ONLY the list out of the bucket key
+			// (ShapeBucketSlotUnsafe) so sibling scalar fields (customer,
+			// route, day, id) still narrow via ShapeBucketIndex and the full
+			// matcher evaluates <= 64 candidates with unordered list support.
+			// Reads keep returning false so shared_read_scan handles them.
+			if !allowUnsafeArrays {
+				return false
+			}
+			*out = append(*out, rawGenericSlot{
+				fieldName:   fullKey + "[len=" + strconv.Itoa(len(tv)) + "]",
+				forceUnsafe: true,
+			})
 		default:
-			// Arrays or unknown compound values mark the request Undecided so
-			// array-order semantics stay on the slow path.
 			return false
 		}
 		if len(*out) > genericShapeBucketMaxLeaves {
@@ -758,7 +777,6 @@ func classifyRawGenericSlots(
 		t := strings.TrimSpace(rs.val)
 		if rs.isGUID || isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) || genericContainsEmbeddedUUID(t) {
 			hasUUIDSlot = true
-			break
 		}
 	}
 
@@ -774,6 +792,11 @@ func classifyRawGenericSlots(
 		}
 		if rs.isNull {
 			sl.Class = integrations.ShapeBucketSlotPlain
+			out[i] = sl
+			continue
+		}
+		if rs.forceUnsafe {
+			sl.Class = integrations.ShapeBucketSlotUnsafe
 			out[i] = sl
 			continue
 		}
@@ -800,7 +823,8 @@ func classifyRawGenericSlots(
 		// Positive-list default is enforced by ShapeBucketIndex's shared
 		// classifier (SafeDifferentBucketKeyWithOptions); pass non-date,
 		// non-UUID, non-unsafe-field scalars as ShapeBucketSlotPlain so the
-		// shared index can hash them for preference and opt-in RefuseUnclear.
+		// shared index looks up 1-digit IDs as plain IDs first (never judging
+		// an unnamed 1-digit value beside a date as a weekday before ID lookup).
 		if rs.forceUnsafe || isGenericUnsafeFieldName(rs.fieldName) ||
 			isTDSWeekdayFieldName(rs.fieldName) ||
 			dynamicval.IsMeasuredEqualValue(rs.fieldName, trimmed) ||

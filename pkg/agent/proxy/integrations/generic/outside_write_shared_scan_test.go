@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -76,6 +77,9 @@ func newSharedWriteScanKeptMockDB(
 		windowActive: !outsideView,
 	}
 }
+
+func (db *sharedWriteScanKeptMockDB) DynamicValKnownValue(string) bool    { return false }
+func (db *sharedWriteScanKeptMockDB) DynamicValRecordedValue(string) bool { return false }
 
 func (db *sharedWriteScanKeptMockDB) GetFilteredMocks() ([]*models.Mock, error) {
 	db.mu.RLock()
@@ -626,12 +630,14 @@ func TestOpenTestSharedWriteScan_FullPathParity_FastEqualsFull(t *testing.T) {
 }
 
 func TestOpenTestMSSQLReceipt_200ConcurrentCallers_SingleSharedScanSurvivesServedMarks(t *testing.T) {
+	prevBypass := shapeBucketBypassForTest.Swap(true)
+	t.Cleanup(func() { shapeBucketBypassForTest.Store(prevBypass) })
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	sched := models.NewWindowSchedule([]models.TestWindow{
 		{TestCase: "test-1", Start: t0, End: t0.Add(10 * time.Second)},
 		{TestCase: "test-2", Start: t0.Add(30 * time.Second), End: t0.Add(40 * time.Second)},
 	})
-	tdsInsert := buildSharedScanTDSBatch("INSERT INTO events (id) VALUES (1600001)")
+	tdsInsert := buildSharedScanTDSBatch("INSERT INTO events (id) VALUES (N'550e8400-e29b-41d4-a716-446655440000')")
 	tdsReceipt := buildTDSReceiptDoneOnlyResp()
 
 	own := []*models.Mock{
@@ -659,7 +665,7 @@ func TestOpenTestMSSQLReceipt_200ConcurrentCallers_SingleSharedScanSurvivesServe
 		go func(id int) {
 			defer wg.Done()
 			<-startGate
-			req := buildSharedScanTDSBatch(fmt.Sprintf("INSERT INTO events (id) VALUES (%d)", 8900100+id))
+			req := buildSharedScanTDSBatch(fmt.Sprintf("INSERT INTO events (id) VALUES (N'7c9e6679-7425-40de-944b-a1b2c3d4%04x')", 1+id))
 			ok, _, err := fuzzyMatchWithMode(context.Background(), logger, [][]byte{req}, db, mode)
 			if err != nil {
 				t.Errorf("caller %d err: %v", id, err)
@@ -894,4 +900,670 @@ func TestSharedOutsideReadBucketCanFastRefuse_MeasuredFieldAsksJudge(t *testing.
 	if !sharedOutsideReadBucketCanFastRefuse(bEnt, []byte("SELECT * FROM orders WHERE tenant = 'gamma'"), entT, entSlots, baseOpts) {
 		t.Fatalf("expected VerdictDifferent entity field tenant=gamma to still fast-refuse")
 	}
+}
+
+func TestSharedOutsideReadBucketCanFastRefuse_JSONCanonicalPassThrough(t *testing.T) {
+	mkBucket := func(recJSONs ...string) *sharedOutsideReadBucket {
+		distinct := make(map[string]struct{}, len(recJSONs))
+		digests := make(map[[32]byte]struct{}, len(recJSONs))
+		anyDate := false
+		for _, j := range recJSONs {
+			distinct[j] = struct{}{}
+			hasDate, dig, valid := inspectJSONContainer(j)
+			if hasDate {
+				anyDate = true
+			} else if valid {
+				digests[dig] = struct{}{}
+			}
+		}
+		return &sharedOutsideReadBucket{
+			exactByRawDigest:       map[[32]byte]struct{}{},
+			slotKeys:               []string{"tds_p1"},
+			consistentSlotKeys:     true,
+			slotDistinctVals:       []map[string]struct{}{distinct},
+			slotAnyUUID:            []bool{false},
+			slotAnyDateOrEpoch:     []bool{false},
+			slotAnyJSONDateOrEpoch: []bool{anyDate},
+			slotJSONCanonDigests:   []map[[32]byte]struct{}{digests},
+			allSameTargets:         true,
+			commonTargets:          []string{"jobs"},
+			sameAnswerAllOK:        false,
+		}
+	}
+	liveT := outsideTarget{kind: "sql", targets: []string{"jobs"}}
+	baseOpts := dynamicval.Options{}
+
+	t.Run("numeric_1_vs_1_0_undated", func(t *testing.T) {
+		rec17 := `{"customer":"c-17","qty":1}`
+		rec18 := `{"customer":"c-18","qty":1}`
+		live10 := `{"customer":"c-17","qty":1.0}`
+		liveDiff := `{"customer":"c-17","qty":2}`
+
+		dRec, digRec, okRec := inspectJSONContainer(rec17)
+		dLive, digLive, okLive := inspectJSONContainer(live10)
+		if dRec || dLive || !okRec || !okLive || digRec != digLive {
+			t.Fatalf("expected 1 and 1.0 to share canonical digest without date flag: rec=(%v,%v) live=(%v,%v) eq=%v",
+				dRec, okRec, dLive, okLive, digRec == digLive)
+		}
+
+		b := mkBucket(rec17, rec18)
+		refused, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-1.0"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: live10}},
+			baseOpts,
+		)
+		if refused || jsonRefused {
+			t.Fatalf("numeric 1 vs 1.0 must pass through to full matcher, got refused=%v jsonRefused=%v", refused, jsonRefused)
+		}
+
+		refusedDiff, jsonRefusedDiff := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-qty-2"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: liveDiff}},
+			baseOpts,
+		)
+		if !refusedDiff || !jsonRefusedDiff {
+			t.Fatalf("unknown undated qty=2 must still fast-refuse, got refused=%v jsonRefused=%v", refusedDiff, jsonRefusedDiff)
+		}
+	})
+
+	t.Run("nested_json_string_jackson_date", func(t *testing.T) {
+		rec17 := `{"customer":"c-17","meta":"{\"since\":[2026,12,27,10,0,21]}"}`
+		rec18 := `{"customer":"c-18","meta":"{\"since\":[2026,12,27,10,0,21]}"}`
+		live17 := `{"customer":"c-17","meta":"{\"since\":[2026,12,28,10,0,21]}"}`
+
+		if hasDate, _, _ := inspectJSONContainer(rec17); !hasDate {
+			t.Fatalf("expected nested JSON-in-string Jackson date in recorded payload to set hasDate=true")
+		}
+		if hasDate, _, _ := inspectJSONContainer(live17); !hasDate {
+			t.Fatalf("expected nested JSON-in-string Jackson date in live payload to set hasDate=true")
+		}
+
+		b := mkBucket(rec17, rec18)
+		_, jsonRefused := sharedOutsideReadBucketCanFastRefuseKind(
+			b, []byte("live-nested-jackson"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: live17}},
+			baseOpts,
+		)
+		if jsonRefused {
+			t.Fatalf("nested JSON-in-string Jackson date must NOT skip full matcher (jsonContainerRefused=true)")
+		}
+
+		// Control: undated nested JSON string with differing static tag still fast-refuses.
+		bUndated := mkBucket(
+			`{"customer":"c-17","meta":"{\"tag\":\"alpha\"}"}`,
+			`{"customer":"c-18","meta":"{\"tag\":\"alpha\"}"}`,
+		)
+		refU, jsonRefU := sharedOutsideReadBucketCanFastRefuseKind(
+			bUndated, []byte("live-nested-undated"), liveT,
+			[]outsideReadFilterSlot{{key: "tds_p1", field: "@p1", val: `{"customer":"c-17","meta":"{\"tag\":\"beta\"}"}`}},
+			baseOpts,
+		)
+		if !refU || !jsonRefU {
+			t.Fatalf("undated nested JSON string diff must still fast-refuse, got refused=%v jsonRefused=%v", refU, jsonRefU)
+		}
+	})
+
+	t.Run("depth_and_node_limit_fails_safe", func(t *testing.T) {
+		deep := strings.Repeat("[", 36) + `"x"` + strings.Repeat("]", 36)
+		if hasDate, _, valid := inspectJSONContainer(deep); !hasDate || valid {
+			t.Fatalf("deep JSON (>32 levels) must fail safe to hasDate=true, valid=false, got (%v,%v)", hasDate, valid)
+		}
+		var wide strings.Builder
+		wide.WriteByte('[')
+		for i := 0; i < 2100; i++ {
+			if i > 0 {
+				wide.WriteByte(',')
+			}
+			wide.WriteString(`"v"`)
+		}
+		wide.WriteByte(']')
+		if hasDate, _, valid := inspectJSONContainer(wide.String()); !hasDate || valid {
+			t.Fatalf("wide JSON (>2048 nodes) must fail safe to hasDate=true, valid=false, got (%v,%v)", hasDate, valid)
+		}
+	})
+}
+
+func buildTDSSpExecuteSQLListWriteRPC(sqlText, paramDecl string, params []string) []byte {
+	encUTF16 := func(s string) []byte {
+		out := make([]byte, len(s)*2)
+		for i := 0; i < len(s); i++ {
+			out[2*i] = s[i]
+		}
+		return out
+	}
+	appendNVarchar := func(dst []byte, val string) []byte {
+		u16 := encUTF16(val)
+		dst = append(dst, 0x00, 0x00) // empty name, status flags
+		dst = append(dst, 0xe7)       // NVARCHARTYPE
+		maxLen := len(u16)
+		if maxLen < 2 {
+			maxLen = 2
+		}
+		if maxLen > 8000 {
+			maxLen = 8000
+		}
+		dst = append(dst, byte(maxLen), byte(maxLen>>8))
+		dst = append(dst, 0x09, 0x04, 0xd0, 0x00, 0x34) // collation
+		dst = append(dst, byte(len(u16)), byte(len(u16)>>8))
+		dst = append(dst, u16...)
+		return dst
+	}
+	// ALL_HEADERS (totalLen=22, headerLen=18, type=0x0002, txDesc=0, outstanding=1)
+	var body []byte
+	body = append(body,
+		0x16, 0x00, 0x00, 0x00,
+		0x12, 0x00, 0x00, 0x00,
+		0x02, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x01, 0x00, 0x00, 0x00,
+	)
+	// ProcIDSwitch 0xFFFF + sp_executesql (procID=10) + optionFlags=0
+	body = append(body, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00)
+	body = appendNVarchar(body, sqlText)
+	body = appendNVarchar(body, paramDecl)
+	for _, p := range params {
+		body = appendNVarchar(body, p)
+	}
+	pktLen := 8 + len(body)
+	pkt := make([]byte, pktLen)
+	pkt[0] = 0x03 // RPC
+	pkt[1] = 0x01 // EOM
+	pkt[2] = byte(pktLen >> 8)
+	pkt[3] = byte(pktLen)
+	pkt[6] = 0x01
+	copy(pkt[8:], body)
+	return pkt
+}
+
+func TestSQLServer_ListWriteBetweenTests_200Callers_SingleSharedPass(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	sqlStmt := "INSERT INTO log_tbl(id, payload) VALUES (@p1, @p2)"
+	paramDecl := "@p1 nvarchar(64),@p2 nvarchar(4000)"
+	bareReceiptResp := []byte{0x04, 0x01, 0x00, 0x15, 0x00, 0x33, 0x01, 0x00, 0xfd, 0x10, 0x00, 0xc3, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	pad := strings.Repeat("x", 500)
+
+	mkUUID := func(prefix string, seq int) string {
+		// Real-entropy 36-char v4 UUIDs (48-bit node masked to 12 hex chars).
+		node := (uint64(seq)*0x9e3779b1 + 0x123456789abc) & 0xffffffffffff
+		return fmt.Sprintf("%s-%04x-4%03x-9%03x-%012x",
+			prefix, (seq*37+0x1a2b)&0xffff, (seq*13+0x3c4)&0xfff, (seq*29+0x5e6)&0xfff, node)
+	}
+	mkListWrite := func(i int, day string, flipped bool, changedStatic bool) []byte {
+		id := mkUUID("e3a19c20", i)
+		nameA, nameB := "laptop", "mouse"
+		if changedStatic {
+			nameA, nameB = "changed-desk-a", "changed-chair-b"
+		}
+		itemA := fmt.Sprintf(`{"id":%q,"name":%q,"pad":%q}`, mkUUID("c94f82e1", i*2+1), nameA, pad)
+		itemB := fmt.Sprintf(`{"id":%q,"name":%q,"pad":%q}`, mkUUID("7d2e61b4", i*2+2), nameB, pad)
+		var payload string
+		if flipped {
+			payload = fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemB, itemA)
+		} else {
+			payload = fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemA, itemB)
+		}
+		return buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{id, payload})
+	}
+
+	buildPool := func(numWrites int) ([]*models.Mock, map[string]bool) {
+		mocks := make([]*models.Mock, 0, numWrites+300)
+		bgNames := make(map[string]bool, numWrites+300)
+		for i := 0; i < numWrites; i++ {
+			raw := mkListWrite(i+1, "2026-12-27", false, false)
+			nm := fmt.Sprintf("mssql-listw-%04d", i)
+			mocks = append(mocks, makeBinaryGenericMock(nm, raw, bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+			bgNames[nm] = true
+		}
+		readSQL := "SELECT value FROM own WHERE id = @p1"
+		for i := 0; i < 300; i++ {
+			raw := buildTDSSpExecuteSQLListWriteRPC(readSQL, "@p1 nvarchar(64)", []string{mkUUID("4b8d1f72", i+1)})
+			nm := fmt.Sprintf("mssql-read-%04d", i)
+			mocks = append(mocks, makeBinaryGenericMock(nm, raw, bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+			bgNames[nm] = true
+		}
+		return mocks, bgNames
+	}
+
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: recTS.Add(30 * time.Second), End: recTS.Add(40 * time.Second)},
+	})
+	baseOpts := dynamicval.Options{
+		RecordedAt: recTS.Add(21 * time.Second),
+		Now:        liveNow,
+		AppZone:    time.UTC,
+	}
+
+	runBurst := func(t *testing.T, mocks []*models.Mock, bgNames map[string]bool, outsideView bool, callers int, flipped bool, changedStatic bool, extraTag string) (int, int, int64) {
+		t.Helper()
+		db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, outsideView)
+		resetGenericSharedOutsideWriteScanStats()
+		var wg sync.WaitGroup
+		gate := make(chan struct{})
+		var answered atomic.Int32
+		claimedNames := make(chan string, callers)
+		for c := 0; c < callers; c++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				liveRaw := mkListWrite(900000+id, "2026-12-28", flipped, changedStatic)
+				reqBuff := [][]byte{liveRaw}
+				writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+					db.mu.Lock()
+					defer db.mu.Unlock()
+					if db.usedNames[cand.Name] {
+						return false
+					}
+					db.usedNames[cand.Name] = true
+					return true
+				})
+				<-gate
+				matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+					writeCtx, zap.NewNop(), db, reqBuff, mocks, false, "direct", extraTag, nil, nil, baseOpts,
+				)
+				if refusePause || matched == nil {
+					return
+				}
+				if sbeClaim != nil && sbeClaim.claimed == matched {
+					answered.Add(1)
+					claimedNames <- matched.Name
+					return
+				}
+				db.mu.Lock()
+				if !db.usedNames[matched.Name] {
+					db.usedNames[matched.Name] = true
+					db.mu.Unlock()
+					answered.Add(1)
+					claimedNames <- matched.Name
+					return
+				}
+				db.mu.Unlock()
+			}(c)
+		}
+		close(gate)
+		wg.Wait()
+		close(claimedNames)
+		distinct := make(map[string]struct{}, callers)
+		for nm := range claimedNames {
+			distinct[nm] = struct{}{}
+		}
+		return int(answered.Load()), len(distinct), genericOutsideWriteFallbackPasses.Load()
+	}
+
+	t.Run("index_o1_200c_between_tests", func(t *testing.T) {
+		mocks, bgNames := buildPool(1200)
+		ans, dist, passes := runBurst(t, mocks, bgNames, true, 200, true, false, "listw-idx")
+		t.Logf("index O(1) 200c between tests: answered=%d/200 distinct=%d fallback_passes=%d", ans, dist, passes)
+		if passes != 0 {
+			t.Fatalf("expected 0 fallback passes via ShapeBucketIndex, got %d", passes)
+		}
+		if ans != 200 || dist != 200 {
+			t.Fatalf("expected 200/200 distinct receipts, got answered=%d distinct=%d", ans, dist)
+		}
+	})
+
+	t.Run("batched_fallback_single_pass_200c", func(t *testing.T) {
+		mocks, bgNames := buildPool(1200)
+		prevBypass := shapeBucketBypassForTest.Swap(true)
+		defer shapeBucketBypassForTest.Store(prevBypass)
+		ans, dist, passes := runBurst(t, mocks, bgNames, true, 200, true, false, "listw-fb")
+		t.Logf("batched fallback 200c between tests: answered=%d/200 distinct=%d passes=%d", ans, dist, passes)
+		if passes > 6 {
+			t.Fatalf("expected <= 6 shared fallback passes for 200 callers, got %d", passes)
+		}
+		if ans != 200 || dist != 200 {
+			t.Fatalf("expected 200/200 distinct receipts, got answered=%d distinct=%d", ans, dist)
+		}
+	})
+
+	t.Run("class_n_kept_and_flipped_300_between_and_open", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			outsideView bool
+			flipped     bool
+			callers     int
+		}{
+			{"row_i_kept_between_1c", true, false, 1},
+			{"row_i_kept_between_200c", true, false, 200},
+			{"row_i_kept_open_200c", false, false, 200},
+			{"row_ii_flipped_between_1c", true, true, 1},
+			{"row_ii_flipped_between_200c", true, true, 200},
+			{"row_ii_flipped_open_200c", false, true, 200},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mocks, bgNames := buildPool(300)
+				ans, dist, passes := runBurst(t, mocks, bgNames, tc.outsideView, tc.callers, tc.flipped, false, "cn-"+tc.name)
+				if passes != 0 {
+					t.Fatalf("%s: expected 0 fallback passes, got %d", tc.name, passes)
+				}
+				if ans != tc.callers || dist != tc.callers {
+					t.Fatalf("%s: expected %d/%d distinct receipts, got answered=%d distinct=%d", tc.name, tc.callers, tc.callers, ans, dist)
+				}
+			})
+		}
+	})
+
+	t.Run("class_n_part2_1x300_by_visit_count", func(t *testing.T) {
+		resetGenericCandidateVisitsForTest(true)
+		defer resetGenericCandidateVisitsForTest(false)
+
+		mkRowIII := func(i int, day string, epoch int64, flipped bool) []byte {
+			id := mkUUID("e3a19c20", i)
+			oid1 := fmt.Sprintf("%08x9f3a%04x2b1c%04x", uint32(epoch), (i*31+0x5678)&0xffff, (i*43+0x9abc)&0xffff)
+			oid2 := fmt.Sprintf("%08x4c2d%04x8e7f%04x", uint32(epoch), (i*37+0x6789)&0xffff, (i*53+0xabcd)&0xffff)
+			itemA := fmt.Sprintf(`{"ts":%d,"oid":%q,"name":"laptop"}`, epoch, oid1)
+			itemB := fmt.Sprintf(`{"ts":%d,"oid":%q,"name":"mouse"}`, epoch, oid2)
+			payload := fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemA, itemB)
+			if flipped {
+				payload = fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemB, itemA)
+			}
+			return buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{id, payload})
+		}
+
+		// Verify embedded /orders/<uuid> and urn:uuid:<uuid> inside a TDS write
+		// JSON list stay ShapeBucketSlotUnsafe (never sorted/indexed as plain).
+		uPath := mkUUID("c94f82e1", 77)
+		pathPkt := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{
+			mkUUID("e3a19c20", 77),
+			fmt.Sprintf(`{"items":[{"path":"/orders/%s","urn":"urn:uuid:%s","name":"laptop"}]}`, uPath, uPath),
+		})
+		if lv, ok := ExtractGenericShapeBucketLive([][]byte{pathPkt}, pathPkt, prepareGenericPayload(pathPkt, false), 0); !ok || len(lv.Slots) != 2 || lv.Slots[1].Class != integrations.ShapeBucketSlotUnsafe {
+			t.Fatalf("TDS JSON list with /orders/<uuid> and urn:uuid:<uuid> must stay ShapeBucketSlotUnsafe, got ok=%v slots=%+v", ok, lv.Slots)
+		}
+
+		for _, tc := range []struct {
+			name    string
+			rowIII  bool
+			flipped bool
+		}{
+			{"row_i_kept_1x300", false, false},
+			{"row_ii_flipped_1x300", false, true},
+			{"row_iii_epoch_oid_1x300", true, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const n = 300
+				mocks := make([]*models.Mock, 0, n)
+				bgNames := make(map[string]bool, n)
+				for i := 0; i < n; i++ {
+					var raw []byte
+					if tc.rowIII {
+						raw = mkRowIII(i+1, "2026-12-27", recTS.Add(21*time.Second).Unix(), false)
+					} else {
+						raw = mkListWrite(i+1, "2026-12-27", false, false)
+					}
+					nm := fmt.Sprintf("cn2-%s-%04d", tc.name, i)
+					mocks = append(mocks, makeBinaryGenericMock(nm, raw, bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+					bgNames[nm] = true
+				}
+				db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+				resetGenericSharedOutsideWriteScanStats()
+				resetGenericCandidateVisitsForTest(true)
+				distinct := make(map[string]struct{}, n)
+				for i := 0; i < n; i++ {
+					var liveRaw []byte
+					if tc.rowIII {
+						liveRaw = mkRowIII(900000+i, "2026-12-28", liveNow.Unix(), tc.flipped)
+					} else {
+						liveRaw = mkListWrite(900000+i, "2026-12-28", tc.flipped, false)
+					}
+					writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+						db.mu.Lock()
+						defer db.mu.Unlock()
+						if db.usedNames[cand.Name] {
+							return false
+						}
+						db.usedNames[cand.Name] = true
+						return true
+					})
+					matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+						writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", "cn2-"+tc.name, nil, nil, baseOpts,
+					)
+					if refusePause || matched == nil || sbeClaim == nil || sbeClaim.claimed != matched {
+						t.Fatalf("%s call %d failed: matched=%v refuse=%v", tc.name, i, matched != nil, refusePause)
+					}
+					distinct[matched.Name] = struct{}{}
+				}
+				visits := genericCandidateVisitsForTest.Load()
+				passes := genericOutsideWriteFallbackPasses.Load()
+				t.Logf("%s: distinct=%d/%d visits=%d (%.2f/call) passes=%d",
+					tc.name, len(distinct), n, visits, float64(visits)/float64(n), passes)
+				if len(distinct) != n {
+					t.Fatalf("%s: expected %d distinct receipts, got %d", tc.name, n, len(distinct))
+				}
+				if passes != 0 {
+					t.Fatalf("%s: expected 0 fallback passes, got %d", tc.name, passes)
+				}
+				if visits > int64(n*2) {
+					t.Fatalf("%s: expected <= %d candidate visits (<=2/call), got %d", tc.name, n*2, visits)
+				}
+			})
+		}
+	})
+
+	t.Run("generic_json_write_list_only_slot_unsafe_1x300", func(t *testing.T) {
+		resetGenericCandidateVisitsForTest(true)
+		defer resetGenericCandidateVisitsForTest(false)
+		const n = 300
+		mkGen := func(i int, customer, day string, flipped bool) string {
+			u1 := mkUUID("c94f82e1", i*2+1)
+			u2 := mkUUID("7d2e61b4", i*2+2)
+			a := fmt.Sprintf(`{"id":%q,"name":"laptop"}`, u1)
+			b := fmt.Sprintf(`{"id":%q,"name":"mouse"}`, u2)
+			if flipped {
+				return fmt.Sprintf("WRITE log {\"customer\":%q,\"day\":%q,\"items\":[%s,%s]}\n", customer, day, b, a)
+			}
+			return fmt.Sprintf("WRITE log {\"customer\":%q,\"day\":%q,\"items\":[%s,%s]}\n", customer, day, a, b)
+		}
+		mocks := make([]*models.Mock, 0, n*2)
+		bgNames := make(map[string]bool, n*2)
+		for i := 0; i < n; i++ {
+			nmA := fmt.Sprintf("gen-c17-%04d", i)
+			mocks = append(mocks, makePlainLineGenericMock(nmA, mkGen(i+1, "c-17", "2026-12-27", false), "OK\n", recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+			bgNames[nmA] = true
+			nmB := fmt.Sprintf("gen-c18-%04d", i)
+			mocks = append(mocks, makePlainLineGenericMock(nmB, mkGen(i+1, "c-18", "2026-12-27", false), "OK\n", recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+			bgNames[nmB] = true
+		}
+		db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+		resetGenericSharedOutsideWriteScanStats()
+		resetGenericCandidateVisitsForTest(true)
+		distinct := make(map[string]struct{}, n)
+		for i := 0; i < n; i++ {
+			liveRaw := []byte(mkGen(900000+i, "c-17", "2026-12-28", true))
+			writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+				db.mu.Lock()
+				defer db.mu.Unlock()
+				if db.usedNames[cand.Name] {
+					return false
+				}
+				db.usedNames[cand.Name] = true
+				return true
+			})
+			matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+				writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", "gen-listw", nil, nil, baseOpts,
+			)
+			if refusePause || matched == nil || sbeClaim == nil || sbeClaim.claimed != matched {
+				t.Fatalf("generic list write %d failed: matched=%v refuse=%v", i, matched != nil, refusePause)
+			}
+			if !strings.HasPrefix(matched.Name, "gen-c17-") {
+				t.Fatalf("customer c-17 must narrow via index, got %s", matched.Name)
+			}
+			distinct[matched.Name] = struct{}{}
+		}
+		visits := genericCandidateVisitsForTest.Load()
+		passes := genericOutsideWriteFallbackPasses.Load()
+		t.Logf("generic JSON list write 1x300: distinct=%d/%d visits=%d (%.2f/call) passes=%d",
+			len(distinct), n, visits, float64(visits)/float64(n), passes)
+		if len(distinct) != n || passes != 0 || visits > int64(n*2) {
+			t.Fatalf("expected 300/300 distinct, passes=0, visits<=%d; got distinct=%d passes=%d visits=%d",
+				n*2, len(distinct), passes, visits)
+		}
+	})
+
+	t.Run("batched_fallback_b1_b2_b3_regressions", func(t *testing.T) {
+		prevBypass := shapeBucketBypassForTest.Swap(true)
+		defer shapeBucketBypassForTest.Store(prevBypass)
+		prevDisable := genericDisableSharedWriteScanForTest.Swap(true)
+		defer genericDisableSharedWriteScanForTest.Store(prevDisable)
+
+		// B1: recording #150 (past 64 non-matching siblings) must be found and
+		// served by the single shared pass, never refused at #64.
+		t.Run("b1_finds_recording_at_150_past_64", func(t *testing.T) {
+			resetGenericSharedOutsideWriteScanStats()
+			const total = 300
+			mocks := make([]*models.Mock, 0, total)
+			bgNames := make(map[string]bool, total)
+			for i := 0; i < total; i++ {
+				changed := i != 150
+				raw := mkListWrite(i+1, "2026-12-27", false, changed)
+				nm := fmt.Sprintf("b1-rec-%04d", i)
+				mocks = append(mocks, makeBinaryGenericMock(nm, raw, bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+				bgNames[nm] = true
+			}
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			liveRaw := mkListWrite(900150, "2026-12-28", true, false)
+			writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+				db.mu.Lock()
+				defer db.mu.Unlock()
+				if db.usedNames[cand.Name] {
+					return false
+				}
+				db.usedNames[cand.Name] = true
+				return true
+			})
+			matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+				writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", "b1-150", nil, nil, baseOpts,
+			)
+			if refusePause || matched == nil || matched.Name != "b1-rec-0150" || sbeClaim == nil || sbeClaim.claimed != matched {
+				t.Fatalf("expected recording b1-rec-0150 past #64, got matched=%v refuse=%v", matched, refusePause)
+			}
+			if passes := genericOutsideWriteFallbackPasses.Load(); passes != 1 {
+				t.Fatalf("expected 1 batched fallback pass for b1, got %d", passes)
+			}
+		})
+
+		// B2: 8 concurrent waves on 8 distinct shapes must never evict each
+		// other's ephemeral prep slots or abort prematurely, and leave 0
+		// retained entries after waves complete.
+		t.Run("b2_8_concurrent_waves_no_eviction", func(t *testing.T) {
+			const waves = 8
+			const perWave = 40
+			mocks := make([]*models.Mock, 0, waves*perWave)
+			bgNames := make(map[string]bool, waves*perWave)
+			mkShape := func(w, seq int, day string) []byte {
+				stmt := fmt.Sprintf("INSERT INTO log_tbl_%d(id, payload) VALUES (@p1, @p2)", w)
+				id := mkUUID("e3a19c20", w*1000+seq)
+				itemA := fmt.Sprintf(`{"id":%q,"name":"laptop","pad":%q}`, mkUUID("c94f82e1", w*2000+seq*2+1), pad)
+				itemB := fmt.Sprintf(`{"id":%q,"name":"mouse","pad":%q}`, mkUUID("7d2e61b4", w*2000+seq*2+2), pad)
+				payload := fmt.Sprintf(`{"day":%q,"items":[%s,%s]}`, day, itemA, itemB)
+				return buildTDSSpExecuteSQLListWriteRPC(stmt, paramDecl, []string{id, payload})
+			}
+			for w := 0; w < waves; w++ {
+				for i := 0; i < perWave; i++ {
+					nm := fmt.Sprintf("b2-w%d-%03d", w, i)
+					mocks = append(mocks, makeBinaryGenericMock(nm, mkShape(w, i+1, "2026-12-27"), bareReceiptResp, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+					bgNames[nm] = true
+				}
+			}
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			var wg sync.WaitGroup
+			gate := make(chan struct{})
+			var answered atomic.Int32
+			const callersPerWave = 10
+			for w := 0; w < waves; w++ {
+				for c := 0; c < callersPerWave; c++ {
+					wg.Add(1)
+					go func(wi, ci int) {
+						defer wg.Done()
+						liveRaw := mkShape(wi, 9000+ci, "2026-12-28")
+						writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+							db.mu.Lock()
+							defer db.mu.Unlock()
+							if db.usedNames[cand.Name] {
+								return false
+							}
+							db.usedNames[cand.Name] = true
+							return true
+						})
+						<-gate
+						matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+							writeCtx, zap.NewNop(), db, [][]byte{liveRaw}, mocks, false, "direct", fmt.Sprintf("b2-w%d", wi), nil, nil, baseOpts,
+						)
+						if !refusePause && matched != nil && sbeClaim != nil && sbeClaim.claimed == matched {
+							answered.Add(1)
+						}
+					}(w, c)
+				}
+			}
+			close(gate)
+			wg.Wait()
+			if got := answered.Load(); got != waves*callersPerWave {
+				t.Fatalf("expected %d/%d distinct answers across 8 concurrent waves, got %d", waves*callersPerWave, waves*callersPerWave, got)
+			}
+			echo, _, _, _ := getGenericDynamicEcho(db)
+			echo.ephemeralPrepMu.Lock()
+			rem := len(echo.ephemeralPreps)
+			echo.ephemeralPrepMu.Unlock()
+			if rem != 0 {
+				t.Fatalf("expected 0 retained ephemeralPreps after waves finish, got %d", rem)
+			}
+		})
+
+		// B3: 50 concurrent writers sending byte-identical request payloads
+		// must claim 50 distinct unused recordings, not coalesce onto 1.
+		t.Run("b3_identical_writers_claim_distinct_recordings", func(t *testing.T) {
+			mocks, bgNames := buildPool(400)
+			db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+			identicalRaw := mkListWrite(999999, "2026-12-28", true, false)
+			const callers = 50
+			var wg sync.WaitGroup
+			gate := make(chan struct{})
+			claimed := make(chan string, callers)
+			for c := 0; c < callers; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					writeCtx, sbeClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+						db.mu.Lock()
+						defer db.mu.Unlock()
+						if db.usedNames[cand.Name] {
+							return false
+						}
+						db.usedNames[cand.Name] = true
+						return true
+					})
+					<-gate
+					matched, _, refusePause, _, _, _, _ := matchOutsideChangedWritePool(
+						writeCtx, zap.NewNop(), db, [][]byte{identicalRaw}, mocks, false, "direct", "b3-ident", nil, nil, baseOpts,
+					)
+					if !refusePause && matched != nil && sbeClaim != nil && sbeClaim.claimed == matched {
+						claimed <- matched.Name
+					}
+				}()
+			}
+			close(gate)
+			wg.Wait()
+			close(claimed)
+			distinct := make(map[string]struct{}, callers)
+			for nm := range claimed {
+				distinct[nm] = struct{}{}
+			}
+			if len(distinct) != callers {
+				t.Fatalf("expected %d distinct claimed recordings for identical concurrent writers, got %d", callers, len(distinct))
+			}
+		})
+	})
+
+	t.Run("refused_changed_static_200c_fast", func(t *testing.T) {
+		mocks, bgNames := buildPool(400)
+		ans, _, passes := runBurst(t, mocks, bgNames, true, 200, false, true, "listw-ref")
+		if ans != 0 {
+			t.Fatalf("expected 0/200 answered for changed static list items, got %d", ans)
+		}
+		if passes != 0 {
+			t.Fatalf("expected 0 fallback passes on indexed refusal, got %d", passes)
+		}
+	})
 }

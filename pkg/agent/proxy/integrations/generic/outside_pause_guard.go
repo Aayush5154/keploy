@@ -982,6 +982,17 @@ func matchOutsideChangedWritePool(
 	sawRefusedPlainNumber := false
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
+	if sbeHandled, sbeMatched, sbeRefuse, sbeBindings := tryGenericShapeBucketOutsideWrite(
+		ctx, mockDb, reqBuff, liveRaw, livePrep, pool, includeSpentBg,
+		inOpenTest, atAppStart, scopeTag, extraTag,
+		echo, echoEpoch, scopeKey, hasScope, baseOpts, cache, isUsed,
+	); sbeHandled {
+		if sbeRefuse {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
+		return sbeMatched, false, false, false, sbeBindings, scopeKey, hasScope
+	}
+
 	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
 		ctx, logger, mockDb, pool, includeSpentBg,
 		liveRaw, liveShapeKey, inOpenTest, nonExact, scopeTag, extraTag,
@@ -2943,6 +2954,9 @@ func matchOpenTestOutsideChangedRead(
 	sentReq := newSentRequest(reqBuff)
 
 	useShared := !outsideRuleABypassFastPathForTest.Load()
+	if useShared && tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRaw, baseOpts, "openread", bgUnf, ownUnf) {
+		return nil, nil, "", false, false, false
+	}
 	var sharedIdx *sharedOutsideReadIndex
 	var candidates []*models.Mock
 	if useShared {

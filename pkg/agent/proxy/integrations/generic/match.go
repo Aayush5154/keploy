@@ -1160,6 +1160,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							}
 							runOwnWriteDyn()
 							bgSnapRefuse := false
+							bgReadSnapRefuse := false
 							if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || fb < len(snap.bgUnf) || isGenericOutsideWriteRequest(mockDb, reqBuff)) {
 								if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 									bgPool := snap.bgUnf
@@ -1270,6 +1271,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									if dynOut.index != -1 {
 										matched = snap.bgUnf[fb+dynOut.index]
 										inBg = true
+									} else if dynOut.shapeBucketNeverRecorded && isReadReq() && !mockReplay && !outside {
+										bgReadSnapRefuse = true
 									}
 								}
 							}
@@ -1392,6 +1395,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								}
 								noteGenericDynamicValServe(logger, mockDb, updatedMock.Name, dynOut)
 								return true, responseMock, nil
+							}
+
+							if matched == nil && bgReadSnapRefuse && !isAMQP091PureHeartbeat(reqBuff) && (fa >= len(snap.ownAll) || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, snap.ownAll[fa:], ownSkipFn, true)) {
+								return false, nil, nil
 							}
 
 							// Fallback to full store read only on Door (d) miss
@@ -2479,6 +2486,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				}
 				if !mockReplay && lastDoorCand == nil {
 					ldBg := bgDoorUnfiltered
+					if isReadReq() && !lastDoorHandshake && len(ldBg) >= genericShapeBucketMinPool &&
+						tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRawLD, dynBaseOpts, "ldread", ldBg) {
+						ldBg = nil
+					}
 					if !lastDoorHandshake && genericExactMatching(mockDb) && bgIdx == -1 && len(ldBg) >= 16 && !outsideRuleABypassFastPathForTest.Load() {
 						if echoSt, echoEp, _, _ := getGenericDynamicEcho(mockDb); echoSt != nil {
 							if bgFast := echoSt.getOrBuildSharedBgFastIndex(ctx, mockDb, echoEp, ldBg); bgFast != nil {

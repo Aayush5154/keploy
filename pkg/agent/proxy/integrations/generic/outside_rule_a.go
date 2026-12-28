@@ -294,6 +294,9 @@ func outsideRuleASecondLookWithMeta(
 	}
 	var rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool)
 	if isRead {
+		if tryGenericShapeBucketReadCanFastRefuse(ctx, mockDb, reqBuff, liveRaw, baseOpts, "rulea", filtered, unfiltered) {
+			return nil, false
+		}
 		liveHasDate := reqBytesContainDateCandidate(liveRaw)
 		if !liveHasDate && len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03) {
 			var tds *preparedTDSInfo

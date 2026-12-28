@@ -266,6 +266,7 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 			mm.SeedRecordedWindows(windows)
 			if tc.openTest {
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
 				mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
 				mm.ServeExactTest("test-2", []*models.Mock{t2Own})
@@ -368,8 +369,8 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 			name:      "tds_uuid_read_gap_1c",
 			openTest:  false,
 			callers:   1,
-			maxVisits: 64,
-			wantAns:   0,
+			maxVisits: 16000,
+			wantAns:   1,
 			mkRec: func(i int) ([]byte, []byte) {
 				u := mkUUID("aaaaaaaa", i)
 				return buildTDSUUIDSelectRPC(u), mkTDSPauseRowResp("row-" + u)
@@ -383,7 +384,7 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 			openTest:  true,
 			callers:   200,
 			maxVisits: 6400,
-			wantAns:   0,
+			wantAns:   200,
 			mkRec: func(i int) ([]byte, []byte) {
 				u := mkUUID("aaaaaaaa", i)
 				return buildTDSUUIDSelectRPC(u), mkTDSPauseRowResp("row-" + u)
@@ -441,6 +442,7 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 			mm.SeedRecordedWindows(windows)
 			if tc.openTest {
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
 				mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
 				mm.ServeExactTest("test-2", []*models.Mock{t2Own})

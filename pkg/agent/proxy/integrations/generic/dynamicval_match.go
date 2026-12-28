@@ -457,20 +457,21 @@ type genericDynamicBinding struct {
 }
 
 type genericDynamicMatchOutcome struct {
-	index             int
-	bindings          []genericDynamicBinding
-	echoEpoch         uint64
-	scopeKey          genericDynamicScopeKey
-	hasScope          bool
-	unclear           bool
-	softDateUnclear   bool
-	softBoltBookmarks bool
-	softCHClientMeta  bool
-	exactLiteral      bool
-	hasSameDistDate   bool
-	unclearField      string
-	unclearReason     string
-	lookAlike         bool
+	index                    int
+	bindings                 []genericDynamicBinding
+	echoEpoch                uint64
+	scopeKey                 genericDynamicScopeKey
+	hasScope                 bool
+	unclear                  bool
+	softDateUnclear          bool
+	softBoltBookmarks        bool
+	softCHClientMeta         bool
+	exactLiteral             bool
+	hasSameDistDate          bool
+	unclearField             string
+	unclearReason            string
+	lookAlike                bool
+	shapeBucketNeverRecorded bool
 }
 
 type genericDynamicEchoSlot struct{}
@@ -5997,7 +5998,27 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 	}
 
 	stoppedEarly := false
-	if servedFn != nil && !isWriteReq() && !outsideRuleABypassFastPathForTest.Load() && !liveOversized && livePrep != nil && len(tcsMocks) >= 16 && livePrep.isTDSPacket() && echo != nil {
+	if sbeHandled, sbeIdxs := tryGenericShapeBucketDynamicPreFilter(ctx, db, tcsMocks, reqBuffs, liveBytes, livePrep, baseOpts, allowOutside, scopeHasBindings, servedFn); sbeHandled {
+		if len(sbeIdxs) == 0 {
+			none.shapeBucketNeverRecorded = true
+			return none
+		}
+		scannedOutOfOrder = true
+		for _, idx := range sbeIdxs {
+			if idx < 0 || idx >= len(tcsMocks) {
+				continue
+			}
+			stop, ab := evalCand(idx, tcsMocks[idx], false, false)
+			if ab {
+				return none
+			}
+			if stop {
+				break
+			}
+		}
+		stoppedEarly = true
+	}
+	if !stoppedEarly && servedFn != nil && !isWriteReq() && !outsideRuleABypassFastPathForTest.Load() && !liveOversized && livePrep != nil && len(tcsMocks) >= 16 && livePrep.isTDSPacket() && echo != nil {
 		if liveTDS := livePrep.getTDS(); liveTDS != nil {
 			if liveShape, okShape := tdsDynShapeKeyOf(liveTDS); okShape {
 				if tdsIdx := echo.getOrBuildSharedTDSDynIndex(ctx, db, echoEpoch, tcsMocks, allowOutside); tdsIdx != nil {

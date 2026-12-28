@@ -69,6 +69,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 	seen := make(map[*models.Mock]struct{}, len(pool))
 	var fits []strictNoiseDetectCandidate
 
+	lockWritePolicy := integrations.LockNameRefusalPolicy(httpInputIsLockRenewal(input), "")
 	for _, m := range pool {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -100,7 +101,7 @@ func strictNoiseDetectFits(ctx context.Context, input *req, live destination, po
 				dynamicval.KindID,
 				false,
 				isHTTPDataFreeWrite(input, m),
-				integrations.OutsideRecordingWriteRefuse,
+				lockWritePolicy,
 			))
 		detected, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		if !ok {
@@ -592,6 +593,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 	// Explicit --mock-noise-detection learns dynamic fields even under scoped
 	// mock replay; only unmarked/unlearned default replay enforces byte equality.
 	baseOpts.MockReplay = false
+	lockWritePolicy := integrations.LockNameRefusalPolicy(httpInputIsLockRenewal(input), "")
 	baseMember := func(m *models.Mock) bool {
 		if hasVariables(m) || string(m.Spec.HTTPReq.Method) != input.method {
 			return false
@@ -615,7 +617,7 @@ func (h *HTTP) strictServeNoiseDetectFits(ctx context.Context, input *req, live 
 				dynamicval.KindID,
 				false,
 				isHTTPDataFreeWrite(input, m),
-				integrations.OutsideRecordingWriteRefuse,
+				lockWritePolicy,
 			))
 		_, ok := strictNoiseDetectMatchesMock(ctx, input, live, m, n, opts, allowMeasured, allowAppMintedID)
 		return ok

@@ -255,6 +255,9 @@ func (d DefaultRoutes) New(r chi.Router, agent agent.Service, logger *zap.Logger
 		// Pollable, non-draining view of which mocks have been served. Distinct
 		// from /consumedmocks, which drains and is read once at end of run.
 		r.Get("/mock/served", a.HandleServedMocks)
+		// Event-driven wait until the proxy has no in-flight calls or active
+		// handshakes (bounded by ?waitMs<=2000), used before monotonic clock jumps.
+		r.Get("/proxy/inflight", a.HandleProxyInFlight)
 		// What record's full round learned onto recordings from calls
 		// made in other windows than theirs: no consumption, read once
 		// at the round's end beside /consumedmocks.

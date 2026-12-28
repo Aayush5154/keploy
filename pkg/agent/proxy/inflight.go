@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 )
 
@@ -1389,12 +1391,92 @@ var (
 	_ agent.InFlightReader       = (*Proxy)(nil)
 	_ agent.InFlightScoper       = (*Proxy)(nil)
 	_ agent.InFlightWindower     = (*Proxy)(nil)
+	_ agent.ProxyInFlightWaiter  = (*Proxy)(nil)
 	_ integrations.RequestHolder = (*trackedConn)(nil)
 	_ integrations.UnknownMarker = (*trackedConn)(nil)
 	_ integrations.IdleMarker    = (*trackedConn)(nil)
 	_ syscall.Conn               = (*trackedConn)(nil)
 	_ util.HangUpTeller          = (*trackedConn)(nil)
 )
+
+// tracksInFlight reports whether accepted connections are wrapped in
+// trackedConn. Always true in replay (MODE_TEST) so pre-jump clock waits see
+// active handshakes and unanswered calls across every protocol, while
+// keepsConnections stays unchanged for proven pairing and MockActivity.
+func (p *Proxy) tracksInFlight() bool {
+	if p.keepsConnections() {
+		return true
+	}
+	rule := p.getSession()
+	return rule != nil && rule.Mode == models.MODE_TEST
+}
+
+// WaitProxyInFlight waits until no accepted proxy connection has an active
+// handshake or unanswered request (inFlight == 0), bounded by maxWait.
+// Returns immediately (0ms) when inFlight == 0 on entry. When inFlight > 0 on
+// entry, waits a brief 5ms quiescence window on Changed() after reaching 0 so
+// multi-round handshakes (e.g. MongoDB SCRAM, AMQP setup) complete cleanly.
+func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool) {
+	pending, _ := p.inflight.State(true)
+	if pending == 0 || maxWait <= 0 {
+		return pending, pending > 0
+	}
+	deadline := time.Now().Add(maxWait)
+	const handshakeQuiesce = 5 * time.Millisecond
+	for {
+		for {
+			ch := p.inflight.Changed()
+			pending, _ = p.inflight.State(true)
+			if pending == 0 {
+				break
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return pending, true
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				pending, _ = p.inflight.State(true)
+				return pending, pending > 0
+			case <-ch:
+				timer.Stop()
+			case <-timer.C:
+				pending, _ = p.inflight.State(true)
+				return pending, pending > 0
+			}
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0, false
+		}
+		q := handshakeQuiesce
+		if rem < q {
+			q = rem
+		}
+		ch := p.inflight.Changed()
+		pending, _ = p.inflight.State(true)
+		if pending > 0 {
+			continue
+		}
+		timer := time.NewTimer(q)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			pending, _ = p.inflight.State(true)
+			return pending, pending > 0
+		case <-ch:
+			timer.Stop()
+			continue
+		case <-timer.C:
+			pending, _ = p.inflight.State(true)
+			if pending == 0 {
+				return 0, false
+			}
+		}
+	}
+}
 
 // keepsConnections reports whether the accept keeps each connection it hands
 // over (inflight.track), so a test's end, or a read of its misses, can tell

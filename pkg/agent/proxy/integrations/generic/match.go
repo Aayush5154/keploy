@@ -2457,6 +2457,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if isExactOrMaskedMatch(cand, reqBuff) {
 						return true
 					}
+					if !lastDoorHandshake && len(liveRawLD) > 0 {
+						if recRawLD, okRec := mockRecordedRawBounded(cand); okRec {
+							candOpts := dynBaseOpts
+							candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+							if genericResponseEchoesRawDiff(cand, recRawLD, liveRawLD, candOpts) ||
+								(!isReadReq() && (integrations.OutsideTestView(mockDb) || integrations.IsOutsideEveryTestRecording(mockDb, cand)) && genericRawDiffHasOffClockDate(recRawLD, liveRawLD, candOpts)) {
+								return false
+							}
+						}
+					}
 					if integrations.BorrowedByChangedCall(mockDb, cand.Name, dynamicval.VerdictUnclear) {
 						return false
 					}

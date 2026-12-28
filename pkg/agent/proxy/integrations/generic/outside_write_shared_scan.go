@@ -434,6 +434,24 @@ func matchOutsideChangedWriteHomogeneousFast(
 	if len(shapeCands) == 0 {
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}
+	if !res.exactLiteral {
+		filtered := make([]*models.Mock, 0, len(shapeCands))
+		for _, m := range shapeCands {
+			mOpts := baseOpts
+			if m != nil {
+				mOpts.RecordedAt = m.Spec.ReqTimestampMock
+			}
+			if genericResponseEchoesBindings(m, res.bindings, mOpts) ||
+				(len(res.bindings) == 0 && genericResponseEchoesRawDiff(m, g.repPrep.raw, liveRaw, mOpts)) {
+				continue
+			}
+			filtered = append(filtered, m)
+		}
+		if len(filtered) == 0 {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
+		shapeCands = filtered
+	}
 
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 	shapeReceiptOnly := genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCands)

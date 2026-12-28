@@ -1115,6 +1115,12 @@ func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *m
 			return true
 		}
 	}
+	if genericResponseEchoesRawDiff(cand, recRaw, liveRaw, baseOpts) {
+		return false
+	}
+	if !isRead && genericRawDiffHasOffClockDate(recRaw, liveRaw, baseOpts) {
+		return false
+	}
 	if outsideRuleAViolatesSameThingGuard(recRaw, liveRaw, baseOpts, isRead) {
 		return false
 	}

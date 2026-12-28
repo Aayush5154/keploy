@@ -5789,6 +5789,12 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		r4Verdict := dynamicval.VerdictAppMinted
 		r4Kind := dynamicval.KindTimestamp
 		if !res.exactLiteral {
+			if !liveIsHandshake && genericExactMatching(db) &&
+				((isWriteReq() && (integrations.OutsideTestView(db) || integrations.IsOutsideEveryTestRecording(db, mock)) && ((res.missedSameClockDist && res.diffBareDateCount > 0) || (candLivePrep != nil && genericRawDiffHasOffClockDate(recPrep.raw, candLivePrep.raw, opts)))) ||
+					genericResponseEchoesBindings(mock, res.bindings, opts) ||
+					(len(res.bindings) == 0 && candLivePrep != nil && genericResponseEchoesRawDiff(mock, recPrep.raw, candLivePrep.raw, opts))) {
+				return false, false
+			}
 			if anyUnclear {
 				markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
 					(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)

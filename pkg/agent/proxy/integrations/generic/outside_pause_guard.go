@@ -452,6 +452,9 @@ func appendGenericOutsideWriteDiffs(dst []integrations.OutsideWriteDiff, res dyn
 			})
 		}
 	}
+	if res.missedSameClockDist && res.diffBareDateCount > 0 {
+		add(integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictDifferent})
+	}
 	if res.unclearCount > 0 || res.usedUnnamedPlainNumber {
 		add(integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictUnclear})
 	}
@@ -980,6 +983,16 @@ func matchOutsideChangedWritePool(
 	sharedShapeReceiptOnly := false
 	prunedPlainNumber := false
 	sawRefusedPlainNumber := false
+	var echoBlocked map[*models.Mock]bool
+	markEchoBlocked := func(m *models.Mock) {
+		if m == nil {
+			return
+		}
+		if echoBlocked == nil {
+			echoBlocked = make(map[*models.Mock]bool, 4)
+		}
+		echoBlocked[m] = true
+	}
 	atAppStart := genericIsAtAppStart(mockDb, inOpenTest)
 
 	scanRes, _, attempted, scanErr := runSharedOutsideWriteShapeScan(
@@ -1056,6 +1069,10 @@ func matchOutsideChangedWritePool(
 				}
 				continue
 			}
+			if !res.exactLiteral && ((res.missedSameClockDist && res.diffBareDateCount > 0) || genericRawDiffHasOffClockDate(recPrep.raw, liveRaw, opts) || genericResponseEchoesBindings(m, res.bindings, opts) || (len(res.bindings) == 0 && genericResponseEchoesRawDiff(m, recPrep.raw, liveRaw, opts))) {
+				markEchoBlocked(m)
+				continue
+			}
 			if len(res.bindings) > 0 {
 				bindingsByMock[m] = res.bindings
 			}
@@ -1102,6 +1119,12 @@ func matchOutsideChangedWritePool(
 					continue
 				}
 				for _, m := range g.mocks {
+					mOpts := baseOpts
+					mOpts.RecordedAt = m.Spec.ReqTimestampMock
+					if !res.exactLiteral && ((res.missedSameClockDist && res.diffBareDateCount > 0) || genericRawDiffHasOffClockDate(g.repPrep.raw, liveRaw, mOpts) || genericResponseEchoesBindings(m, res.bindings, mOpts) || (len(res.bindings) == 0 && genericResponseEchoesRawDiff(m, g.repPrep.raw, liveRaw, mOpts))) {
+						markEchoBlocked(m)
+						continue
+					}
 					if len(res.bindings) > 0 {
 						bindingsByMock[m] = res.bindings
 					}
@@ -1134,6 +1157,10 @@ func matchOutsideChangedWritePool(
 					if res.usedUnnamedPlainNumber {
 						sawRefusedPlainNumber = true
 					}
+					continue
+				}
+				if !res.exactLiteral && ((res.missedSameClockDist && res.diffBareDateCount > 0) || genericRawDiffHasOffClockDate(g.repPrep.raw, liveRaw, opts) || genericResponseEchoesBindings(m, res.bindings, opts) || (len(res.bindings) == 0 && genericResponseEchoesRawDiff(m, g.repPrep.raw, liveRaw, opts))) {
+					markEchoBlocked(m)
 					continue
 				}
 				if len(res.bindings) > 0 {
@@ -1211,6 +1238,10 @@ func matchOutsideChangedWritePool(
 				if res.usedUnnamedPlainNumber {
 					sawRefusedPlainNumber = true
 				}
+				continue
+			}
+			if !res.exactLiteral && ((res.missedSameClockDist && res.diffBareDateCount > 0) || genericRawDiffHasOffClockDate(recPrep.raw, liveRaw, opts) || genericResponseEchoesBindings(m, res.bindings, opts) || (len(res.bindings) == 0 && genericResponseEchoesRawDiff(m, recPrep.raw, liveRaw, opts))) {
+				markEchoBlocked(m)
 				continue
 			}
 			if len(res.bindings) > 0 {
@@ -1409,7 +1440,7 @@ func matchOutsideChangedWritePool(
 		}
 	} else {
 		if len(fits) == 0 {
-			return nil, false, prunedPlainNumber, false, nil, genericDynamicScopeKey{}, false
+			return nil, false, prunedPlainNumber || len(echoBlocked) > 0, false, nil, genericDynamicScopeKey{}, false
 		}
 		sort.SliceStable(fits, func(i, j int) bool {
 			return earlierRecordedGeneric(fits[i].m, fits[j].m)
@@ -1466,11 +1497,15 @@ func matchOutsideChangedWritePool(
 			if fitSet[m] || isUsed(m) {
 				continue
 			}
-			blocked := !genericReleasedWouldAnswer(m, reqBuff)
+			blocked := echoBlocked[m] || !genericReleasedWouldAnswer(m, reqBuff)
 			if !blocked {
+				candOpts := baseOpts
+				candOpts.RecordedAt = m.Spec.ReqTimestampMock
 				if recRaw, okR := mockRecordedRawBounded(m); okR &&
 					(outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
-						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts)) {
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) ||
+						genericResponseEchoesRawDiff(m, recRaw, liveRaw, candOpts) ||
+						genericRawDiffHasOffClockDate(recRaw, liveRaw, candOpts)) {
 					blocked = true
 				}
 			}
@@ -1889,8 +1924,12 @@ func matchOutsideChangedWritePool(
 					return false
 				}
 				if recRaw, okR := mockRecordedRawBounded(c); okR {
+					candOpts := baseOpts
+					candOpts.RecordedAt = c.Spec.ReqTimestampMock
 					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
-						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) ||
+						genericResponseEchoesRawDiff(c, recRaw, liveRaw, candOpts) ||
+						genericRawDiffHasOffClockDate(recRaw, liveRaw, candOpts) {
 						return false
 					}
 				}
@@ -1914,7 +1953,7 @@ func matchOutsideChangedWritePool(
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
-		if limitHit || (!dec.AnswersHasData && !inOpenTest && len(fits) == 0 && shapeReceiptOnly) {
+		if limitHit || (!dec.AnswersHasData && !inOpenTest && len(fits) == 0 && shapeReceiptOnly && len(echoBlocked) == 0) {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
@@ -1957,8 +1996,12 @@ func matchOutsideChangedWritePool(
 					return false
 				}
 				if recRaw, okR := mockRecordedRawBounded(c); okR {
+					candOpts := baseOpts
+					candOpts.RecordedAt = c.Spec.ReqTimestampMock
 					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
-						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) ||
+						genericResponseEchoesRawDiff(c, recRaw, liveRaw, candOpts) ||
+						genericRawDiffHasOffClockDate(recRaw, liveRaw, candOpts) {
 						return false
 					}
 				}
@@ -2136,7 +2179,7 @@ func matchOutsideChangedWritePool(
 			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
-		return nil, false, prunedPlainNumber, false, nil, genericDynamicScopeKey{}, false
+		return nil, false, prunedPlainNumber || len(echoBlocked) > 0, false, nil, genericDynamicScopeKey{}, false
 	default:
 		return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 	}

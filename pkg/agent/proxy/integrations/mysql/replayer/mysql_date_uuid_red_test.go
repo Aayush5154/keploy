@@ -1865,3 +1865,28 @@ func TestMySQL_ShapeBucket_AppStartBuildDoesNotHidePause2Value(t *testing.T) {
 		t.Fatalf("pause-2-only value must not be hidden by app-start index build, got ok=%v err=%v resp=%v", okP2, errP2, respP2)
 	}
 }
+
+func TestMySQL_DayOfWeek_5vs6_SameDay_JudgeAndAdmit(t *testing.T) {
+	recAt := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	sameMinute := dynamicval.Options{
+		FieldName:  "day_of_week",
+		RecordedAt: recAt,
+		Now:        recAt.Add(time.Minute),
+	}
+	v1, _, _ := dynamicval.MatchFieldValueVerdict("day_of_week", "5", "6", sameMinute)
+	if v1 != dynamicval.VerdictDifferent {
+		t.Fatalf("same-minute day_of_week 5->6: got verdict=%s, want different", v1)
+	}
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions("day_of_week", "5", "6", sameMinute) {
+		t.Fatal("same-minute day_of_week 5->6 must not be admitted on bare-receipt write list")
+	}
+
+	laterSameDay := dynamicval.Options{
+		FieldName:  "day_of_week",
+		RecordedAt: recAt,
+		Now:        recAt.Add(4 * time.Hour),
+	}
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions("day_of_week", "5", "6", laterSameDay) {
+		t.Fatal("later same-day day_of_week 5->6 must not be admitted on bare-receipt write list")
+	}
+}

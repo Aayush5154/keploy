@@ -1163,7 +1163,7 @@ func mysqlRunShapeBucketQuery(
 		}
 	}
 	tag := viewTag
-	if atAppStart && isWrite {
+	if atAppStart {
 		tag += "|start"
 	}
 	var residentStream func(bctx context.Context, visit func(m *models.Mock) bool) error
@@ -1793,28 +1793,6 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 	}
 	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		stopped := false
-		usedAll, errAll := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, mysqlWinKeys, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil {
-				return true
-			}
-			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == sk {
-				if !visit(m) {
-					stopped = true
-					return false
-				}
-			}
-			return true
-		})
-		if errAll != nil {
-			return errAll
-		}
-		if usedAll {
-			if stopped {
-				return nil
-			}
-			return streamResidentFn(bctx, sk, hasRedaction, visit)
-		}
 		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
@@ -1919,28 +1897,6 @@ func tryMySQLShapeBucketGiant(
 	}
 	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		stopped := false
-		usedAll, errAll := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, mysqlWinKeys, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil {
-				return true
-			}
-			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
-				if !visit(m) {
-					stopped = true
-					return false
-				}
-			}
-			return true
-		})
-		if errAll != nil {
-			return errAll
-		}
-		if usedAll {
-			if stopped {
-				return nil
-			}
-			return streamResidentFn(bctx, shapeKey, hasRedaction, visit)
-		}
 		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
@@ -2026,24 +1982,6 @@ func tryMySQLShapeBucketRAM(
 		return byName
 	}
 	streamFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		whole, errAll := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
-			m, lerr := load()
-			if lerr != nil || m == nil || m.Kind != models.MySQL {
-				return true
-			}
-			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
-				if !visit(m) {
-					return false
-				}
-			}
-			return true
-		})
-		if errAll != nil {
-			return errAll
-		}
-		if whole {
-			return nil
-		}
 		for _, m := range ramBucket {
 			if m == nil {
 				continue

@@ -5,14 +5,64 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
 )
 
 const genericShapeBucketMinPool = 16
+
+var (
+	genericShapeBucketQueryCalls  atomic.Int64
+	genericShapeBucketQueryLogged atomic.Bool
+)
+
+func noteGenericShapeBucketQuery(logger *zap.Logger, site string, live GenericShapeBucketLive, res integrations.ShapeBucketQueryResult) {
+	n := genericShapeBucketQueryCalls.Add(1)
+	if !genericShapeBucketQueryLogged.Swap(true) {
+		if logger == nil {
+			logger = zap.L()
+		}
+		if logger != nil {
+			logger.Info("shape_bucket_index_query_active",
+				zap.String("protocol", "generic_mssql"),
+				zap.String("site", site),
+				zap.Bool("is_tds", live.IsTDS),
+				zap.Bool("is_write", live.IsWrite),
+				zap.Int64("query_calls", n),
+				zap.Bool("never_recorded", res.NeverRecorded),
+				zap.Bool("giant_bucket", res.GiantBucket),
+			)
+		}
+	}
+}
+
+type genericShapeBucketStoreClaimCtxKey struct{}
+
+// genericShapeBucketStoreClaim carries an atomic store-claim callback from
+// match.go into ShapeBucketIndex ClaimNextOrdered callbacks so the store claim
+// always succeeds BEFORE returning ShapeBucketClaimWon.
+type genericShapeBucketStoreClaim struct {
+	claim   func(cand *models.Mock) bool
+	claimed *models.Mock
+}
+
+func withGenericShapeBucketStoreClaim(ctx context.Context, fn func(*models.Mock) bool) (context.Context, *genericShapeBucketStoreClaim) {
+	sc := &genericShapeBucketStoreClaim{claim: fn}
+	return context.WithValue(ctx, genericShapeBucketStoreClaimCtxKey{}, sc), sc
+}
+
+func genericShapeBucketStoreClaimOf(ctx context.Context) *genericShapeBucketStoreClaim {
+	if ctx == nil {
+		return nil
+	}
+	sc, _ := ctx.Value(genericShapeBucketStoreClaimCtxKey{}).(*genericShapeBucketStoreClaim)
+	return sc
+}
 
 func formatGenericShapeBucketViewTag(prefix string, hasFilter bool, lists ...[]*models.Mock) string {
 	var b strings.Builder
@@ -27,15 +77,11 @@ func formatGenericShapeBucketViewTag(prefix string, hasFilter bool, lists ...[]*
 		n := len(list)
 		b.WriteByte('|')
 		b.WriteString(strconv.Itoa(n))
-		if n == 0 {
-			continue
-		}
-		sampleIdxs := [5]int{0, n / 4, n / 2, (3 * n) / 4, n - 1}
-		for _, si := range sampleIdxs {
-			if list[si] != nil {
-				_, _ = h.Write([]byte(list[si].Name))
-				_, _ = h.Write([]byte{0})
+		for _, m := range list {
+			if m != nil {
+				_, _ = h.Write([]byte(m.Name))
 			}
+			_, _ = h.Write([]byte{0})
 		}
 	}
 	b.WriteByte('#')
@@ -255,14 +301,17 @@ func tryGenericShapeBucketDynamicPreFilter(
 	}
 	qOpts := makeGenericShapeBucketQueryOpts(ctx, db, baseOpts, live.LoginHash, false)
 	res := idx.Query(live.Slots, qOpts)
+	noteGenericShapeBucketQuery(nil, "dyn_prefilter", live, res)
 	if res.UseSlowPath || res.GiantBucket {
 		return false, nil
 	}
 	if res.NeverRecorded {
 		return true, nil
 	}
+	// Never turn 0 visible/unspent candidates into a hard refusal when
+	// NeverRecorded is false; fall through to the normal matcher.
 	if len(res.Candidates) == 0 {
-		return true, nil
+		return false, nil
 	}
 	var byName map[string]int
 	out := make([]int, 0, len(res.Candidates))
@@ -324,9 +373,12 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		return genericOutsideMockBelongsToNoTest(mockDb, m) || (inOpenTest && integrations.InBackground(mockDb, m.Name))
 	}
-	tag := "ow:" + scopeTag + ":" + extraTag + ":open=" + strconv.FormatBool(inOpenTest) + ":start=" + strconv.FormatBool(atAppStart)
-	viewTag := formatGenericShapeBucketViewTag(tag, true, pool, spentBg)
-	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, mockDb, viewTag, live, eligible, pool, spentBg)
+	// Keep the shared index membership key-pure over the full pool+spentBg
+	// slice (never baking inOpenTest-dependent filtering into the stored index)
+	// and check per-candidate eligibility at query/claim time.
+	tag := "ow:" + scopeTag + ":" + extraTag
+	viewTag := formatGenericShapeBucketViewTag(tag, false, pool, spentBg)
+	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, mockDb, viewTag, live, nil, pool, spentBg)
 	if !okIdx {
 		return false, nil, false, nil
 	}
@@ -334,6 +386,7 @@ func tryGenericShapeBucketOutsideWrite(
 	// in another pause is never misclassified as NeverRecorded.
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	resAll := idx.Query(live.Slots, qOptsAll)
+	noteGenericShapeBucketQuery(nil, "outside_write_all", live, resAll)
 	if resAll.UseSlowPath {
 		return false, nil, false, nil
 	}
@@ -349,6 +402,7 @@ func tryGenericShapeBucketOutsideWrite(
 	res := resAll
 	if presentOnly {
 		res = idx.Query(live.Slots, qOpts)
+		noteGenericShapeBucketQuery(nil, "outside_write_pause", live, res)
 		if res.UseSlowPath {
 			return false, nil, false, nil
 		}
@@ -435,6 +489,9 @@ func tryGenericShapeBucketOutsideWrite(
 		if cand == nil || isUsed(cand) {
 			return integrations.ShapeBucketClaimAlreadySpent, nil
 		}
+		if !eligible(cand) {
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
 		if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
 			badDateChecks++
 			maxChecks := 1
@@ -469,9 +526,19 @@ func tryGenericShapeBucketOutsideWrite(
 		if ctx != nil && ctx.Err() != nil {
 			return integrations.ShapeBucketClaimStop, ctx.Err()
 		}
+		sc := genericShapeBucketStoreClaimOf(ctx)
+		if sc != nil && sc.claim != nil {
+			if !sc.claim(cand) {
+				return integrations.ShapeBucketClaimAlreadySpent, nil
+			}
+			sc.claimed = cand
+			wonMock = cand
+			wonBindings = mres.bindings
+			return integrations.ShapeBucketClaimWon, nil
+		}
 		wonMock = cand
 		wonBindings = mres.bindings
-		return integrations.ShapeBucketClaimWon, nil
+		return integrations.ShapeBucketClaimWonKeepUnspent, nil
 	}
 
 	won, _, err := idx.ClaimNextOrdered(ctx, res.BucketSig, live.Slots, qOpts, isNameSpent, tryClaim)
@@ -628,6 +695,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	}
 	qOpts := makeGenericShapeBucketQueryOpts(ctx, db, baseOpts, live.LoginHash, false)
 	res := idx.Query(live.Slots, qOpts)
+	noteGenericShapeBucketQuery(nil, "read_fast_refuse_"+viewPrefix, live, res)
 	return !res.UseSlowPath && res.NeverRecorded
 }
 
@@ -713,6 +781,7 @@ func tryGenericShapeBucketOpenRead(
 	}
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	resAll := idx.Query(live.Slots, qOptsAll)
+	noteGenericShapeBucketQuery(nil, "open_read_all", live, resAll)
 	if resAll.UseSlowPath {
 		return false, nil, nil, ""
 	}
@@ -723,6 +792,7 @@ func tryGenericShapeBucketOpenRead(
 	res := resAll
 	if presentOnly {
 		res = idx.Query(live.Slots, qOpts)
+		noteGenericShapeBucketQuery(nil, "open_read_pause", live, res)
 		if res.UseSlowPath || res.NeverRecorded {
 			return false, nil, nil, ""
 		}
@@ -784,11 +854,21 @@ func tryGenericShapeBucketOpenRead(
 		if ctx != nil && ctx.Err() != nil {
 			return integrations.ShapeBucketClaimStop, ctx.Err()
 		}
-		wonMock = cand
 		if !presentOnly {
+			wonMock = cand
 			return integrations.ShapeBucketClaimWonKeepUnspent, nil
 		}
-		return integrations.ShapeBucketClaimWon, nil
+		sc := genericShapeBucketStoreClaimOf(ctx)
+		if sc != nil && sc.claim != nil {
+			if !sc.claim(cand) {
+				return integrations.ShapeBucketClaimAlreadySpent, nil
+			}
+			sc.claimed = cand
+			wonMock = cand
+			return integrations.ShapeBucketClaimWon, nil
+		}
+		wonMock = cand
+		return integrations.ShapeBucketClaimWonKeepUnspent, nil
 	}
 	won, _, err := idx.ClaimNextOrdered(ctx, res.BucketSig, live.Slots, qOpts, isNameSpent, tryClaim)
 	if err != nil || !won || wonMock == nil {

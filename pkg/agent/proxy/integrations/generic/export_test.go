@@ -220,6 +220,12 @@ func CandidateVisitCountForTest() int64 {
 	return genericCandidateVisitsForTest.Load()
 }
 
+// GenericShapeBucketQueryCallsForTest returns the total number of
+// ShapeBucketIndex.Query calls observed across Generic and SQL Server hooks.
+func GenericShapeBucketQueryCallsForTest() int64 {
+	return genericShapeBucketQueryCalls.Load()
+}
+
 // GenericRefusedKeyForTest exposes genericRefusedKey for external package tests.
 func GenericRefusedKeyForTest(m *models.Mock) any {
 	return genericRefusedKey(m)

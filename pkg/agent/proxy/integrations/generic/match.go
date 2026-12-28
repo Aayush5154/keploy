@@ -292,7 +292,40 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 							dynBaseOptsReady = true
 						}
-						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(ctx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
+						writeCtx := ctx
+						var sbeWriteClaim *genericShapeBucketStoreClaim
+						if !exactIsUsed && !pause0Repeat {
+							claimEcho, claimEp, _, _ := getGenericDynamicEcho(mockDb)
+							claimEp = outsideWriteClaimEpoch(mockDb, claimEp)
+							writeCtx, sbeWriteClaim = withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+								if ctx != nil && ctx.Err() != nil {
+									return false
+								}
+								if !tryClaimOutsideServedOnDB(mockDb, cand) {
+									return false
+								}
+								if claimEcho != nil && !claimEcho.tryClaimOutsideWrite(claimEp, genericRefusedKey(cand)) {
+									unclaimOutsideServedOnDB(mockDb, cand)
+									return false
+								}
+								upd := *cand
+								upd.TestModeInfo.IsFiltered = false
+								upd.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+								if !consumeGenericMock(serving, mockDb, cand, &upd, true, false) {
+									if claimEcho != nil {
+										claimEcho.releaseOutsideWriteClaim(claimEp, genericRefusedKey(cand))
+									}
+									unclaimOutsideServedOnDB(mockDb, cand)
+									return false
+								}
+								if cache != nil {
+									cache.markUsed(cand.Name)
+								}
+								markOutsideServedOnDB(mockDb, cand)
+								return true
+							})
+						}
+						altMatched, altExhausted, altRefusePause, altExactSwitchOK, altBindings, altScope, altHasScope := matchOutsideChangedWrite(writeCtx, logger, mockDb, reqBuff, snap.pool, refused, cache, dynBaseOpts)
 						crossesAppStart := pause0Repeat && altMatched != nil && !isBeforeAppStartCutoff(altMatched, appStartCutoff)
 						allowExactDataRepeat := genericIsAtAppStart(mockDb, false) || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(matched))
 						if altRefusePause {
@@ -314,6 +347,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							} else {
 								outsideRefusePause = true
 							}
+						}
+						if sbeWriteClaim != nil && sbeWriteClaim.claimed != nil && sbeWriteClaim.claimed == matched {
+							outsideExhausted = true
 						}
 					}
 					if outsideRefusePause {
@@ -1170,7 +1206,46 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										bgPool = append(bgPool, snap.bgUnf...)
 									}
 									if len(bgPool) > 0 || len(integrations.SpentBackground(mockDb, models.GENERIC)) > 0 {
-										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWritePool(ctx, logger, mockDb, reqBuff, bgPool, true, "open_snap", formatNonExactExtraTag(len(nonExactOutsideBg)), refused, nil, dynBaseOpts)
+										bgClaimEcho, bgClaimEp, _, _ := getGenericDynamicEcho(mockDb)
+										bgClaimEp = outsideWriteClaimEpoch(mockDb, bgClaimEp)
+										bgWriteCtx, sbeBgClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+											if ctx != nil && ctx.Err() != nil {
+												return false
+											}
+											if !tryClaimOutsideServedOnDB(mockDb, cand) {
+												return false
+											}
+											if bgClaimEcho != nil && !bgClaimEcho.tryClaimOutsideWrite(bgClaimEp, genericRefusedKey(cand)) {
+												unclaimOutsideServedOnDB(mockDb, cand)
+												return false
+											}
+											upd := *cand
+											upd.TestModeInfo.IsFiltered = false
+											upd.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+											if !consumeGenericMock(serving, mockDb, cand, &upd, useOutsidePool, false) {
+												if bgClaimEcho != nil {
+													bgClaimEcho.releaseOutsideWriteClaim(bgClaimEp, genericRefusedKey(cand))
+												}
+												unclaimOutsideServedOnDB(mockDb, cand)
+												if nonExactWrite || shouldMarkBgGoneInSnap(mockDb, cand) {
+													snap.markGone(cand)
+												}
+												return false
+											}
+											if nonExactWrite || shouldMarkBgGoneInSnap(mockDb, cand) {
+												snap.markGone(cand)
+											}
+											markOutsideServedOnDB(mockDb, cand)
+											noteGenericBgServed(logger, mockDb, cand)
+											return true
+										})
+										bgMatched, bgExhausted, bgRefusePause, _, bgBindings, bgScope, bgHasScope := matchOutsideChangedWritePool(bgWriteCtx, logger, mockDb, reqBuff, bgPool, true, "open_snap", formatNonExactExtraTag(len(nonExactOutsideBg)), refused, nil, dynBaseOpts)
+										if sbeBgClaim.claimed != nil && sbeBgClaim.claimed == bgMatched {
+											bgExhausted = true
+											if bgClaimEcho != nil && bgHasScope && len(bgBindings) > 0 {
+												bgClaimEcho.recordBindings(bgClaimEp, bgScope, bgBindings)
+											}
+										}
 										if bgRefusePause {
 											if !isGenericNoReplyPublish(reqBuff, mode.amqpConfirmed) {
 												bgSnapRefuse = true
@@ -1239,7 +1314,31 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 								} else if fb < len(snap.bgUnf) {
 									if genericExactMatching(mockDb) && isReadReq() && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && isTDSReadPacketBuf(reqBuff) && hasOpenTestPresentPauseSchedule(mockDb) {
-										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, snap.bgUnf[fb:], snap.ownUnf, refused, dynBaseOpts, true); okRead {
+										openReadCtx, sbeReadClaim := withGenericShapeBucketStoreClaim(ctx, func(cand *models.Mock) bool {
+											if ctx != nil && ctx.Err() != nil {
+												return false
+											}
+											if !tryClaimOutsideServedOnDB(mockDb, cand) {
+												return false
+											}
+											upd := *cand
+											upd.TestModeInfo.IsFiltered = false
+											upd.TestModeInfo.SortOrder = pkg.GetNextSortNum()
+											if !consumeGenericMock(serving, mockDb, cand, &upd, useOutsidePool, false) {
+												unclaimOutsideServedOnDB(mockDb, cand)
+												echo.invalidateStagedSnapshot(snapScopeKey, gen)
+												return false
+											}
+											if shouldMarkBgGoneInSnap(mockDb, cand) {
+												snap.markGone(cand)
+											}
+											noteGenericBgServed(logger, mockDb, cand)
+											return true
+										})
+										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(openReadCtx, logger, mockDb, reqBuff, snap.bgUnf[fb:], snap.ownUnf, refused, dynBaseOpts, true); okRead {
+											if sbeReadClaim.claimed != nil && sbeReadClaim.claimed == chosenRead {
+												shouldConsumeRead = false
+											}
 											if shouldConsumeRead {
 												if err := ctx.Err(); err != nil {
 													return false, nil, err

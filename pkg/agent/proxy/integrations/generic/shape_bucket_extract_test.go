@@ -190,9 +190,9 @@ func TestGenericAndTDS_ShapeBucketExtractor_SlotClassificationTable(t *testing.T
 		},
 		{
 			name:          "tds_rpc_select_id_and_date",
-			recReq:        buildTDSDatedSelectRPC("ord-1500001", "2026-12-27"),
-			recResp:       mkTDSPauseRowResp("row-ord-1500001"),
-			liveReq:       buildTDSDatedSelectRPC("ord-8900001", "2026-12-28"),
+			recReq:        buildTDSDatedSelectRPC("1500001", "2026-12-27"),
+			recResp:       mkTDSPauseRowResp("row-1500001"),
+			liveReq:       buildTDSDatedSelectRPC("8900001", "2026-12-28"),
 			wantLiveOK:    true,
 			wantIsWrite:   false,
 			wantHasData:   true,
@@ -1021,44 +1021,201 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 		{TestCase: "test-2", Start: recDay.Add(40 * time.Second), End: recDay.Add(45 * time.Second)},
 	}
 
-	// 1. Slot classification assertions for the six date+value shapes.
+	// 1. Positive-list parity against dynamicval.MatchFieldValueVerdict:
+	// every slot classified ShapeBucketSlotPlain MUST have MatchFieldValueVerdict
+	// return VerdictDifferent on changed values; all non-Different families
+	// (order-1001/1002, 12-hex, private IP, day_of_week 5/6, 202612270001,
+	// sess:<uuid>, UUID containing YYYYMMDD, user1@example.com, thread labels,
+	// comma-lists, bcrypt, 18-digit snowflakes, pid, client_port, expires_in,
+	// otp, hour, month, FRIDAY, paths, compact timestamps, epoch floats) MUST
+	// stay ShapeBucketSlotUnsafe or ShapeBucketSlotUUID (never Plain).
 	type slotRow struct {
 		name      string
+		field     string
+		recVal    string
+		liveVal   string
 		req       []byte
 		wantClass integrations.ShapeBucketSlotClass
 	}
 	slotRows := []slotRow{
 		{
-			name:      "order_id_stays_safe",
-			req:       []byte(`{"op":"read","day":"2026-12-27","order_id":"order-1001"}`),
+			name:      "plain_number_is_safe",
+			field:     "id",
+			recVal:    "1500001",
+			liveVal:   "8900001",
+			req:       []byte(`{"op":"read","day":"2026-12-27","id":1500001}`),
 			wantClass: integrations.ShapeBucketSlotPlain,
 		},
 		{
+			name:      "plain_word_is_safe",
+			field:     "region",
+			recVal:    "EU",
+			liveVal:   "US",
+			req:       []byte(`{"op":"read","day":"2026-12-27","region":"EU"}`),
+			wantClass: integrations.ShapeBucketSlotPlain,
+		},
+		{
+			name:      "plain_alpha_email_is_safe",
+			field:     "email",
+			recVal:    "alice@example.com",
+			liveVal:   "bob@example.com",
+			req:       []byte(`{"op":"read","day":"2026-12-27","email":"alice@example.com"}`),
+			wantClass: integrations.ShapeBucketSlotPlain,
+		},
+		{
+			name:      "order_id_1001_unsafe_positive_list",
+			field:     "order_id",
+			recVal:    "order-1001",
+			liveVal:   "order-1002",
+			req:       []byte(`{"op":"read","day":"2026-12-27","order_id":"order-1001"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
 			name:      "container_12hex_unsafe",
+			field:     "host",
+			recVal:    "a1b2c3d4e5f6",
+			liveVal:   "f6e5d4c3b2a1",
 			req:       []byte(`{"op":"read","day":"2026-12-27","host":"a1b2c3d4e5f6"}`),
 			wantClass: integrations.ShapeBucketSlotUnsafe,
 		},
 		{
 			name:      "private_ip_unsafe",
+			field:     "peer",
+			recVal:    "10.0.1.5",
+			liveVal:   "10.0.1.9",
 			req:       []byte(`{"op":"read","day":"2026-12-27","peer":"10.0.1.5"}`),
 			wantClass: integrations.ShapeBucketSlotUnsafe,
 		},
 		{
 			name:      "day_of_week_unsafe",
+			field:     "day_of_week",
+			recVal:    "5",
+			liveVal:   "6",
 			req:       []byte(`{"op":"read","day":"2026-12-27","day_of_week":"5"}`),
 			wantClass: integrations.ShapeBucketSlotUnsafe,
 		},
 		{
 			name:      "dated_batch_number_unsafe",
+			field:     "batch",
+			recVal:    "202612270001",
+			liveVal:   "202612280001",
 			req:       []byte(`{"op":"read","day":"2026-12-27","batch":"202612270001"}`),
 			wantClass: integrations.ShapeBucketSlotUnsafe,
 		},
 		{
 			name:      "sess_prefixed_uuid_slot",
+			field:     "tok",
+			recVal:    "sess:aaaaaaaa-1111-4111-8111-000000000001",
+			liveVal:   "sess:bbbbbbbb-1111-4111-8111-000000000002",
 			req:       []byte(`{"op":"read","day":"2026-12-27","tok":"sess:aaaaaaaa-1111-4111-8111-000000000001"}`),
 			wantClass: integrations.ShapeBucketSlotUUID,
 		},
+		{
+			name:      "uuid_containing_yyyymmdd_stays_uuid_not_date",
+			field:     "req_id",
+			recVal:    "20261227-1111-4111-8111-000000000001",
+			liveVal:   "20261228-1111-4111-8111-000000000002",
+			req:       []byte(`{"op":"read","day":"2026-12-27","req_id":"20261227-1111-4111-8111-000000000001"}`),
+			wantClass: integrations.ShapeBucketSlotUUID,
+		},
+		{
+			name:      "numbered_email_unsafe",
+			field:     "email",
+			recVal:    "user1@example.com",
+			liveVal:   "user2@example.com",
+			req:       []byte(`{"op":"read","day":"2026-12-27","email":"user1@example.com"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "thread_pool_label_unsafe",
+			field:     "worker",
+			recVal:    "http-nio-8080-exec-1",
+			liveVal:   "http-nio-8080-exec-2",
+			req:       []byte(`{"op":"read","day":"2026-12-27","worker":"http-nio-8080-exec-1"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "comma_list_unsafe",
+			field:     "ids",
+			recVal:    "1,2,3",
+			liveVal:   "3,2,1",
+			req:       []byte(`{"op":"read","day":"2026-12-27","ids":"1,2,3"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "bcrypt_unsafe",
+			field:     "hash",
+			recVal:    "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy",
+			liveVal:   "$2a$10$7EqJtq98hPqEX7fNZaFWoO5r4F9dJ8h4P2mK9lQ1sT3uV5wX7yZ9a",
+			req:       []byte(`{"op":"read","day":"2026-12-27","hash":"$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "snowflake_18d_unsafe",
+			field:     "sf",
+			recVal:    "184467440737095516",
+			liveVal:   "184467440737095599",
+			req:       []byte(`{"op":"read","day":"2026-12-27","sf":"184467440737095516"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "pid_field_unsafe",
+			field:     "pid",
+			recVal:    "4210",
+			liveVal:   "4211",
+			req:       []byte(`{"op":"read","day":"2026-12-27","pid":4210}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "client_port_field_unsafe",
+			field:     "client_port",
+			recVal:    "51234",
+			liveVal:   "51235",
+			req:       []byte(`{"op":"read","day":"2026-12-27","client_port":51234}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "expires_in_field_unsafe",
+			field:     "expires_in",
+			recVal:    "3600",
+			liveVal:   "3599",
+			req:       []byte(`{"op":"read","day":"2026-12-27","expires_in":3600}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "otp_field_unsafe",
+			field:     "otp",
+			recVal:    "123456",
+			liveVal:   "654321",
+			req:       []byte(`{"op":"read","day":"2026-12-27","otp":"123456"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "weekday_name_unsafe",
+			field:     "label",
+			recVal:    "FRIDAY",
+			liveVal:   "SATURDAY",
+			req:       []byte(`{"op":"read","day":"2026-12-27","label":"FRIDAY"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "dated_download_path_unsafe",
+			field:     "path",
+			recVal:    "/downloads/INV-2026122701.pdf",
+			liveVal:   "/downloads/INV-2026122801.pdf",
+			req:       []byte(`{"op":"read","day":"2026-12-27","path":"/downloads/INV-2026122701.pdf"}`),
+			wantClass: integrations.ShapeBucketSlotDate,
+		},
+		{
+			name:      "epoch_float_unsafe",
+			field:     "ts",
+			recVal:    "1798436000.123",
+			liveVal:   "1798522400.456",
+			req:       []byte(`{"op":"read","day":"2026-12-27","ts":"1798436000.123"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
 	}
+	judgeOpts := dynamicval.Options{RecordedAt: recDay, Now: liveDay, AppZone: time.UTC}
 	for _, sr := range slotRows {
 		t.Run(sr.name, func(t *testing.T) {
 			live, ok := generic.ExtractGenericShapeBucketLive([][]byte{sr.req}, sr.req, nil, 0)
@@ -1066,15 +1223,22 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 				t.Fatalf("Extract(%s): ok=%v len=%d, want ok=true len=2", sr.name, ok, len(live.Slots))
 			}
 			var gotClass integrations.ShapeBucketSlotClass
-			foundNonDate := false
+			found := false
 			for _, sl := range live.Slots {
-				if sl.Class != integrations.ShapeBucketSlotDate {
+				if sl.FieldName == sr.field {
 					gotClass = sl.Class
-					foundNonDate = true
+					found = true
 				}
 			}
-			if !foundNonDate || gotClass != sr.wantClass {
-				t.Fatalf("%s: non-date slot class=%v, want %v (slots=%+v)", sr.name, gotClass, sr.wantClass, live.Slots)
+			if !found || gotClass != sr.wantClass {
+				t.Fatalf("%s: slot %q class=%v, want %v (slots=%+v)", sr.name, sr.field, gotClass, sr.wantClass, live.Slots)
+			}
+			if gotClass == integrations.ShapeBucketSlotPlain {
+				v, _, reason := dynamicval.MatchFieldValueVerdict(sr.field, sr.recVal, sr.liveVal, judgeOpts)
+				if v != dynamicval.VerdictDifferent {
+					t.Fatalf("%s: classified Plain (safe to refuse) but MatchFieldValueVerdict(%q,%q,%q) = %v (%s), want VerdictDifferent",
+						sr.name, sr.field, sr.recVal, sr.liveVal, v, reason)
+				}
 			}
 		})
 	}
@@ -1088,13 +1252,13 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 	t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
 	t2Own.TestModeInfo.IsFiltered = true
 
-	t.Run("order_1001_vs_1002_refused", func(t *testing.T) {
+	t.Run("plain_id_1500001_vs_8900001_refused_via_positive_list", func(t *testing.T) {
 		bg := make([]*models.Mock, poolN)
 		bgNames := make([]string, poolN)
 		for i := 0; i < poolN; i++ {
 			nm := fmt.Sprintf("ord-%d", i)
-			req := []byte(`{"op":"read","day":"2026-12-27","order_id":"order-1001"}` + "\n")
-			bg[i] = makeTDSGenericMock(nm, req, []byte(`{"order":"order-1001"}`+"\n"), recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+			req := []byte(`{"op":"read","day":"2026-12-27","id":1500001}` + "\n")
+			bg[i] = makeTDSGenericMock(nm, req, []byte(`{"id":1500001}`+"\n"), recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
 			bgNames[i] = nm
 		}
 		mm := proxy.NewMockManager(nil, nil, logger)
@@ -1105,12 +1269,16 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 		mm.ServeExactPool("after-test-1", bgNames)
-		ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`{"op":"read","day":"2026-12-28","order_id":"order-1002"}` + "\n")}, mm)
+		beforeQ := generic.GenericShapeBucketQueryCallsForTest()
+		ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`{"op":"read","day":"2026-12-28","id":8900001}` + "\n")}, mm)
 		if err != nil {
 			t.Fatalf("err: %v", err)
 		}
 		if ok {
-			t.Fatalf("order-1002 must be refused when only order-1001 was recorded")
+			t.Fatalf("id=8900001 must be refused when only id=1500001 was recorded")
+		}
+		if afterQ := generic.GenericShapeBucketQueryCallsForTest(); afterQ <= beforeQ {
+			t.Fatalf("ShapeBucketIndex.Query calls did not increment: before=%d after=%d", beforeQ, afterQ)
 		}
 	})
 

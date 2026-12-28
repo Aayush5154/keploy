@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"hash/fnv"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -763,28 +762,27 @@ func classifyRawGenericSlots(
 			out[i] = sl
 			continue
 		}
-		if isGenericSlotDate(trimmed) {
-			sl.Class = integrations.ShapeBucketSlotDate
-			out[i] = sl
-			continue
-		}
+		// Check UUID (including embedded/prefixed UUIDs like "sess:<uuid>")
+		// BEFORE calendar dates so a random UUID containing an accidental
+		// 8-digit YYYYMMDD run is never misclassified as ShapeBucketSlotDate.
 		if rs.isGUID || isTDSValueUUIDCandidate(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) || genericContainsEmbeddedUUID(trimmed) {
 			sl.Class = integrations.ShapeBucketSlotUUID
 			out[i] = sl
 			continue
 		}
-		if isGenericSlotAlwaysUnsafe(rs.fieldName, trimmed) {
-			sl.Class = integrations.ShapeBucketSlotUnsafe
+		if isGenericSlotDate(trimmed) {
+			sl.Class = integrations.ShapeBucketSlotDate
 			out[i] = sl
 			continue
 		}
-		// SQL Server bare-receipt writes without a UUID (e.g. INSERT INTO log
-		// (id, created_at) VALUES ('log-1600000', '2026-12-27') or INSERT INTO
-		// audit (n) VALUES (1600000) returning only a TDS DONE receipt) are
-		// answered by 3.13.23 unless a business column (amount, email, customer,
-		// status, etc.) differs. When a UUID is ALSO present, any second changed
-		// value (amount, email, text, number) stays SAFE in every state.
-		if isTDS && isWrite && isTDSBareReceiptRec && !hasUUIDSlot && isTDSBareReceiptIDSlot(rs.fieldName, trimmed) {
+		// Positive-list default: refuse ONLY values that the shared judge
+		// (dynamicval.MatchFieldValueVerdict) provably calls VerdictDifferent.
+		// Unsafe field names, measured numbers, TDS bare-receipt ID slots, and
+		// any value outside the positive scalar list stay ShapeBucketSlotUnsafe.
+		if isGenericUnsafeFieldName(rs.fieldName) ||
+			dynamicval.IsMeasuredEqualValue(rs.fieldName, trimmed) ||
+			(isTDS && isWrite && isTDSBareReceiptRec && !hasUUIDSlot && isTDSBareReceiptIDSlot(rs.fieldName, trimmed)) ||
+			!isGenericPositiveSafeScalar(trimmed) {
 			sl.Class = integrations.ShapeBucketSlotUnsafe
 			out[i] = sl
 			continue
@@ -825,70 +823,159 @@ func isGenericEpochDigits(s string) bool {
 	return p2 >= 15 && p2 <= 22
 }
 
-func isGenericSlotAlwaysUnsafe(fieldName, trimmed string) bool {
-	if trimmed == "" {
+// isGenericPositiveSafeScalar implements a strict positive allowlist of scalar
+// values for which dynamicval.MatchFieldValueVerdict provably returns
+// VerdictDifferent when changed (in a non-unsafe field). Everything outside
+// this list (hyphenated IDs like order-1001, 12-hex container IDs, private IPs,
+// weekdays/months, dated batches, 18-digit snowflakes, user1@example.com,
+// thread labels, comma-lists, paths, bcrypt, epoch floats, etc.) defaults to
+// ShapeBucketSlotUnsafe so the index never causes a false refusal.
+func isGenericPositiveSafeScalar(trimmed string) bool {
+	if trimmed == "" || len(trimmed) > 64 {
 		return false
 	}
-	if dynamicval.IsMeasuredEqualValue(fieldName, trimmed) {
+	if isGenericPositivePlainNumber(trimmed) {
 		return true
 	}
-	if isGenericUnsafeFieldName(fieldName) {
+	if isGenericPositivePlainWords(trimmed) {
 		return true
 	}
-	if isGenericEpochDigits(trimmed) {
-		return true
-	}
-	if isGenericHexContainerID(trimmed) || isGenericPrivateIP(trimmed) || isGenericDatedBatchNumber(trimmed) {
-		return true
-	}
-	if dynamicval.IsULID(trimmed) || dynamicval.IsKSUID(trimmed) ||
-		dynamicval.IsHighEntropyOpaqueToken(trimmed) || dynamicval.IsBase64Token(trimmed) {
+	if isGenericPositivePlainEmail(trimmed) {
 		return true
 	}
 	return false
 }
 
-func isGenericHexContainerID(s string) bool {
-	if len(s) != 12 && len(s) != 24 && len(s) != 64 {
+// isGenericPositivePlainNumber matches short plain decimal integers/floats
+// (-?[0-9]{1,9} or -?[0-9]{1,9}.[0-9]{1,6}) while excluding 8-digit YYYYMMDD
+// dates and >=10-digit epochs/snowflakes/batches.
+func isGenericPositivePlainNumber(s string) bool {
+	if s == "" {
 		return false
 	}
-	hasDig, hasAlpha := false, false
+	start := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		start = 1
+	}
+	dot := -1
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if c == '.' {
+			if dot >= 0 {
+				return false
+			}
+			dot = i
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	intPart := s[start:]
+	if dot >= 0 {
+		intPart = s[start:dot]
+		fracPart := s[dot+1:]
+		if len(fracPart) == 0 || len(fracPart) > 6 {
+			return false
+		}
+	}
+	if len(intPart) == 0 || len(intPart) > 9 {
+		return false
+	}
+	if len(intPart) > 1 && intPart[0] == '0' {
+		return false
+	}
+	if dot < 0 && start == 0 && len(intPart) == 8 {
+		y := int(intPart[0]-'0')*1000 + int(intPart[1]-'0')*100 + int(intPart[2]-'0')*10 + int(intPart[3]-'0')
+		m := int(intPart[4]-'0')*10 + int(intPart[5]-'0')
+		d := int(intPart[6]-'0')*10 + int(intPart[7]-'0')
+		if y >= 1970 && y <= 2199 && m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+			return false
+		}
+	}
+	return true
+}
+
+// isGenericPositivePlainWords matches 1..3 space-separated pure ASCII
+// alphabetic words (<= 32 bytes), excluding English weekday/month names and
+// null/nil sentinels so clock-weekday/month texts never false-refuse.
+func isGenericPositivePlainWords(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	words := 1
+	prevSpace := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if c >= '0' && c <= '9' {
-			hasDig = true
-		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-			hasAlpha = true
-		} else {
+		if c == ' ' {
+			if i == 0 || i == len(s)-1 || prevSpace {
+				return false
+			}
+			words++
+			if words > 3 {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		prevSpace = false
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 			return false
 		}
 	}
-	return hasDig && hasAlpha
-}
-
-func isGenericPrivateIP(s string) bool {
-	addr, err := netip.ParseAddr(s)
-	if err != nil {
-		return false
-	}
-	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
-}
-
-// isGenericDatedBatchNumber catches compact YYYYMMDD + sequence digit tokens
-// (e.g. "202612270001") that carry an embedded calendar date prefix.
-func isGenericDatedBatchNumber(s string) bool {
-	if len(s) < 10 || len(s) > 20 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
+	for _, w := range strings.Split(strings.ToLower(s), " ") {
+		switch w {
+		case "null", "nil",
+			"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+			"mon", "tue", "wed", "thu", "fri", "sat", "sun",
+			"january", "february", "march", "april", "may", "june",
+			"july", "august", "september", "october", "november", "december",
+			"jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec":
 			return false
 		}
 	}
-	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
-	m := int(s[4]-'0')*10 + int(s[5]-'0')
-	d := int(s[6]-'0')*10 + int(s[7]-'0')
-	return y >= 1970 && y <= 2199 && m >= 1 && m <= 12 && d >= 1 && d <= 31
+	return true
+}
+
+// isGenericPositivePlainEmail matches strictly alphabetic local@domain.tld
+// emails (zero digits) so dynamicval's isStrictPlainWordEmailPair always
+// returns VerdictDifferent, while numbered emails (user1@example.com) stay
+// ShapeBucketSlotUnsafe.
+func isGenericPositivePlainEmail(s string) bool {
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at >= len(s)-3 || strings.IndexByte(s[at+1:], '@') >= 0 {
+		return false
+	}
+	local := s[:at]
+	dom := s[at+1:]
+	for i := 0; i < len(local); i++ {
+		c := local[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '.' {
+			return false
+		}
+	}
+	if local[0] == '.' || local[len(local)-1] == '.' {
+		return false
+	}
+	parts := strings.Split(dom, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) == 0 {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // genericContainsEmbeddedUUID catches prefixed/delimited UUID tokens such as
@@ -899,7 +986,8 @@ func genericContainsEmbeddedUUID(s string) bool {
 	}
 	for i := 0; i+36 <= len(s); i++ {
 		if s[i+8] == '-' && s[i+13] == '-' && s[i+18] == '-' && s[i+23] == '-' {
-			if dynamicval.IsUUID(s[i : i+36]) {
+			sub := s[i : i+36]
+			if isTDSValueUUIDCandidate(sub) || dynamicval.IsUUID(sub) {
 				return true
 			}
 		}
@@ -918,9 +1006,16 @@ func isGenericUnsafeFieldName(fieldName string) bool {
 		"elapsed", "elapsed_ms", "elapsedms", "took", "took_ms", "tookms",
 		"response_ms", "responsems", "ms", "ns", "us",
 		"cpu", "cpu_pct", "memory", "mem_mb", "rss", "rss_mb",
-		"day_of_week", "dayofweek", "weekday", "dow",
+		"day_of_week", "dayofweek", "weekday", "dow", "hour", "minute", "second", "month", "day_of_year",
+		"pid", "proc_id", "process_id", "tid", "thread_id", "thread", "worker", "host", "hostname",
+		"port", "client_port", "src_port", "source_port", "ephemeral_port",
+		"expires_in", "expiresin", "ttl", "max_age", "maxage", "countdown",
+		"otp", "code", "pin", "verification_code", "verify_code", "totp",
+		"tz", "timezone", "time_zone", "offset", "utc_offset",
+		"deployment_id", "deploymentid",
 		"seq", "sequence", "seq_id", "seqid",
-		"nonce", "trace", "trace_id", "traceid", "span", "span_id", "spanid",
+		"nonce", "msg_random", "random",
+		"trace", "trace_id", "traceid", "span", "span_id", "spanid",
 		"request_id", "requestid", "req_id", "reqid",
 		"correlation_id", "correlationid", "idempotency_key", "idempotencykey",
 		"etag", "version", "generation":

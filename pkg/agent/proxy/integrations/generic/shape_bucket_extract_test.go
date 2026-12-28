@@ -1061,7 +1061,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 	}
 	for _, sr := range slotRows {
 		t.Run(sr.name, func(t *testing.T) {
-			live, ok := generic.ExtractGenericShapeBucketLiveForTest([][]byte{sr.req}, sr.req, 0)
+			live, ok := generic.ExtractGenericShapeBucketLive([][]byte{sr.req}, sr.req, nil, 0)
 			if !ok || len(live.Slots) != 2 {
 				t.Fatalf("Extract(%s): ok=%v len=%d, want ok=true len=2", sr.name, ok, len(live.Slots))
 			}

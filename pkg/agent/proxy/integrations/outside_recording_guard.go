@@ -1,10 +1,13 @@
 package integrations
 
 import (
+	"net/url"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 // OutsideEveryTestRecordingChecker is an optional MockMemDb capability
@@ -270,6 +273,14 @@ const (
 	// outside-every-test recording on VerdictUnclear / VerdictDifferent,
 	// identical to reads.
 	OutsideRecordingWriteRefuse
+
+	// OutsideRecordingWriteRefuseLockName refuses a non-app-minted
+	// (VerdictUnclear / VerdictDifferent) lock-name / lock-key predicate
+	// mismatch in EVERY state -- including against an open test's own
+	// recordings (own == true) and at app start (BeforeFirstTest == true) --
+	// while still allowing markedNoise and VerdictAppMinted (clock timestamps,
+	// app-minted UUID/ULID/16+ hex lock keys, and admitted lock-owner diffs).
+	OutsideRecordingWriteRefuseLockName
 )
 
 // outsideRecordingWritePolicyFor returns the default per-protocol write policy
@@ -329,6 +340,346 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 	}
 	if OutsideUsedBetween(db, mk.Name) {
 		return true
+	}
+	return false
+}
+
+// IsKnownLockTableName reports whether table (optionally schema-qualified or
+// quoted, e.g. `"public"."shedlock"` or `` `job_locks` ``) names a known
+// distributed lock or lease table/collection/set. Ordinary table names that
+// happen to contain "lock" as a substring (such as "blocks", "clocks",
+// "stocks", or "unlock") return false.
+func IsKnownLockTableName(table string) bool {
+	t := strings.TrimSpace(table)
+	if t == "" {
+		return false
+	}
+	t = strings.TrimRight(t, ";,)")
+	if dot := strings.LastIndexByte(t, '.'); dot >= 0 && dot+1 < len(t) {
+		t = t[dot+1:]
+	}
+	t = strings.ToLower(strings.Trim(t, "\"`';()[] "))
+	if t == "" {
+		return false
+	}
+	switch t {
+	case "shedlock", "shedlocks", "shed_lock", "shed_locks",
+		"distributed_lock", "distributed_locks",
+		"job_lock", "job_locks",
+		"scheduler_lock", "scheduler_locks",
+		"leader_lock", "leader_locks",
+		"lease_lock", "lease_locks",
+		"cron_lock", "cron_locks",
+		"task_lock", "task_locks",
+		"locks", "leases":
+		return true
+	}
+	return strings.HasPrefix(t, "qrtz_") ||
+		strings.HasPrefix(t, "quartz_") ||
+		strings.Contains(t, "shedlock") ||
+		strings.HasSuffix(t, "_locks") ||
+		strings.HasSuffix(t, "_lock") ||
+		strings.HasSuffix(t, "_leases") ||
+		strings.HasSuffix(t, "_lease")
+}
+
+// IsKnownLockOwnerFieldName reports whether field identifies a distributed
+// lock/lease owner column (pod, container, host, instance) rather than a lock
+// identity name/key. Used by callers evaluating a differing field on a known
+// lock recording so pod/owner changes stay allowed while lock-name mismatches
+// are refused via OutsideRecordingWriteRefuseLockName.
+func IsKnownLockOwnerFieldName(field string) bool {
+	raw := strings.ToLower(strings.TrimSpace(field))
+	if raw == "" {
+		return false
+	}
+	if idx := strings.IndexByte(raw, '['); idx > 0 {
+		raw = raw[:idx]
+	}
+	raw = strings.NewReplacer(`"`, "", "`", "", "'", "").Replace(raw)
+	if raw == "" {
+		return false
+	}
+	leaf := raw
+	if dot := strings.LastIndexAny(raw, "./"); dot >= 0 && dot+1 < len(raw) {
+		leaf = raw[dot+1:]
+	}
+	switch leaf {
+	case "locked_by", "lockedby",
+		"lock_owner", "lockowner",
+		"lock_holder", "lockholder",
+		"lock_host", "lockhost",
+		"lease_holder", "leaseholder",
+		"lease_owner", "leaseowner",
+		"holder_identity", "holderidentity",
+		"scheduler_instance_id", "sched_instance_id",
+		"quartz_instance_name", "shedlock_locked_by",
+		"lock_instance_name",
+		"instance_name", "instancename",
+		"instance_id", "instanceid",
+		"owner", "owner_id", "holder",
+		"host", "hostname", "host_name",
+		"node", "node_id", "node_name",
+		"worker", "worker_id", "worker_name",
+		"pod", "pod_name", "container_id":
+		return true
+	}
+	return false
+}
+
+// sqlTargetTableForLockGuard extracts the primary target table from a SQL
+// statement (UPDATE, INSERT INTO, DELETE FROM, SELECT ... FROM) without
+// allocating a full AST.
+func sqlTargetTableForLockGuard(sqlText string) string {
+	s := strings.TrimSpace(sqlText)
+	if s == "" {
+		return ""
+	}
+	// Limit scan to the leading header of the SQL statement.
+	if len(s) > 512 {
+		s = s[:512]
+	}
+	fields := strings.Fields(s)
+	if len(fields) < 2 {
+		return ""
+	}
+	verb := strings.ToLower(fields[0])
+	switch verb {
+	case "update":
+		idx := 1
+		if idx < len(fields) && strings.EqualFold(fields[idx], "only") {
+			idx++
+		}
+		if idx < len(fields) && strings.EqualFold(fields[idx], "ignore") {
+			idx++
+		}
+		if idx < len(fields) {
+			return trimSQLTableToken(fields[idx])
+		}
+	case "insert", "replace":
+		for i := 1; i < len(fields) && i <= 4; i++ {
+			if strings.EqualFold(fields[i], "into") && i+1 < len(fields) {
+				return trimSQLTableToken(fields[i+1])
+			}
+		}
+		return trimSQLTableToken(fields[1])
+	case "delete":
+		for i := 1; i < len(fields) && i <= 4; i++ {
+			if strings.EqualFold(fields[i], "from") && i+1 < len(fields) {
+				return trimSQLTableToken(fields[i+1])
+			}
+		}
+	case "select":
+		for i := 1; i+1 < len(fields); i++ {
+			if strings.EqualFold(fields[i], "from") {
+				return trimSQLTableToken(fields[i+1])
+			}
+		}
+	}
+	return ""
+}
+
+func trimSQLTableToken(tok string) string {
+	if idx := strings.IndexByte(tok, '('); idx >= 0 {
+		tok = tok[:idx]
+	}
+	return strings.Trim(tok, "\"`';,")
+}
+
+func isLockHTTPPath(rawURL string) bool {
+	if rawURL == "" {
+		return false
+	}
+	path := rawURL
+	if strings.Contains(rawURL, "://") {
+		if u, err := url.Parse(rawURL); err == nil {
+			path = u.Path
+		}
+	} else if q := strings.IndexByte(rawURL, '?'); q >= 0 {
+		path = rawURL[:q]
+	}
+	if path == "" {
+		return false
+	}
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	for i, seg := range segs {
+		low := strings.ToLower(seg)
+		switch low {
+		case "locks", "lock", "leases", "lease", "shedlock", "shedlocks":
+			if i+1 < len(segs) && segs[i+1] != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isLockGRPCPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	low := strings.ToLower(p)
+	if isLockHTTPPath(low) {
+		return true
+	}
+	return strings.Contains(low, "lockservice") ||
+		strings.Contains(low, "leaseservice") ||
+		strings.Contains(low, "shedlock") ||
+		strings.Contains(low, "/acquirelock") ||
+		strings.Contains(low, "/renewlock") ||
+		strings.Contains(low, "/releaselock") ||
+		strings.Contains(low, "/heartbeatlock") ||
+		strings.Contains(low, "/acquirelease") ||
+		strings.Contains(low, "/renewlease") ||
+		strings.Contains(low, "/releaselease")
+}
+
+func mongoSectionHasKnownLockCollection(sec string) bool {
+	if sec == "" {
+		return false
+	}
+	for _, op := range []string{`"update"`, `"findAndModify"`, `"findandmodify"`, `"insert"`, `"delete"`, `"find"`} {
+		idx := strings.Index(sec, op)
+		if idx < 0 {
+			continue
+		}
+		rest := sec[idx+len(op):]
+		colon := strings.IndexByte(rest, ':')
+		if colon < 0 {
+			continue
+		}
+		rest = strings.TrimSpace(rest[colon+1:])
+		if len(rest) < 2 || rest[0] != '"' {
+			continue
+		}
+		end := strings.IndexByte(rest[1:], '"')
+		if end <= 0 {
+			continue
+		}
+		if IsKnownLockTableName(rest[1 : 1+end]) {
+			return true
+		}
+	}
+	return false
+}
+
+func genericPayloadHasLockTarget(data string) bool {
+	if data == "" {
+		return false
+	}
+	if len(data) > 512 {
+		data = data[:512]
+	}
+	if tbl := sqlTargetTableForLockGuard(data); tbl != "" && IsKnownLockTableName(tbl) {
+		return true
+	}
+	low := strings.ToLower(data)
+	for _, marker := range []string{"lock:", "locks:", "lease:", "leases:", "shedlock:", "/locks/", "/leases/"} {
+		if idx := strings.Index(low, marker); idx >= 0 {
+			if idx == 0 {
+				return true
+			}
+			prev := low[idx-1]
+			if prev == '\n' || prev == '\r' || prev == ' ' || prev == '\t' || prev == '"' || prev == '\'' || prev == '$' || prev == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsKnownLockRecording reports whether mk records a call against a known
+// distributed lock or lease table/collection/path/key across SQL, HTTP/1.1,
+// HTTP/2, gRPC, MongoDB, and generic/KV protocols.
+func IsKnownLockRecording(mk *models.Mock) bool {
+	if mk == nil {
+		return false
+	}
+	if mk.Spec.PostgresV3 != nil && mk.Spec.PostgresV3.Query != nil {
+		q := mk.Spec.PostgresV3.Query
+		for _, rel := range q.Relations {
+			if IsKnownLockTableName(rel) {
+				return true
+			}
+		}
+		if tbl := sqlTargetTableForLockGuard(q.SQLNormalized); tbl != "" && IsKnownLockTableName(tbl) {
+			return true
+		}
+	}
+	for i := range mk.Spec.MySQLRequests {
+		switch msg := mk.Spec.MySQLRequests[i].Message.(type) {
+		case *mysql.QueryPacket:
+			if msg != nil {
+				if tbl := sqlTargetTableForLockGuard(msg.Query); tbl != "" && IsKnownLockTableName(tbl) {
+					return true
+				}
+			}
+		case *mysql.StmtPreparePacket:
+			if msg != nil {
+				if tbl := sqlTargetTableForLockGuard(msg.Query); tbl != "" && IsKnownLockTableName(tbl) {
+					return true
+				}
+			}
+		}
+	}
+	if mk.Spec.HTTPReq != nil && isLockHTTPPath(mk.Spec.HTTPReq.URL) {
+		return true
+	}
+	if mk.Spec.HTTP2Req != nil && isLockHTTPPath(mk.Spec.HTTP2Req.URL) {
+		return true
+	}
+	if mk.Spec.GRPCReq != nil {
+		if p := mk.Spec.GRPCReq.Headers.PseudoHeaders[":path"]; isLockGRPCPath(p) {
+			return true
+		}
+	}
+	for i := range mk.Spec.MongoRequests {
+		switch msg := mk.Spec.MongoRequests[i].Message.(type) {
+		case *models.MongoOpMessage:
+			if msg != nil {
+				for _, sec := range msg.Sections {
+					if mongoSectionHasKnownLockCollection(sec) {
+						return true
+					}
+				}
+			}
+		case *models.MongoOpUpdate:
+			if msg != nil && IsKnownLockTableName(msg.FullCollectionName) {
+				return true
+			}
+		case *models.MongoOpInsert:
+			if msg != nil && IsKnownLockTableName(msg.FullCollectionName) {
+				return true
+			}
+		case *models.MongoOpQuery:
+			if msg != nil && IsKnownLockTableName(msg.FullCollectionName) {
+				return true
+			}
+		}
+	}
+	if len(mk.Spec.Metadata) > 0 {
+		for _, k := range []string{"table", "collection", "set", "lock_table"} {
+			if v := mk.Spec.Metadata[k]; v != "" && IsKnownLockTableName(v) {
+				return true
+			}
+		}
+		for _, k := range []string{"query", "sql"} {
+			if v := mk.Spec.Metadata[k]; v != "" {
+				if tbl := sqlTargetTableForLockGuard(v); tbl != "" && IsKnownLockTableName(tbl) {
+					return true
+				}
+			}
+		}
+		if p := mk.Spec.Metadata["path"]; isLockHTTPPath(p) {
+			return true
+		}
+	}
+	for i := range mk.Spec.GenericRequests {
+		for j := range mk.Spec.GenericRequests[i].Message {
+			if genericPayloadHasLockTarget(mk.Spec.GenericRequests[i].Message[j].Data) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -401,6 +752,7 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if markedNoise {
 		return true
 	}
+	explicitLockName := len(writePolicy) > 0 && writePolicy[0] == OutsideRecordingWriteRefuseLockName
 	inTest := inOpenTestForOutsideGuard(db)
 	own := inTest && ownedByOpenTestForOutsideGuard(db, mk)
 	outside := IsOutsideEveryTestRecording(db, mk)
@@ -411,6 +763,9 @@ func AllowOutsideRecordingChangedValueWithKind(
 	if !isWrite {
 		if verdict == dynamicval.VerdictAppMinted && kind == dynamicval.KindTimestamp {
 			return true
+		}
+		if (explicitLockName || IsKnownLockRecording(mk)) && verdict != dynamicval.VerdictAppMinted {
+			return false
 		}
 		if own {
 			if mk.Kind == outsideGuardKindZooKeeper {
@@ -431,6 +786,9 @@ func AllowOutsideRecordingChangedValueWithKind(
 	}
 	if verdict == dynamicval.VerdictAppMinted {
 		return true
+	}
+	if explicitLockName {
+		return false
 	}
 	if own {
 		return true

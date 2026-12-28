@@ -196,8 +196,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	dynBaseOptsReady := false
 	var refused map[any]struct{}
 	const maxNonExactSnapRetries = 512
+	const maxRepeatableBgReadClaimRetries = 64
 	attempt := 0
 	snapRetries := 0
+	repeatableBgReadRetries := 0
 	transientConsumeRetries := 0
 	reqKey := sentKey(reqBuff)
 	for {
@@ -1515,6 +1517,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 													repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, genericOutsideMockBelongsToNoTest(mockDb, chosenRead))
 													if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
 														if repeatableBgRead {
+															if repeatableBgReadRetries < maxRepeatableBgReadClaimRetries {
+																repeatableBgReadRetries++
+																attempt = 0
+																continue
+															}
 															finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 															return true, respRead, nil
 														}
@@ -2524,6 +2531,10 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, false)
 										if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
 											if repeatableBgRead {
+												if repeatableBgReadRetries < maxRepeatableBgReadClaimRetries {
+													repeatableBgReadRetries++
+													continue
+												}
 												finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 												return true, respRead, nil
 											}
@@ -2798,7 +2809,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									}
 									repeatableBgRead := isGenericRepeatableBgRead(chosenRead, true, false)
 									if !tryClaimOutsideServedOnDB(mockDb, chosenRead) {
-										if !repeatableBgRead {
+										if repeatableBgRead {
+											if repeatableBgReadRetries < maxRepeatableBgReadClaimRetries {
+												repeatableBgReadRetries++
+												continue
+											}
+										} else {
+											markRefused(&refused, chosenRead)
 											continue
 										}
 									} else {

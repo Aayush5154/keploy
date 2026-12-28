@@ -65,7 +65,28 @@ const (
 	ShapeBucketClaimSkipCaller
 	// ShapeBucketClaimStop stops scanning immediately without marking recIdx spent.
 	ShapeBucketClaimStop
+	// ShapeBucketClaimSkipHidden means recIdx is hidden from this caller (for
+	// example, recorded inside a test window while the caller is between tests,
+	// or app-start hidden). Leaves recIdx unspent for other callers and does NOT
+	// count toward ClaimOpts.MaxLooks. If a call encounters ONLY hidden rows
+	// (zero visible looks) and exhausts candidates or hits the bounded hidden
+	// skip safety cap, ClaimNextOrderedDetailed returns
+	// ShapeBucketClaimOutcomeNotUsable (undecided) rather than WindowEnded.
+	ShapeBucketClaimSkipHidden
 )
+
+const shapeBucketDefaultMaxHiddenSkips = 4096
+
+func shapeBucketMaxHiddenSkips(maxLooks int) int {
+	if maxLooks <= 0 {
+		return 0
+	}
+	capLooks := maxLooks * 64
+	if capLooks < shapeBucketDefaultMaxHiddenSkips {
+		return shapeBucketDefaultMaxHiddenSkips
+	}
+	return capLooks
+}
 
 // ShapeBucketClaimOutcome distinguishes every terminal result of
 // ClaimNextOrderedDetailed so callers never conflate "busy", "all spent",
@@ -131,6 +152,7 @@ type shapeBucketRankKey struct {
 	hasCurPause      bool
 	presentPauseOnly bool
 	excludeOut       bool
+	outsideOnly      bool
 }
 
 const (
@@ -288,6 +310,7 @@ type shapeBucketLeafGroup struct {
 	dateProfileIdx int32
 	pauseIdx       int32
 	isOutside      bool
+	inTestWindow   bool
 	recIdxs        []uint32
 	minUnspent     atomic.Uint64
 }
@@ -660,6 +683,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, o
 		dateProfileIdx int32
 		pauseIdx       int32
 		isOutside      bool
+		inTestWindow   bool
 	}
 	leafMap := make(map[leafKey]int, 16)
 
@@ -752,6 +776,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, o
 			dateProfileIdx: dpIdx,
 			pauseIdx:       pauseIdx,
 			isOutside:      meta.Flags&ShapeBucketRecOutside != 0,
+			inTestWindow:   meta.Flags&ShapeBucketRecInTestWindow != 0,
 		}
 		lIdx, ok := leafMap[lk]
 		if !ok {
@@ -762,6 +787,7 @@ func (idx *ShapeBucketIndex) buildBucketPartition(liveSlots []ShapeBucketSlot, o
 				dateProfileIdx: dpIdx,
 				pauseIdx:       pauseIdx,
 				isOutside:      lk.isOutside,
+				inTestWindow:   lk.inTestWindow,
 			})
 		}
 		part.leaves[lIdx].recIdxs = append(part.leaves[lIdx].recIdxs, ri)
@@ -1123,6 +1149,9 @@ func (idx *ShapeBucketIndex) buildRankedLeavesForCaller(
 		if opts.ExcludeOutside && lg.isOutside {
 			return out
 		}
+		if opts.OutsideOnly && !lg.isOutside && (lg.inTestWindow || idx.hasOutsideFlags) {
+			return out
+		}
 		if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && int(lg.pauseIdx) != opts.CurPause {
 			return out
 		}
@@ -1226,6 +1255,7 @@ func (idx *ShapeBucketIndex) getOrBuildRankedLeaves(
 		hasCurPause:      opts.HasCurPause,
 		presentPauseOnly: opts.PresentPauseOnly,
 		excludeOut:       opts.ExcludeOutside,
+		outsideOnly:      opts.OutsideOnly,
 	}
 
 	idx.rankMu.Lock()
@@ -1553,6 +1583,8 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		prefProj = part.getOrBuildPrefProjection(idx.NumRecs, prefKey, hitSlices)
 	}
 
+	maxHidden := shapeBucketMaxHiddenSkips(claimOpts.MaxLooks)
+
 	// Repeatable reads take NO in-flight exclusivity and never mark winning
 	// recordings spent, but still start at cached firstUnspentPos and record
 	// already-spent entries discovered via isSpent / AlreadySpent so repeated
@@ -1561,12 +1593,15 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		var (
 			sawAny      bool
 			sawSkipped  bool
+			sawHidden   bool
 			stopped     bool
 			windowEnded bool
+			hiddenEnded bool
 			won         bool
 			wonRI       uint32
 			callErr     error
 			looks       int
+			hiddenSkips int
 		)
 		var triedPref map[uint32]struct{}
 		var repSkipped map[uint32]struct{}
@@ -1617,6 +1652,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 									windowEnded = true
 									return false
 								}
+								if maxHidden > 0 && hiddenSkips >= maxHidden {
+									hiddenEnded = true
+									return false
+								}
 								name := idx.RecName(ri)
 								if isSpent != nil && name != "" && isSpent(name) {
 									st.markSpent(ri)
@@ -1625,7 +1664,6 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 								if tries >= shapeBucketPrefMaxTries {
 									return false
 								}
-								tries++
 								if triedPref == nil {
 									triedPref = make(map[uint32]struct{}, 16)
 								}
@@ -1650,9 +1688,19 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 										st.markSpent(ri)
 									}
 									return true
+								case ShapeBucketClaimSkipHidden:
+									sawHidden = true
+									markRepSkipped(ri)
+									hiddenSkips++
+									if maxHidden > 0 && hiddenSkips >= maxHidden {
+										hiddenEnded = true
+										return false
+									}
+									return true
 								default:
 									sawSkipped = true
 									markRepSkipped(ri)
+									tries++
 									looks++
 									if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
 										windowEnded = true
@@ -1672,6 +1720,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 							}
 							if stopped {
 								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
+							}
+							if hiddenEnded {
+								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
 							}
 							if windowEnded {
 								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
@@ -1702,6 +1753,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 							windowEnded = true
 							return false
 						}
+						if maxHidden > 0 && hiddenSkips >= maxHidden {
+							hiddenEnded = true
+							return false
+						}
 						if triedPref != nil {
 							if _, done := triedPref[ri]; done {
 								return true
@@ -1730,6 +1785,15 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 						case ShapeBucketClaimAlreadySpent:
 							if isSpent != nil {
 								st.markSpent(ri)
+							}
+							return true
+						case ShapeBucketClaimSkipHidden:
+							sawHidden = true
+							markRepSkipped(ri)
+							hiddenSkips++
+							if maxHidden > 0 && hiddenSkips >= maxHidden {
+								hiddenEnded = true
+								return false
 							}
 							return true
 						case ShapeBucketClaimSkipCaller:
@@ -1764,6 +1828,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 					if stopped {
 						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
 					}
+					if hiddenEnded {
+						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
+					}
 					if windowEnded {
 						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
 					}
@@ -1786,6 +1853,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		}
 		if sawSkipped {
 			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeSkippedAll}, nil
+		}
+		if sawHidden {
+			return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
 		}
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
 	}
@@ -1811,6 +1881,7 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	type attemptOutcome uint8
 	const (
 		attemptContinue attemptOutcome = iota
+		attemptSkipHidden
 		attemptAlreadySpent
 		attemptInFlight
 		attemptWon
@@ -1860,6 +1931,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		case ShapeBucketClaimAlreadySpent:
 			st.markSpent(ri)
 			return attemptAlreadySpent, nil
+		case ShapeBucketClaimSkipHidden:
+			markCallerSkipped(ri)
+			return attemptSkipHidden, nil
 		case ShapeBucketClaimSkipCaller:
 			markCallerSkipped(ri)
 			return attemptContinue, nil
@@ -1872,9 +1946,12 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	}
 
 	var (
-		sawAnyCandidate bool
-		sawAnyUnspent   bool
-		looks           int
+		sawAnyCandidate  bool
+		sawAnyUnspent    bool
+		sawCallerSkipped bool
+		sawHidden        bool
+		looks            int
+		hiddenSkips      int
 	)
 
 	// waitAndRecheck waits (via st.waitSignal, zero busy-spin, bounded by ctx)
@@ -1914,7 +1991,11 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 					return false, 0, false, false, cerr
 				case attemptInFlight:
 					nextPending = append(nextPending, ri)
+				case attemptSkipHidden:
+					sawHidden = true
+					hiddenSkips++
 				case attemptContinue:
+					sawCallerSkipped = true
 					looks++
 				}
 			}
@@ -1968,6 +2049,7 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 							prefWonRI       uint32
 							prefStopped     bool
 							prefWindowEnded bool
+							prefHiddenEnded bool
 							prefErr         error
 							prefBusy        bool
 						)
@@ -1982,6 +2064,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 							}
 							if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
 								prefWindowEnded = true
+								return false
+							}
+							if maxHidden > 0 && hiddenSkips >= maxHidden {
+								prefHiddenEnded = true
 								return false
 							}
 							if tries >= shapeBucketPrefMaxTries {
@@ -2007,8 +2093,18 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 								sawAnyUnspent = true
 								prefInFlight = append(prefInFlight, ri)
 								return true
+							case attemptSkipHidden:
+								sawAnyUnspent = true
+								sawHidden = true
+								hiddenSkips++
+								if maxHidden > 0 && hiddenSkips >= maxHidden {
+									prefHiddenEnded = true
+									return false
+								}
+								return true
 							default:
 								sawAnyUnspent = true
+								sawCallerSkipped = true
 								tries++
 								looks++
 								if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
@@ -2050,6 +2146,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 								return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
 							}
 						}
+						if prefHiddenEnded || (maxHidden > 0 && hiddenSkips >= maxHidden) {
+							return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
+						}
 						if prefWindowEnded || (claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks) {
 							return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
 						}
@@ -2072,6 +2171,7 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 					wonRI        uint32
 					stopped      bool
 					windowEnded  bool
+					hiddenEnded  bool
 					callErr      error
 				)
 				if isSpent != nil {
@@ -2087,6 +2187,10 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 					}
 					if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
 						windowEnded = true
+						return false
+					}
+					if maxHidden > 0 && hiddenSkips >= maxHidden {
+						hiddenEnded = true
 						return false
 					}
 					ao, cerr := tryCandidate(ri, tierDateRank)
@@ -2106,7 +2210,16 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 					case attemptInFlight:
 						tierInFlight = append(tierInFlight, ri)
 						return true
+					case attemptSkipHidden:
+						sawHidden = true
+						hiddenSkips++
+						if maxHidden > 0 && hiddenSkips >= maxHidden {
+							hiddenEnded = true
+							return false
+						}
+						return true
 					default:
+						sawCallerSkipped = true
 						looks++
 						if claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks {
 							windowEnded = true
@@ -2155,6 +2268,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 						return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeStopped}, nil
 					}
 				}
+				if hiddenEnded || (maxHidden > 0 && hiddenSkips >= maxHidden) {
+					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
+				}
 				if windowEnded || (claimOpts.MaxLooks > 0 && looks >= claimOpts.MaxLooks) {
 					return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeWindowEnded}, nil
 				}
@@ -2184,8 +2300,11 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 	if !sawAnyCandidate {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNoCandidates}, nil
 	}
-	if len(callerSkipped) > 0 {
+	if sawCallerSkipped {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeSkippedAll}, nil
+	}
+	if sawHidden {
+		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeNotUsable}, nil
 	}
 	if !sawAnyUnspent || allPartitionSpent(part, st, rankedLeaves) {
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil

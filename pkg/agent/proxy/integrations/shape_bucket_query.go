@@ -76,6 +76,15 @@ type ShapeBucketQueryOpts struct {
 	HasCurPause      bool
 	PresentPauseOnly bool
 	ExcludeOutside   bool
+	// OutsideOnly excludes recordings made inside recorded test windows
+	// (ShapeBucketRecInTestWindow, plus recordings lacking ShapeBucketRecOutside
+	// when the index carries ShapeBucketRecOutside flags) using only fixed facts
+	// of the recording (never caller view, active open test, or claims).
+	//
+	// D3 invariant: resolveWholeSetCandidates still runs across the whole
+	// recorded set first, so a value recorded ONLY inside tests returns
+	// ShapeBucketQueryNoneVisible (NeverRecorded=false), never NeverRecorded.
+	OutsideOnly bool
 	// BeforeFirstTest marks an app-start query before the first test begins.
 	// Callers must set BeforeFirstTest explicitly (never inferred from
 	// CurPause == 0, because Test 1 also observes CurPause == 0 while open).
@@ -956,9 +965,19 @@ type shapeBucketVisCounts struct {
 	hasEarlierPause bool
 }
 
+func (idx *ShapeBucketIndex) recExcludedByViewFilter(r ShapeBucketRecMeta, opts ShapeBucketQueryOpts) bool {
+	if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
+		return true
+	}
+	if opts.OutsideOnly && r.Flags&ShapeBucketRecOutside == 0 && (r.Flags&ShapeBucketRecInTestWindow != 0 || idx.hasOutsideFlags) {
+		return true
+	}
+	return false
+}
+
 func (idx *ShapeBucketIndex) classifyAllRecsVisibility(opts ShapeBucketQueryOpts) shapeBucketVisCounts {
 	needPause := opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0
-	if !opts.ExcludeOutside && !needPause {
+	if !opts.ExcludeOutside && !opts.OutsideOnly && !needPause {
 		return shapeBucketVisCounts{
 			visibleCount: idx.NumRecs,
 			pauseCount:   idx.NumRecs,
@@ -967,7 +986,7 @@ func (idx *ShapeBucketIndex) classifyAllRecsVisibility(opts ShapeBucketQueryOpts
 	var out shapeBucketVisCounts
 	for i := 0; i < idx.NumRecs; i++ {
 		r := idx.recs[i]
-		if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
+		if idx.recExcludedByViewFilter(r, opts) {
 			continue
 		}
 		out.visibleCount++
@@ -986,7 +1005,7 @@ func (idx *ShapeBucketIndex) classifyAllRecsVisibility(opts ShapeBucketQueryOpts
 
 func (idx *ShapeBucketIndex) classifySliceVisibility(in []uint32, opts ShapeBucketQueryOpts) shapeBucketVisCounts {
 	needPause := opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0
-	if !opts.ExcludeOutside && !needPause {
+	if !opts.ExcludeOutside && !opts.OutsideOnly && !needPause {
 		return shapeBucketVisCounts{
 			visibleCount: len(in),
 			pauseCount:   len(in),
@@ -998,7 +1017,7 @@ func (idx *ShapeBucketIndex) classifySliceVisibility(in []uint32, opts ShapeBuck
 			continue
 		}
 		r := idx.recs[ri]
-		if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
+		if idx.recExcludedByViewFilter(r, opts) {
 			continue
 		}
 		out.visibleCount++
@@ -1020,7 +1039,7 @@ func (idx *ShapeBucketIndex) recMatchesOpts(ri uint32, opts ShapeBucketQueryOpts
 		return false
 	}
 	r := idx.recs[ri]
-	if opts.ExcludeOutside && r.Flags&ShapeBucketRecOutside != 0 {
+	if idx.recExcludedByViewFilter(r, opts) {
 		return false
 	}
 	if opts.PresentPauseOnly && opts.HasCurPause && opts.CurPause >= 0 && idx.RecPauseIdx(ri) != opts.CurPause {

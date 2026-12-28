@@ -141,6 +141,7 @@ type ShapeBucketIndex struct {
 	NumRecs                    int
 
 	baseUnixSec           int64
+	hasOutsideFlags       bool
 	nameSlab              string
 	recs                  []ShapeBucketRecMeta
 	pauseOverflow         map[uint32]int32 // nil unless a recording has PauseIdx > math.MaxInt16
@@ -706,6 +707,7 @@ type shapeBucketBuilder struct {
 	firstAnswerHash    uint64
 	allEchoID          bool
 	hasOwnedByOpen     bool
+	hasOutsideFlags    bool
 	uuidDroppedForSize bool
 	truncated          bool
 
@@ -750,6 +752,12 @@ type shapeBucketBuilder struct {
 
 func newShapeBucketBuilder(db MockMemDb, isWrite, uuidSafeInView bool, maxBytes int64) *shapeBucketBuilder {
 	_, sched, hasSched := CurrentPauseIndex(db)
+	if !hasSched {
+		if s := RecordedWindowScheduleOf(db); s != nil && s.Len() > 0 {
+			sched = s
+			hasSched = true
+		}
+	}
 	if maxBytes <= 0 {
 		maxBytes = DefaultShapeBucketMaxBytes
 	}
@@ -933,6 +941,9 @@ func (b *shapeBucketBuilder) add(m *models.Mock, ext ShapeBucketExtracted) bool 
 	}
 	recIdx := uint32(len(b.recs))
 	flags := ext.Flags
+	if flags&ShapeBucketRecOutside != 0 {
+		b.hasOutsideFlags = true
+	}
 	if m.Spec.ReqTimestampMock.IsZero() {
 		flags |= ShapeBucketRecNoTime
 	} else {
@@ -1617,6 +1628,7 @@ func (b *shapeBucketBuilder) finalize(complete, truncated bool) *ShapeBucketInde
 		NumSlots:                   b.numSlots,
 		NumRecs:                    len(recs),
 		baseUnixSec:                b.baseUnix,
+		hasOutsideFlags:            b.hasOutsideFlags,
 		nameSlab:                   nameSlab,
 		recs:                       recs,
 		pauseOverflow:              b.pauseOverflow,

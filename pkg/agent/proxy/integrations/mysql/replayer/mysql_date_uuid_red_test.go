@@ -1318,7 +1318,7 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 		{TestCase: "T1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
 	})
 	mmRAM.SetMocksWithWindow(nil, smallPool, models.BaseTime, recTS.Add(time.Hour))
-	mmRAM.ServeExactWorker([]string{"boot-0", "boot-1", "boot-2", "boot-3"})
+	mmRAM.ServeExactPool(models.PoolKeyNone, []string{"boot-0", "boot-1", "boot-2", "boot-3"})
 	ks := dynamicval.NewKnownSet()
 	ks.Freeze()
 	mmRAM.SetInboundOrigin(ks, false)
@@ -1357,7 +1357,7 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 	mmDisk.SetRecordingSource(disk.RangeKeys)
 	mmDisk.SetMocksWithWindow(nil, nil, models.BaseTime, recTS.Add(time.Hour))
 	mmDisk.SetInboundOrigin(ks, false)
-	mmDisk.ServeExactWorker(giantNames)
+	mmDisk.ServeExactPool(models.PoolKeyNone, giantNames)
 
 	req, dc := mkPauseQueryLive(fmt.Sprintf("SELECT cfg FROM boot_cfg WHERE instance_id = '%s' AND day = '2026-12-26'", bootUUID))
 	respRAM, okRAM, _, errRAM := replayer.MatchForTest(ctx, zap.NewNop(), req, mmRAM, dc)
@@ -1406,8 +1406,15 @@ func TestMySQL_12HexWriteWithData_RefusedBothStates(t *testing.T) {
 				names = append(names, m.Name)
 			}
 			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, state.openTest)
+			// Cold caller warms one-shot recorded-set caches and must be refused.
+			reqCold, dcCold := mkPauseQueryLive("INSERT INTO log(id, made) VALUES ('9a1b2c4fffff', '2026-12-28')")
+			if resp0, ok0, _, err0 := replayer.MatchForTest(ctx, zap.NewNop(), reqCold, env.mm, dcCold); err0 != nil {
+				t.Fatalf("cold caller err: %v", err0)
+			} else if ok0 && resp0 != nil {
+				t.Fatalf("%s 12-hex write with LastInsertID data must be refused on cold caller, answered with %v", state.name, resp0)
+			}
 			env.loads.Store(0)
-			for i := 0; i < 8; i++ {
+			for i := 0; i < 200; i++ {
 				liveHex := fmt.Sprintf("9a1b2c%06x", 0x500000+i)
 				req, dc := mkPauseQueryLive(fmt.Sprintf("INSERT INTO log(id, made) VALUES ('%s', '2026-12-28')", liveHex))
 				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
@@ -1415,11 +1422,11 @@ func TestMySQL_12HexWriteWithData_RefusedBothStates(t *testing.T) {
 					t.Fatalf("caller %d err: %v", i, err)
 				}
 				if ok && resp != nil {
-					t.Fatalf("%s 12-hex write with LastInsertID data must be refused (0/8), caller %d answered with %v", state.name, i, resp)
+					t.Fatalf("%s 12-hex write with LastInsertID data must be refused (0/200), caller %d answered with %v", state.name, i, resp)
 				}
 			}
-			if loads := env.loads.Load(); loads > int64(giantN+64) {
-				t.Fatalf("%s 12-hex write with data loads=%d exceeded budget=%d", state.name, loads, giantN+64)
+			if loads := env.loads.Load(); loads > 400 {
+				t.Fatalf("%s 12-hex write with data warm 200c loads=%d exceeded budget=400", state.name, loads)
 			}
 		})
 	}
@@ -1541,26 +1548,36 @@ func TestMySQL_Heartbeat600_ClockAndNewPod_BothStates(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 	liveBase := recBase.Add(24 * time.Hour)
-	p1TS := recBase.Add(15 * time.Second)
-	const hbN = 600
 
-	for _, state := range []struct {
-		name     string
-		openTest bool
+	for _, tc := range []struct {
+		name      string
+		count     int
+		openTest  bool
+		sameClock bool
 	}{
-		{name: "gap", openTest: false},
-		{name: "open", openTest: true},
+		{name: "small_gap", count: 40, openTest: false},
+		{name: "small_open", count: 40, openTest: true},
+		{name: "small_open_pod_only", count: 40, openTest: true, sameClock: true},
+		{name: "big600_gap", count: 600, openTest: false},
+		{name: "big600_open", count: 600, openTest: true},
+		{name: "big600_open_pod_only", count: 600, openTest: true, sameClock: true},
 	} {
-		state := state
-		t.Run(state.name, func(t *testing.T) {
-			pool := make([]*models.Mock, 0, hbN)
-			names := make([]string, 0, hbN)
-			for i := 0; i < hbN; i++ {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			recTS := recBase.Add(15 * time.Second)
+			if tc.openTest {
+				// Recordings from pause 0 (before T1 opens at +8s) are eligible
+				// while T1 is open (rp=0 <= curPause=0).
+				recTS = recBase.Add(2 * time.Second)
+			}
+			pool := make([]*models.Mock, 0, tc.count)
+			names := make([]string, 0, tc.count)
+			for i := 0; i < tc.count; i++ {
 				m := mkPauseQueryMock(
-					fmt.Sprintf("hb-%d", i),
-					fmt.Sprintf("UPDATE shedlock SET locked_by = 'pod-rec-%d', lock_until = '2026-12-27 10:00:15' WHERE name = 'cron-sync'", i%3),
+					fmt.Sprintf("shedlock-%d", i),
+					"UPDATE shedlock SET lock_until = '2026-12-27 10:01:02', locked_at = '2026-12-27 10:00:02', locked_by = 'shop-5c8d7f9b4-m7n2p' WHERE name = 'job1'",
 					0, 1, 0x0002,
-					p1TS.Add(time.Duration(i)*time.Millisecond),
+					recTS.Add(time.Duration(i)*time.Millisecond),
 					nil,
 				)
 				m.Spec.Metadata["type"] = "mocks"
@@ -1568,12 +1585,18 @@ func TestMySQL_Heartbeat600_ClockAndNewPod_BothStates(t *testing.T) {
 				pool = append(pool, m)
 				names = append(names, m.Name)
 			}
-			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, state.openTest)
-			for i := 0; i < 4; i++ {
-				req, dc := mkPauseQueryLive(fmt.Sprintf("UPDATE shedlock SET locked_by = 'pod-live-%d', lock_until = '2026-12-28 10:00:15' WHERE name = 'cron-sync'", 100+i))
+			runNow := liveBase
+			liveSQL := "UPDATE shedlock SET lock_until = '2026-12-28 10:01:02', locked_at = '2026-12-28 10:00:02', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job1'"
+			if tc.sameClock {
+				runNow = recBase.Add(2 * time.Second)
+				liveSQL = "UPDATE shedlock SET lock_until = '2026-12-27 10:01:02', locked_at = '2026-12-27 10:00:02', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job1'"
+			}
+			env := setupCountedGiantMySQL(t, recBase, runNow, pool, names, tc.openTest)
+			for i := 0; i < 8; i++ {
+				req, dc := mkPauseQueryLive(liveSQL)
 				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
 				if err != nil || !ok || resp == nil {
-					t.Fatalf("%s heartbeat 600 caller %d must be answered, got ok=%v err=%v miss=%s", state.name, i, ok, err, miss)
+					t.Fatalf("%s shedlock caller %d must be answered, got ok=%v err=%v miss=%s", tc.name, i, ok, err, miss)
 				}
 			}
 		})

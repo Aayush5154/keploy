@@ -865,6 +865,7 @@ func mysqlRunShapeBucketQuery(
 	decodeCtx *wire.DecodeContext,
 	isWrite bool,
 	outside bool,
+	openTestName string,
 	outsideSecondLook bool,
 	outsideSecondLookEval **mysqlOutsideSecondLookEval,
 	subKind uint8,
@@ -893,7 +894,7 @@ func mysqlRunShapeBucketQuery(
 	}
 
 	atAppStart := (outside && isMySQLAtAppStart(mockDb)) ||
-		(integrations.MarkCallRound(mockDb).Read() && integrations.MarkCallRound(mockDb).BeforeFirstTest())
+		isMySQLBeforeFirstTest(mockDb, openTestName)
 	scope := mysqlShapeBucketScope{
 		inOpenTest: !outside,
 		atAppStart: atAppStart,
@@ -1170,8 +1171,9 @@ func mysqlRunShapeBucketQuery(
 		unspentNoMatch := 0
 		skippedLaterPause := 0
 		hydratedEligible := 0
+		allowAnyPause := false
 		tryGiant := func(recIdx uint32, name string, meta integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
-			if hasCurPause && meta.PauseIdx >= 0 {
+			if !allowAnyPause && hasCurPause && meta.PauseIdx >= 0 {
 				if outside && int(meta.PauseIdx) != curPause {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
@@ -1269,6 +1271,32 @@ func mysqlRunShapeBucketQuery(
 			tryGiant,
 		)
 		if !isWrite && !won && claimErr == nil && picked == nil {
+			hydratedEligible = 0
+			won, _, claimErr = idx.ClaimNextOrdered(
+				ctx,
+				res.BucketSig,
+				liveSlots,
+				qOpts,
+				func(string) bool { return false },
+				tryGiant,
+			)
+		}
+		if !isWrite && !won && claimErr == nil && picked == nil && hasCurPause {
+			// When the present pause has no recordings left, continue in
+			// recorded order from the front instead of refusing on the window.
+			allowAnyPause = true
+			hydratedEligible = 0
+			won, _, claimErr = idx.ClaimNextOrdered(
+				ctx,
+				res.BucketSig,
+				liveSlots,
+				qOpts,
+				func(string) bool { return false },
+				tryGiant,
+			)
+		}
+		if isWrite && !idx.AllAnswersHaveData && !won && claimErr == nil && served == nil {
+			hydratedEligible = 0
 			won, _, claimErr = idx.ClaimNextOrdered(
 				ctx,
 				res.BucketSig,
@@ -1307,6 +1335,24 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 	}
 	return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+}
+
+func isMySQLBeforeFirstTest(mockDb integrations.MockMemDb, openTestName string) bool {
+	if mockDb == nil || openTestName != "" {
+		return false
+	}
+	if cr := integrations.MarkCallRound(mockDb); cr.Read() {
+		return cr.BeforeFirstTest()
+	}
+	if b, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
+		return true
+	}
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil && root != mockDb {
+		if b, ok := root.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
+			return true
+		}
+	}
+	return false
 }
 
 type mysqlShapeBucketPrepWantedSlot struct{}
@@ -1479,7 +1525,7 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 		}
 		return streamResidentFn(bctx, sk, hasRedaction, visit)
 	}
-	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, nil)
+	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, nil)
 	return sbRes.outcome == mysqlShapeBucketNeverRecorded
 }
 
@@ -1593,7 +1639,7 @@ func tryMySQLShapeBucketGiant(
 		}
 		return m
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
 }
 
 func tryMySQLShapeBucketRAM(
@@ -1662,5 +1708,5 @@ func tryMySQLShapeBucketRAM(
 	hydrateOne := func(name string) *models.Mock {
 		return ensureByName()[name]
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
 }

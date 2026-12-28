@@ -828,8 +828,9 @@ func mysqlClassifyOutsideSlotDiff(
 		}
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}
-	if isWrite && v == dynamicval.VerdictUnclear {
-		if !mysqlMockIsPlainOKNoData(m) &&
+	if isWrite && (v == dynamicval.VerdictUnclear || (v == dynamicval.VerdictDifferent && mysqlMockIsPlainOKNoData(m))) {
+		if v == dynamicval.VerdictUnclear &&
+			!mysqlMockIsPlainOKNoData(m) &&
 			!isMySQLStrictIDColumnName(colName) &&
 			!mysqlLooksLike12HexID(rv) && !mysqlLooksLike12HexID(lv) {
 			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
@@ -1672,7 +1673,8 @@ func decideMySQLOutsidePauseMock(
 			continue
 		}
 		if gate != nil && gate.engine != nil && gate.engine.StrictEnabled() {
-			if !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) {
+			if !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) &&
+				!(isWrite && mysqlMockIsPlainOKNoData(m) && mysqlAllNoDataOutsideDiffsAllowed(diffs)) {
 				onlyExempt := true
 				for _, d := range diffs {
 					if !d.MarkedOrMasked && !d.ListOrderOnly {
@@ -2442,6 +2444,23 @@ func decideMySQLOutsidePauseMock(
 					return nil, refusedOutcome
 				}
 			}
+			if inOpenTest && isWrite && !dec.AnswersHasData && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) &&
+				len(fittingGroup) > 0 && mysqlAllSameCanonicalNoDataAnswer(group) {
+				hasPresentOrEarlier := !hasSched
+				if hasSched {
+					for i := range fittingGroup {
+						if rp, okP := integrations.RecordingPauseIndex(sched, fittingGroup[i].mock); okP && rp <= curPause {
+							hasPresentOrEarlier = true
+							break
+						}
+					}
+				}
+				if hasPresentOrEarlier {
+					if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
+						return picked, mysqlOutsidePauseServed
+					}
+				}
+			}
 			return nil, mysqlOutsidePauseFallbackReleased
 		case integrations.OutsidePauseRefuse:
 			if inOpenTest && isWrite && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) && len(fittingGroup) > 0 &&
@@ -2471,6 +2490,11 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 				if hasPresentOrEarlier {
+					if mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) {
+						if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
+							return picked, mysqlOutsidePauseServed
+						}
+					}
 					return nil, mysqlOutsidePauseAsToday
 				}
 			}

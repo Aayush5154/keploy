@@ -31,40 +31,130 @@ func sha256HexKey(prefix string, b []byte) string {
 	return prefix + hex.EncodeToString(sum[:16])
 }
 
+// canonicalizeAMQP091FieldTable recursively encodes an AMQP 0-9-1 field table
+// with sorted keys at every nesting depth (including nested 'F' tables such as
+// connection.start-ok's "capabilities" and 'A' field arrays containing tables)
+// so Go map iteration order in amqp091-go never breaks ColdCacheReadPool
+// reconnect matching. When dropConnName is true (depth 0 of start-ok),
+// "connection_name" is omitted.
+func canonicalizeAMQP091FieldTable(b []byte, dropConnName bool, depth int) ([]byte, bool) {
+	if depth > 8 {
+		return nil, false
+	}
+	tbl, keys, ok := parseAMQP091FieldTable(b)
+	if !ok {
+		return nil, false
+	}
+	slices.Sort(keys)
+	var out []byte
+	for _, k := range keys {
+		if dropConnName && depth == 0 && strings.EqualFold(k, "connection_name") {
+			continue
+		}
+		v := tbl[k]
+		raw, okVal := canonicalizeAMQP091FieldVal(v, depth+1)
+		if !okVal {
+			return nil, false
+		}
+		out = append(out, byte(len(k)))
+		out = append(out, k...)
+		out = append(out, v.kind)
+		out = binary.BigEndian.AppendUint32(out, uint32(len(raw)))
+		out = append(out, raw...)
+	}
+	return out, true
+}
+
+func canonicalizeAMQP091FieldVal(v amqp091FieldVal, depth int) ([]byte, bool) {
+	if depth > 8 {
+		return nil, false
+	}
+	switch v.kind {
+	case 'F':
+		return canonicalizeAMQP091FieldTable(v.raw, false, depth)
+	case 'A':
+		elems, ok := parseAMQP091FieldArray(v.raw)
+		if !ok {
+			return nil, false
+		}
+		var out []byte
+		for _, elem := range elems {
+			eraw, okElem := canonicalizeAMQP091FieldVal(elem, depth+1)
+			if !okElem {
+				return nil, false
+			}
+			out = append(out, elem.kind)
+			out = binary.BigEndian.AppendUint32(out, uint32(len(eraw)))
+			out = append(out, eraw...)
+		}
+		return out, true
+	default:
+		return v.raw, true
+	}
+}
+
+// canonicalizeAMQP091TrailingArgsTable normalizes the trailing arguments field
+// table on AMQP 0-9-1 declare/bind setup methods (after 4B class+method, 2B
+// reserved-1, numShortStrs short strings, and 1B flags).
+func canonicalizeAMQP091TrailingArgsTable(payload []byte, numShortStrs int) ([]byte, bool) {
+	pos := 6 // 4B class+method + 2B reserved-1
+	for i := 0; i < numShortStrs; i++ {
+		if pos >= len(payload) {
+			return nil, false
+		}
+		slen := int(payload[pos])
+		pos += 1 + slen
+		if pos > len(payload) {
+			return nil, false
+		}
+	}
+	pos++ // 1B flags/no-wait
+	if pos+4 > len(payload) {
+		return nil, false
+	}
+	tableLenU := binary.BigEndian.Uint32(payload[pos : pos+4])
+	if tableLenU > uint32(len(payload)-(pos+4)) || pos+4+int(tableLenU) != len(payload) {
+		return nil, false
+	}
+	tblBytes, ok := canonicalizeAMQP091FieldTable(payload[pos+4:], false, 0)
+	if !ok {
+		return nil, false
+	}
+	canon := make([]byte, 0, pos+4+len(tblBytes))
+	canon = append(canon, payload[:pos]...)
+	canon = binary.BigEndian.AppendUint32(canon, uint32(len(tblBytes)))
+	canon = append(canon, tblBytes...)
+	return canon, true
+}
+
 // normalizeAMQPSetupForColdCache normalizes AMQP 0-9-1 handshake/setup frames
-// for ColdCacheReadPool by zeroing channel numbers and, on connection.start-ok
-// (class 10 method 11), sorting client-properties and omitting connection_name
-// (which varies per run in Spring AMQP) while keeping mechanism, credentials,
-// and locale byte-exact so two-user auth isolation is strictly preserved.
+// for ColdCacheReadPool by stripping coalesced heartbeat frames, zeroing
+// channel numbers, and recursively sorting field tables on connection.start-ok
+// (class 10 method 11, omitting connection_name while keeping mechanism,
+// credentials, and locale byte-exact so two-user auth isolation is preserved)
+// and on exchange/queue declare/bind arguments tables.
 func normalizeAMQPSetupForColdCache(raw []byte) ([]byte, bool) {
 	frames, ok := parseAMQP091Frames(raw)
 	if !ok || len(frames) == 0 {
 		return nil, false
 	}
 	var out []byte
+	emitted := 0
 	for _, f := range frames {
+		if f.frameType == 8 {
+			continue
+		}
+		emitted++
 		out = append(out, f.frameType, 0, 0)
 		if f.frameType == 1 && len(f.payload) >= 8 {
 			classID := binary.BigEndian.Uint16(f.payload[0:2])
 			methodID := binary.BigEndian.Uint16(f.payload[2:4])
-			if classID == 10 && methodID == 11 { // connection.start-ok
+			switch (uint32(classID) << 16) | uint32(methodID) {
+			case (10 << 16) | 11: // connection.start-ok
 				tableLenU := binary.BigEndian.Uint32(f.payload[4:8])
 				if tableLenU <= uint32(len(f.payload)-8) {
 					tableLen := int(tableLenU)
-					if tbl, keys, okTbl := parseAMQP091FieldTable(f.payload[8 : 8+tableLen]); okTbl {
-						slices.Sort(keys)
-						var tblBytes []byte
-						for _, k := range keys {
-							if strings.EqualFold(k, "connection_name") {
-								continue
-							}
-							v := tbl[k]
-							tblBytes = append(tblBytes, byte(len(k)))
-							tblBytes = append(tblBytes, k...)
-							tblBytes = append(tblBytes, v.kind)
-							tblBytes = binary.BigEndian.AppendUint32(tblBytes, uint32(len(v.raw)))
-							tblBytes = append(tblBytes, v.raw...)
-						}
+					if tblBytes, okTbl := canonicalizeAMQP091FieldTable(f.payload[8:8+tableLen], true, 0); okTbl {
 						var canon []byte
 						canon = append(canon, f.payload[0:4]...)
 						canon = binary.BigEndian.AppendUint32(canon, uint32(len(tblBytes)))
@@ -77,11 +167,35 @@ func normalizeAMQPSetupForColdCache(raw []byte) ([]byte, bool) {
 						continue
 					}
 				}
+			case (40 << 16) | 10: // exchange.declare (exchange, type)
+				if canon, okArgs := canonicalizeAMQP091TrailingArgsTable(f.payload, 2); okArgs {
+					out = binary.BigEndian.AppendUint32(out, uint32(len(canon)))
+					out = append(out, canon...)
+					out = append(out, 0xce)
+					continue
+				}
+			case (40 << 16) | 30, (50 << 16) | 20: // exchange.bind / queue.bind (3 shortstrs)
+				if canon, okArgs := canonicalizeAMQP091TrailingArgsTable(f.payload, 3); okArgs {
+					out = binary.BigEndian.AppendUint32(out, uint32(len(canon)))
+					out = append(out, canon...)
+					out = append(out, 0xce)
+					continue
+				}
+			case (50 << 16) | 10: // queue.declare (queue)
+				if canon, okArgs := canonicalizeAMQP091TrailingArgsTable(f.payload, 1); okArgs {
+					out = binary.BigEndian.AppendUint32(out, uint32(len(canon)))
+					out = append(out, canon...)
+					out = append(out, 0xce)
+					continue
+				}
 			}
 		}
 		out = binary.BigEndian.AppendUint32(out, uint32(len(f.payload)))
 		out = append(out, f.payload...)
 		out = append(out, 0xce)
+	}
+	if emitted == 0 {
+		return nil, false
 	}
 	return out, true
 }
@@ -186,10 +300,11 @@ func genericColdCacheKeysFromRaw(raw []byte) []string {
 		return nil
 	}
 	keys := []string{sha256HexKey("g:eq:", raw)}
-	// AMQP 0-9-1 handshake/setup frames (channel zeroed; start-ok sorted
-	// without connection_name while preserving exact mechanism/credentials).
+	// AMQP 0-9-1 handshake/setup frames (heartbeats stripped, channel zeroed,
+	// field tables recursively sorted without connection_name while preserving
+	// exact mechanism/credentials).
 	if isGenericBinaryReadRequest(raw, nil) {
-		if norm, ok := normalizeAMQPSetupForColdCache(raw); ok && !bytes.Equal(norm, raw) {
+		if norm, ok := normalizeAMQPSetupForColdCache(raw); ok {
 			keys = append(keys, sha256HexKey("g:amqp:", norm))
 		}
 	}

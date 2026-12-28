@@ -1536,3 +1536,46 @@ func TestMySQL_DayOfWeek_5vs6_SameDay_JudgeAndAdmit(t *testing.T) {
 		t.Fatal("later same-day day_of_week 5->6 must not be admitted on bare-receipt write list")
 	}
 }
+
+func TestMySQL_Heartbeat600_ClockAndNewPod_BothStates(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+	p1TS := recBase.Add(15 * time.Second)
+	const hbN = 600
+
+	for _, state := range []struct {
+		name     string
+		openTest bool
+	}{
+		{name: "gap", openTest: false},
+		{name: "open", openTest: true},
+	} {
+		state := state
+		t.Run(state.name, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, hbN)
+			names := make([]string, 0, hbN)
+			for i := 0; i < hbN; i++ {
+				m := mkPauseQueryMock(
+					fmt.Sprintf("hb-%d", i),
+					fmt.Sprintf("UPDATE shedlock SET locked_by = 'pod-rec-%d', lock_until = '2026-12-27 10:00:15' WHERE name = 'cron-sync'", i%3),
+					0, 1, 0x0002,
+					p1TS.Add(time.Duration(i)*time.Millisecond),
+					nil,
+				)
+				m.Spec.Metadata["type"] = "mocks"
+				m.TestModeInfo.SortOrder = int64(i + 1)
+				pool = append(pool, m)
+				names = append(names, m.Name)
+			}
+			env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, state.openTest)
+			for i := 0; i < 4; i++ {
+				req, dc := mkPauseQueryLive(fmt.Sprintf("UPDATE shedlock SET locked_by = 'pod-live-%d', lock_until = '2026-12-28 10:00:15' WHERE name = 'cron-sync'", 100+i))
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("%s heartbeat 600 caller %d must be answered, got ok=%v err=%v miss=%s", state.name, i, ok, err, miss)
+				}
+			}
+		})
+	}
+}

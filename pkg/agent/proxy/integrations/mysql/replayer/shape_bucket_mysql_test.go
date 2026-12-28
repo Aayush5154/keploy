@@ -686,11 +686,11 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 	}
 }
 
-// TestMySQL_ShapeBucketIndex_R2BlockerRegressions verifies the R2 blocker
+// TestMySQL_ShapeBucketIndex_AdapterRegressions verifies the adapter regressions
 // closures: commented SQL normalization, narrow vs coarse winKeys viewTag
 // isolation, redacted/proven-mask Undecided handling, and dated UUID+amount
 // Plain refusal in 0 candidate loads.
-func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
+func TestMySQL_ShapeBucketIndex_AdapterRegressions(t *testing.T) {
 	ts := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	dc := &wire.DecodeContext{Database: "shop", Username: "app"}

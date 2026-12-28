@@ -329,15 +329,29 @@ func classifyMySQLShapeBucketSlot(
 		return slot
 	}
 	// Data-bearing writes (LastInsertID > 0) allow differing non-row-key
-	// plain ints in outside_pause_guard; keep non-int scalars (such as 12-hex
-	// identifiers) indexed so never-recorded data-bearing writes refuse in
+	// plain ints in outside_pause_guard (e.g. qty/counter/code); keep strict
+	// ID columns (id, *_id, pk, key) and non-int scalars (such as 12-hex
+	// identifiers) indexed so never-recorded data-bearing ID writes refuse in
 	// O(log N) in both gap and open states. Only checked on recordings
 	// (!isLive) so plain-OK writes remain SAFE on the live side.
 	if !isLive && isWrite && answerHasData && isMySQLPlainNonDateInt(trimmed) &&
+		!isMySQLStrictIDColumnName(colName) &&
 		((!scope.inOpenTest && (isInsert || role != mysqlSlotRoleRowKey)) ||
 			(scope.inOpenTest && role != mysqlSlotRoleRowKey)) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
+	}
+	// Bare-OK heartbeat / lock-renewal writes whose column is admitted by the
+	// shared lock-owner admit list (e.g. locked_by, pod_name, hostname beside
+	// a clock slot) must stay Unsafe so the index does not fast-reject a new
+	// pod/container name before the sliding window checks the admit list.
+	if isWrite && !answerHasData && hasClockSlot && !hasUUIDSlot && colName != "" {
+		tbl := mysqlSQLPrimaryTableName(sqlText)
+		qField := mysqlQualifyTableCol(tbl, colName)
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, "pod-alpha-1", "pod-beta-2", dynamicval.Options{FieldName: qField}) {
+			slot.Class = integrations.ShapeBucketSlotUnsafe
+			return slot
+		}
 	}
 	// Heartbeat counters beside a clock slot (UPDATE ... SET seen_at=..., seq=17
 	// WHERE worker='w1' or INSERT heartbeat with a separate anchor slot) are
@@ -878,7 +892,8 @@ func mysqlRunShapeBucketQuery(
 		}
 	}
 
-	atAppStart := outside && isMySQLAtAppStart(mockDb)
+	atAppStart := (outside && isMySQLAtAppStart(mockDb)) ||
+		(integrations.MarkCallRound(mockDb).Read() && integrations.MarkCallRound(mockDb).BeforeFirstTest())
 	scope := mysqlShapeBucketScope{
 		inOpenTest: !outside,
 		atAppStart: atAppStart,
@@ -975,11 +990,9 @@ func mysqlRunShapeBucketQuery(
 		)
 	}
 	const mysqlBigShapeNoWalkMin = 256
+	const mysqlBigShapeWindowCap = 64
 	bigShapeNoWalk := !atAppStart && idx.NumRecs > mysqlBigShapeNoWalkMin && hydrateOne != nil
 	if res.UseSlowPath {
-		if bigShapeNoWalk {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
-		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
@@ -1177,6 +1190,9 @@ func mysqlRunShapeBucketQuery(
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			hydratedEligible++
+			if bigShapeNoWalk && hydratedEligible > mysqlBigShapeWindowCap {
+				return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+			}
 			if !isWrite {
 				picked = m
 				return integrations.ShapeBucketClaimWonKeepUnspent, nil

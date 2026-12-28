@@ -203,6 +203,12 @@ func getOrBuildGenericShapeBucketIndex(
 			return nil
 		},
 		IsHidden: func(m *models.Mock) bool {
+			if m == nil || len(m.Spec.GenericRequests) == 0 || m.IsProtocolPhase() {
+				return true
+			}
+			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
+				return true
+			}
 			sh, _, parsed := evalMemo(m)
 			// Skip recordings that cleanly parsed to a provably different shape.
 			// Noisy, opaque, or unparsed mocks stay visible as Undecided=true.
@@ -217,6 +223,27 @@ func getOrBuildGenericShapeBucketIndex(
 		return nil, false
 	}
 	return idx, true
+}
+
+// isTDSNonQueryProtocolMock reports whether m's recorded request is a TDS
+// protocol-phase / non-query packet (PRELOGIN 0x12, LOGIN7 0x10, SSPI 0x11,
+// ATTENTION 0x06, TM 0x0e, etc.) that cannot match a TDS SQL Batch (0x01) or
+// RPC Request (0x03) query.
+func isTDSNonQueryProtocolMock(m *models.Mock) bool {
+	if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Noise) > 0 {
+		return false
+	}
+	raw, ok := mockRecordedRawBounded(m)
+	if !ok || len(raw) < 8 {
+		return false
+	}
+	pktType := raw[0]
+	if pktType == 0x01 || pktType == 0x03 {
+		return false
+	}
+	pktLen := int(raw[2])<<8 | int(raw[3])
+	return pktLen >= 8 && pktLen <= len(raw) &&
+		(pktType == 0x10 || pktType == 0x11 || pktType == 0x12 || pktType == 0x06 || pktType == 0x0e || pktType == 0x07)
 }
 
 func makeGenericShapeBucketQueryOpts(

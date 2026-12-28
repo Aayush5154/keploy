@@ -6045,6 +6045,10 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 				break
 			}
 		}
+		if len(orderedAppFits) == 0 && len(reorderedAppFits) == 0 && len(unclearFits) == 0 {
+			none.shapeBucketNeverRecorded = true
+			return none
+		}
 		stoppedEarly = true
 	}
 	if !stoppedEarly && servedFn != nil && !isWriteReq() && !outsideRuleABypassFastPathForTest.Load() && !liveOversized && livePrep != nil && len(tcsMocks) >= 16 && livePrep.isTDSPacket() && echo != nil {

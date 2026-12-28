@@ -1578,3 +1578,96 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		}
 	})
 }
+
+// TestMySQL_EchoIDDataBearingWrite_RefusedBothStates verifies that a write
+// whose recorded answer carries data echoing the recorded ID (12-hex,
+// order-N, or numeric ID) is refused 200/200 in both between-tests (gap) and
+// open-test states when a new ID arrives, with 0 off-heap loads after warmup.
+func TestMySQL_EchoIDDataBearingWrite_RefusedBothStates(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+
+	cases := []struct {
+		name   string
+		recID  func(i int) string
+		liveID func(i int) string
+	}{
+		{
+			name:   "hex12",
+			recID:  func(i int) string { return fmt.Sprintf("a1b2c3%06x", i+1) },
+			liveID: func(i int) string { return fmt.Sprintf("deadbe%06x", i+1000) },
+		},
+		{
+			name:   "orderN",
+			recID:  func(i int) string { return fmt.Sprintf("order-%d", 1000+i) },
+			liveID: func(i int) string { return fmt.Sprintf("order-%d", 890000+i) },
+		},
+		{
+			name:   "number",
+			recID:  func(i int) string { return fmt.Sprintf("%d", 1500000+i) },
+			liveID: func(i int) string { return fmt.Sprintf("%d", 8900000+i) },
+		},
+	}
+
+	for _, tc := range cases {
+		for _, openTest := range []bool{false, true} {
+			state := "gap"
+			if openTest {
+				state = "open"
+			}
+			t.Run(tc.name+"/"+state, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, 4200)
+				names := make([]string, 0, 4200)
+				for i := 0; i < 4200; i++ {
+					idVal := tc.recID(i)
+					sqlText := fmt.Sprintf("INSERT INTO echo_orders (ext_id, note) VALUES ('%s', 'ok') RETURNING ext_id", idVal)
+					m := mkCountedSelectQueryMock(
+						fmt.Sprintf("echo-%s-%d", tc.name, i),
+						sqlText,
+						idVal,
+						recBase.Add(15*time.Second+time.Duration(i)*time.Microsecond),
+						int64(i+1),
+					)
+					pool = append(pool, m)
+					names = append(names, m.Name)
+				}
+				env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, openTest)
+
+				// Warm once to build ShapeBucketIndex.
+				warmSQL := fmt.Sprintf("INSERT INTO echo_orders (ext_id, note) VALUES ('%s', 'ok') RETURNING ext_id", tc.liveID(0))
+				wReq, wDC := mkPauseQueryLive(warmSQL)
+				wResp, wOK, _, wErr := replayer.MatchForTest(ctx, zap.NewNop(), wReq, env.mm, wDC)
+				if wErr != nil {
+					t.Fatalf("warm err: %v", wErr)
+				}
+				if wOK && wResp != nil {
+					t.Fatalf("%s/%s: new echo-ID write must be refused on warm call, got served", tc.name, state)
+				}
+				env.loads.Store(0)
+
+				var wg sync.WaitGroup
+				var answered atomic.Int64
+				for c := 0; c < 200; c++ {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						sqlText := fmt.Sprintf("INSERT INTO echo_orders (ext_id, note) VALUES ('%s', 'ok') RETURNING ext_id", tc.liveID(idx+1))
+						req, dc := mkPauseQueryLive(sqlText)
+						resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+						if err == nil && ok && resp != nil {
+							answered.Add(1)
+						}
+					}(c)
+				}
+				wg.Wait()
+				if answered.Load() != 0 {
+					t.Fatalf("%s/%s: expected 0/200 answered for new echo-ID write, got %d/200", tc.name, state, answered.Load())
+				}
+				if gotLoads := env.loads.Load(); gotLoads != 0 {
+					t.Fatalf("%s/%s: expected 0 warm loads for refused echo-ID write, got %d", tc.name, state, gotLoads)
+				}
+			})
+		}
+	}
+}

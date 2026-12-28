@@ -758,6 +758,12 @@ func mysqlClassifyOutsideSlotDiff(
 		}
 		return integrations.OutsideWriteDiff{}, false
 	}
+	if isWrite && !mysqlMockIsPlainOKNoData(m) && mysqlResponseEchoesSlotValue(m, rv) {
+		// A write whose recorded response carries data echoing the recorded
+		// value (UUID, 12-hex, order-N, or numeric ID) must never answer a
+		// differing live value with another ID's echoed row in either state.
+		return integrations.OutsideWriteDiff{}, false
+	}
 	if (looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv)) ||
 		(isWrite && looksLikeMySQLRawBinary16(rv) && looksLikeMySQLRawBinary16(lv)) {
 		if !isWrite && !integrations.AllowSingleRecordedOutsideValue(mockDb, m) {

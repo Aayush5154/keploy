@@ -203,7 +203,7 @@ func getOrBuildGenericShapeBucketIndex(
 			return nil
 		},
 		IsHidden: func(m *models.Mock) bool {
-			if m == nil || len(m.Spec.GenericRequests) == 0 || m.IsProtocolPhase() {
+			if m == nil || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {

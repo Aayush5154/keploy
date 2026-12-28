@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -468,5 +469,265 @@ func TestGenericAndTDS_UUID_IndexPrep_RedCounts(t *testing.T) {
 				t.Fatalf("%s: visits=%d exceeds indexed ceiling %d (callers=%d, wall=%s)", tc.name, visits, tc.maxVisits, tc.callers, wall)
 			}
 		})
+	}
+}
+
+// TestGenericAndSQLServer_WriteUUIDDateNewAmountAndEmail_Refused verifies that
+// writes carrying a new UUID and today's date plus a third changed whole number
+// (amount) or email are refused in both between-tests and open-test states for
+// Generic and SQL Server, while bare-receipt SQL Server writes changing only
+// UUID and today's date stay answered.
+func TestGenericAndSQLServer_WriteUUIDDateNewAmountAndEmail_Refused(t *testing.T) {
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(24 * time.Hour)
+	meta := map[string]string{"type": "config", "connID": "1"}
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(40 * time.Second), End: recDay.Add(45 * time.Second)},
+	}
+	mkUUID := func(prefix string, i int) string {
+		return fmt.Sprintf("%s-1111-4111-8111-%012d", prefix, i)
+	}
+	buildTDSOrderWrite := func(id, day, amount, email string) []byte {
+		return buildTDSPauseRPC(
+			"INSERT INTO orders (id, created_at, amount, email) VALUES (@p1, @p2, @p3, @p4)",
+			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32),@p4 nvarchar(128)",
+			[]string{"@p1", "@p2", "@p3", "@p4"},
+			[]string{id, day, amount, email},
+		)
+	}
+	tdsReceipt := makeTDSReceiptBytes()
+	const poolN = 32
+
+	type tcRow struct {
+		name     string
+		openTest bool
+		wantAns  int32
+		mkRec    func(i int) ([]byte, []byte)
+		live     []byte
+	}
+	rows := []tcRow{
+		{
+			name:     "generic_write_uuid_date_new_amount_gap",
+			openTest: false,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				req := fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-27\",\"amount\":100,\"email\":\"same@example.com\"}\n", mkUUID("aaaaaaaa", i))
+				return []byte(req), []byte("{\"status\":\"ok\"}\n")
+			},
+			live: []byte(fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-28\",\"amount\":999,\"email\":\"same@example.com\"}\n", mkUUID("bbbbbbbb", 1))),
+		},
+		{
+			name:     "generic_write_uuid_date_new_amount_open",
+			openTest: true,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				req := fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-27\",\"amount\":100,\"email\":\"same@example.com\"}\n", mkUUID("aaaaaaaa", i))
+				return []byte(req), []byte("{\"status\":\"ok\"}\n")
+			},
+			live: []byte(fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-28\",\"amount\":999,\"email\":\"same@example.com\"}\n", mkUUID("bbbbbbbb", 2))),
+		},
+		{
+			name:     "generic_write_uuid_date_new_email_gap",
+			openTest: false,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				req := fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-27\",\"amount\":100,\"email\":\"same@example.com\"}\n", mkUUID("aaaaaaaa", i))
+				return []byte(req), []byte("{\"status\":\"ok\"}\n")
+			},
+			live: []byte(fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-28\",\"amount\":100,\"email\":\"new@example.com\"}\n", mkUUID("bbbbbbbb", 3))),
+		},
+		{
+			name:     "tds_write_uuid_date_new_amount_gap",
+			openTest: false,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				return buildTDSOrderWrite(mkUUID("aaaaaaaa", i), "2026-12-27", "100", "same@example.com"), tdsReceipt
+			},
+			live: buildTDSOrderWrite(mkUUID("bbbbbbbb", 4), "2026-12-28", "999", "same@example.com"),
+		},
+		{
+			name:     "tds_write_uuid_date_new_amount_open",
+			openTest: true,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				return buildTDSOrderWrite(mkUUID("aaaaaaaa", i), "2026-12-27", "100", "same@example.com"), tdsReceipt
+			},
+			live: buildTDSOrderWrite(mkUUID("bbbbbbbb", 5), "2026-12-28", "999", "same@example.com"),
+		},
+		{
+			name:     "tds_write_uuid_date_new_email_gap",
+			openTest: false,
+			wantAns:  0,
+			mkRec: func(i int) ([]byte, []byte) {
+				return buildTDSOrderWrite(mkUUID("aaaaaaaa", i), "2026-12-27", "100", "same@example.com"), tdsReceipt
+			},
+			live: buildTDSOrderWrite(mkUUID("bbbbbbbb", 6), "2026-12-28", "100", "new@example.com"),
+		},
+		{
+			name:     "tds_write_uuid_date_same_amount_receipt_gap",
+			openTest: false,
+			wantAns:  1,
+			mkRec: func(i int) ([]byte, []byte) {
+				return buildTDSOrderWrite(mkUUID("aaaaaaaa", i), "2026-12-27", "100", "same@example.com"), tdsReceipt
+			},
+			live: buildTDSOrderWrite(mkUUID("bbbbbbbb", 7), "2026-12-28", "100", "same@example.com"),
+		},
+	}
+
+	for _, tc := range rows {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := make([]*models.Mock, poolN)
+			bgNames := make([]string, poolN)
+			for i := 0; i < poolN; i++ {
+				req, resp := tc.mkRec(i)
+				nm := fmt.Sprintf("bg-amt-%d", i)
+				bg[i] = makeTDSGenericMock(nm, req, resp, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+				bgNames[i] = nm
+			}
+			t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t1Own.TestModeInfo.IsFiltered = true
+			t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+			t2Own.TestModeInfo.IsFiltered = true
+
+			mm := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+			mm.SeedRecordedWindows(windows)
+			if tc.openTest {
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+				mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
+				mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+				mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+			} else {
+				mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactPool("after-test-1", bgNames)
+			}
+
+			before := generic.GenericShapeBucketQueryCallsForTest()
+			ans, errs, _, _ := runBurstAndCountVisits(t, mm, [][]byte{tc.live})
+			after := generic.GenericShapeBucketQueryCallsForTest()
+			if errs != 0 {
+				t.Fatalf("%s: errs=%d", tc.name, errs)
+			}
+			if ans != tc.wantAns {
+				t.Fatalf("%s: answered=%d, want %d", tc.name, ans, tc.wantAns)
+			}
+			if after <= before {
+				t.Fatalf("%s: expected ShapeBucketIndex Query calls to advance (%d -> %d)", tc.name, before, after)
+			}
+		})
+	}
+}
+
+// TestGenericShapeBucket_ActiveWithUnrelatedInboundPair verifies that an open
+// test carrying unrelated inbound request diffs (non-nil IsInboundPair) does
+// not disable the ShapeBucketIndex fast path on background SQL Server/Generic
+// calls whose slots do not match any inbound live token.
+func TestGenericShapeBucket_ActiveWithUnrelatedInboundPair(t *testing.T) {
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(24 * time.Hour)
+	meta := map[string]string{"type": "config", "connID": "1"}
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(40 * time.Second), End: recDay.Add(45 * time.Second)},
+	}
+	const poolN = 40
+	bg := make([]*models.Mock, poolN)
+	bgNames := make([]string, poolN)
+	for i := 0; i < poolN; i++ {
+		nm := fmt.Sprintf("bg-inb-%d", i)
+		req := buildTDSDatedSelectRPC(fmt.Sprintf("%d", 1500000+i), "2026-12-27")
+		bg[i] = makeTDSGenericMock(nm, req, []byte(fmt.Sprintf("own-%d\n", 1500000+i)), recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+		bgNames[i] = nm
+	}
+	t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t1Own.TestModeInfo.IsFiltered = true
+	t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t2Own.TestModeInfo.IsFiltered = true
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+	mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+	ks := dynamicval.NewKnownSet()
+	ks.AddInboundPair("aaaa1111-2222-4333-8444-555566667777", "ffff1111-2222-4333-8444-555566667777")
+	mm.SetInboundOrigin(ks, false)
+
+	before := generic.GenericShapeBucketQueryCallsForTest()
+	liveReq := buildTDSDatedSelectRPC("8900100", "2026-12-28")
+	ans, errs, visits, _ := runBurstAndCountVisits(t, mm, [][]byte{liveReq})
+	after := generic.GenericShapeBucketQueryCallsForTest()
+	if errs != 0 {
+		t.Fatalf("unexpected errs=%d", errs)
+	}
+	if ans != 0 {
+		t.Fatalf("never-recorded dated TDS read answered=%d, want 0", ans)
+	}
+	if after <= before {
+		t.Fatalf("ShapeBucketIndex was bypassed under unrelated IsInboundPair (query calls %d -> %d)", before, after)
+	}
+	if visits > 4 {
+		t.Fatalf("visits=%d exceeds indexed ceiling 4 under unrelated IsInboundPair", visits)
+	}
+}
+
+// TestGenericShapeBucket_RecordedUUIDPlusTodayDateWrite_BeatsFirstUnspent
+// ensures that a write carrying an already-recorded UUID with today's date does
+// not blindly claim the first unspent recording in a giant receipt bucket.
+func TestGenericShapeBucket_RecordedUUIDPlusTodayDateWrite_BeatsFirstUnspent(t *testing.T) {
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(24 * time.Hour)
+	meta := map[string]string{"type": "config", "connID": "1"}
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+	}
+	mkUUID := func(i int) string {
+		return fmt.Sprintf("aaaaaaaa-1111-4111-8111-%012d", i)
+	}
+	const poolN = 40
+	bg := make([]*models.Mock, poolN)
+	bgNames := make([]string, poolN)
+	for i := 0; i < poolN; i++ {
+		nm := fmt.Sprintf("bg-recu-%d", i)
+		req := []byte(fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-27\"}\n", mkUUID(i)))
+		resp := []byte(fmt.Sprintf("{\"ack\":\"ok-%d\"}\n", i))
+		bg[i] = makeTDSGenericMock(nm, req, resp, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+		bgNames[i] = nm
+	}
+	t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t1Own.TestModeInfo.IsFiltered = true
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+	mm.ServeExactPool("after-test-1", bgNames)
+
+	liveReq := []byte(fmt.Sprintf("{\"op\":\"write\",\"id\":\"%s\",\"day\":\"2026-12-28\"}\n", mkUUID(17)))
+	ok, resp, err := generic.FuzzyMatchForTest(context.Background(), logger, [][]byte{liveReq}, mm)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !ok || len(resp) == 0 {
+		t.Fatalf("expected recorded UUID + today date write to answer, got ok=%v", ok)
+	}
+	got := string(resp[0].Message[0].Data)
+	if got != "{\"ack\":\"ok-17\"}\n" {
+		t.Fatalf("recorded UUID + today date got %q, want ok-17 (must beat first unspent rec 0)", got)
 	}
 }

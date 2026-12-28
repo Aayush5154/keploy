@@ -2401,6 +2401,35 @@ func (s *genericDynamicEchoState) hasBindings(scopeKey genericDynamicScopeKey, h
 	return has
 }
 
+func (s *genericDynamicEchoState) hasBoundLiveSlot(scopeKey genericDynamicScopeKey, hasScope bool, slots []integrations.ShapeBucketSlot) bool {
+	if s == nil || !hasScope || !s.hasAnyBindings.Load() {
+		return false
+	}
+	s.mu.Lock()
+	sc := s.scopes[scopeKey]
+	if sc == nil || len(sc.revBound) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	for _, sl := range slots {
+		if sl.IsNullOrAbsent || sl.Value == "" {
+			continue
+		}
+		if _, ok := sc.revBound[sl.Value]; ok {
+			s.mu.Unlock()
+			return true
+		}
+		if norm := strings.ToLower(strings.TrimSpace(sl.Value)); norm != sl.Value {
+			if _, ok := sc.revBound[norm]; ok {
+				s.mu.Unlock()
+				return true
+			}
+		}
+	}
+	s.mu.Unlock()
+	return false
+}
+
 func genericUnitMockKey(prefix string, m *models.Mock) string {
 	if m == nil {
 		return prefix

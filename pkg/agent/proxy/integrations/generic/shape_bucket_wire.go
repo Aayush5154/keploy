@@ -89,20 +89,38 @@ func formatGenericShapeBucketViewTag(prefix string, hasFilter bool, lists ...[]*
 	return b.String()
 }
 
-// genericLiveLoginHash derives a stable FNV-64a login/connection hash from the
-// active scope/session so ShapeBucketIndex ranks same-login recordings ahead of
-// cross-login ones before evaluating date tiers.
-func genericLiveLoginHash(db integrations.MockMemDb) uint64 {
-	if db == nil {
-		return 0
+// genericLiveLoginHash returns the live connection's login identity hash when
+// available. Returning 0 when live login metadata is absent keeps tier-0
+// ranking aligned with GenericShapeBucketLoginHash instead of hashing the test
+// scope name against connection metadata.
+func genericLiveLoginHash(_ integrations.MockMemDb) uint64 {
+	return 0
+}
+
+// genericLiveMatchesInboundPair reports whether any non-empty slot of live is
+// a sent/live value of a templatized inbound HTTP test request. Using
+// LookupInboundRecHashes keeps ShapeBucketIndex active on real runs even when
+// an open test carries unrelated inbound pairs, while still deferring calls
+// whose live slots participate in an inbound pair.
+func genericLiveMatchesInboundPair(live GenericShapeBucketLive, opts dynamicval.Options) bool {
+	if opts.IsInboundPair == nil {
+		return false
 	}
-	scope := strings.TrimSpace(integrations.DynamicScopeKeyOf(db))
-	if scope == "" {
-		return 0
+	if opts.LookupInboundRecHashes == nil {
+		return true
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(scope))
-	return h.Sum64()
+	for _, sl := range live.Slots {
+		if sl.IsNullOrAbsent || sl.Value == "" {
+			continue
+		}
+		if len(opts.LookupInboundRecHashes(sl.Value)) > 0 {
+			return true
+		}
+		if trimmed := strings.TrimSpace(sl.Value); trimmed != sl.Value && len(opts.LookupInboundRecHashes(trimmed)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // getOrBuildGenericShapeBucketIndex builds or fetches the shared view-scoped
@@ -276,7 +294,7 @@ func tryGenericShapeBucketDynamicPreFilter(
 	if outsideRuleABypassFastPathForTest.Load() || db == nil || len(tcsMocks) < genericShapeBucketMinPool {
 		return false, nil
 	}
-	if scopeHasBindings || baseOpts.IsInboundPair != nil || livePrep == nil {
+	if livePrep == nil {
 		return false, nil
 	}
 	// Restrict to outside/background pools (servedFn != nil or OutsideTestView)
@@ -287,6 +305,14 @@ func tryGenericShapeBucketDynamicPreFilter(
 	live, ok := ExtractGenericShapeBucketLive(reqBuffs, liveBytes, livePrep, genericLiveLoginHash(db))
 	if !ok {
 		return false, nil
+	}
+	if genericLiveMatchesInboundPair(live, baseOpts) {
+		return false, nil
+	}
+	if scopeHasBindings {
+		if echo, _, scopeKey, hasScope := getGenericDynamicEcho(db); echo != nil && echo.hasBoundLiveSlot(scopeKey, hasScope, live.Slots) {
+			return false, nil
+		}
 	}
 	// Non-date, non-UUID SQL Server reads (and app-start plain reads) stay on
 	// sharedTDSDynIndex / normal matching with full SQL-batch parity.
@@ -353,9 +379,6 @@ func tryGenericShapeBucketOutsideWrite(
 	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || livePrep == nil {
 		return false, nil, false, nil
 	}
-	if baseOpts.IsInboundPair != nil || (echo != nil && echo.hasBindings(scopeKey, hasScope)) {
-		return false, nil, false, nil
-	}
 	var spentBg []*models.Mock
 	if includeSpentBg {
 		spentBg = integrations.SpentBackground(mockDb, models.GENERIC)
@@ -365,6 +388,9 @@ func tryGenericShapeBucketOutsideWrite(
 	}
 	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, livePrep, genericLiveLoginHash(mockDb))
 	if !ok || !live.IsWrite || !genericLiveHasDateOrUUID(live) {
+		return false, nil, false, nil
+	}
+	if genericLiveMatchesInboundPair(live, baseOpts) || (echo != nil && echo.hasBoundLiveSlot(scopeKey, hasScope, live.Slots)) {
 		return false, nil, false, nil
 	}
 	eligible := func(m *models.Mock) bool {
@@ -461,6 +487,13 @@ func tryGenericShapeBucketOutsideWrite(
 	// Open-test data-bearing writes must go through DecideInOpenTestOutsideChangedCall
 	// (refused except for the unused own recording of the just-ended pause once).
 	if inOpenTest && idx.AllAnswersHaveData {
+		return false, nil, false, nil
+	}
+	// If the live write carries an already-recorded UUID (e.g. recorded UUID +
+	// today's date on a bare-receipt or between-tests write where UUID is
+	// unsafe in view), fall through so the recorded UUID beats date instead of
+	// claiming the first unspent recording.
+	if liveReadHasKnownRecordedUUID(live.Slots, baseOpts) {
 		return false, nil, false, nil
 	}
 
@@ -671,7 +704,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	viewPrefix string,
 	lists ...[]*models.Mock,
 ) bool {
-	if outsideRuleABypassFastPathForTest.Load() || db == nil || baseOpts.IsInboundPair != nil {
+	if outsideRuleABypassFastPathForTest.Load() || db == nil {
 		return false
 	}
 	totalLen := 0
@@ -681,11 +714,14 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	if totalLen < genericShapeBucketMinPool {
 		return false
 	}
-	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(db); echo != nil && echo.hasBindings(scopeKey, hasScope) {
-		return false
-	}
 	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(db))
 	if !ok || live.IsWrite || ((live.IsTDS || genericBeforeFirstTest(db)) && !genericLiveHasDateOrUUID(live)) {
+		return false
+	}
+	if genericLiveMatchesInboundPair(live, baseOpts) {
+		return false
+	}
+	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(db); echo != nil && echo.hasBoundLiveSlot(scopeKey, hasScope, live.Slots) {
 		return false
 	}
 	viewTag := formatGenericShapeBucketViewTag(viewPrefix, false, lists...)
@@ -760,17 +796,20 @@ func tryGenericShapeBucketOpenRead(
 	baseOpts dynamicval.Options,
 	presentOnly bool,
 ) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
-	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || baseOpts.IsInboundPair != nil || genericBeforeFirstTest(mockDb) {
+	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || genericBeforeFirstTest(mockDb) {
 		return false, nil, nil, ""
 	}
 	if len(bgUnf)+len(ownUnf) < genericShapeBucketMinPool {
 		return false, nil, nil, ""
 	}
-	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb); echo != nil && echo.hasBindings(scopeKey, hasScope) {
-		return false, nil, nil, ""
-	}
 	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(mockDb))
 	if !ok || live.IsWrite || (live.IsTDS && !genericLiveHasDateOrUUID(live)) {
+		return false, nil, nil, ""
+	}
+	if genericLiveMatchesInboundPair(live, baseOpts) {
+		return false, nil, nil, ""
+	}
+	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb); echo != nil && echo.hasBoundLiveSlot(scopeKey, hasScope, live.Slots) {
 		return false, nil, nil, ""
 	}
 	tag := "openread:po=" + strconv.FormatBool(presentOnly)

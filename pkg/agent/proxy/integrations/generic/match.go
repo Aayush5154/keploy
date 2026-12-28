@@ -1335,7 +1335,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											noteGenericBgServed(logger, mockDb, cand)
 											return true
 										})
-										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(openReadCtx, logger, mockDb, reqBuff, snap.bgUnf[fb:], snap.ownUnf, refused, dynBaseOpts, true); okRead {
+										if respRead, chosenRead, shapeKeyRead, shouldConsumeRead, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(openReadCtx, logger, mockDb, reqBuff, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, true); okRead {
 											if sbeReadClaim.claimed != nil && sbeReadClaim.claimed == chosenRead {
 												shouldConsumeRead = false
 											}
@@ -1364,11 +1364,11 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 											return true, respRead, nil
 										}
 									}
-									dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf[fb:], reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
+									dynOut = findDynamicValMatchOutcomeWithOptsSkippingServedBucket(ctx, snap.bgUnf, reqBuff, mockDb, dynBaseOpts, logger, false, skipFn, func(m *models.Mock) bool {
 										return wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m)
-									}, echoState.bgLeafHint(snap.bgUnf, fb, echoEp, echoScope, echoHasScope))
+									}, echoState.bgLeafHint(snap.bgUnf, 0, echoEp, echoScope, echoHasScope))
 									if dynOut.index != -1 {
-										matched = snap.bgUnf[fb+dynOut.index]
+										matched = snap.bgUnf[dynOut.index]
 										inBg = true
 									} else if dynOut.shapeBucketNeverRecorded && isReadReq() && !mockReplay && !outside {
 										bgReadSnapRefuse = true

@@ -483,9 +483,9 @@ func canonicalizeMySQLInGroupSlots(slots []integrations.ShapeBucketSlot, groups 
 			// positional NeverRecorded refusals.
 			if sl.Class == integrations.ShapeBucketSlotUnsafe ||
 				sl.Class == integrations.ShapeBucketSlotDate ||
-				dynamicval.IsAppMintedOrRuntimeBucketValue(sl.FieldName, tr) ||
 				isMySQLTenPlusDigitNumber(tr) ||
-				(isWrite && sl.Class == integrations.ShapeBucketSlotUUID) {
+				(isWrite && sl.Class == integrations.ShapeBucketSlotUUID) ||
+				(sl.Class != integrations.ShapeBucketSlotUUID && dynamicval.IsAppMintedOrRuntimeBucketValue(sl.FieldName, tr)) {
 				valid = false
 				break
 			}

@@ -2112,6 +2112,26 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			residentBucket := otSnap.pathBucket(input.method, input.url.Path)
 			filterFastChunk := func(raw []*models.Mock, sameHostOnly bool, sawOtherHost *bool) []*models.Mock {
 				ch := filterHTTPPrimary(integrations.WithoutSpent(mockDb, raw))
+				if len(ch) > 0 && !isReadOnlyHTTPInput(input) {
+					if wc := httpBucketWriteClaimsFor(mockDb); wc != nil {
+						var filtered []*models.Mock
+						for i, m := range ch {
+							if m != nil && m.Name != "" && wc.isReserved(m.Name) {
+								if filtered == nil {
+									filtered = make([]*models.Mock, 0, len(ch)-1)
+									filtered = append(filtered, ch[:i]...)
+								}
+								continue
+							}
+							if filtered != nil {
+								filtered = append(filtered, m)
+							}
+						}
+						if filtered != nil {
+							ch = filtered
+						}
+					}
+				}
 				if !sameHostOnly || len(ch) == 0 {
 					return ch
 				}
@@ -2293,9 +2313,14 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 		}
-		combined := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
-		combined = append(combined, perTestMocks...)
-		combined = append(combined, sessionMocks...)
+		var combined []*models.Mock
+		if preBucketNarrowed && len(sessionMocks) > 0 && len(perTestMocks) > 0 && integrations.OwnedByOpenTest(mockDb, sessionMocks[0]) {
+			combined = sessionMocks
+		} else {
+			combined = make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
+			combined = append(combined, perTestMocks...)
+			combined = append(combined, sessionMocks...)
+		}
 		// Less what a test kept for its repeats and is over with.
 		combined = integrations.WithoutSpent(mockDb, combined)
 		if !openOnly && !refusedOnly && shouldHoldOpenAtStopRearmFor(input, combined, headerNoise, exactMatch) {
@@ -9568,7 +9593,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 				updated = true
 			}
 		}
-		if !updated && !hasNewNoise && isBucketRepeatableRead(ctx) && isReadOnlyHTTPMock(matchedMock) &&
+		if !updated && !hasNewNoise && (isBucketRepeatableRead(ctx) || (isBucketNarrowed(ctx) && isReadOnlyHTTPMock(matchedMock))) && isReadOnlyHTTPMock(matchedMock) &&
 			!integrations.OwnedByOpenTest(origDb, matchedMock) &&
 			!integrations.OwnRepeat(origDb) &&
 			!integrations.RefusesAnswer(origDb, matchedMock) &&

@@ -2201,7 +2201,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	var dynIx *dynamicPoolBucketIndex
 	var exactELB *equalLeafBucket
 	var exactELBKey string
-	if metaIx == nil && !transientPool {
+	if metaIx == nil && !transientPool && !isBucketNarrowed(ctx) && len(pool) > 1 {
 		// Reuse the immutable per-test/per-session exact index's equal-leaf
 		// bucket whenever an ExactView is armed so consuming recordings never
 		// forces O(N^2) rebuilds of dynamicPoolBucketIndex / equalLeafBucket.

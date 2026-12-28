@@ -1161,7 +1161,6 @@ func matchOutsideChangedWritePool(
 	work := 0
 	limitHit := false
 	usedShared := false
-	usedBatchedFallback := false
 	sharedAllShape := false
 	hasSharedReceiptOnly := false
 	sharedShapeReceiptOnly := false
@@ -1405,7 +1404,16 @@ func matchOutsideChangedWritePool(
 			inOpenTest, atAppStart, nonExact, includeSpentBg, scopeTag, extraTag,
 			echo, scopeKey, hasScope, baseOpts, isUsed, enforceBareReceiptAdmit, isLockShape,
 		); bRes.handled {
-			usedBatchedFallback = true
+			if sc := genericShapeBucketStoreClaimOf(ctx); sc != nil && sc.claimed != nil {
+				preClaimed := sc.claimed
+				prevIsUsed := isUsed
+				isUsed = func(m *models.Mock) bool {
+					if m == preClaimed {
+						return false
+					}
+					return prevIsUsed(m)
+				}
+			}
 			fits = bRes.fits
 			allShape = bRes.allShape
 			bindingsByMock = bRes.bindingsByMock
@@ -2140,13 +2148,20 @@ func matchOutsideChangedWritePool(
 		if !inOpenTest && !fitSet[chosen] && echo != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
 		}
-		if usedBatchedFallback && chosen != nil {
-			if storeClaim := genericShapeBucketStoreClaimOf(ctx); storeClaim != nil {
-				if storeClaim.claimed == chosen || (storeClaim.claim != nil && storeClaim.claim(chosen)) {
-					storeClaim.claimed = chosen
-					noteLimit(chosen)
-					sc, hasSC := scoredByMock[chosen]
-					return chosen, false, false, hasSC && (!dec.AnswersHasData || exactRepeatSwitchAllowed(sc)), bindingsByMock[chosen], scopeKey, hasScope
+		if chosen != nil && len(pool) > genericShapeBucketBigShapeThreshold {
+			if storeClaim := genericShapeBucketStoreClaimOf(ctx); storeClaim != nil && storeClaim.claim != nil {
+				if storeClaim.claimed != chosen {
+					if storeClaim.claim(chosen) {
+						storeClaim.claimed = chosen
+					} else if !dec.AnswersHasData && len(preferredUnused) > 1 {
+						for _, alt := range preferredUnused {
+							if alt != nil && alt != chosen && storeClaim.claim(alt) {
+								chosen = alt
+								storeClaim.claimed = alt
+								break
+							}
+						}
+					}
 				}
 			}
 		}
@@ -2251,6 +2266,16 @@ func matchOutsideChangedWritePool(
 		}
 		for _, m := range preferredUnused {
 			if !reqIsUsed(m) && fitSet[m] && fitAllowed(m) {
+				if len(pool) > genericShapeBucketBigShapeThreshold {
+					if storeClaim := genericShapeBucketStoreClaimOf(ctx); storeClaim != nil && storeClaim.claim != nil {
+						if storeClaim.claimed != m {
+							if !storeClaim.claim(m) {
+								continue
+							}
+							storeClaim.claimed = m
+						}
+					}
+				}
 				noteLimit(m)
 				sc := scoredByMock[m]
 				return m, false, false, !dec.AnswersHasData || exactRepeatSwitchAllowed(sc), bindingsByMock[m], scopeKey, hasScope

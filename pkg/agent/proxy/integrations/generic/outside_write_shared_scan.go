@@ -939,10 +939,9 @@ func runOutsideWriteBatchedFallback(
 		wWork            int
 		wSatisfied       bool
 		wSkippedAssigned bool
-		wBackupAssigned  *models.Mock
+		wBackupAssigned  []*models.Mock
 		wBackupUsed      *models.Mock
 		wFirstShapeMock  *models.Mock
-		wMockByName      = make(map[string]*models.Mock, 4)
 	)
 
 	evalOne := func(m *models.Mock, recPrep *preparedGenericPayload, slot *outsideWriteEphemeralSlot) bool {
@@ -958,7 +957,6 @@ func runOutsideWriteBatchedFallback(
 			if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
 				if len(out.fits) < maxBatchedFitsPerWaiter {
 					out.fits = append(out.fits, outsideWriteScoredCand{m: m, byNoise: true})
-					wMockByName[m.Name] = m
 					return true
 				}
 				wSatisfied = true
@@ -1018,16 +1016,16 @@ func runOutsideWriteBatchedFallback(
 		if !isLockShape && candIsBareReceipt && !res.echoConflict && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
 			if slot != nil && !slot.bareAssigned.CompareAndSwap(false, true) {
 				wSkippedAssigned = true
-				if wBackupAssigned == nil {
-					wBackupAssigned = m
+				if len(wBackupAssigned) < maxBatchedFitsPerWaiter {
+					wBackupAssigned = append(wBackupAssigned, m)
 				}
 				return false
 			}
 			if sc := genericShapeBucketStoreClaimOf(ctx); sc != nil && sc.claim != nil {
 				if !sc.claim(m) {
 					wSkippedAssigned = true
-					if wBackupAssigned == nil {
-						wBackupAssigned = m
+					if len(wBackupAssigned) < maxBatchedFitsPerWaiter {
+						wBackupAssigned = append(wBackupAssigned, m)
 					}
 					return false
 				}
@@ -1040,7 +1038,6 @@ func runOutsideWriteBatchedFallback(
 				out.bindingsByMock[m] = res.bindings
 			}
 			out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
-			wMockByName[m.Name] = m
 			wSatisfied = true
 			return true
 		}
@@ -1052,10 +1049,14 @@ func runOutsideWriteBatchedFallback(
 				out.bindingsByMock[m] = res.bindings
 			}
 			out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
-			wMockByName[m.Name] = m
+			// Only stop collecting fits early when this fit will not be pruned
+			// by the unnamed-plain-number guard and already has optimal date
+			// alignment, so a better later fit is never hidden behind 8 weak ones.
+			if len(out.fits) >= maxBatchedFitsPerWaiter && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
+				wSatisfied = true
+			}
 			return true
 		}
-		wSatisfied = true
 		return false
 	}
 
@@ -1108,7 +1109,7 @@ func runOutsideWriteBatchedFallback(
 				if !visit(m) {
 					return true, nil
 				}
-				if lastSlot != nil && lastSlot.activeWaiters.Load() == 0 {
+				if echo != nil && lastSlot != nil && lastSlot.activeWaiters.Load() == 0 {
 					return true, nil
 				}
 			}
@@ -1144,8 +1145,8 @@ func runOutsideWriteBatchedFallback(
 			}
 		} else if !isLockShape && genericMockIsBareReceipt(m) && slot != nil && slot.bareAssigned.Load() {
 			wSkippedAssigned = true
-			if wBackupAssigned == nil {
-				wBackupAssigned = m
+			if len(wBackupAssigned) < maxBatchedFitsPerWaiter {
+				wBackupAssigned = append(wBackupAssigned, m)
 			}
 			return false
 		}
@@ -1165,10 +1166,14 @@ func runOutsideWriteBatchedFallback(
 
 	// If fewer unused bare-receipt recordings existed than concurrent callers
 	// in this wave (or all recordings were already spent), fall back to
-	// evaluating our saved candidate so callers still reach
+	// evaluating saved candidates so callers still reach
 	// DecideOutsideChangedCall's repeat/exhaustion rule cleanly.
-	if len(out.fits) == 0 && wSkippedAssigned && wBackupAssigned != nil {
-		evalOne(wBackupAssigned, nil, nil)
+	if len(out.fits) == 0 && wSkippedAssigned && len(wBackupAssigned) > 0 {
+		for _, bm := range wBackupAssigned {
+			if evalOne(bm, nil, nil) && len(out.fits) > 0 {
+				break
+			}
+		}
 	}
 	if len(out.fits) == 0 && wBackupUsed != nil {
 		// Re-evaluate our saved used recording into out.fits directly.

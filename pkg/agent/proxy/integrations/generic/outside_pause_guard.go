@@ -180,6 +180,60 @@ func isTDSPrepareOrPrepExecMock(m *models.Mock) bool {
 //     PUBCOMP 0x70): bytes 2..3 (Packet Identifier).
 //   - AMQP 0-9-1 frames (ending with 0xCE): bytes 1..2 (channel) and, on
 //     Basic.Ack (class 60, method 80), bytes 11..18 (delivery-tag).
+type genericReceiptOnlyShapeKey struct {
+	shapeKey string
+	n        int
+	first    *models.Mock
+	last     *models.Mock
+}
+
+func genericShapeIsReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, shapeKey string, shapeCands []*models.Mock) bool {
+	if len(shapeCands) == 0 {
+		return false
+	}
+	var key genericReceiptOnlyShapeKey
+	useCache := echo != nil && shapeKey != ""
+	if useCache {
+		key = genericReceiptOnlyShapeKey{
+			shapeKey: shapeKey,
+			n:        len(shapeCands),
+			first:    shapeCands[0],
+			last:     shapeCands[len(shapeCands)-1],
+		}
+		echo.mu.Lock()
+		if echo.epoch == echoEpoch && echo.receiptOnlyShapes != nil {
+			if v, ok := echo.receiptOnlyShapes[key]; ok {
+				echo.mu.Unlock()
+				return v
+			}
+		}
+		echo.mu.Unlock()
+	}
+	firstBytes := genericCanonicalAnswerBytesForPause(shapeCands[0])
+	res := integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, firstBytes)
+	if res && len(shapeCands) > 1 {
+		for _, c := range shapeCands[1:] {
+			if !bytes.Equal(genericCanonicalAnswerBytesForPause(c), firstBytes) {
+				res = false
+				break
+			}
+		}
+	}
+	if useCache {
+		echo.mu.Lock()
+		if echo.epoch == echoEpoch {
+			if echo.receiptOnlyShapes == nil {
+				echo.receiptOnlyShapes = make(map[genericReceiptOnlyShapeKey]bool, 8)
+			}
+			if len(echo.receiptOnlyShapes) < 256 {
+				echo.receiptOnlyShapes[key] = res
+			}
+		}
+		echo.mu.Unlock()
+	}
+	return res
+}
+
 func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 	if m == nil || len(m.Spec.GenericResponses) == 0 {
 		return nil
@@ -224,18 +278,34 @@ func genericCanonicalAnswerBytesForPause(m *models.Mock) []byte {
 			off += pktLen
 		}
 		if validTDS && off == len(out) {
+			canon := make([]byte, 0, len(out))
 			for pos := 0; pos < len(out); {
 				pktLen := int(binary.BigEndian.Uint16(out[pos+2 : pos+4]))
-				out[pos+4] = 0
-				out[pos+5] = 0
-				out[pos+6] = 0
-				out[pos+7] = 0
+				pkt := out[pos : pos+pktLen]
+				// Strip leading TDS ResetConnection ack ENVCHANGE
+				// (0xE3 0x03 0x00 0x12 0x00 0x00) so pooled and fresh
+				// connection receipts canonicalize identically.
+				stripReset := pktLen >= 14 &&
+					pkt[8] == 0xe3 && pkt[9] == 0x03 && pkt[10] == 0x00 &&
+					pkt[11] == 0x12 && pkt[12] == 0x00 && pkt[13] == 0x00
+				start := len(canon)
+				if stripReset {
+					newLen := pktLen - 6
+					canon = append(canon, pkt[0], pkt[1], byte(newLen>>8), byte(newLen), 0, 0, 0, 0)
+					canon = append(canon, pkt[14:]...)
+				} else {
+					canon = append(canon, pkt...)
+					canon[start+4] = 0
+					canon[start+5] = 0
+					canon[start+6] = 0
+					canon[start+7] = 0
+				}
 				pos += pktLen
 			}
 			if isTDSPrepareOrPrepExecMock(m) {
-				zeroTDSPreparedHandleInResponse(out)
+				zeroTDSPreparedHandleInResponse(canon)
 			}
-			return out
+			return canon
 		}
 	}
 
@@ -1040,17 +1110,19 @@ func matchOutsideChangedWrite(
 		})
 		shapeCands = allShape
 		if hasUnusedFit {
-			best := bestUnusedFits()
-			preferredUnused = make([]*models.Mock, len(best))
-			for i, f := range best {
-				preferredUnused[i] = f.m
+			if best := bestUnusedFits(); len(best) > 0 {
+				preferredUnused = make([]*models.Mock, len(best))
+				for i, f := range best {
+					preferredUnused[i] = f.m
+				}
+				diffPool = best
+				diffs = pickBestDiffs(best)
 			}
-			diffPool = best
-			diffs = pickBestDiffs(best)
-		} else if len(fits) > 0 {
+		}
+		if len(diffPool) == 0 && len(fits) > 0 {
 			diffPool = fits
 			diffs = pickBestDiffs(fits)
-		} else {
+		} else if len(diffPool) == 0 {
 			diffs = []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictDifferent}}
 		}
 	} else {
@@ -1065,14 +1137,16 @@ func matchOutsideChangedWrite(
 			shapeCands[i] = f.m
 		}
 		if hasUnusedFit {
-			best := bestUnusedFits()
-			preferredUnused = make([]*models.Mock, len(best))
-			for i, f := range best {
-				preferredUnused[i] = f.m
+			if best := bestUnusedFits(); len(best) > 0 {
+				preferredUnused = make([]*models.Mock, len(best))
+				for i, f := range best {
+					preferredUnused[i] = f.m
+				}
+				diffPool = best
+				diffs = pickBestDiffs(best)
 			}
-			diffPool = best
-			diffs = pickBestDiffs(best)
-		} else {
+		}
+		if len(diffPool) == 0 {
 			diffPool = fits
 			diffs = pickBestDiffs(fits)
 		}
@@ -1508,6 +1582,37 @@ func matchOutsideChangedWrite(
 				}
 			}
 		}
+		// Status-only receipt shapes (e.g. SQL Server INSERT without OUTPUT)
+		// are never refused while a test is open even when live values differ,
+		// provided the WHO and known-recorded-value guards still pass.
+		if inOpenTest && !dec.AnswersHasData && len(shapeCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, shapeKey, shapeCands) {
+			allowedReceipt := func(c *models.Mock) bool {
+				if c == nil || !genericReleasedWouldAnswer(c, reqBuff) {
+					return false
+				}
+				if recRaw, okR := mockRecordedRawBounded(c); okR {
+					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						return false
+					}
+				}
+				return true
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if fitAllowed(c) && !nonFitBlocked[c] && allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
+			}
+			for i := len(shapeCands) - 1; i >= 0; i-- {
+				c := shapeCands[i]
+				if allowedReceipt(c) {
+					noteLimit(c)
+					return c, true, false, false, bindingsByMock[c], scopeKey, hasScope
+				}
+			}
+		}
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
@@ -1578,6 +1683,76 @@ func matchOutsideChangedWrite(
 		}
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseFallbackReleased:
+		// Single-recording shape whose sole recorded answer is NOT proven to
+		// be a status-only receipt (dec.SingleAnswerReceiptOnly == false):
+		// enforce single-use and pause rules for proven SQL Server TDS 0x04
+		// data/error responses (both between tests and in open tests) and for
+		// any non-receipt single write while a test is open, so a used data
+		// answer never repeats or falls through to Rule A.
+		singleNonReceiptData := false
+		if len(shapeCands) == 1 && !dec.AnswersHasData && !dec.SingleAnswerReceiptOnly && shapeCands[0] != nil {
+			if inOpenTest {
+				singleNonReceiptData = true
+			} else if ans := genericCanonicalAnswerBytesForPause(shapeCands[0]); len(ans) >= 8 && ans[0] == 0x04 {
+				singleNonReceiptData = true
+			}
+		}
+		if singleNonReceiptData {
+			single := shapeCands[0]
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+			inAllowedPause := func(m *models.Mock) bool {
+				if !hasSched || sched == nil || dec.CurrentPause < 0 {
+					return true
+				}
+				pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+				if okP && pIdx == curPause {
+					return true
+				}
+				if inOpenTest && okP && curPause < sched.Len() {
+					win := sched.Window(curPause)
+					at := models.PlaceOf(m)
+					if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
+						return true
+					}
+				}
+				return false
+			}
+			if isUsed(single) || !inAllowedPause(single) {
+				if limitHit {
+					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				}
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+			if inOpenTest {
+				if !fitSet[single] || !fitAllowed(single) {
+					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+				}
+				for _, d := range diffs {
+					if !d.MarkedOrMasked && !d.ListOrderOnly &&
+						(d.Verdict != dynamicval.VerdictAppMinted || d.Kind != dynamicval.KindTimestamp) {
+						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+					}
+				}
+			} else if !fitSet[single] {
+				if nonFitBlocked[single] {
+					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+				}
+				if recRaw, okR := mockRecordedRawBounded(single); okR {
+					if outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw, baseOpts) ||
+						outsideNonFitViolatesKnownRecordedValue(recRaw, liveRaw, baseOpts) {
+						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+					}
+				}
+				if echo != nil {
+					echo.markOutsideWriteServedNonFitting(genericRefusedKey(single))
+				}
+			} else if !fitAllowed(single) {
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+			noteLimit(single)
+			sc, hasSC := scoredByMock[single]
+			return single, false, false, hasSC && exactRepeatSwitchAllowed(sc), bindingsByMock[single], scopeKey, hasScope
+		}
 		// When fitting recordings exist (used or unused), released selection
 		// looks ONLY at those fitting recordings so another worker's recording
 		// is never offered, claimed, or ticked off:
@@ -1821,10 +1996,7 @@ func genericAllowChangedValue(
 	// maps only per-test recordings) have OwnedByOpenTest == false and
 	// IsOutsideEveryTestRecording == false, yet belong to the open test itself
 	// rather than another test. Allow them while unused, matching own reads.
-	if mk.TestModeInfo.IsFiltered || integrations.InBackground(db, mk.Name) || integrations.IsRecordingUsed(db, mk) {
-		return false
-	}
-	if echo, ep, _, _ := getGenericDynamicEcho(db); echo != nil && echo.isWholeOwnConsumed(ep, mk.Name) {
+	if mk.TestModeInfo.IsFiltered || integrations.InBackground(db, mk.Name) {
 		return false
 	}
 	sv, exact := integrations.SequenceViewOf(db)
@@ -1832,7 +2004,20 @@ func genericAllowChangedValue(
 		return false
 	}
 	sched := integrations.RecordedWindowScheduleOf(db)
-	if sched == nil {
+	if !mockInOpenTestWindowWithSched(sv, exact, sched, mk) {
+		return false
+	}
+	if integrations.IsRecordingUsed(db, mk) {
+		return false
+	}
+	if echo, ep, _, _ := getGenericDynamicEcho(db); echo != nil && echo.isWholeOwnConsumed(ep, mk.Name) {
+		return false
+	}
+	return true
+}
+
+func mockInOpenTestWindowWithSched(sv integrations.SequenceView, exact bool, sched *models.WindowSchedule, mk *models.Mock) bool {
+	if !exact || sv.Test == "" || sched == nil || mk == nil {
 		return false
 	}
 	place := models.PlaceOf(mk)
@@ -2154,6 +2339,7 @@ func collectOpenTestOutsideReadCandidates(mockDb integrations.MockMemDb, bgUnf [
 func openTestTDSOutsideReadAllowed(
 	mockDb integrations.MockMemDb,
 	cand *models.Mock,
+	sentReq *sentRequest,
 	liveRaw []byte,
 	liveSlots []outsideReadFilterSlot,
 	allCands []*models.Mock,
@@ -2167,8 +2353,44 @@ func openTestTDSOutsideReadAllowed(
 	if !okRec || len(recRaw) == 0 {
 		return false, nil
 	}
-	if !outsideRuleACandidateAllowedWithMode(mockDb, cand, nil, liveRaw, allCands, poolCache, baseOpts, true, true) {
-		return false, nil
+	var nc *util.NoiseChecker
+	if len(cand.Noise) > 0 {
+		nc = util.NewNoiseChecker(cand.Noise)
+		if sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
+			return true, []integrations.OutsideWriteDiff{{
+				Verdict:        dynamicval.VerdictAppMinted,
+				MarkedOrMasked: true,
+			}}
+		}
+	}
+	if !outsideRuleACandidateAllowedWithMode(mockDb, cand, sentReq, liveRaw, allCands, poolCache, baseOpts, true, true) {
+		if nc == nil || outsideRuleAViolatesSameThingGuard(recRaw, liveRaw, baseOpts, true) {
+			return false, nil
+		}
+		// Allow an open-test TDS read whose ONLY differing slot values are
+		// explicitly marked as noise in cand.Noise (e.g. inline UTF-16LE slot
+		// value noise that raw-byte sentReq matching cannot inspect directly).
+		recSlots := extractOutsideReadFilterSlots(recRaw)
+		if len(recSlots) != len(liveSlots) || len(recSlots) == 0 {
+			return false, nil
+		}
+		var noiseDiffs []integrations.OutsideWriteDiff
+		for i := range liveSlots {
+			if recSlots[i].key != liveSlots[i].key {
+				return false, nil
+			}
+			if recSlots[i].val == liveSlots[i].val {
+				continue
+			}
+			if !strings.HasPrefix(liveSlots[i].key, "tds_") || !nc.IsNoisy(recSlots[i].val) {
+				return false, nil
+			}
+			noiseDiffs = append(noiseDiffs, integrations.OutsideWriteDiff{
+				Verdict:        dynamicval.VerdictAppMinted,
+				MarkedOrMasked: true,
+			})
+		}
+		return len(noiseDiffs) > 0, noiseDiffs
 	}
 	if bytes.Equal(recRaw, liveRaw) {
 		return true, nil
@@ -2176,10 +2398,6 @@ func openTestTDSOutsideReadAllowed(
 	recSlots := extractOutsideReadFilterSlots(recRaw)
 	if len(recSlots) != len(liveSlots) || len(recSlots) == 0 {
 		return false, nil
-	}
-	var nc *util.NoiseChecker
-	if len(cand.Noise) > 0 {
-		nc = util.NewNoiseChecker(cand.Noise)
 	}
 	var tdsInEqual map[string]bool
 	tdsInChecked := false
@@ -2358,7 +2576,8 @@ func matchOpenTestOutsideChangedRead(
 	logger *zap.Logger,
 	mockDb integrations.MockMemDb,
 	reqBuff [][]byte,
-	candidates []*models.Mock,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
 	refused map[any]struct{},
 	baseOpts dynamicval.Options,
 	presentOnly bool,
@@ -2366,7 +2585,7 @@ func matchOpenTestOutsideChangedRead(
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, "", false, false, false
 	}
-	if len(candidates) == 0 || len(reqBuff) == 0 || mockDb == nil {
+	if len(reqBuff) == 0 || mockDb == nil {
 		return nil, nil, "", false, false, false
 	}
 	if integrations.OutsideTestView(mockDb) || (integrations.MockReplaySession(mockDb) && integrations.ExactServing(mockDb)) {
@@ -2398,22 +2617,50 @@ func matchOpenTestOutsideChangedRead(
 	if len(liveSlots) == 0 {
 		return nil, nil, "", false, false, false
 	}
+	liveHasDateOrEpoch := false
+	for _, sl := range liveSlots {
+		if isTDSValueDateOrEpochCandidate(sl.val) {
+			liveHasDateOrEpoch = true
+			break
+		}
+	}
+	sentReq := newSentRequest(reqBuff)
+
+	useShared := !outsideRuleABypassFastPathForTest.Load()
+	var sharedIdx *sharedOutsideReadIndex
+	var candidates []*models.Mock
+	if useShared {
+		sharedIdx = getOrBuildSharedOutsideReadIndex(ctx, root, mockDb, bgUnf, ownUnf, curPause, sched, hasSched)
+		if sharedIdx == nil || len(sharedIdx.candidates) == 0 {
+			return nil, nil, "", false, false, false
+		}
+		candidates = sharedIdx.candidates
+	} else {
+		candidates = collectOpenTestOutsideReadCandidates(mockDb, bgUnf, ownUnf)
+		if len(candidates) == 0 {
+			return nil, nil, "", false, false, false
+		}
+	}
+
+	var sharedBucket *sharedOutsideReadBucket
+	if useShared && hasLiveT && liveTmplNumMasked != "" {
+		bKey := outsideRuleAPoolBucketKey{
+			kind:      liveT.kind,
+			verb:      liveT.verb,
+			tmpl:      liveTmplNumMasked,
+			slotCount: len(liveSlots),
+		}
+		sharedBucket = sharedIdx.buckets[bKey]
+		if sharedBucket == nil && len(sharedIdx.unindexed) == 0 {
+			return nil, nil, "", false, false, false
+		}
+		if len(sharedIdx.unindexed) == 0 && sharedOutsideReadBucketCanFastRefuse(sharedBucket, liveRaw, liveT, liveSlots, baseOpts) {
+			return nil, nil, "", false, false, false
+		}
+	}
 
 	isPresentPause := func(m *models.Mock) bool {
-		if !hasSched || sched == nil || curPause < 0 || m == nil {
-			return false
-		}
-		if pIdx, okP := integrations.RecordingPauseIndex(sched, m); okP && pIdx == curPause {
-			return true
-		}
-		if curPause < sched.Len() {
-			win := sched.Window(curPause)
-			at := models.PlaceOf(m)
-			if !win.Start.IsZero() && !win.End.IsZero() && !at.Before(win.Start) && !at.After(win.End) {
-				return true
-			}
-		}
-		return false
+		return isMockInPresentPause(m, curPause, sched, hasSched)
 	}
 
 	spentReader, hasSpentReader := mockDb.(interface{ MockSpent(string) bool })
@@ -2459,6 +2706,11 @@ func matchOpenTestOutsideChangedRead(
 	var poolCache *outsideRuleAPoolMetaCache
 	var poolMeta *outsideRuleAPoolMetaCache
 	var candEntryIdx map[*models.Mock]int
+	if sharedIdx != nil {
+		poolCache = sharedIdx.poolMeta
+		poolMeta = sharedIdx.poolMeta
+		candEntryIdx = sharedIdx.candEntryIdx
+	}
 	ensurePoolMeta := func() {
 		if poolMeta != nil {
 			return
@@ -2477,8 +2729,10 @@ func matchOpenTestOutsideChangedRead(
 	}
 
 	type vettedReadCand struct {
-		m     *models.Mock
-		diffs []integrations.OutsideWriteDiff
+		m                *models.Mock
+		diffs            []integrations.OutsideWriteDiff
+		canonAnswerBytes []byte
+		hasCanonAnswer   bool
 	}
 	filterAllowed := func(pool []*models.Mock) []vettedReadCand {
 		if len(pool) == 0 {
@@ -2515,11 +2769,71 @@ func matchOpenTestOutsideChangedRead(
 			}
 			candOpts := baseOpts
 			candOpts.RecordedAt = m.Spec.ReqTimestampMock
-			allowedOK, diffs := openTestTDSOutsideReadAllowed(mockDb, m, liveRaw, liveSlots, candidates, &poolCache, candOpts)
+			allowedOK, diffs := openTestTDSOutsideReadAllowed(mockDb, m, sentReq, liveRaw, liveSlots, candidates, &poolCache, candOpts)
 			if !allowedOK {
 				continue
 			}
 			out = append(out, vettedReadCand{m: m, diffs: diffs})
+		}
+		return out
+	}
+
+	filterAllowedGroups := func(groups []*sharedOutsideReadGroup, extra []*models.Mock) []vettedReadCand {
+		if len(groups) == 0 && len(extra) == 0 {
+			return nil
+		}
+		out := make([]vettedReadCand, 0, len(groups))
+		for _, g := range groups {
+			if g == nil || g.rep == nil {
+				continue
+			}
+			if !genericReleasedWouldAnswer(g.rep, reqBuff) {
+				continue
+			}
+			if g.hasDistinctRecAt && (liveHasDateOrEpoch || g.hasDateOrEpoch) {
+				for _, m := range g.mocks {
+					candOpts := baseOpts
+					candOpts.RecordedAt = m.Spec.ReqTimestampMock
+					allowedOK, diffs := openTestTDSOutsideReadAllowed(mockDb, m, sentReq, liveRaw, liveSlots, candidates, &poolCache, candOpts)
+					if allowedOK {
+						out = append(out, vettedReadCand{m: m, diffs: diffs, canonAnswerBytes: g.canonAnswerBytes, hasCanonAnswer: true})
+					}
+				}
+				continue
+			}
+			candOpts := baseOpts
+			candOpts.RecordedAt = g.rep.Spec.ReqTimestampMock
+			allowedOK, diffs := openTestTDSOutsideReadAllowed(mockDb, g.rep, sentReq, liveRaw, liveSlots, candidates, &poolCache, candOpts)
+			if !allowedOK {
+				continue
+			}
+			// All mocks in g share identical request and canonical response
+			// bytes in recorded order: pass at most [firstUnused, last] so
+			// repetitive 6,000-copy pools never trigger 6,000 per-caller
+			// isUsed/AnswerBytes scans in DecideInOpenTestOutsideChangedCall.
+			if len(g.mocks) > 2 {
+				var firstUnused *models.Mock
+				for _, m := range g.mocks {
+					if !isUsed(m) {
+						firstUnused = m
+						break
+					}
+				}
+				last := g.mocks[len(g.mocks)-1]
+				if firstUnused != nil {
+					out = append(out, vettedReadCand{m: firstUnused, diffs: diffs, canonAnswerBytes: g.canonAnswerBytes, hasCanonAnswer: true})
+				}
+				if last != firstUnused {
+					out = append(out, vettedReadCand{m: last, diffs: diffs, canonAnswerBytes: g.canonAnswerBytes, hasCanonAnswer: true})
+				}
+			} else {
+				for _, m := range g.mocks {
+					out = append(out, vettedReadCand{m: m, diffs: diffs, canonAnswerBytes: g.canonAnswerBytes, hasCanonAnswer: true})
+				}
+			}
+		}
+		if len(extra) > 0 {
+			out = append(out, filterAllowed(extra)...)
 		}
 		return out
 	}
@@ -2548,61 +2862,68 @@ func matchOpenTestOutsideChangedRead(
 	// 1. Present pause n always wins first when recordings exist in curPause,
 	// advancing unused recordings in recorded order (r1 -> r2 -> r3 -> r3).
 	if hasSched && sched != nil && curPause >= 0 {
-		var presentPool []*models.Mock
-		for _, m := range candidates {
-			if isPresentPause(m) {
-				presentPool = append(presentPool, m)
+		var vetted []vettedReadCand
+		if useShared && hasLiveT && liveTmplNumMasked != "" {
+			var pGroups []*sharedOutsideReadGroup
+			if sharedBucket != nil {
+				pGroups = sharedBucket.presentGroups
+			}
+			vetted = filterAllowedGroups(pGroups, sharedIdx.presentUnidx)
+		} else {
+			var presentPool []*models.Mock
+			for _, m := range candidates {
+				if isPresentPause(m) {
+					presentPool = append(presentPool, m)
+				}
+			}
+			if len(presentPool) > 0 {
+				vetted = filterAllowed(presentPool)
 			}
 		}
-		if len(presentPool) > 0 {
-			vetted := filterAllowed(presentPool)
-			if len(vetted) > 0 {
-				sort.SliceStable(vetted, func(i, j int) bool {
-					return earlierRecordedGeneric(vetted[i].m, vetted[j].m)
-				})
-				allowed := make([]*models.Mock, len(vetted))
-				for i, v := range vetted {
-					allowed[i] = v.m
+		if len(vetted) > 0 {
+			sort.SliceStable(vetted, func(i, j int) bool {
+				return earlierRecordedGeneric(vetted[i].m, vetted[j].m)
+			})
+			allowed := make([]*models.Mock, len(vetted))
+			canonByMock := make(map[*models.Mock][]byte, len(vetted))
+			for i, v := range vetted {
+				allowed[i] = v.m
+				if v.hasCanonAnswer {
+					canonByMock[v.m] = v.canonAnswerBytes
 				}
-				diffs := pickRealDiffs(vetted)
-				req := integrations.OutsideChangedCallRequest[*models.Mock]{
-					ShapeKey:    shapeKey,
-					Diffs:       diffs,
-					MockOf:      func(m *models.Mock) *models.Mock { return m },
-					IsUsed:      isUsed,
-					Fits:        func(*models.Mock) bool { return true },
-					AnswerBytes: genericCanonicalAnswerBytesForPause,
+			}
+			answerBytesFn := func(m *models.Mock) []byte {
+				if b, okB := canonByMock[m]; okB {
+					return b
 				}
-				dec := integrations.DecideInOpenTestOutsideChangedCall(root, req, allowed)
-				var pick *models.Mock
-				consumePick := false
-				switch dec.Action {
-				case integrations.OutsidePauseServe:
-					pick = dec.Mock
-					consumePick = true
-				case integrations.OutsidePauseRefuse:
-					switch dec.Reason {
-					case integrations.OutsidePauseRefuseAllUsed:
-						// All present-pause recordings were used: repeat the last one (r1, r2, r3, r3).
-						pick = allowed[len(allowed)-1]
-						consumePick = false
-					case integrations.OutsidePauseRefuseInOpenTestDisallowed:
-						// Data-bearing vetted UUID read (openTestTDSOutsideReadAllowed
-						// already verified UUID + Rule A guards): serve oldest unused
-						// in present pause, or repeat the last once all are used.
-						for _, m := range allowed {
-							if !isUsed(m) {
-								pick = m
-								consumePick = true
-								break
-							}
-						}
-						if pick == nil {
-							pick = allowed[len(allowed)-1]
-							consumePick = false
-						}
-					}
-				case integrations.OutsidePauseFallbackReleased, integrations.OutsidePauseAsToday:
+				return genericCanonicalAnswerBytesForPause(m)
+			}
+			diffs := pickRealDiffs(vetted)
+			req := integrations.OutsideChangedCallRequest[*models.Mock]{
+				ShapeKey:    shapeKey,
+				Diffs:       diffs,
+				MockOf:      func(m *models.Mock) *models.Mock { return m },
+				IsUsed:      isUsed,
+				Fits:        func(*models.Mock) bool { return true },
+				AnswerBytes: answerBytesFn,
+			}
+			dec := integrations.DecideInOpenTestOutsideChangedCall(root, req, allowed)
+			var pick *models.Mock
+			consumePick := false
+			switch dec.Action {
+			case integrations.OutsidePauseServe:
+				pick = dec.Mock
+				consumePick = true
+			case integrations.OutsidePauseRefuse:
+				switch dec.Reason {
+				case integrations.OutsidePauseRefuseAllUsed:
+					// All present-pause recordings were used: repeat the last one (r1, r2, r3, r3).
+					pick = allowed[len(allowed)-1]
+					consumePick = false
+				case integrations.OutsidePauseRefuseInOpenTestDisallowed:
+					// Data-bearing vetted UUID read (openTestTDSOutsideReadAllowed
+					// already verified UUID + Rule A guards): serve oldest unused
+					// in present pause, or repeat the last once all are used.
 					for _, m := range allowed {
 						if !isUsed(m) {
 							pick = m
@@ -2615,9 +2936,21 @@ func matchOpenTestOutsideChangedRead(
 						consumePick = false
 					}
 				}
-				if pick != nil {
-					return buildResp(pick), pick, shapeKey, consumePick, false, true
+			case integrations.OutsidePauseFallbackReleased, integrations.OutsidePauseAsToday:
+				for _, m := range allowed {
+					if !isUsed(m) {
+						pick = m
+						consumePick = true
+						break
+					}
 				}
+				if pick == nil {
+					pick = allowed[len(allowed)-1]
+					consumePick = false
+				}
+			}
+			if pick != nil {
+				return buildResp(pick), pick, shapeKey, consumePick, false, true
 			}
 		}
 	}
@@ -2628,7 +2961,16 @@ func matchOpenTestOutsideChangedRead(
 	// 2. Non-consuming fallback when present pause n has no fitting recording
 	// (e.g., Pause-0 rdu1/rdu6/rdc1/rdc6 asked while test 1..N is open):
 	// rotate via secondLookOrder / markSecondLookAnswered (r1 -> r2 -> r3 -> r3).
-	vetted := filterAllowed(candidates)
+	var vetted []vettedReadCand
+	if useShared && hasLiveT && liveTmplNumMasked != "" {
+		var aGroups []*sharedOutsideReadGroup
+		if sharedBucket != nil {
+			aGroups = sharedBucket.allGroups
+		}
+		vetted = filterAllowedGroups(aGroups, sharedIdx.unindexed)
+	} else {
+		vetted = filterAllowed(candidates)
+	}
 	if len(vetted) == 0 {
 		return nil, nil, "", false, false, false
 	}
@@ -2636,8 +2978,18 @@ func matchOpenTestOutsideChangedRead(
 		return earlierRecordedGeneric(vetted[i].m, vetted[j].m)
 	})
 	allowed := make([]*models.Mock, len(vetted))
+	canonByMock := make(map[*models.Mock][]byte, len(vetted))
 	for i, v := range vetted {
 		allowed[i] = v.m
+		if v.hasCanonAnswer {
+			canonByMock[v.m] = v.canonAnswerBytes
+		}
+	}
+	answerBytesFn := func(m *models.Mock) []byte {
+		if b, okB := canonByMock[m]; okB {
+			return b
+		}
+		return genericCanonicalAnswerBytesForPause(m)
 	}
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
 	ordered := allowed
@@ -2663,7 +3015,7 @@ func matchOpenTestOutsideChangedRead(
 		MockOf:      func(m *models.Mock) *models.Mock { return m },
 		IsUsed:      isUsed,
 		Fits:        func(*models.Mock) bool { return true },
-		AnswerBytes: genericCanonicalAnswerBytesForPause,
+		AnswerBytes: answerBytesFn,
 	}
 	dec := integrations.DecideInOpenTestOutsideChangedCall(root, req, allowed)
 	var pick *models.Mock

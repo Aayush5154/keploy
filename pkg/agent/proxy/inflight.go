@@ -307,6 +307,14 @@ func (t *inflight) forget(tc *trackedConn) {
 	t.changed()
 }
 
+// forget drops tc from whichever inflight tracker owns it (p.inflight or
+// p.clockInFlight).
+func (tc *trackedConn) forget() {
+	if tc != nil && tc.t != nil {
+		tc.t.forget(tc)
+	}
+}
+
 // changed is a change that moves work: progress, and a wake-up.
 func (t *inflight) changed() {
 	t.progress.Add(1)
@@ -1399,16 +1407,23 @@ var (
 	_ util.HangUpTeller          = (*trackedConn)(nil)
 )
 
-// tracksInFlight reports whether accepted connections are wrapped in
-// trackedConn. Always true in replay (MODE_TEST) so pre-jump clock waits see
-// active handshakes and unanswered calls across every protocol, while
-// keepsConnections stays unchanged for proven pairing and MockActivity.
-func (p *Proxy) tracksInFlight() bool {
-	if p.keepsConnections() {
-		return true
-	}
+// tracksClockInFlight reports whether accepted connections not kept in
+// p.inflight should be tracked in the clock's own counter (p.clockInFlight).
+// True only in replay (MODE_TEST), so pre-jump clock waits see active
+// handshakes and unanswered calls across every protocol while p.inflight stays
+// untouched when KEPLOY_PROVEN is unset.
+func (p *Proxy) tracksClockInFlight() bool {
 	rule := p.getSession()
 	return rule != nil && rule.Mode == models.MODE_TEST
+}
+
+// clockInFlightPending reports the total active handshakes and unanswered calls
+// across p.inflight (when kept) and p.clockInFlight (the clock's own counter
+// when KEPLOY_PROVEN is unset).
+func (p *Proxy) clockInFlightPending() int {
+	n1, _ := p.inflight.State(true)
+	n2, _ := p.clockInFlight.State(true)
+	return n1 + n2
 }
 
 // WaitProxyInFlight waits until no accepted proxy connection has an active
@@ -1417,7 +1432,7 @@ func (p *Proxy) tracksInFlight() bool {
 // entry, waits a brief 5ms quiescence window on Changed() after reaching 0 so
 // multi-round handshakes (e.g. MongoDB SCRAM, AMQP setup) complete cleanly.
 func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool) {
-	pending, _ := p.inflight.State(true)
+	pending := p.clockInFlightPending()
 	if pending == 0 || maxWait <= 0 {
 		return pending, pending > 0
 	}
@@ -1425,8 +1440,9 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 	const handshakeQuiesce = 5 * time.Millisecond
 	for {
 		for {
-			ch := p.inflight.Changed()
-			pending, _ = p.inflight.State(true)
+			ch1 := p.inflight.Changed()
+			ch2 := p.clockInFlight.Changed()
+			pending = p.clockInFlightPending()
 			if pending == 0 {
 				break
 			}
@@ -1438,12 +1454,14 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				pending, _ = p.inflight.State(true)
+				pending = p.clockInFlightPending()
 				return pending, pending > 0
-			case <-ch:
+			case <-ch1:
+				timer.Stop()
+			case <-ch2:
 				timer.Stop()
 			case <-timer.C:
-				pending, _ = p.inflight.State(true)
+				pending = p.clockInFlightPending()
 				return pending, pending > 0
 			}
 		}
@@ -1455,8 +1473,9 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		if rem < q {
 			q = rem
 		}
-		ch := p.inflight.Changed()
-		pending, _ = p.inflight.State(true)
+		ch1 := p.inflight.Changed()
+		ch2 := p.clockInFlight.Changed()
+		pending = p.clockInFlightPending()
 		if pending > 0 {
 			continue
 		}
@@ -1464,13 +1483,16 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			pending, _ = p.inflight.State(true)
+			pending = p.clockInFlightPending()
 			return pending, pending > 0
-		case <-ch:
+		case <-ch1:
+			timer.Stop()
+			continue
+		case <-ch2:
 			timer.Stop()
 			continue
 		case <-timer.C:
-			pending, _ = p.inflight.State(true)
+			pending = p.clockInFlightPending()
 			if pending == 0 {
 				return 0, false
 			}

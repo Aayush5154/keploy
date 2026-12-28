@@ -83,8 +83,11 @@ func simulateCommandPhase(ctx context.Context, logger *zap.Logger, clientConn ne
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
 					// Idle wait: keep the connection open and continue polling
 					// logger.Debug("read timeout waiting for next client command; keeping connection open")
-					// Optional: back off a bit to avoid hot loop
+					// Optional: back off a bit to avoid hot loop. Mark the idle
+					// connection so pre-jump in-flight waits never stall on backoff.
+					releaseIdle := integrations.MarkIdle(ctx)
 					time.Sleep(50 * time.Millisecond)
+					releaseIdle()
 					// Clear deadline or set another future deadline, then keep looping
 					_ = clientConn.SetReadDeadline(time.Now().Add(readTimeout))
 					continue

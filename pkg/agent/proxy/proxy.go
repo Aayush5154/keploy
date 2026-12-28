@@ -3714,8 +3714,12 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 
 	// A drain that gives up on the connection's close names where it went
 	// (PairedBytesDrain).
-	if tracked != nil && tracked.t == &p.inflight {
-		p.paired.destined(tracked, dstAddr)
+	if tracked != nil {
+		tracked.setTraceDst(dstAddr)
+		tracked.setTraceStage("serveConnection")
+		if tracked.t == &p.inflight {
+			p.paired.destined(tracked, dstAddr)
+		}
 	}
 
 	//get the session rule
@@ -3725,8 +3729,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// and its client has not armed it): the agent's own mode decides.
 		// Nothing on the connection is captured, so its close is no loss
 		// (pairClosing).
-		if tracked != nil && tracked.t == &p.inflight {
-			p.paired.servedWithoutSession(tracked)
+		if tracked != nil {
+			tracked.setTraceStage("without-session")
+			if tracked.t == &p.inflight {
+				p.paired.servedWithoutSession(tracked)
+			}
 		}
 		return p.serveWithoutSession(ctx, srcConn, dstAddr, predialed)
 	}
@@ -3930,9 +3937,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// handler starts may outlive the connection (LiveHandler). While
 	// serveTreeListener runs, parserCtx ends only as ctx does: no parser has
 	// joined parserErrGrp yet, and its cancel is the deferred one above.
+	if tracked != nil {
+		tracked.setTraceStage("tree-listener")
+	}
 	served, outside, err := p.serveTreeListener(withLifeOf(ctx, parserCtx), srcConn, destInfo, dstAddr, fmt.Sprint(clientConnID), predialed, heldListener)
 	if served {
 		return err
+	}
+	if tracked != nil {
+		tracked.setTraceStage("post-tree-listener")
 	}
 
 	// A mock.real destination (proven switch only) is decided here, before
@@ -3973,6 +3986,9 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			return err
 		}
 
+		if tracked != nil {
+			tracked.setTraceStage("passthrough")
+		}
 		err = p.globalPassThrough(parserCtx, srcConn, dstConn)
 		if err != nil {
 			utils.LogError(p.logger, err, "failed to handle the global pass through")
@@ -4508,11 +4524,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		hsCtx = p.withClientTLS(hsCtx, dstAddr, srcProcess(outgoingOpts))
 		var hsRelease func()
 		if tracked != nil {
+			tracked.setTraceStage("tls-handshake")
 			hsRelease = tracked.Hold()
 		}
 		tlsSrcConn, isMTLS, err = pTls.HandleTLSConnection(hsCtx, p.logger, srcConn, rule.Backdate)
 		if hsRelease != nil {
 			hsRelease()
+		}
+		if tracked != nil {
+			tracked.setTraceStage("post-tls")
 		}
 		probeProxy(p.logger, "tls-handshake-done", clientConnID,
 			zap.Int("srcPort", sourcePort),
@@ -5034,6 +5054,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// parser answers before it reads again, or marks what it holds
 			// (inflight.go).
 			if tracked != nil {
+				tracked.setTraceStage(string(parserType))
 				tracked.servedBy(parserType, matchedParser)
 			}
 			if !integrations.AnswersEveryRequest(parserType) || integrations.ReadsAhead(parserType) {
@@ -5156,6 +5177,9 @@ func (p *Proxy) mockGenericOutgoing(
 		// replay site does too.
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
+	}
+	if tc := findTrackedConn(srcConn); tc != nil {
+		tc.setTraceStage("generic")
 	}
 	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)

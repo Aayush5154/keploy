@@ -20,6 +20,7 @@ import (
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 // The proxy's share of a test's end count, under the proven switch, and of a
@@ -222,6 +223,14 @@ type trackedConn struct {
 	// tracking.
 	rxTracker atomic.Pointer[arrivalTracker]
 	lastRxAt  atomic.Int64
+
+	// Diagnostic metadata for pre-jump in-flight wait logging (zero
+	// allocation on the hot path; read only when a jump waits >=100ms or
+	// hits the maxWait cap).
+	acceptedAt   time.Time
+	lastActiveAt atomic.Int64
+	traceDst     atomic.Pointer[string]
+	traceStage   atomic.Pointer[string]
 }
 
 func (c *trackedConn) attachRxTracker(a *arrivalTracker) {
@@ -247,7 +256,11 @@ func (t *inflight) track(conn net.Conn) *trackedConn { return t.trackTold(conn, 
 // trackTold is track of a connection whose requests are told to flights
 // (trackedConn.flights; nil, to none).
 func (t *inflight) trackTold(conn net.Conn, flights *learn.Tracker) *trackedConn {
-	tc := &trackedConn{Conn: conn, t: t, id: t.ids.Add(1), flights: flights}
+	now := time.Now()
+	tc := &trackedConn{Conn: conn, t: t, id: t.ids.Add(1), flights: flights, acceptedAt: now}
+	tc.lastActiveAt.Store(now.UnixNano())
+	initStage := "accepted"
+	tc.traceStage.Store(&initStage)
 	if sc, ok := conn.(syscall.Conn); ok {
 		if raw, err := sc.SyscallConn(); err == nil {
 			tc.raw = raw
@@ -703,6 +716,7 @@ func (c *trackedConn) returned(n int, eof bool) {
 	defer c.mu.Unlock()
 	if n > 0 {
 		c.delivered.Add(uint64(n))
+		c.lastActiveAt.Store(time.Now().UnixNano())
 	}
 	if eof {
 		c.eof.Store(true)
@@ -923,6 +937,7 @@ func (c *trackedConn) Hold() (release func()) {
 	}
 	c.holding[seq] = struct{}{}
 	c.held.Add(1)
+	c.lastActiveAt.Store(time.Now().UnixNano())
 	c.noteSettled()
 	c.mu.Unlock()
 	c.moved()
@@ -1426,17 +1441,110 @@ func (p *Proxy) clockInFlightPending() int {
 	return n1 + n2
 }
 
+func (tc *trackedConn) setTraceDst(dst string) {
+	if tc == nil || dst == "" {
+		return
+	}
+	tc.traceDst.Store(&dst)
+}
+
+func (tc *trackedConn) setTraceStage(stage string) {
+	if tc == nil || stage == "" {
+		return
+	}
+	tc.traceStage.Store(&stage)
+}
+
+func (t *inflight) describePending(now time.Time) []string {
+	t.mu.Lock()
+	conns := make([]*trackedConn, 0, len(t.conns))
+	for tc := range t.conns {
+		conns = append(conns, tc)
+	}
+	t.mu.Unlock()
+	var out []string
+	for _, tc := range conns {
+		if tc.forgotten.Load() {
+			continue
+		}
+		v := tc.view()
+		if !tc.busyAt(v, true) {
+			continue
+		}
+		stage := "unknown"
+		if s := tc.traceStage.Load(); s != nil && *s != "" {
+			stage = *s
+		}
+		dst := ""
+		if d := tc.traceDst.Load(); d != nil {
+			dst = *d
+		}
+		unk := ""
+		if p := tc.unknown.Load(); p != nil {
+			unk = *p
+		} else if v.marks > 0 {
+			if p := tc.unknownWhat.Load(); p != nil {
+				unk = *p
+			}
+		}
+		connAge := now.Sub(tc.acceptedAt).Truncate(time.Millisecond)
+		busyAge := time.Duration(0)
+		if ns := tc.lastActiveAt.Load(); ns > 0 {
+			busyAge = now.Sub(time.Unix(0, ns)).Truncate(time.Millisecond)
+		}
+		untaken := tc.untaken(v)
+		hungUp := tc.hungUp(v)
+		out = append(out, fmt.Sprintf("id=%d stage=%s dst=%s connAge=%s busyAge=%s reading=%d held=%d idle=%d closing=%t untaken=%d delivered=%d hungUp=%t unk=%s",
+			tc.id, stage, dst, connAge, busyAge, v.reading, v.held, v.idle, tc.closing.Load(), untaken, v.delivered, hungUp, unk))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (p *Proxy) describeClockInFlightHolders(now time.Time) []string {
+	h1 := p.inflight.describePending(now)
+	h2 := p.clockInFlight.describePending(now)
+	if len(h1) == 0 {
+		return h2
+	}
+	if len(h2) == 0 {
+		return h1
+	}
+	out := make([]string, 0, len(h1)+len(h2))
+	out = append(out, h1...)
+	out = append(out, h2...)
+	return out
+}
+
 // WaitProxyInFlight waits until no accepted proxy connection has an active
 // handshake or unanswered request (inFlight == 0), bounded by maxWait.
 // Returns immediately (0ms) when inFlight == 0 on entry. When inFlight > 0 on
 // entry, waits a brief 5ms quiescence window on Changed() after reaching 0 so
 // multi-round handshakes (e.g. MongoDB SCRAM, AMQP setup) complete cleanly.
 func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool) {
+	started := time.Now()
 	pending := p.clockInFlightPending()
 	if pending == 0 || maxWait <= 0 {
 		return pending, pending > 0
 	}
-	deadline := time.Now().Add(maxWait)
+	initialHolders := p.describeClockInFlightHolders(started)
+	logWait := func(finalPending int, timedOut bool) (int, bool) {
+		waited := time.Since(started)
+		if p.logger != nil && (timedOut || waited >= 100*time.Millisecond) {
+			holders := initialHolders
+			if timedOut {
+				holders = p.describeClockInFlightHolders(time.Now())
+			}
+			p.logger.Warn("clock pre-jump in-flight wait held by connection(s)",
+				zap.Int("pending", finalPending),
+				zap.Bool("timedOut", timedOut),
+				zap.Duration("waited", waited),
+				zap.Strings("holders", holders),
+			)
+		}
+		return finalPending, timedOut
+	}
+	deadline := started.Add(maxWait)
 	const handshakeQuiesce = 5 * time.Millisecond
 	for {
 		for {
@@ -1448,26 +1556,26 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 			}
 			rem := time.Until(deadline)
 			if rem <= 0 {
-				return pending, true
+				return logWait(pending, true)
 			}
 			timer := time.NewTimer(rem)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
 				pending = p.clockInFlightPending()
-				return pending, pending > 0
+				return logWait(pending, pending > 0)
 			case <-ch1:
 				timer.Stop()
 			case <-ch2:
 				timer.Stop()
 			case <-timer.C:
 				pending = p.clockInFlightPending()
-				return pending, pending > 0
+				return logWait(pending, pending > 0)
 			}
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return 0, false
+			return logWait(0, false)
 		}
 		q := handshakeQuiesce
 		if rem < q {
@@ -1484,7 +1592,7 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		case <-ctx.Done():
 			timer.Stop()
 			pending = p.clockInFlightPending()
-			return pending, pending > 0
+			return logWait(pending, pending > 0)
 		case <-ch1:
 			timer.Stop()
 			continue
@@ -1494,7 +1602,7 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		case <-timer.C:
 			pending = p.clockInFlightPending()
 			if pending == 0 {
-				return 0, false
+				return logWait(0, false)
 			}
 		}
 	}

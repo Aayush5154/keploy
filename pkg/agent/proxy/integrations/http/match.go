@@ -3569,6 +3569,14 @@ func (h *HTTP) matchGiantLax(
 		if best == nil {
 			return false, nil, nil, false, sawSchema, nil
 		}
+		// On a multi-boot giant route, do not settle on a lower-epoch
+		// pre-cutoff literal match in streamExactBody when exactWinKey carries
+		// a higher pre-cutoff boot epoch: let streamLax check whether a
+		// higher-epoch noisy/dynamic recording outranks it (streamLax still
+		// falls back to best if no higher-epoch recording matches).
+		if !giantFitFinal(best, own, startupCutoff, maxBootEpoch, maxBootKnown) {
+			return false, nil, nil, false, true, nil
+		}
 		var (
 			commitCursor func()
 			answered     *answeredSequence

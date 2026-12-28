@@ -1730,6 +1730,13 @@ type MockActivityReader interface {
 	MockActivity() (consumed, missed, inFlight int, inFlightCounted bool)
 }
 
+// ProxyInFlightWaiter is implemented by a proxy that can wait until no
+// accepted connection has an active handshake or unanswered request, bounded
+// by maxWait, for pre-jump monotonic clock waits (/agent/proxy/inflight).
+type ProxyInFlightWaiter interface {
+	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool)
+}
+
 // ExactAheadServer is an optional ExactServer capability: ServeExactPoolAhead
 // is ServeExactPool that also answers, while no test is open, the next test's
 // mocks that were in flight when it began (ahead, models.ExactServing.Ahead),

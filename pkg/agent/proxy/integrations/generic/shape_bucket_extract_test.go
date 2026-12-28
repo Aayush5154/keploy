@@ -658,8 +658,9 @@ func TestGenericAndTDS_ShapeBucket_ChangedValueWithFittingDate_AllStatesRefused(
 		{
 			name: "generic_read_changed_text_plus_date",
 			mkRec: func(i int) ([]byte, []byte) {
-				return []byte(fmt.Sprintf("READ own user-%d@example.com 2026-12-27\n", i)),
-					[]byte(fmt.Sprintf("user-%d\n", i))
+				tag := string([]byte{'a' + byte(i%26), 'a' + byte((i/26)%26)})
+				return []byte("READ own user" + tag + "@example.com 2026-12-27\n"),
+					[]byte("user" + tag + "\n")
 			},
 			live: []byte("READ own bob@other.com 2026-12-28\n"),
 		},
@@ -674,7 +675,8 @@ func TestGenericAndTDS_ShapeBucket_ChangedValueWithFittingDate_AllStatesRefused(
 		{
 			name: "generic_write_changed_text_plus_date",
 			mkRec: func(i int) ([]byte, []byte) {
-				return []byte(fmt.Sprintf(`{"op":"write","table":"orders","email":"u%d@example.com","day":"2026-12-27"}`, i)),
+				tag := string([]byte{'a' + byte(i%26), 'a' + byte((i/26)%26)})
+				return []byte(`{"op":"write","table":"orders","email":"user` + tag + `@example.com","day":"2026-12-27"}`),
 					[]byte(`{"status":"created"}`)
 			},
 			live: []byte(`{"op":"write","table":"orders","email":"mallory@other.com","day":"2026-12-28"}`),
@@ -690,19 +692,21 @@ func TestGenericAndTDS_ShapeBucket_ChangedValueWithFittingDate_AllStatesRefused(
 		{
 			name: "tds_read_changed_text_plus_date",
 			mkRec: func(i int) ([]byte, []byte) {
-				return buildTDSDatedSelectRPC(fmt.Sprintf("acct-%d", 1500000+i), "2026-12-27"),
-					mkTDSPauseRowResp(fmt.Sprintf("row-%d", 1500000+i))
+				tag := string([]byte{'a' + byte(i%26), 'a' + byte((i/26)%26)})
+				return buildTDSDatedSelectRPC("acct"+tag, "2026-12-27"),
+					mkTDSPauseRowResp("row-acct" + tag)
 			},
-			live: buildTDSDatedSelectRPC("acct-never-recorded", "2026-12-28"),
+			live: buildTDSDatedSelectRPC("neverrecorded", "2026-12-28"),
 		},
 		{
 			name: "tds_write_changed_text_plus_date",
 			mkRec: func(i int) ([]byte, []byte) {
+				tag := string([]byte{'a' + byte(i%26), 'a' + byte((i/26)%26)})
 				return buildTDSPauseRPC(
 					"INSERT INTO orders (email, created_at) VALUES (@p1, @p2)",
 					"@p1 nvarchar(64),@p2 nvarchar(32)",
 					[]string{"@p1", "@p2"},
-					[]string{fmt.Sprintf("u%d@example.com", i), "2026-12-27"},
+					[]string{"user" + tag + "@example.com", "2026-12-27"},
 				), makeTDSReceiptBytes()
 			},
 			live: buildTDSPauseRPC(
@@ -1204,7 +1208,7 @@ func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
 			recVal:    "/downloads/INV-2026122701.pdf",
 			liveVal:   "/downloads/INV-2026122801.pdf",
 			req:       []byte(`{"op":"read","day":"2026-12-27","path":"/downloads/INV-2026122701.pdf"}`),
-			wantClass: integrations.ShapeBucketSlotDate,
+			wantClass: integrations.ShapeBucketSlotUnsafe,
 		},
 		{
 			name:      "epoch_float_unsafe",

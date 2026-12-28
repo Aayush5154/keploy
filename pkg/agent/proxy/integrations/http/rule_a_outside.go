@@ -135,7 +135,7 @@ func httpWriteDiffDisallowed(
 		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
-		if bareReceipt && (f.diff.Kind != models.DiffKindValueChanged || rec == "" || live == "") {
+		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
 		}
 		if rec == "" || live == "" || rec == live {

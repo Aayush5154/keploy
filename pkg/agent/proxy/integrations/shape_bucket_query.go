@@ -1301,11 +1301,11 @@ func (idx *ShapeBucketIndex) pauseTierOf(recIdx uint32, opts ShapeBucketQueryOpt
 }
 
 // sortCandidatesInPlace orders candidates strictly by:
-//  0. unclear-value preference hit (0 = in preferredUnclear, 1 = other; pure
-//     preference, never drops any candidate from cands)
-//  1. login tier (same known > unknown > other known -- login before zone!)
-//  2. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
-//  3. present pause first
+//  0. login tier (same known 0 > unknown 1 > other known 2 -- login FIRST!)
+//  1. ClockDateZoneRank over CHANGED dates only (known 0 > other 1 > mismatch 2)
+//  2. present pause first (0 present > 1 other)
+//  3. unclear-value preference hit (0 = in preferredUnclear, 1 = other; pure
+//     preference, never drops any candidate and never crosses login or pause)
 //  4. equal-date tie-break (fewer non-equal dates / more equal dates wins ties)
 //  5. recorded order (recIdx)
 func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []ShapeBucketParsedDate, opts ShapeBucketQueryOpts, preferredUnclear []uint32) {
@@ -1330,10 +1330,10 @@ func (idx *ShapeBucketIndex) sortCandidatesInPlace(cands []uint32, liveDates []S
 		lt := uint64(idx.loginTierOf(ri, opts.LoginHash))
 		dz, nonEq := idx.candidateDateScore(ri, liveDates, opts, rankMemo)
 		pt := uint64(idx.pauseTierOf(ri, opts))
-		// Pack (preferUnclear:1 | loginTier:2 | dzRank:2 | pauseTier:1 | nonEqualDates:4 | recIdx:32).
+		// Pack (loginTier:2 | dzRank:2 | pauseTier:1 | preferUnclear:1 | nonEqualDates:4 | recIdx:32).
 		buf[i] = scored{
 			recIdx: ri,
-			key:    (pref << 41) | (lt << 39) | (uint64(dz) << 37) | (pt << 36) | (uint64(nonEq) << 32) | uint64(ri),
+			key:    (lt << 40) | (uint64(dz) << 38) | (pt << 37) | (pref << 36) | (uint64(nonEq) << 32) | uint64(ri),
 		}
 	}
 	sort.Slice(buf, func(i, j int) bool {

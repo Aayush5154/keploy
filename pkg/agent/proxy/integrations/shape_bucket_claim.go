@@ -36,8 +36,12 @@ var errShapeBucketRankBuildFailed = errors.New("shape bucket rank build failed")
 //     state in the store. For a transient claim in progress by another caller,
 //     return ShapeBucketClaimSkipCaller so the recording is not permanently
 //     marked spent.
-//   - If a previously claimed recording is later released by the store (e.g. at
-//     request-send cut-off or on rollback), call idx.ReleaseClaimed(recIdx).
+//   - Index-wide spent marks are an O(1) hint reconciled against isSpent: when
+//     a previously claimed recording is given back by the store (e.g. a
+//     repeated test, ReleaseExactTest, or store rollback), callers supplying
+//     isSpent automatically see the recording as available again in recorded
+//     order without requiring ReleaseClaimed. Callers without isSpent may still
+//     call idx.ReleaseClaimed(recIdx).
 type ShapeBucketClaimStatus uint8
 
 const (
@@ -1318,19 +1322,29 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 
 	tryCandidate := func(ri uint32) (ao attemptOutcome, cerr error) {
 		if st.isSpent(ri) {
-			return attemptContinue, nil
+			if isSpent == nil {
+				return attemptContinue, nil
+			}
+			if nm := idx.RecName(ri); nm == "" || isSpent(nm) {
+				return attemptContinue, nil
+			}
+			st.clearSpent(ri)
 		}
 		if !st.tryAcquireInFlight(ri) {
 			return attemptInFlight, nil
 		}
 		defer st.releaseInFlight(ri)
 
-		if st.isSpent(ri) {
-			return attemptContinue, nil
-		}
 		name := idx.RecName(ri)
-		if isSpent != nil && name != "" && isSpent(name) {
-			st.markSpent(ri)
+		if isSpent != nil && name != "" {
+			if isSpent(name) {
+				st.markSpent(ri)
+				return attemptContinue, nil
+			}
+			if st.isSpent(ri) {
+				st.clearSpent(ri)
+			}
+		} else if st.isSpent(ri) {
 			return attemptContinue, nil
 		}
 		status, err := tryClaim(ri, name, idx.recs[ri])
@@ -1370,8 +1384,17 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 			waitCh := st.waitSignal()
 			nextPending := make([]uint32, 0, len(pending))
 			for _, ri := range pending {
-				if st.isSpent(ri) || wasCallerSkipped(ri) {
+				if wasCallerSkipped(ri) {
 					continue
+				}
+				if st.isSpent(ri) {
+					if isSpent == nil {
+						continue
+					}
+					if nm := idx.RecName(ri); nm == "" || isSpent(nm) {
+						continue
+					}
+					st.clearSpent(ri)
 				}
 				ao, cerr := tryCandidate(ri)
 				switch ao {
@@ -1424,6 +1447,9 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 				stopped      bool
 				callErr      error
 			)
+			if isSpent != nil {
+				idx.reconcileTierSpentHints(part, st, rankedLeaves[i:j], isSpent)
+			}
 			tierAny, tierUnspent := forEachRecInTier(part, st, rankedLeaves[i:j], false, func(ri uint32) bool {
 				if ctx != nil && ctx.Err() != nil {
 					callErr = ctx.Err()
@@ -1493,7 +1519,13 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 
 			i = j
 		}
-		if len(callerSkipped) > 0 || !sawAnyCandidate || allPartitionSpent(part, st, rankedLeaves) {
+		if len(callerSkipped) > 0 || !sawAnyCandidate {
+			break
+		}
+		if allPartitionSpent(part, st, rankedLeaves) {
+			if scanPass == 0 && isSpent != nil && idx.reconcileAllPartitionSpentHints(part, st, rankedLeaves, isSpent) {
+				continue
+			}
 			break
 		}
 	}
@@ -1508,6 +1540,103 @@ func (idx *ShapeBucketIndex) ClaimNextOrderedDetailed(
 		return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeAllSpent}, nil
 	}
 	return ShapeBucketClaimResult{Outcome: ShapeBucketClaimOutcomeBusy}, nil
+}
+
+// reconcileTierSpentHints performs O(1) boundary probes on each leaf group in
+// tierLeaves when isSpent is supplied so store give-backs (such as a reopened
+// test or ReleaseExactTest) clear stale spent hints and rewind minUnspent to
+// the earliest unspent recording without scanning on steady-state claims.
+func (idx *ShapeBucketIndex) reconcileTierSpentHints(
+	part *shapeBucketPartition,
+	st *shapeBucketIndexClaimState,
+	tierLeaves []shapeBucketRankedLeaf,
+	isSpent func(name string) bool,
+) {
+	if isSpent == nil {
+		return
+	}
+	for _, rl := range tierLeaves {
+		lg := &part.leaves[rl.leafIdx]
+		pos := lg.firstUnspentPos(st)
+		if pos <= 0 {
+			continue
+		}
+		if !idx.leafSpentHintStale(lg, pos, isSpent) {
+			continue
+		}
+		cleared := false
+		for k := 0; k < pos; k++ {
+			ri := lg.recIdxs[k]
+			if !st.isSpent(ri) {
+				continue
+			}
+			if nm := idx.RecName(ri); nm != "" && !isSpent(nm) {
+				st.clearSpent(ri)
+				cleared = true
+			}
+		}
+		if cleared {
+			lg.resetMinUnspentEpoch()
+		}
+	}
+}
+
+func (idx *ShapeBucketIndex) leafSpentHintStale(
+	lg *shapeBucketLeafGroup,
+	pos int,
+	isSpent func(name string) bool,
+) bool {
+	if pos <= 0 {
+		return false
+	}
+	probes := [3]int{0, pos - 1, pos / 2}
+	nProbes := 1
+	if pos > 1 {
+		nProbes = 2
+	}
+	if pos > 2 {
+		nProbes = 3
+	}
+	for p := 0; p < nProbes; p++ {
+		ri := lg.recIdxs[probes[p]]
+		if nm := idx.RecName(ri); nm != "" && !isSpent(nm) {
+			return true
+		}
+	}
+	return false
+}
+
+// reconcileAllPartitionSpentHints verifies every hinted-spent recording in
+// rankedLeaves against isSpent before ClaimNextOrderedDetailed may declare
+// ShapeBucketClaimOutcomeAllSpent, catching even an isolated middle give-back.
+func (idx *ShapeBucketIndex) reconcileAllPartitionSpentHints(
+	part *shapeBucketPartition,
+	st *shapeBucketIndexClaimState,
+	rankedLeaves []shapeBucketRankedLeaf,
+	isSpent func(name string) bool,
+) bool {
+	if isSpent == nil {
+		return false
+	}
+	clearedAny := false
+	for _, rl := range rankedLeaves {
+		lg := &part.leaves[rl.leafIdx]
+		leafCleared := false
+		for _, ri := range lg.recIdxs {
+			if !st.isSpent(ri) {
+				continue
+			}
+			if nm := idx.RecName(ri); nm != "" && !isSpent(nm) {
+				st.clearSpent(ri)
+				leafCleared = true
+				clearedAny = true
+			}
+		}
+		if leafCleared {
+			lg.resetMinUnspentEpoch()
+		}
+	}
+	return clearedAny
 }
 
 func allPartitionSpent(part *shapeBucketPartition, st *shapeBucketIndexClaimState, rankedLeaves []shapeBucketRankedLeaf) bool {

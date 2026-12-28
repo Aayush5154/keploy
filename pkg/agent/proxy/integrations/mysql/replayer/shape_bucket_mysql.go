@@ -377,12 +377,6 @@ func classifyMySQLShapeBucketSlot(
 		slot.Class = integrations.ShapeBucketSlotUUID
 		return slot
 	}
-	// Calendar-unit integers (YEAR/MONTH/DAY/QUARTER/WEEK predicates) may move
-	// across days and must never refuse.
-	if isMySQLPlainNonDateInt(trimmed) && mysqlPlainIntSlotMayBeCalendarUnit(sqlText, isExec, slotIdx, trimmed, trimmed) {
-		slot.Class = integrations.ShapeBucketSlotUnsafe
-		return slot
-	}
 	// Data-bearing writes (LastInsertID > 0) allow differing non-row-key
 	// scalars in outside_pause_guard (between tests via VerdictUnclear and
 	// plain ints, and inside an open test for varying non-row-key ints); never
@@ -848,35 +842,153 @@ func mysqlLiveWriteOffClockAgainstClockRec(
 }
 
 // mysqlShapeBucketAnswerHash computes a deterministic non-zero hash for
-// uniform OK-packet responses so ShapeBucketIndex.AllAnswersEqual is true for
-// uniform bare-OK write buckets and false whenever a bucket mixes bare-OK and
-// data-bearing/error/echoing responses.
+// uniform bare-OK write responses so ShapeBucketIndex.AllAnswersEqual is true
+// only for single-packet plain-OK write buckets and false whenever a bucket
+// mixes bare-OK and multi-packet/data-bearing/error/echoing responses.
 func mysqlShapeBucketAnswerHash(m *models.Mock) uint64 {
-	if m == nil || len(m.Spec.MySQLResponses) == 0 {
+	if m == nil || len(m.Spec.MySQLResponses) != 1 || !mysqlMockIsPlainOKNoData(m) {
 		return 0
 	}
 	r := m.Spec.MySQLResponses[0]
 	if r.Header == nil {
 		return 0
 	}
-	msg, ok := r.Message.(*mysql.OKPacket)
-	if !ok || msg == nil {
+	var affected, lastID uint64
+	var status, warnings uint16
+	var info string
+	switch msg := r.Message.(type) {
+	case *mysql.OKPacket:
+		if msg == nil {
+			return 0
+		}
+		affected, lastID, status, warnings, info = msg.AffectedRows, msg.LastInsertID, msg.StatusFlags, msg.Warnings, msg.Info
+	case mysql.OKPacket:
+		affected, lastID, status, warnings, info = msg.AffectedRows, msg.LastInsertID, msg.StatusFlags, msg.Warnings, msg.Info
+	default:
 		return 0
 	}
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(r.Header.Type))
 	var buf [20]byte
-	binary.LittleEndian.PutUint64(buf[0:8], msg.AffectedRows)
-	binary.LittleEndian.PutUint64(buf[8:16], msg.LastInsertID)
-	binary.LittleEndian.PutUint16(buf[16:18], msg.StatusFlags)
-	binary.LittleEndian.PutUint16(buf[18:20], msg.Warnings)
+	binary.LittleEndian.PutUint64(buf[0:8], affected)
+	binary.LittleEndian.PutUint64(buf[8:16], lastID)
+	binary.LittleEndian.PutUint16(buf[16:18], status)
+	binary.LittleEndian.PutUint16(buf[18:20], warnings)
 	_, _ = h.Write(buf[:20])
-	_, _ = h.Write([]byte(msg.Info))
+	_, _ = h.Write([]byte(info))
 	v := h.Sum64()
 	if v == 0 {
 		v = 1
 	}
 	return v
+}
+
+func mysqlMockHasWholeQueryNoise(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	for _, n := range m.Noise {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" {
+			return true
+		}
+	}
+	return false
+}
+
+// mysqlPresenceAbsenceProvesRefusal checks whether any slot proven Absent
+// across every recording of the shape by ShapeBucketIndex.ProbeSlotValuePresence
+// is deterministically refused by the shared dynamicval judge and bare-receipt
+// admit list against a single representative recording rep.
+func mysqlPresenceAbsenceProvesRefusal(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	rep *models.Mock,
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	isWrite bool,
+	inOpenTest bool,
+	uniformBareOKWrite bool,
+	liveSlots []integrations.ShapeBucketSlot,
+	states []integrations.ShapeBucketSlotPresenceState,
+	baseOpts dynamicval.Options,
+) bool {
+	if rep == nil || req.Header == nil || rep.HasSpilledResponse() ||
+		placesOf(rep).redactsAny() || mocknoise.HasProvenMasks(rep) || mysqlMockHasWholeQueryNoise(rep) {
+		return false
+	}
+	recVals, rOK := extractMySQLMockSlotScalars(rep, req.Header.Type, len(liveSlots))
+	if !rOK || len(recVals) != len(liveSlots) {
+		return false
+	}
+	isQuery := req.Header.Type == comQuery
+	repPlainOK := isWrite && uniformBareOKWrite && mysqlMockIsPlainOKNoData(rep)
+	tbl := ""
+	if repPlainOK && len(rep.Spec.MySQLRequests) > 0 {
+		if qp, okQ := rep.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); okQ && qp != nil {
+			tbl = mysqlSQLPrimaryTableName(qp.Query)
+		} else if sq := rep.Spec.MySQLRequests[0].StoredQuery(); sq != "" {
+			tbl = mysqlSQLPrimaryTableName(sq)
+		}
+	}
+	cOpts := baseOpts
+	cOpts.RecordedAt = rep.Spec.ReqTimestampMock
+	for p, st := range states {
+		if st != integrations.ShapeBucketSlotPresenceAbsent || p >= len(liveSlots) {
+			continue
+		}
+		liveSl := liveSlots[p]
+		if liveSl.IsNullOrAbsent || liveSl.Class != integrations.ShapeBucketSlotPlain {
+			continue
+		}
+		lv := strings.TrimSpace(liveSl.Value)
+		rv := strings.TrimSpace(unquoteSQLLiteral(strings.TrimPrefix(recVals[p], mysqlSlotBytesPrefix)))
+		if lv == "" || rv == "" || strings.EqualFold(lv, rv) {
+			continue
+		}
+		if mysqlMockSlotMarkedNoiseWithVal(rep, isQuery, p, rv, rv) {
+			continue
+		}
+		if looksLikeMySQLUUID36(rv) || looksLikeMySQLUUID36(lv) {
+			continue
+		}
+		echoes := isWrite && !mysqlMockIsPlainOKNoData(rep) && mysqlResponseEchoesSlotValue(rep, rv)
+		if isWrite && !repPlainOK && !echoes && !inOpenTest {
+			// Non-echoing data-bearing writes between tests (e.g. LastInsertID > 0)
+			// are governed by the pause ledger rather than value absence.
+			continue
+		}
+		slotOpts := cOpts
+		slotOpts.FieldName = liveSl.FieldName
+		var tr mysqlUnclearTracker
+		v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, liveSl.FieldName, rv, lv, slotOpts, false, false, &tr, nil)
+		if v == dynamicval.VerdictAppMinted {
+			continue
+		}
+		if v == dynamicval.VerdictDifferent {
+			return true
+		}
+		if v == dynamicval.VerdictUnclear {
+			if !isWrite {
+				// MySQL reads never excuse VerdictUnclear on multi-recording
+				// shapes outside app start (matches slow-path read guard).
+				return true
+			}
+			if echoes || inOpenTest {
+				return true
+			}
+			if repPlainOK {
+				qField := mysqlQualifyTableCol(tbl, liveSl.FieldName)
+				admitOpts := slotOpts
+				admitOpts.FieldName = qField
+				if !dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, rv, lv, admitOpts) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type mysqlShapeBucketOutcome uint8
@@ -1090,10 +1202,6 @@ func mysqlRunShapeBucketQuery(
 		AppZone: appZone,
 	}
 
-	refuseUnclearMode := integrations.ShapeBucketRefuseUnclearAlways
-	if atAppStart && isWrite {
-		refuseUnclearMode = integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate
-	}
 	qOpts := integrations.ShapeBucketQueryOpts{
 		Now:               now,
 		AppZone:           appZone,
@@ -1102,8 +1210,9 @@ func mysqlRunShapeBucketQuery(
 		HasCurPause:       hasCurPause,
 		ExcludeOutside:    false,
 		BeforeFirstTest:   atAppStart,
-		RefuseUnclear:     refuseUnclearMode,
+		RefuseUnclear:     integrations.ShapeBucketRefuseUnclearOff,
 		RefuseUnknownUUID: isWrite && !outside,
+		AllowReadPresence: true,
 		BaseDynamicOpts:   baseOpts,
 	}
 	res := idx.Query(liveSlots, qOpts)
@@ -1135,13 +1244,38 @@ func mysqlRunShapeBucketQuery(
 		// Probe-only mode (NeverRecorded pre-check): do not hydrate or claim.
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
+	uniformBareOKWrite := isWrite && idx.AllAnswersEqual && !idx.AllAnswersHaveData
+	// Step (a): ask the index for slot-absence proof BEFORE candidate search.
+	// Any live value absent across all recordings of this shape and judged
+	// Different (or Unclear and not on the bare-receipt admit list) refuses in
+	// O(log N) RAM + 1 representative hydration without scanning candidates.
+	if !atAppStart {
+		if pres := idx.ProbeSlotValuePresence(liveSlots, qOpts); pres.Usable && pres.HasRepresentative {
+			hasAbsent := false
+			for _, st := range pres.States {
+				if st == integrations.ShapeBucketSlotPresenceAbsent {
+					hasAbsent = true
+					break
+				}
+			}
+			if hasAbsent {
+				if rep := hydrateOne(idx.RecName(pres.RepresentativeRecIdx)); rep != nil {
+					if mysqlPresenceAbsenceProvesRefusal(
+						ctx, mockDb, rep, req, liveSQL, liveParams,
+						isWrite, !outside, uniformBareOKWrite, liveSlots, pres.States, baseOpts,
+					) {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketNeverRecorded}
+					}
+				}
+			}
+		}
+	}
 	// Mixed-answer write buckets (bare-OK + data-bearing/echoing siblings)
 	// fall back to the slow path so a 2-element witness never hides a
 	// data-bearing sibling recording.
 	if isWrite && !idx.AllAnswersEqual && !idx.AllAnswersHaveData {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
-	uniformBareOKWrite := isWrite && idx.AllAnswersEqual && !idx.AllAnswersHaveData
 	liveID := ""
 	if req.Header != nil && req.Header.Type == comQuery {
 		liveID = sqlStatementIdentity(liveSQL)
@@ -1263,8 +1397,12 @@ func mysqlRunShapeBucketQuery(
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: pm}
 				}
 				if !idx.AllAnswersHaveData || !isSpent(name) {
-					if uniformBareOKWrite && (pauseRef || mysqlLiveWriteOffClockAgainstClockRec(mockDb, req, liveSQL, liveParams, m, outside, baseOpts)) {
+					laterPauseCand := !outside && hasCurPause && okMeta && int(meta.PauseIdx) > curPause
+					if uniformBareOKWrite && ((pauseRef && !laterPauseCand) || mysqlLiveWriteOffClockAgainstClockRec(mockDb, req, liveSQL, liveParams, m, outside, baseOpts)) {
 						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+					}
+					if laterPauseCand {
+						continue
 					}
 					unspentNoMatch++
 					if unspentNoMatch >= 2 {
@@ -1352,9 +1490,9 @@ func mysqlRunShapeBucketQuery(
 				}
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
-			// Prefer an unused fitting recording first (F5 unused-before-used),
-			// then fall back to repeating any fitting recording so repeatable
-			// reads never turn "all spent" into a miss (SR#206).
+			// Prefer an unused fitting recording first, then fall back to
+			// repeating any fitting recording so repeatable reads never turn
+			// "all spent" into a miss.
 			won, _, claimErr := idx.ClaimNextOrderedRepeatable(
 				ctx,
 				res.BucketSig,
@@ -1460,12 +1598,17 @@ func mysqlRunShapeBucketQuery(
 					served = pm
 					return integrations.ShapeBucketClaimWon, nil
 				}
-				// Adapter Rule 1: only refuse deterministically on an explicit
-				// pauseRef or off-clock live date over a uniform bare-OK bucket;
-				// cap other unspent misses and fall back cleanly to the slow path.
+				// Only refuse deterministically on an explicit pauseRef from an
+				// eligible pause or an off-clock live date over a uniform
+				// bare-OK bucket; skip curPause+1 misses so curPause siblings
+				// stay reachable, and fall back cleanly on other misses.
 				if !isSpent(name) {
-					if uniformBareOKWrite && (pauseRef || mysqlLiveWriteOffClockAgainstClockRec(mockDb, req, liveSQL, liveParams, m, outside, baseOpts)) {
+					laterPauseCand := !outside && hasCurPause && meta.PauseIdx >= 0 && int(meta.PauseIdx) > curPause
+					if uniformBareOKWrite && ((pauseRef && !laterPauseCand) || mysqlLiveWriteOffClockAgainstClockRec(mockDb, req, liveSQL, liveParams, m, outside, baseOpts)) {
 						return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
+					}
+					if laterPauseCand {
+						return integrations.ShapeBucketClaimSkipCaller, nil
 					}
 					unspentNoMatch++
 					if unspentNoMatch >= 2 {

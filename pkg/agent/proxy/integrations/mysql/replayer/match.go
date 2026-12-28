@@ -2381,6 +2381,79 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 					return true
 				}
+				// Shared giant fallback: when the fast index did not resolve
+				// the call, perform at most ONE shared bounded scan per shape
+				// (RunSharedShapeScan) across concurrent callers so 200
+				// callers never walk a giant off-heap cohort 200 times.
+				usedSharedGiantScan := false
+				if !opts.fullScan && !opts.wholeWalk && opts.probed == nil && opts.examined == nil &&
+					!integrations.OwnRepeat(mockDb) && len(mysqlWinKeys) > 0 {
+					scanKey := integrations.ShapeScanKey{
+						Kind:    models.MySQL,
+						SubKind: 6,
+						Shape:   mysqlShapeBucketWinKeysTag(mysqlWinKeys),
+					}
+					scanRes, _, scanErr := integrations.RunSharedShapeScan[*models.Mock](
+						ctx,
+						mockDb,
+						scanKey,
+						integrations.DefaultShapeScanLimits(),
+						func(_ context.Context, emit func(*models.Mock, int64) bool) error {
+							return integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
+								for _, om := range chunk {
+									if om == nil {
+										continue
+									}
+									if !emit(om, 512) {
+										return false
+									}
+								}
+								return true
+							})
+						},
+					)
+					if scanErr == nil && scanRes.Complete && !scanRes.Truncated && len(scanRes.Items) > 0 {
+						usedSharedGiantScan = true
+						var deferredOffHeap []*models.Mock
+						for _, om := range scanRes.Items {
+							if om == nil {
+								continue
+							}
+							if om.Name != "" {
+								if _, dup := seenResident[om.Name]; dup {
+									continue
+								}
+							}
+							if isGiantOutsideUsed(om) {
+								deferredOffHeap = append(deferredOffHeap, om)
+								continue
+							}
+							for si < len(unusedRes) && orderLess(unusedRes[si], om) {
+								rm := unusedRes[si]
+								si++
+								if !yield(rm) {
+									stopped = true
+									break
+								}
+							}
+							if stopped {
+								break
+							}
+							if !yield(om) {
+								stopped = true
+								break
+							}
+						}
+						if !stopped && yieldRemainingAndResidentUsed() {
+							for _, om := range deferredOffHeap {
+								if !yield(om) {
+									stopped = true
+									break
+								}
+							}
+						}
+					}
+				}
 				// Partition off-heap streaming by metadata name before decode:
 				// phase 1 decodes only unused off-heap mocks while saving the
 				// exact uint32 global indexes of used off-heap entries (4 bytes
@@ -2392,58 +2465,60 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				if exactGiantMySQL {
 					fallbackChunkSize = 256
 				}
-				if err := integrations.StreamWindowOffHeapCohortPartitioned(
-					mockDb,
-					models.MySQL,
-					mysqlWinKeys,
-					fallbackChunkSize,
-					isGiantOutsideUsedName,
-					func(chunk []*models.Mock) bool {
-						for _, om := range chunk {
-							if om == nil {
-								continue
-							}
-							if om.Name != "" {
-								if _, dup := seenResident[om.Name]; dup {
+				if !usedSharedGiantScan {
+					if err := integrations.StreamWindowOffHeapCohortPartitioned(
+						mockDb,
+						models.MySQL,
+						mysqlWinKeys,
+						fallbackChunkSize,
+						isGiantOutsideUsedName,
+						func(chunk []*models.Mock) bool {
+							for _, om := range chunk {
+								if om == nil {
 									continue
 								}
-							}
-							for si < len(unusedRes) && orderLess(unusedRes[si], om) {
-								rm := unusedRes[si]
-								si++
-								if !yield(rm) {
+								if om.Name != "" {
+									if _, dup := seenResident[om.Name]; dup {
+										continue
+									}
+								}
+								for si < len(unusedRes) && orderLess(unusedRes[si], om) {
+									rm := unusedRes[si]
+									si++
+									if !yield(rm) {
+										stopped = true
+										return false
+									}
+								}
+								if !yield(om) {
 									stopped = true
 									return false
 								}
 							}
-							if !yield(om) {
-								stopped = true
-								return false
-							}
-						}
-						return true
-					},
-					yieldRemainingAndResidentUsed,
-					func(chunk []*models.Mock) bool {
-						for _, om := range chunk {
-							if om == nil {
-								continue
-							}
-							if om.Name != "" {
-								if _, dup := seenResident[om.Name]; dup {
+							return true
+						},
+						yieldRemainingAndResidentUsed,
+						func(chunk []*models.Mock) bool {
+							for _, om := range chunk {
+								if om == nil {
 									continue
 								}
+								if om.Name != "" {
+									if _, dup := seenResident[om.Name]; dup {
+										continue
+									}
+								}
+								if !yield(om) {
+									stopped = true
+									return false
+								}
 							}
-							if !yield(om) {
-								stopped = true
-								return false
-							}
-						}
-						return true
-					},
-				); err != nil {
-					walkErr = err
-					return
+							return true
+						},
+					); err != nil {
+						walkErr = err
+						return
+					}
 				}
 				if stopped {
 					return
@@ -5026,6 +5101,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									return
 								}
 								ramCands := shapeMocks
+								shapeNarrowed := false
 								if len(ramCands) > 0 {
 									sbRes := tryMySQLShapeBucketRAM(ctx, logger, mockDb, gate, req, liveStatement, -1, liveReadsAttributes, decodeCtx, noiseEngine, userBodyNoise, opts, false, ramCands)
 									switch sbRes.outcome {
@@ -5046,13 +5122,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									case mysqlShapeBucketNarrowed:
 										ramCands = sbRes.candidates
+										shapeNarrowed = true
 									}
 								}
 								for _, mk := range ramCands {
 									if mk == nil {
 										continue
 									}
-									if hasSG && sg.MockSpent(mk.Name) {
+									if hasSG && (!shapeNarrowed || isWriteCmd) && sg.MockSpent(mk.Name) {
 										continue
 									}
 									if !yield(mk) {
@@ -5100,6 +5177,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								return
 							}
 							ramCands := execBucket
+							shapeNarrowed := false
+							isExecWrite := mysqlCommandIsWrite(req, decodeCtx)
 							sbRes := tryMySQLShapeBucketRAM(ctx, logger, mockDb, gate, req, liveExec.identity, liveExecParams, false, decodeCtx, noiseEngine, userBodyNoise, opts, false, ramCands)
 							switch sbRes.outcome {
 							case mysqlShapeBucketNeverRecorded:
@@ -5119,12 +5198,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 							case mysqlShapeBucketNarrowed:
 								ramCands = sbRes.candidates
+								shapeNarrowed = true
 							}
 							for _, mk := range ramCands {
 								if mk == nil {
 									continue
 								}
-								if hasSG && sg.MockSpent(mk.Name) {
+								if hasSG && (!shapeNarrowed || isExecWrite) && sg.MockSpent(mk.Name) {
 									continue
 								}
 								if !yield(mk) {

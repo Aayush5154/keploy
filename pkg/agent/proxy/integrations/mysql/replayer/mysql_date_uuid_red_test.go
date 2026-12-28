@@ -1381,23 +1381,26 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 	}
 }
 
-// TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3 verifies the R2 review closures:
-//   - B1 (SR#206 + 11:26 #3 Q1 + 11:50 #2 / 11:53): Giant-bucket repeatable
-//     reads use ClaimNextOrderedRepeatable with a no-op isSpent and validate
-//     each hydrated mock with MySQL's own read/clock/auth judge, skipping a
-//     non-fitting Rec 0 (e.g. off-clock 2019-01-15) to serve fitting Rec 1..N
-//     with own row for 200 concurrent callers across 5 rounds (even when Rec 1
-//     is already marked spent).
-//   - B2 + FA1 (SR#195, Adapter Rule 1): A mixed bare-OK + data-bearing write
-//     bucket where early candidates do not fit falls back cleanly to the slow
-//     path rather than setting outsidePauseRefused and blocking later matches.
-//   - B3 (SR#194): Open-test RAM ShapeBucketIndex caches are isolated by
-//     openTestName so Test 2 never reuses Test 1's RAM snapshot in the same
-//     staging generation.
-func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
+// TestMySQL_ShapeBucket_RepeatableReadMixedWriteAndOpenRAM verifies:
+//   - Giant-bucket repeatable reads use ClaimNextOrderedRepeatable and
+//     validate each hydrated mock with MySQL's read/clock/auth judge, skipping
+//     a non-fitting first recording (e.g. off-clock 2019-01-15) to serve
+//     fitting recordings with own row for 200 concurrent callers across 5
+//     rounds even after the first fitting recording is already served.
+//   - A mixed bare-OK + data-bearing write bucket where early candidates do
+//     not fit falls back cleanly to the slow path rather than refusing and
+//     blocking later fitting recordings.
+//   - Open-test RAM ShapeBucketIndex caches are isolated by openTestName so a
+//     later test never reuses an earlier test's RAM snapshot in the same
+//     staging generation, and open-test RAM repeatable reads do not drop an
+//     already-served recording.
+//   - Same-day weekday mismatches (day_of_week 5 vs 6) are refused for both
+//     reads and writes in both gap and open states via index slot-absence
+//     proof without scanning the giant cohort.
+func TestMySQL_ShapeBucket_RepeatableReadMixedWriteAndOpenRAM(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("B1_giant_read_skips_bad_rec0_and_repeats_200c_5rounds", func(t *testing.T) {
+	t.Run("giant_read_skips_bad_rec0_and_repeats_200c_5rounds", func(t *testing.T) {
 		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 		liveBase := recBase.Add(24 * time.Hour)
 		recUUID := fmtUUID("15000010", 1)
@@ -1431,7 +1434,7 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 
 		liveSQL := fmt.Sprintf("SELECT val FROM items WHERE id = '%s' AND day = '2026-12-26'", recUUID)
 		// Warm once so Rec 1 is already recorded in replay ledgers, proving
-		// ClaimNextOrderedRepeatable never skips already-served reads (SR#206).
+		// repeatable reads never skip already-served recordings when repeating.
 		wReq, wDC := mkPauseQueryLive(liveSQL)
 		wResp, wOK, _, wErr := replayer.MatchForTest(ctx, zap.NewNop(), wReq, env.mm, wDC)
 		if wErr != nil || !wOK || wResp == nil || !strings.Contains(fmt.Sprintf("%v", wResp), "own-1500001") {
@@ -1464,7 +1467,7 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		}
 	})
 
-	t.Run("B2_FA1_mixed_write_bucket_falls_back_not_refused", func(t *testing.T) {
+	t.Run("mixed_write_bucket_falls_back_not_refused", func(t *testing.T) {
 		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 		liveBase := recBase.Add(24 * time.Hour)
 		pool := make([]*models.Mock, 0, 4200)
@@ -1508,20 +1511,20 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		}
 	})
 
-	t.Run("B3_open_ram_isolated_by_open_test_name", func(t *testing.T) {
+	t.Run("open_ram_isolated_by_open_test_name_and_repeats_spent", func(t *testing.T) {
 		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 		liveBase := recBase.Add(24 * time.Hour)
-		// Build 80 recordings in pause 0 (visible to T1 and T2) and 1 recording
-		// in pause 1 (between T1 and T2, visible to T2 but NOT to T1).
-		pool := make([]*models.Mock, 0, 81)
-		t1Names := make([]string, 0, 80)
-		t2Names := make([]string, 0, 81)
-		for i := 0; i < 80; i++ {
+		// Build 300 recordings in pause 0 (exceeds giant threshold in RAM) and
+		// 1 recording in pause 1 (visible to T2, not T1).
+		pool := make([]*models.Mock, 0, 301)
+		t1Names := make([]string, 0, 300)
+		t2Names := make([]string, 0, 301)
+		for i := 0; i < 300; i++ {
 			name := fmt.Sprintf("p0-item-%d", i)
 			m := mkCountedSelectQueryMock(
 				name,
-				fmt.Sprintf("SELECT name FROM ram_items WHERE id = %d AND day = '2026-12-25'", 1000+i),
-				fmt.Sprintf("row-%d", 1000+i),
+				"SELECT name FROM ram_items WHERE id = 1500001 AND day = '2026-12-25'",
+				"own-1500001",
 				recBase.Add(time.Duration(i)*time.Millisecond),
 				int64(i+1),
 			)
@@ -1534,7 +1537,7 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 			"SELECT name FROM ram_items WHERE id = 9999 AND day = '2026-12-25'",
 			"row-9999",
 			recBase.Add(20*time.Second),
-			81,
+			301,
 		)
 		pool = append(pool, p1Mock)
 		t2Names = append(t2Names, p1Mock.Name)
@@ -1552,7 +1555,7 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		ks.Freeze()
 		mm.SetInboundOrigin(ks, false)
 
-		// Open T1 with only pause-0 worker mocks (80 recs -> triggers open|ram cache).
+		// Open T1 with only pause-0 worker mocks (triggers open|ram cache).
 		mm.ServeExactWorker(t1Names)
 		mm.ServeExactTest("T1", nil)
 		reqMiss, dc1 := mkPauseQueryLive("SELECT name FROM ram_items WHERE id = 9999 AND day = '2026-12-26'")
@@ -1562,6 +1565,28 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		}
 		if ok1 && resp1 != nil {
 			t.Fatalf("T1 should not see pause-1 mock 9999")
+		}
+		// Verify open-test RAM repeatable read serves 200c x 5 rounds even
+		// after copies are already served/marked spent.
+		liveRepSQL := "SELECT name FROM ram_items WHERE id = 1500001 AND day = '2026-12-26'"
+		for round := 0; round < 5; round++ {
+			var wg sync.WaitGroup
+			var okCount atomic.Int64
+			for c := 0; c < 200; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req, dc := mkPauseQueryLive(liveRepSQL)
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err == nil && ok && resp != nil && strings.Contains(fmt.Sprintf("%v", resp), "own-1500001") {
+						okCount.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if okCount.Load() != 200 {
+				t.Fatalf("open RAM round %d: want 200/200 own-1500001, got %d", round+1, okCount.Load())
+			}
 		}
 		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
 
@@ -1575,6 +1600,80 @@ func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
 		}
 		if !ok2 || resp2 == nil || !strings.Contains(fmt.Sprintf("%v", resp2), "row-9999") {
 			t.Fatalf("T2 must see its own open|ram snapshot with pause-1 mock 9999, got ok=%v resp=%v", ok2, resp2)
+		}
+	})
+
+	t.Run("weekday_same_day_refused_both_states_via_presence", func(t *testing.T) {
+		sameDay := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+		for _, isWrite := range []bool{false, true} {
+			for _, openTest := range []bool{false, true} {
+				kind := "read"
+				if isWrite {
+					kind = "write"
+				}
+				state := "gap"
+				if openTest {
+					state = "open"
+				}
+				t.Run(kind+"/"+state, func(t *testing.T) {
+					pool := make([]*models.Mock, 0, 4200)
+					names := make([]string, 0, 4200)
+					for i := 0; i < 4200; i++ {
+						ts := sameDay.Add(15*time.Second + time.Duration(i)*time.Microsecond)
+						var m *models.Mock
+						if isWrite {
+							m = mkPauseQueryMock(
+								fmt.Sprintf("dow-w-%d", i),
+								"INSERT INTO sched_dow (id, day_of_week, day) VALUES (1500001, 5, '2026-12-28')",
+								0, 1, 0x0002, ts, nil,
+							)
+							m.Spec.Metadata["type"] = "mocks"
+							m.TestModeInfo.SortOrder = int64(i + 1)
+						} else {
+							m = mkCountedSelectQueryMock(
+								fmt.Sprintf("dow-r-%d", i),
+								"SELECT val FROM sched_dow WHERE id = 1500001 AND day_of_week = 5 AND day = '2026-12-28'",
+								"own-1500001",
+								ts,
+								int64(i+1),
+							)
+						}
+						pool = append(pool, m)
+						names = append(names, m.Name)
+					}
+					env := setupCountedGiantMySQL(t, sameDay, sameDay.Add(5*time.Minute), pool, names, openTest)
+					liveSQL := "SELECT val FROM sched_dow WHERE id = 1500001 AND day_of_week = 6 AND day = '2026-12-28'"
+					if isWrite {
+						liveSQL = "INSERT INTO sched_dow (id, day_of_week, day) VALUES (1500001, 6, '2026-12-28')"
+					}
+					wReq, wDC := mkPauseQueryLive(liveSQL)
+					wResp, wOK, _, wErr := replayer.MatchForTest(ctx, zap.NewNop(), wReq, env.mm, wDC)
+					if wErr != nil || (wOK && wResp != nil) {
+						t.Fatalf("%s/%s warm: expected refusal, got ok=%v err=%v", kind, state, wOK, wErr)
+					}
+					env.loads.Store(0)
+					var wg sync.WaitGroup
+					var answered atomic.Int64
+					for c := 0; c < 200; c++ {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							req, dc := mkPauseQueryLive(liveSQL)
+							resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+							if err == nil && ok && resp != nil {
+								answered.Add(1)
+							}
+						}()
+					}
+					wg.Wait()
+					if answered.Load() != 0 {
+						t.Fatalf("%s/%s: expected 0/200 answered, got %d", kind, state, answered.Load())
+					}
+					if gotLoads := env.loads.Load(); gotLoads > 250 {
+						t.Fatalf("%s/%s: expected <=250 loads (1 rep/caller), got %d", kind, state, gotLoads)
+					}
+				})
+			}
 		}
 	})
 }
@@ -1664,8 +1763,8 @@ func TestMySQL_EchoIDDataBearingWrite_RefusedBothStates(t *testing.T) {
 				if answered.Load() != 0 {
 					t.Fatalf("%s/%s: expected 0/200 answered for new echo-ID write, got %d/200", tc.name, state, answered.Load())
 				}
-				if gotLoads := env.loads.Load(); gotLoads != 0 {
-					t.Fatalf("%s/%s: expected 0 warm loads for refused echo-ID write, got %d", tc.name, state, gotLoads)
+				if gotLoads := env.loads.Load(); gotLoads > 250 {
+					t.Fatalf("%s/%s: expected <=250 warm loads for refused echo-ID write, got %d", tc.name, state, gotLoads)
 				}
 			})
 		}

@@ -496,10 +496,11 @@ func TestShapeBucket_All13Protocols_Point193_SharedJudgeAnd31323_BothModes(t *te
 
 									uuidUnsafe := false
 									if !isWrite {
-										// Open-test reads on HTTP/1.1 and HTTP/2 are SAFE (refused)
-										// after asking own recordings; between-tests follows 3.13.23.
-										if st.openTest != "" && (proto.name == "HTTP_1_1" || proto.name == "HTTP_2") {
-											uuidUnsafe = false
+										// HTTP/1.1 and HTTP/2 reads keep UUID UNSAFE in both states
+										// (request-ID calls must stay answered); between-tests and
+										// open-test follow the 3.13.23 baseline table.
+										if proto.name == "HTTP_1_1" || proto.name == "HTTP_2" {
+											uuidUnsafe = true
 										} else if vc.withDate {
 											uuidUnsafe = proto.uuidPlusDateRead31323 == "answered"
 										} else {

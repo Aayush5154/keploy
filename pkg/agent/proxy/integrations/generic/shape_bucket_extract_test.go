@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -963,36 +965,337 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 		t.Fatalf("everyday write with changed third value (amount=999) must be refused")
 	}
 
-	// New UUID + never-recorded 2019 old date -> refused in both gap and open states.
-	for _, st := range []string{"between_tests", "open_test"} {
-		t.Run("old_2019_date/"+st, func(t *testing.T) {
-			mm2 := proxy.NewMockManager(nil, nil, logger)
-			t.Cleanup(mm2.Close)
-			mm2.SetExactMatching(true)
-			mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
-			mm2.SeedRecordedWindows(windows)
-			mm2.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
-			if st == "open_test" {
-				mm2.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
-				mm2.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
-				mm2.ServeExactTest("test-2", []*models.Mock{t2Own})
-			} else {
-				mm2.ServeExactTest("test-1", []*models.Mock{t1Own})
-				mm2.ServeExactPool("after-test-1", bgNames)
+	// New UUID + never-recorded 2019 old date -> refused in both gap and open
+	// states on BOTH small non-index pools (poolN=4) and indexed pools (poolN=32).
+	for _, poolSz := range []int{4, 32} {
+		for _, st := range []string{"between_tests", "open_test"} {
+			t.Run(fmt.Sprintf("old_2019_date/pool_%d/%s", poolSz, st), func(t *testing.T) {
+				subBg := bg[:poolSz]
+				subNames := bgNames[:poolSz]
+				mm2 := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm2.Close)
+				mm2.SetExactMatching(true)
+				mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+				mm2.SeedRecordedWindows(windows)
+				mm2.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, subBg, models.BaseTime, liveDay.Add(time.Hour))
+				if st == "open_test" {
+					mm2.SetMocksWithWindow([]*models.Mock{t2Own}, subBg, windows[1].Start, windows[1].End)
+					mm2.ServeExactBackground(models.RecordedWithS12Routing, subNames, nil)
+					mm2.ServeExactTest("test-2", []*models.Mock{t2Own})
+				} else {
+					mm2.ServeExactTest("test-1", []*models.Mock{t1Own})
+					mm2.ServeExactPool("after-test-1", subNames)
+				}
+				live2019 := buildTDSPauseRPC(
+					"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
+					"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
+					[]string{"@p1", "@p2", "@p3"},
+					[]string{"bbbbbbbb-1111-4111-8111-000000000003", "2019-01-15", "100"},
+				)
+				okOld, _, errOld := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live2019}, mm2)
+				if errOld != nil {
+					t.Fatalf("unexpected err: %v", errOld)
+				}
+				if okOld {
+					t.Fatalf("pool=%d %s: new UUID + never-recorded 2019 date must be refused", poolSz, st)
+				}
+			})
+		}
+	}
+}
+
+// TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause verifies the eight
+// extra value-plus-date cases (order-1001/order-1002 safe refusal; 12-hex
+// container name, private IP, day_of_week 5/6, dated batch 202612270001, and
+// sess:<uuid> unsafe/UUID classification; fixed birth date beside today's date;
+// and a call recorded once in another pause not falsely marked NeverRecorded).
+func TestGenericAndTDS_ShapeBucket_PositiveListAndCrossPause(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(24 * time.Hour)
+	meta := map[string]string{"type": "config", "connID": "1"}
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(40 * time.Second), End: recDay.Add(45 * time.Second)},
+	}
+
+	// 1. Slot classification assertions for the six date+value shapes.
+	type slotRow struct {
+		name      string
+		req       []byte
+		wantClass integrations.ShapeBucketSlotClass
+	}
+	slotRows := []slotRow{
+		{
+			name:      "order_id_stays_safe",
+			req:       []byte(`{"op":"read","day":"2026-12-27","order_id":"order-1001"}`),
+			wantClass: integrations.ShapeBucketSlotPlain,
+		},
+		{
+			name:      "container_12hex_unsafe",
+			req:       []byte(`{"op":"read","day":"2026-12-27","host":"a1b2c3d4e5f6"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "private_ip_unsafe",
+			req:       []byte(`{"op":"read","day":"2026-12-27","peer":"10.0.1.5"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "day_of_week_unsafe",
+			req:       []byte(`{"op":"read","day":"2026-12-27","day_of_week":"5"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "dated_batch_number_unsafe",
+			req:       []byte(`{"op":"read","day":"2026-12-27","batch":"202612270001"}`),
+			wantClass: integrations.ShapeBucketSlotUnsafe,
+		},
+		{
+			name:      "sess_prefixed_uuid_slot",
+			req:       []byte(`{"op":"read","day":"2026-12-27","tok":"sess:aaaaaaaa-1111-4111-8111-000000000001"}`),
+			wantClass: integrations.ShapeBucketSlotUUID,
+		},
+	}
+	for _, sr := range slotRows {
+		t.Run(sr.name, func(t *testing.T) {
+			live, ok := generic.ExtractGenericShapeBucketLiveForTest([][]byte{sr.req}, sr.req, 0)
+			if !ok || len(live.Slots) != 2 {
+				t.Fatalf("Extract(%s): ok=%v len=%d, want ok=true len=2", sr.name, ok, len(live.Slots))
 			}
-			live2019 := buildTDSPauseRPC(
-				"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
-				"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
-				[]string{"@p1", "@p2", "@p3"},
-				[]string{"bbbbbbbb-1111-4111-8111-000000000003", "2019-01-15", "100"},
-			)
-			okOld, _, errOld := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live2019}, mm2)
-			if errOld != nil {
-				t.Fatalf("unexpected err: %v", errOld)
+			var gotClass integrations.ShapeBucketSlotClass
+			foundNonDate := false
+			for _, sl := range live.Slots {
+				if sl.Class != integrations.ShapeBucketSlotDate {
+					gotClass = sl.Class
+					foundNonDate = true
+				}
 			}
-			if okOld {
-				t.Fatalf("%s: new UUID + never-recorded 2019 date must be refused", st)
+			if !foundNonDate || gotClass != sr.wantClass {
+				t.Fatalf("%s: non-date slot class=%v, want %v (slots=%+v)", sr.name, gotClass, sr.wantClass, live.Slots)
 			}
 		})
+	}
+
+	// 2. End-to-end: order-1001 vs order-1002 refused; fixed birth date beside
+	// today's date answered when birth_date matches and refused when birth_date changes.
+	const poolN = 24
+	tdsReceipt := makeTDSReceiptBytes()
+	t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t1Own.TestModeInfo.IsFiltered = true
+	t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t2Own.TestModeInfo.IsFiltered = true
+
+	t.Run("order_1001_vs_1002_refused", func(t *testing.T) {
+		bg := make([]*models.Mock, poolN)
+		bgNames := make([]string, poolN)
+		for i := 0; i < poolN; i++ {
+			nm := fmt.Sprintf("ord-%d", i)
+			req := []byte(`{"op":"read","day":"2026-12-27","order_id":"order-1001"}` + "\n")
+			bg[i] = makeTDSGenericMock(nm, req, []byte(`{"order":"order-1001"}`+"\n"), recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+			bgNames[i] = nm
+		}
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", bgNames)
+		ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{[]byte(`{"op":"read","day":"2026-12-28","order_id":"order-1002"}` + "\n")}, mm)
+		if err != nil {
+			t.Fatalf("err: %v", err)
+		}
+		if ok {
+			t.Fatalf("order-1002 must be refused when only order-1001 was recorded")
+		}
+	})
+
+	t.Run("fixed_birth_date_beside_today", func(t *testing.T) {
+		bg := make([]*models.Mock, poolN)
+		bgNames := make([]string, poolN)
+		for i := 0; i < poolN; i++ {
+			nm := fmt.Sprintf("bday-%d", i)
+			u := fmt.Sprintf("aaaaaaaa-2222-4222-8222-%012d", i)
+			req := buildTDSPauseRPC(
+				"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
+				"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
+				[]string{"@p1", "@p2", "@p3"},
+				[]string{u, "1990-05-14", "2026-12-27"},
+			)
+			bg[i] = makeTDSGenericMock(nm, req, tdsReceipt, recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession)
+			bgNames[i] = nm
+		}
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", bgNames)
+
+		sameBirth := buildTDSPauseRPC(
+			"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
+			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
+			[]string{"@p1", "@p2", "@p3"},
+			[]string{"bbbbbbbb-2222-4222-8222-000000000001", "1990-05-14", "2026-12-28"},
+		)
+		okSame, _, errSame := generic.FuzzyMatchForTest(ctx, logger, [][]byte{sameBirth}, mm)
+		if errSame != nil || !okSame {
+			t.Fatalf("unchanged fixed birth_date beside today's date must confirm: ok=%v err=%v", okSame, errSame)
+		}
+		diffBirth := buildTDSPauseRPC(
+			"INSERT INTO profiles (id, birth_date, created_at) VALUES (@p1, @p2, @p3)",
+			"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
+			[]string{"@p1", "@p2", "@p3"},
+			[]string{"bbbbbbbb-2222-4222-8222-000000000002", "1991-06-20", "2026-12-28"},
+		)
+		okDiff, _, errDiff := generic.FuzzyMatchForTest(ctx, logger, [][]byte{diffBirth}, mm)
+		if errDiff != nil {
+			t.Fatalf("err: %v", errDiff)
+		}
+		if okDiff {
+			t.Fatalf("changed fixed birth_date (1990-05-14 -> 1991-06-20) must be refused")
+		}
+	})
+
+	t.Run("recorded_once_in_another_pause_not_never_recorded", func(t *testing.T) {
+		// Record the bare-receipt write in pause 0 (before test-1) alongside 20
+		// unrelated recordings so the pool exceeds genericShapeBucketMinPool.
+		// Live call arrives in pause 1 (after test-1): index must NOT report
+		// NeverRecorded (recording exists in pause 0).
+		bg := make([]*models.Mock, 0, 22)
+		bgNames := make([]string, 0, 22)
+		reqP0 := buildTDSPauseRPC(
+			"INSERT INTO cross_pause (id, created_at) VALUES (@p1, @p2)",
+			"@p1 nvarchar(64),@p2 nvarchar(32)",
+			[]string{"@p1", "@p2"},
+			[]string{"aaaaaaaa-3333-4333-8333-000000000001", "2026-12-27"},
+		)
+		bg = append(bg, makeTDSGenericMock("cp-p0-0", reqP0, tdsReceipt, recDay.Add(2*time.Second), meta, models.LifetimeSession))
+		bgNames = append(bgNames, "cp-p0-0")
+		for i := 0; i < 20; i++ {
+			nm := fmt.Sprintf("cp-pad-%d", i)
+			padReq := []byte(fmt.Sprintf("READ other %d\n", 1000+i))
+			bg = append(bg, makeTDSGenericMock(nm, padReq, []byte("ok\n"), recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond), meta, models.LifetimeSession))
+			bgNames = append(bgNames, nm)
+		}
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactPool("after-test-1", bgNames)
+
+		liveP1 := buildTDSPauseRPC(
+			"INSERT INTO cross_pause (id, created_at) VALUES (@p1, @p2)",
+			"@p1 nvarchar(64),@p2 nvarchar(32)",
+			[]string{"@p1", "@p2"},
+			[]string{"bbbbbbbb-3333-4333-8333-000000000002", "2026-12-28"},
+		)
+		okCP, _, errCP := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveP1}, mm)
+		if errCP != nil || !okCP {
+			t.Fatalf("bare-receipt write recorded in pause 0 must still be answered in pause 1 via shared pause rule: ok=%v err=%v", okCP, errCP)
+		}
+	})
+}
+
+// TestGenericAndTDS_ShapeBucket_1000Recordings_1cAnd200cCounted verifies the
+// 1,000-recording everyday size for both 1 warm caller and 200 concurrent
+// callers with bounded candidate visits.
+func TestGenericAndTDS_ShapeBucket_1000Recordings_1cAnd200cCounted(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recDay := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveDay := recDay.Add(24 * time.Hour)
+	meta := map[string]string{"type": "config", "connID": "1"}
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: recDay.Add(5 * time.Second), End: recDay.Add(10 * time.Second)},
+		{TestCase: "test-2", Start: recDay.Add(40 * time.Second), End: recDay.Add(45 * time.Second)},
+	}
+
+	const nRecs = 1000
+	bg := make([]*models.Mock, nRecs)
+	bgNames := make([]string, nRecs)
+	for i := 0; i < nRecs; i++ {
+		id := fmt.Sprintf("%d", 1500000+i)
+		nm := fmt.Sprintf("r1k-%d", i)
+		bg[i] = makeTDSGenericMock(
+			nm,
+			buildTDSDatedSelectRPC(id, "2026-12-27"),
+			mkTDSPauseRowResp("own-"+id),
+			recDay.Add(15*time.Second+time.Duration(i)*time.Millisecond),
+			meta,
+			models.LifetimeSession,
+		)
+		bgNames[i] = nm
+	}
+	t1Own := makeTDSGenericMock("own-t1", []byte("READ own 1000001\n"), []byte("own-1000001\n"), recDay.Add(7*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t1Own.TestModeInfo.IsFiltered = true
+	t2Own := makeTDSGenericMock("own-t2", []byte("READ own 1000002\n"), []byte("own-1000002\n"), recDay.Add(42*time.Second), map[string]string{"type": "mocks", "connID": "1"}, models.LifetimePerTest)
+	t2Own.TestModeInfo.IsFiltered = true
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+	mm.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+	mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+	// Warm build on first call.
+	warmReq := buildTDSDatedSelectRPC("8900000", "2026-12-28")
+	if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{warmReq}, mm); err != nil || ok {
+		t.Fatalf("warm call: ok=%v err=%v, want refused", ok, err)
+	}
+
+	// 1 warm caller must be O(1) visits and fast.
+	generic.ResetCandidateVisitsForTest(true)
+	t1Start := time.Now()
+	ok1, _, err1 := generic.FuzzyMatchForTest(ctx, logger, [][]byte{buildTDSDatedSelectRPC("8900001", "2026-12-28")}, mm)
+	wall1 := time.Since(t1Start)
+	visits1 := generic.CandidateVisitsForTest()
+	generic.ResetCandidateVisitsForTest(false)
+	if err1 != nil || ok1 {
+		t.Fatalf("1c warm call: ok=%v err=%v, want refused", ok1, err1)
+	}
+	if visits1 > 50 {
+		t.Fatalf("1c warm visits=%d > 50 on 1,000 recordings", visits1)
+	}
+
+	// 200 concurrent callers must stay bounded well under linear O(200 * 1000).
+	const callers = 200
+	generic.ResetCandidateVisitsForTest(true)
+	t200Start := time.Now()
+	var answered atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	for i := 0; i < callers; i++ {
+		req := buildTDSDatedSelectRPC(fmt.Sprintf("%d", 8900100+i), "2026-12-28")
+		go func(r []byte) {
+			defer wg.Done()
+			if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{r}, mm); err == nil && ok {
+				answered.Add(1)
+			}
+		}(req)
+	}
+	wg.Wait()
+	wall200 := time.Since(t200Start)
+	visits200 := generic.CandidateVisitsForTest()
+	generic.ResetCandidateVisitsForTest(false)
+	t.Logf("1000_RECS: 1c_warm=(visits=%d wall=%v) 200c=(answered=%d/200 visits=%d wall=%v)",
+		visits1, wall1, answered.Load(), visits200, wall200)
+	if answered.Load() != 0 {
+		t.Fatalf("200c answered=%d, want 0/200", answered.Load())
+	}
+	if visits200 > 5000 {
+		t.Fatalf("200c visits=%d > 5000 on 1,000 recordings", visits200)
 	}
 }

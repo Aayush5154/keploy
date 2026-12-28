@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"hash/fnv"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -359,6 +360,20 @@ func extractTDSShapeBucket(
 		}
 	default:
 		return "", false, nil, false
+	}
+
+	for _, rs := range rawSlots {
+		if rs.isNull {
+			continue
+		}
+		tv := strings.TrimSpace(rs.val)
+		// Embedded JSON objects/arrays inside a TDS parameter (e.g.
+		// INSERT INTO t(payload) VALUES ('{"worker":...,"amt":12.5}')) are
+		// recursively parsed leaf-by-leaf by matchGenericDynamicPrepared;
+		// never treat the whole JSON blob as one opaque SAFE scalar slot.
+		if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+			return "", false, nil, false
+		}
 	}
 
 	slots = classifyRawGenericSlots(rawSlots, true, isWrite, isRecording && !answerHasData)
@@ -727,7 +742,7 @@ func classifyRawGenericSlots(
 			continue
 		}
 		t := strings.TrimSpace(rs.val)
-		if rs.isGUID || isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) {
+		if rs.isGUID || isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) || genericContainsEmbeddedUUID(t) {
 			hasUUIDSlot = true
 			break
 		}
@@ -758,7 +773,7 @@ func classifyRawGenericSlots(
 			out[i] = sl
 			continue
 		}
-		if rs.isGUID || isTDSValueUUIDCandidate(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) {
+		if rs.isGUID || isTDSValueUUIDCandidate(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) || genericContainsEmbeddedUUID(trimmed) {
 			sl.Class = integrations.ShapeBucketSlotUUID
 			out[i] = sl
 			continue
@@ -823,9 +838,71 @@ func isGenericSlotAlwaysUnsafe(fieldName, trimmed string) bool {
 	if isGenericEpochDigits(trimmed) {
 		return true
 	}
+	if isGenericHexContainerID(trimmed) || isGenericPrivateIP(trimmed) || isGenericDatedBatchNumber(trimmed) {
+		return true
+	}
 	if dynamicval.IsULID(trimmed) || dynamicval.IsKSUID(trimmed) ||
 		dynamicval.IsHighEntropyOpaqueToken(trimmed) || dynamicval.IsBase64Token(trimmed) {
 		return true
+	}
+	return false
+}
+
+func isGenericHexContainerID(s string) bool {
+	if len(s) != 12 && len(s) != 24 && len(s) != 64 {
+		return false
+	}
+	hasDig, hasAlpha := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDig = true
+		} else if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hasAlpha = true
+		} else {
+			return false
+		}
+	}
+	return hasDig && hasAlpha
+}
+
+func isGenericPrivateIP(s string) bool {
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return false
+	}
+	return addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast()
+}
+
+// isGenericDatedBatchNumber catches compact YYYYMMDD + sequence digit tokens
+// (e.g. "202612270001") that carry an embedded calendar date prefix.
+func isGenericDatedBatchNumber(s string) bool {
+	if len(s) < 10 || len(s) > 20 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	y := int(s[0]-'0')*1000 + int(s[1]-'0')*100 + int(s[2]-'0')*10 + int(s[3]-'0')
+	m := int(s[4]-'0')*10 + int(s[5]-'0')
+	d := int(s[6]-'0')*10 + int(s[7]-'0')
+	return y >= 1970 && y <= 2199 && m >= 1 && m <= 12 && d >= 1 && d <= 31
+}
+
+// genericContainsEmbeddedUUID catches prefixed/delimited UUID tokens such as
+// "sess:<uuid>" or "req-<uuid>" so they are never misclassified as plain IDs.
+func genericContainsEmbeddedUUID(s string) bool {
+	if len(s) <= 36 {
+		return false
+	}
+	for i := 0; i+36 <= len(s); i++ {
+		if s[i+8] == '-' && s[i+13] == '-' && s[i+18] == '-' && s[i+23] == '-' {
+			if dynamicval.IsUUID(s[i : i+36]) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -841,6 +918,7 @@ func isGenericUnsafeFieldName(fieldName string) bool {
 		"elapsed", "elapsed_ms", "elapsedms", "took", "took_ms", "tookms",
 		"response_ms", "responsems", "ms", "ns", "us",
 		"cpu", "cpu_pct", "memory", "mem_mb", "rss", "rss_mb",
+		"day_of_week", "dayofweek", "weekday", "dow",
 		"seq", "sequence", "seq_id", "seqid",
 		"nonce", "trace", "trace_id", "traceid", "span", "span_id", "spanid",
 		"request_id", "requestid", "req_id", "reqid",

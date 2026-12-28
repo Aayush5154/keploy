@@ -769,6 +769,9 @@ func genericOutsideDateZoneRank(ctx context.Context, m *models.Mock, liveRaw []b
 	candOpts := baseOpts
 	candOpts.RecordedAt = m.Spec.ReqTimestampMock
 	candOpts.Now = now
+	if candOpts.AppZone == nil && ctx != nil {
+		candOpts.AppZone = integrations.AppZoneOf(ctx)
+	}
 	recPrep := prepareGenericPayload(recRaw, false)
 	livePrep := getOrPrepareLivePayload(ctx, liveRaw)
 	work := 0

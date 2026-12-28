@@ -2,6 +2,7 @@ package generic
 
 import (
 	"context"
+	"hash/fnv"
 	"strconv"
 	"strings"
 	"time"
@@ -13,24 +14,49 @@ import (
 
 const genericShapeBucketMinPool = 16
 
-func formatGenericShapeBucketViewTag(prefix string, lists ...[]*models.Mock) string {
+func formatGenericShapeBucketViewTag(prefix string, hasFilter bool, lists ...[]*models.Mock) string {
 	var b strings.Builder
 	b.WriteString(prefix)
+	if hasFilter {
+		b.WriteString(":flt=1")
+	} else {
+		b.WriteString(":flt=0")
+	}
+	h := fnv.New64a()
 	for _, list := range lists {
+		n := len(list)
 		b.WriteByte('|')
-		b.WriteString(strconv.Itoa(len(list)))
-		if len(list) > 0 {
-			if list[0] != nil {
-				b.WriteByte(':')
-				b.WriteString(list[0].Name)
-			}
-			if len(list) > 1 && list[len(list)-1] != nil {
-				b.WriteByte(':')
-				b.WriteString(list[len(list)-1].Name)
+		b.WriteString(strconv.Itoa(n))
+		if n == 0 {
+			continue
+		}
+		sampleIdxs := [5]int{0, n / 4, n / 2, (3 * n) / 4, n - 1}
+		for _, si := range sampleIdxs {
+			if list[si] != nil {
+				_, _ = h.Write([]byte(list[si].Name))
+				_, _ = h.Write([]byte{0})
 			}
 		}
 	}
+	b.WriteByte('#')
+	b.WriteString(strconv.FormatUint(h.Sum64(), 16))
 	return b.String()
+}
+
+// genericLiveLoginHash derives a stable FNV-64a login/connection hash from the
+// active scope/session so ShapeBucketIndex ranks same-login recordings ahead of
+// cross-login ones before evaluating date tiers.
+func genericLiveLoginHash(db integrations.MockMemDb) uint64 {
+	if db == nil {
+		return 0
+	}
+	scope := strings.TrimSpace(integrations.DynamicScopeKeyOf(db))
+	if scope == "" {
+		return 0
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(scope))
+	return h.Sum64()
 }
 
 // getOrBuildGenericShapeBucketIndex builds or fetches the shared view-scoped
@@ -172,6 +198,18 @@ func resolveGenericPoolIdxByName(
 	return -1
 }
 
+func genericLiveHasDateOrUUID(live GenericShapeBucketLive) bool {
+	for _, sl := range live.Slots {
+		if sl.IsNullOrAbsent {
+			continue
+		}
+		if sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUUID {
+			return true
+		}
+	}
+	return false
+}
+
 // tryGenericShapeBucketDynamicPreFilter narrows or O(1)-refuses large pools in
 // findDynamicValMatchOutcomeInternalWithHintsServedBucket before scanning all
 // recordings. Returns (handled=true, nil) on proved NeverRecorded,
@@ -195,17 +233,25 @@ func tryGenericShapeBucketDynamicPreFilter(
 	if scopeHasBindings || baseOpts.IsInboundPair != nil || livePrep == nil {
 		return false, nil
 	}
+	if genericBeforeFirstTest(db) {
+		return false, nil
+	}
 	// Restrict to outside/background pools (servedFn != nil or OutsideTestView)
 	// so own-test unbound INSERT-then-SELECT heuristics stay untouched.
 	if servedFn == nil && !integrations.OutsideTestView(db) {
 		return false, nil
 	}
-	live, ok := ExtractGenericShapeBucketLive(reqBuffs, liveBytes, livePrep, 0)
+	live, ok := ExtractGenericShapeBucketLive(reqBuffs, liveBytes, livePrep, genericLiveLoginHash(db))
 	if !ok {
 		return false, nil
 	}
+	// Non-date, non-UUID SQL Server reads are already served in O(1) by
+	// sharedTDSDynIndex with full SQL-batch parity.
+	if live.IsTDS && !genericLiveHasDateOrUUID(live) {
+		return false, nil
+	}
 	tag := "dyn:ao=" + strconv.FormatBool(allowOutside)
-	viewTag := formatGenericShapeBucketViewTag(tag, tcsMocks)
+	viewTag := formatGenericShapeBucketViewTag(tag, false, tcsMocks)
 	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, db, viewTag, live, nil, tcsMocks)
 	if !okIdx {
 		return false, nil
@@ -271,8 +317,8 @@ func tryGenericShapeBucketOutsideWrite(
 	if len(pool)+len(spentBg) < genericShapeBucketMinPool {
 		return false, nil, false, nil
 	}
-	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, livePrep, 0)
-	if !ok || !live.IsWrite {
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, livePrep, genericLiveLoginHash(mockDb))
+	if !ok || !live.IsWrite || !genericLiveHasDateOrUUID(live) {
 		return false, nil, false, nil
 	}
 	eligible := func(m *models.Mock) bool {
@@ -281,27 +327,41 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		return genericOutsideMockBelongsToNoTest(mockDb, m) || (inOpenTest && integrations.InBackground(mockDb, m.Name))
 	}
-	tag := "ow:" + scopeTag + ":" + extraTag + ":open=" + strconv.FormatBool(inOpenTest)
-	viewTag := formatGenericShapeBucketViewTag(tag, pool, spentBg)
+	tag := "ow:" + scopeTag + ":" + extraTag + ":open=" + strconv.FormatBool(inOpenTest) + ":start=" + strconv.FormatBool(atAppStart)
+	viewTag := formatGenericShapeBucketViewTag(tag, true, pool, spentBg)
 	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, mockDb, viewTag, live, eligible, pool, spentBg)
 	if !okIdx {
 		return false, nil, false, nil
 	}
-	presentOnly := !inOpenTest && !atAppStart
-	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
-	res := idx.Query(live.Slots, qOpts)
-	if res.UseSlowPath {
+	// Check NeverRecorded across ALL pauses first so a recording present only
+	// in another pause is never misclassified as NeverRecorded.
+	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
+	resAll := idx.Query(live.Slots, qOptsAll)
+	if resAll.UseSlowPath {
 		return false, nil, false, nil
 	}
-	if res.NeverRecorded {
-		// In open tests, a cohort with zero visible mocks in the pool is simply
-		// empty; only refusePause when the cohort has at least 1 recording or
-		// a safe non-date value mismatch was proved.
+	if resAll.NeverRecorded {
 		if idx.NumRecs == 0 {
 			return false, nil, false, nil
 		}
 		return true, nil, true, nil
 	}
+
+	presentOnly := !inOpenTest && !atAppStart
+	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
+	res := resAll
+	if presentOnly {
+		res = idx.Query(live.Slots, qOpts)
+		if res.UseSlowPath {
+			return false, nil, false, nil
+		}
+		if res.NeverRecorded {
+			// Matching recordings exist in another pause, not in the present
+			// pause; fall through to DecideOutsideChangedCall.
+			return false, nil, false, nil
+		}
+	}
+
 	liveHasDate := false
 	for p := range live.Slots {
 		if idx.PosIsDate(p) {
@@ -321,8 +381,8 @@ func tryGenericShapeBucketOutsideWrite(
 	if !res.GiantBucket {
 		if liveHasDate && len(res.Candidates) > 0 {
 			// Candidates are ordered by (login -> DateZoneRank -> pause -> recIdx).
-			// If the best-ranked date candidate mismatches the clock (e.g. a
-			// never-recorded 2019 date), refuse immediately in both gap and open states.
+			// Judge the best-ranked date candidate via the shared clock judge;
+			// if it mismatches (e.g. a never-recorded 2019 date), refuse.
 			limit := 1
 			if live.LoginHash != 0 && len(res.Candidates) > 1 {
 				limit = min(len(res.Candidates), 3)
@@ -335,7 +395,7 @@ func tryGenericShapeBucketOutsideWrite(
 					allBadDate = false
 					break
 				}
-				if !genericCandidateDateMismatchesClock(idx, allMocks[pos], live, qOpts) {
+				if !genericCandidateDateMismatchesClock(ctx, allMocks[pos], live, qOpts, baseOpts) {
 					allBadDate = false
 					break
 				}
@@ -344,6 +404,12 @@ func tryGenericShapeBucketOutsideWrite(
 				return true, nil, true, nil
 			}
 		}
+		return false, nil, false, nil
+	}
+
+	// Open-test data-bearing writes must go through DecideInOpenTestOutsideChangedCall
+	// (refused except for the unused own recording of the just-ended pause once).
+	if inOpenTest && idx.AllAnswersHaveData {
 		return false, nil, false, nil
 	}
 
@@ -372,7 +438,7 @@ func tryGenericShapeBucketOutsideWrite(
 		if cand == nil || isUsed(cand) {
 			return integrations.ShapeBucketClaimAlreadySpent, nil
 		}
-		if liveHasDate && genericCandidateDateMismatchesClock(idx, cand, live, qOpts) {
+		if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
 			badDateChecks++
 			maxChecks := 1
 			if live.LoginHash != 0 {
@@ -398,16 +464,13 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
 		if !fits {
-			// On a SQL Server bare-receipt write, 3.13.23 answers even when an
-			// ID literal changed (safe business columns were already checked).
-			if live.IsTDS && !idx.AllAnswersHaveData && mres.usedUnnamedPlainNumber {
-				wonMock = cand
-				return integrations.ShapeBucketClaimWon, nil
-			}
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
 			return integrations.ShapeBucketClaimStop, nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return integrations.ShapeBucketClaimStop, ctx.Err()
 		}
 		wonMock = cand
 		wonBindings = mres.bindings
@@ -424,47 +487,116 @@ func tryGenericShapeBucketOutsideWrite(
 	return true, wonMock, false, wonBindings
 }
 
-// genericCandidateDateMismatchesClock reports whether any date slot on live
-// differs from cand's recorded date AND fails ClockDateZoneRankParsed (e.g. a
-// never-recorded 2019 date on an everyday write).
+// genericCandidateDateMismatchesClock asks the shared dynamicval judge and
+// clock-zone rank whether any calendar date slot on live differs from cand's
+// recorded date and fails clock-distance matching (e.g. a never-recorded 2019
+// date beside a new UUID).
 func genericCandidateDateMismatchesClock(
-	idx *integrations.ShapeBucketIndex,
+	ctx context.Context,
 	cand *models.Mock,
 	live GenericShapeBucketLive,
 	qOpts integrations.ShapeBucketQueryOpts,
+	baseOpts dynamicval.Options,
 ) bool {
-	if idx == nil || cand == nil || qOpts.Now.IsZero() || cand.Spec.ReqTimestampMock.IsZero() {
+	if cand == nil || qOpts.Now.IsZero() || cand.Spec.ReqTimestampMock.IsZero() {
 		return false
 	}
 	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
 	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
 		return false
 	}
+	judgeOpts := baseOpts
+	judgeOpts.RecordedAt = cand.Spec.ReqTimestampMock
+	judgeOpts.Now = qOpts.Now
+	if judgeOpts.AppZone == nil {
+		judgeOpts.AppZone = qOpts.AppZone
+	}
+	if judgeOpts.AppZone == nil && ctx != nil {
+		judgeOpts.AppZone = integrations.AppZoneOf(ctx)
+	}
 	for p, lsl := range live.Slots {
-		if !idx.PosIsDate(p) || lsl.IsNullOrAbsent {
+		if lsl.Class != integrations.ShapeBucketSlotDate || lsl.IsNullOrAbsent {
 			continue
 		}
 		rsl := ext.Slots[p]
 		if rsl.IsNullOrAbsent {
 			continue
 		}
+		if strings.TrimSpace(rsl.Value) == strings.TrimSpace(lsl.Value) {
+			continue
+		}
+		v, _, _ := dynamicval.MatchFieldValueVerdict(lsl.FieldName, rsl.Value, lsl.Value, judgeOpts)
+		if v == dynamicval.VerdictDifferent {
+			return true
+		}
 		rDate := integrations.ParseShapeBucketDate(rsl.Value, 0)
 		lDate := integrations.ParseShapeBucketDate(lsl.Value, 0)
-		if (rDate.Kind != 1 && rDate.Kind != 2) || (lDate.Kind != 1 && lDate.Kind != 2) {
-			continue
-		}
-		if rDate.DayEpoch == lDate.DayEpoch {
-			continue
-		}
-		if integrations.ClockDateZoneRankParsed(rDate, lDate, cand.Spec.ReqTimestampMock, qOpts.Now, qOpts.AppZone) == dynamicval.DateZoneRankMismatch {
-			return true
+		if (rDate.Kind == 1 || rDate.Kind == 2) && (lDate.Kind == 1 || lDate.Kind == 2) && rDate.DayEpoch != lDate.DayEpoch {
+			if integrations.ClockDateZoneRankParsed(rDate, lDate, cand.Spec.ReqTimestampMock, qOpts.Now, judgeOpts.AppZone) == dynamicval.DateZoneRankMismatch {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+// genericOutsideWriteNonClockDateRefused enforces the same non-clock date
+// refusal on the non-index write path (pools < 16 mocks) so small and large
+// pools refuse never-recorded dates like 2019-01-15 identically in gap & open.
+func genericOutsideWriteNonClockDateRefused(
+	ctx context.Context,
+	liveRaw []byte,
+	reqBuff [][]byte,
+	livePrep *preparedGenericPayload,
+	shapeCands []*models.Mock,
+	baseOpts dynamicval.Options,
+) bool {
+	if len(shapeCands) == 0 || len(liveRaw) == 0 {
+		return false
+	}
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, livePrep, 0)
+	if !ok || !live.IsWrite {
+		return false
+	}
+	hasDate := false
+	for _, sl := range live.Slots {
+		if sl.Class == integrations.ShapeBucketSlotDate && !sl.IsNullOrAbsent {
+			hasDate = true
+			break
+		}
+	}
+	if !hasDate {
+		return false
+	}
+	now := baseOpts.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	qOpts := integrations.ShapeBucketQueryOpts{
+		Now:     now,
+		AppZone: baseOpts.AppZone,
+	}
+	if qOpts.AppZone == nil && ctx != nil {
+		qOpts.AppZone = integrations.AppZoneOf(ctx)
+	}
+	checked := 0
+	for _, c := range shapeCands {
+		if c == nil || len(c.Noise) > 0 {
+			return false
+		}
+		if !genericCandidateDateMismatchesClock(ctx, c, live, qOpts, baseOpts) {
+			return false
+		}
+		checked++
+		if checked >= 16 {
+			break
+		}
+	}
+	return checked > 0
+}
+
 // tryGenericShapeBucketReadCanFastRefuse proves NeverRecorded in O(log N) for
-// large outside read cohorts in matchOpenTestOutsideChangedRead and
+// large outside read cohorts in matchOpenTestOutsideChangedRead, Last Door, and
 // outsideRuleASecondLookWithMeta.
 func tryGenericShapeBucketReadCanFastRefuse(
 	ctx context.Context,
@@ -475,7 +607,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	viewPrefix string,
 	lists ...[]*models.Mock,
 ) bool {
-	if outsideRuleABypassFastPathForTest.Load() || db == nil || baseOpts.IsInboundPair != nil {
+	if outsideRuleABypassFastPathForTest.Load() || db == nil || baseOpts.IsInboundPair != nil || genericBeforeFirstTest(db) {
 		return false
 	}
 	totalLen := 0
@@ -488,11 +620,11 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(db); echo != nil && echo.hasBindings(scopeKey, hasScope) {
 		return false
 	}
-	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, 0)
-	if !ok || live.IsWrite {
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(db))
+	if !ok || live.IsWrite || (live.IsTDS && !genericLiveHasDateOrUUID(live)) {
 		return false
 	}
-	viewTag := formatGenericShapeBucketViewTag(viewPrefix, lists...)
+	viewTag := formatGenericShapeBucketViewTag(viewPrefix, false, lists...)
 	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, db, viewTag, live, nil, lists...)
 	if !okIdx || idx.NumRecs == 0 {
 		return false
@@ -524,6 +656,30 @@ func liveReadHasKnownRecordedUUID(slots []integrations.ShapeBucketSlot, opts dyn
 	return false
 }
 
+// genericReadCandidateSafeSlotsMatch verifies every non-date, non-unsafe,
+// non-UUID safe slot of cand against live so a 64-bit hash collision or an
+// Undecided recording can never be served without matching the safe slots.
+func genericReadCandidateSafeSlotsMatch(cand *models.Mock, live GenericShapeBucketLive) bool {
+	if cand == nil || len(cand.Noise) > 0 {
+		return false
+	}
+	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
+	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
+		return false
+	}
+	for p, lsl := range live.Slots {
+		if lsl.Class == integrations.ShapeBucketSlotDate || lsl.Class == integrations.ShapeBucketSlotUnsafe || lsl.Class == integrations.ShapeBucketSlotUUID {
+			continue
+		}
+		lh, okL := integrations.CanonicalShapeBucketHash(lsl)
+		rh, okR := integrations.CanonicalShapeBucketHash(ext.Slots[p])
+		if !okL || !okR || lh != rh {
+			return false
+		}
+	}
+	return true
+}
+
 // tryGenericShapeBucketOpenRead handles O(1) safe-slot refusal AND O(1)
 // giant-bucket ClaimNextOrdered for open-test outside TDS reads where UUID is
 // unsafe in view (3.13.23 answers 200/200), avoiding per-caller O(N) mutex
@@ -539,7 +695,7 @@ func tryGenericShapeBucketOpenRead(
 	baseOpts dynamicval.Options,
 	presentOnly bool,
 ) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
-	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || baseOpts.IsInboundPair != nil {
+	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || baseOpts.IsInboundPair != nil || genericBeforeFirstTest(mockDb) {
 		return false, nil, nil, ""
 	}
 	if len(bgUnf)+len(ownUnf) < genericShapeBucketMinPool {
@@ -548,22 +704,31 @@ func tryGenericShapeBucketOpenRead(
 	if echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb); echo != nil && echo.hasBindings(scopeKey, hasScope) {
 		return false, nil, nil, ""
 	}
-	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, 0)
-	if !ok || live.IsWrite {
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(mockDb))
+	if !ok || live.IsWrite || (live.IsTDS && !genericLiveHasDateOrUUID(live)) {
 		return false, nil, nil, ""
 	}
-	viewTag := formatGenericShapeBucketViewTag("openread", bgUnf, ownUnf)
+	tag := "openread:po=" + strconv.FormatBool(presentOnly)
+	viewTag := formatGenericShapeBucketViewTag(tag, false, bgUnf, ownUnf)
 	idx, okIdx := getOrBuildGenericShapeBucketIndex(ctx, mockDb, viewTag, live, nil, bgUnf, ownUnf)
 	if !okIdx || idx.NumRecs == 0 {
 		return false, nil, nil, ""
 	}
-	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
-	res := idx.Query(live.Slots, qOpts)
-	if res.UseSlowPath {
+	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
+	resAll := idx.Query(live.Slots, qOptsAll)
+	if resAll.UseSlowPath {
 		return false, nil, nil, ""
 	}
-	if res.NeverRecorded {
+	if resAll.NeverRecorded {
 		return true, nil, nil, ""
+	}
+	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, presentOnly)
+	res := resAll
+	if presentOnly {
+		res = idx.Query(live.Slots, qOpts)
+		if res.UseSlowPath || res.NeverRecorded {
+			return false, nil, nil, ""
+		}
 	}
 	if !res.GiantBucket || !live.IsTDS || liveReadHasKnownRecordedUUID(live.Slots, baseOpts) {
 		return false, nil, nil, ""
@@ -581,6 +746,7 @@ func tryGenericShapeBucketOpenRead(
 		allMocks = append(allMocks, bgUnf...)
 		allMocks = append(allMocks, ownUnf...)
 	}
+	sentReq := newSentRequest(reqBuff)
 	var byName map[string]int
 	var wonMock *models.Mock
 	isNameSpent := func(name string) bool {
@@ -592,8 +758,12 @@ func tryGenericShapeBucketOpenRead(
 			return integrations.ShapeBucketClaimAlreadySpent, nil
 		}
 		cand := allMocks[pos]
-		if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
+		if cand == nil || len(cand.Spec.GenericResponses) == 0 {
 			return integrations.ShapeBucketClaimAlreadySpent, nil
+		}
+		// Per-caller refusal must NEVER permanently mark shared spentBits.
+		if isRefusedMock(refused, cand) {
+			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if integrations.IsRecordingUsed(mockDb, cand) || integrations.IsOutsidePoolUsed(mockDb, cand.Name) || wasBgMockServed(mockDb, cand) {
 			return integrations.ShapeBucketClaimAlreadySpent, nil
@@ -601,8 +771,26 @@ func tryGenericShapeBucketOpenRead(
 		if !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
+		// Verify candidate payload and safe slots directly against live before winning.
 		noteGenericCandidateVisitForTest()
+		if !genericReadCandidateSafeSlotsMatch(cand, live) {
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
+		candOpts := baseOpts
+		candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+		if candOpts.AppZone == nil {
+			candOpts.AppZone = qOpts.AppZone
+		}
+		if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, nil, nil, candOpts, true) {
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return integrations.ShapeBucketClaimStop, ctx.Err()
+		}
 		wonMock = cand
+		if !presentOnly {
+			return integrations.ShapeBucketClaimWonKeepUnspent, nil
+		}
 		return integrations.ShapeBucketClaimWon, nil
 	}
 	won, _, err := idx.ClaimNextOrdered(ctx, res.BucketSig, live.Slots, qOpts, isNameSpent, tryClaim)

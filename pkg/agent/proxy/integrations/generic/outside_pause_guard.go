@@ -1825,6 +1825,9 @@ func matchOutsideChangedWritePool(
 		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
+		if len(fits) == 0 && genericOutsideWriteNonClockDateRefused(ctx, liveRaw, reqBuff, livePrep, shapeCands, baseOpts) {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		chosen := dec.Mock
 		if len(preferredUnused) > 0 {
 			curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
@@ -1924,6 +1927,9 @@ func matchOutsideChangedWritePool(
 				}
 			}
 		}
+		if len(fits) == 0 && genericOutsideWriteNonClockDateRefused(ctx, liveRaw, reqBuff, livePrep, shapeCands, baseOpts) {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 		// Status-only shapes with zero dynamic fits between tests (e.g.
 		// business-field changes on receipt-only broker writes) delegate to
 		// Rule A so Guard 0 and non-consuming broker fallbacks stay intact.
@@ -1933,6 +1939,9 @@ func matchOutsideChangedWritePool(
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 	case integrations.OutsidePauseAsToday:
 		if sawRefusedPlainNumber && len(fits) == 0 && !dec.AnswersHasData && !shapeReceiptOnly {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
+		if len(fits) == 0 && genericOutsideWriteNonClockDateRefused(ctx, liveRaw, reqBuff, livePrep, shapeCands, baseOpts) {
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 		for _, m := range preferredUnused {
@@ -2959,7 +2968,7 @@ func matchOpenTestOutsideChangedRead(
 			if sbeChosen == nil {
 				return nil, nil, "", false, false, false
 			}
-			return sbeResp, sbeChosen, sbeShape, true, false, true
+			return sbeResp, sbeChosen, sbeShape, presentOnly, false, true
 		}
 	}
 	var sharedIdx *sharedOutsideReadIndex

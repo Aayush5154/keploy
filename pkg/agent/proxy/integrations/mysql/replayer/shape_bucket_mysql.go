@@ -3,7 +3,6 @@ package replayer
 import (
 	"context"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"hash/fnv"
 	"strconv"
@@ -34,6 +33,74 @@ func MySQLShapeBucketQueryCallsForTest() int64 {
 type mysqlShapeBucketScope struct {
 	inOpenTest bool
 	atAppStart bool
+	shapeNoise map[string][]string
+}
+
+func mysqlIsValidReqBodyNoiseSlotKey(key string, isExec bool) bool {
+	if !isExec {
+		if rest, ok := strings.CutPrefix(key, "body.query.literals."); ok {
+			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+		}
+		if rest, ok := strings.CutPrefix(key, "query.literals."); ok {
+			return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+		}
+		return false
+	}
+	if rest, ok := strings.CutPrefix(key, "body.params."); ok {
+		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	}
+	if rest, ok := strings.CutPrefix(key, "params."); ok {
+		return len(rest) > 0 && mysqlAllDigitsASCII(rest)
+	}
+	if rest, ok := strings.CutPrefix(key, "body.parameters."); ok {
+		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
+			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		}
+	}
+	if rest, ok := strings.CutPrefix(key, "parameters."); ok {
+		if num, ok2 := strings.CutSuffix(rest, ".value"); ok2 {
+			return len(num) > 0 && mysqlAllDigitsASCII(num)
+		}
+	}
+	return false
+}
+
+func mysqlShapeNoiseHasWholeQueryKey(shapeNoise map[string][]string, isExec bool) bool {
+	for k := range shapeNoise {
+		if !mysqlIsValidReqBodyNoiseSlotKey(k, isExec) {
+			return true
+		}
+	}
+	return false
+}
+
+func mysqlShapeNoiseCoversSlot(shapeNoise map[string][]string, isQuery bool, slotIdx int) bool {
+	if len(shapeNoise) == 0 || slotIdx < 0 {
+		return false
+	}
+	idx := strconv.Itoa(slotIdx)
+	if isQuery {
+		if _, ok := shapeNoise["body.query.literals."+idx]; ok {
+			return true
+		}
+		if _, ok := shapeNoise["query.literals."+idx]; ok {
+			return true
+		}
+		return false
+	}
+	if _, ok := shapeNoise["body.params."+idx]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["params."+idx]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["body.parameters."+idx+".value"]; ok {
+		return true
+	}
+	if _, ok := shapeNoise["parameters."+idx+".value"]; ok {
+		return true
+	}
+	return false
 }
 
 // mysqlShapeBucketKeyForLive builds the canonical, value-free, pointer-free
@@ -322,22 +389,42 @@ func classifyMySQLShapeBucketSlot(
 		slot.Class = integrations.ShapeBucketSlotUUID
 		return slot
 	}
-	// Calendar-unit integers (YEAR/MONTH/DAY/QUARTER/WEEK predicates) may move
-	// across days and must never refuse.
+	// Calendar-unit integers (YEAR/MONTH/DAY/QUARTER/WEEK predicates) and
+	// English weekday names on reads may move across days and must never
+	// fast-reject before outside_pause_guard checks the weekday against today.
+	// Writes with weekday names stay Plain so new weekday writes refuse.
 	if isMySQLPlainNonDateInt(trimmed) && mysqlPlainIntSlotMayBeCalendarUnit(sqlText, isExec, slotIdx, trimmed, trimmed) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
+	if !isWrite && isMySQLWeekdayName(trimmed) {
+		slot.Class = integrations.ShapeBucketSlotUnsafe
+		return slot
+	}
 	// Data-bearing writes (LastInsertID > 0) allow differing non-row-key
-	// plain ints in outside_pause_guard; keep non-int scalars (such as 12-hex
-	// identifiers) indexed so never-recorded data-bearing writes refuse in
-	// O(log N) in both gap and open states. Only checked on recordings
-	// (!isLive) so plain-OK writes remain SAFE on the live side.
+	// plain ints in outside_pause_guard (e.g. qty/counter/code/id); keep
+	// 12-char hex identifiers, order-N IDs, and non-int scalars indexed so
+	// never-recorded data-bearing ID writes refuse in O(log N) in both gap
+	// and open states. Only checked on recordings (!isLive) so plain-OK writes
+	// remain SAFE on the live side.
 	if !isLive && isWrite && answerHasData && isMySQLPlainNonDateInt(trimmed) &&
+		len(trimmed) < 12 &&
 		((!scope.inOpenTest && (isInsert || role != mysqlSlotRoleRowKey)) ||
 			(scope.inOpenTest && role != mysqlSlotRoleRowKey)) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
+	}
+	// Bare-OK heartbeat / lock-renewal writes whose non-row-key column is
+	// admitted by the shared lock-owner admit list (e.g. SET locked_by=...)
+	// must stay Unsafe so the index does not fast-reject a new pod/container
+	// name before the sliding window checks the admit list on the real pair.
+	if isWrite && !answerHasData && !hasUUIDSlot && colName != "" && role != mysqlSlotRoleRowKey {
+		tbl := mysqlSQLPrimaryTableName(sqlText)
+		qField := mysqlQualifyTableCol(tbl, colName)
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, "pod-5c8d7f9b4-m7n2p", "pod-7d9f6c5b8-x2k4q", dynamicval.Options{FieldName: qField}) {
+			slot.Class = integrations.ShapeBucketSlotUnsafe
+			return slot
+		}
 	}
 	// Heartbeat counters beside a clock slot (UPDATE ... SET seen_at=..., seq=17
 	// WHERE worker='w1' or INSERT heartbeat with a separate anchor slot) are
@@ -352,8 +439,11 @@ func classifyMySQLShapeBucketSlot(
 		return slot
 	}
 	// App-start renamed-worker heartbeat UPDATE (WHERE worker = 'w2' beside a
-	// clock slot) is allowed once at app start.
-	if scope.atAppStart && !scope.inOpenTest && isWrite && !isInsert && hasRowKey && hasClockSlot && role == mysqlSlotRoleRowKey {
+	// clock slot) is allowed once at app start. Never apply to lock/job
+	// identity columns (e.g. shedlock WHERE name = 'job9'): another lock name
+	// must be refused in every state including app start.
+	if scope.atAppStart && !scope.inOpenTest && isWrite && !isInsert && hasRowKey && hasClockSlot && role == mysqlSlotRoleRowKey &&
+		isMySQLWorkerIdentityColName(colName) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
@@ -496,9 +586,10 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			marked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv) ||
+				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
 			echoes := false
-			if isWrite && !isNulls[k] && (looksLikeMySQLUUID36(rv) || looksLikeMySQLRawBinary16(rv)) {
+			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
 				if looksLikeMySQLRawBinary16(rv) {
 					needle = mysqlFormatRawBinary16UUID([]byte(rv))
@@ -561,9 +652,10 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
+			marked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv) ||
+				(!integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
 			echoes := false
-			if isWrite && !isNulls[k] && (looksLikeMySQLUUID36(rv) || looksLikeMySQLRawBinary16(rv)) {
+			if isWrite && !isNulls[k] && mysqlSlotCanEchoID(rv) {
 				needle := rv
 				if looksLikeMySQLRawBinary16(rv) {
 					needle = mysqlFormatRawBinary16UUID([]byte(rv))
@@ -658,7 +750,7 @@ func extractMySQLShapeBucketLive(
 			slots[k] = classifyMySQLShapeBucketSlot(
 				sqlText, false, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, false, isNulls[k], false, rawVals[k], scope,
+				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k), isNulls[k], false, rawVals[k], scope,
 			)
 		}
 		return slots, loginHash, true
@@ -707,7 +799,7 @@ func extractMySQLShapeBucketLive(
 			slots[k] = classifyMySQLShapeBucketSlot(
 				liveSQL, true, k, colName, role, hasRowKey,
 				isWrite, isInsert, hasClock, hasAnchor, hasUUID,
-				true, false, false, false, isNulls[k], isTimes[k], rawVals[k], scope,
+				true, false, false, !integrations.IsLockNameField(colName) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k), isNulls[k], isTimes[k], rawVals[k], scope,
 			)
 		}
 		return slots, loginHash, true
@@ -727,8 +819,6 @@ var mysqlShapeBucketMinRAMBucket atomic.Int32
 func init() {
 	mysqlShapeBucketMinRAMBucket.Store(16)
 }
-
-var errShapeBucketWriteRefused = errors.New("mysql shape bucket write refused")
 
 type mysqlShapeBucketOutcome uint8
 
@@ -851,6 +941,7 @@ func mysqlRunShapeBucketQuery(
 	decodeCtx *wire.DecodeContext,
 	isWrite bool,
 	outside bool,
+	openTestName string,
 	outsideSecondLook bool,
 	outsideSecondLookEval **mysqlOutsideSecondLookEval,
 	subKind uint8,
@@ -865,23 +956,31 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	// Check per-shape learned request-body noise using the exact same keys
-	// used by match.go / outside_notice.go.
+	// used by match.go / outside_notice.go. For writes, slot-level noise marks
+	// only the covered non-lock-name slot as ShapeBucketSlotUnsafe so row keys
+	// stay indexed in O(1); whole-query noise and reads with req noise keep
+	// the slow path so read refusal behavior never changes.
+	var shapeNoise map[string][]string
 	if req.Header.Type == comQuery {
 		if id := sqlStatementIdentity(liveSQL); id != "" {
-			if len(lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)) > 0 {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), nil)
+			if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, false)) {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
 		}
 	} else if liveSQL != "" {
-		if len(lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)) > 0 {
+		shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), nil)
+		if len(shapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(shapeNoise, true)) {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 	}
 
-	atAppStart := outside && isMySQLAtAppStart(mockDb)
+	atAppStart := (outside && isMySQLAtAppStart(mockDb)) ||
+		isMySQLBeforeFirstTest(mockDb, openTestName)
 	scope := mysqlShapeBucketScope{
 		inOpenTest: !outside,
 		atAppStart: atAppStart,
+		shapeNoise: shapeNoise,
 	}
 	liveSlots, loginHash, liveOK := extractMySQLShapeBucketLive(req, liveSQL, liveParams, decodeCtx, isWrite, scope)
 	if !liveOK || len(liveSlots) == 0 {
@@ -912,11 +1011,12 @@ func mysqlRunShapeBucketQuery(
 		}
 	}
 	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, mockDb, integrations.ShapeBucketConfig{
-		Kind:    models.MySQL,
-		SubKind: subKind,
-		IsWrite: isWrite,
-		Shape:   shapeKey,
-		ViewTag: tag,
+		Kind:           models.MySQL,
+		SubKind:        subKind,
+		IsWrite:        isWrite,
+		UUIDSafeInView: !atAppStart,
+		Shape:          shapeKey,
+		ViewTag:        tag,
 		Stream: func(bctx context.Context, visit func(m *models.Mock) bool) error {
 			return streamFn(bctx, shapeKey, hasRedaction, visit)
 		},
@@ -926,6 +1026,15 @@ func mysqlRunShapeBucketQuery(
 		},
 	})
 	if err != nil || idx == nil || !idx.Complete || idx.Truncated {
+		if !atAppStart && hydrateOne != nil && streamFn != nil {
+			if sharedRes, handled := mysqlRunUnusableShapeSharedFallback(
+				ctx, mockDb, gate, req, liveSQL, liveParams, decodeCtx,
+				outside, outsideSecondLookEval, tag, shapeKey, hasRedaction,
+				isWrite, liveSlots, loginHash, streamFn,
+			); handled {
+				return sharedRes
+			}
+		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if idx.NumRecs <= 1 {
@@ -940,9 +1049,33 @@ func mysqlRunShapeBucketQuery(
 		AppZone: appZone,
 	}
 
+	isLockTable := isMySQLLockTableSQL(liveSQL)
 	refuseUnclearMode := integrations.ShapeBucketRefuseUnclearAlways
-	if atAppStart && isWrite {
+	if atAppStart && (!isWrite || !isLockTable) {
 		refuseUnclearMode = integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate
+	} else if atAppStart && isWrite {
+		// Allow renamed-worker heartbeats at app start, but keep strict refusal
+		// on non-worker lock identity updates (e.g. shedlock WHERE name = 'job9').
+		hasWorkerRowKey := false
+		if liveSQL != "" {
+			lf := extractSQLValueFieldNames(liveSQL)
+			lroles, _, lrolesOK := classifyMySQLOutsideSlotRoles(liveSQL, req.Header != nil && req.Header.Type == comStmtExecute)
+			cols := lf.litCols
+			if req.Header != nil && req.Header.Type == comStmtExecute {
+				cols = lf.paramCols
+			}
+			if lrolesOK {
+				for idx, r := range lroles {
+					if r == mysqlSlotRoleRowKey && idx < len(cols) && isMySQLWorkerIdentityColName(cols[idx]) {
+						hasWorkerRowKey = true
+						break
+					}
+				}
+			}
+		}
+		if hasWorkerRowKey {
+			refuseUnclearMode = integrations.ShapeBucketRefuseUnclearOnlyWithChangedDate
+		}
 	}
 	qOpts := integrations.ShapeBucketQueryOpts{
 		Now:               now,
@@ -975,14 +1108,24 @@ func mysqlRunShapeBucketQuery(
 		)
 	}
 	const mysqlBigShapeNoWalkMin = 256
+	const mysqlBigShapeWindowCap = 64
 	bigShapeNoWalk := !atAppStart && idx.NumRecs > mysqlBigShapeNoWalkMin && hydrateOne != nil
 	if res.UseSlowPath {
-		if bigShapeNoWalk {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+		if bigShapeNoWalk && streamFn != nil {
+			if sharedRes, handled := mysqlRunUnusableShapeSharedFallback(
+				ctx, mockDb, gate, req, liveSQL, liveParams, decodeCtx,
+				outside, outsideSecondLookEval, tag, shapeKey, hasRedaction,
+				isWrite, liveSlots, loginHash, streamFn,
+			); handled {
+				return sharedRes
+			}
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
+		if atAppStart && !isLockTable {
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNeverRecorded}
 	}
 	if hydrateOne == nil {
@@ -1036,9 +1179,8 @@ func mysqlRunShapeBucketQuery(
 				}
 				return false
 			}
-			unspentNoMatch := 0
 			skippedLaterPause := 0
-			hydratedEligible := 0
+			sawCandidate := false
 			for _, recIdx := range res.Candidates {
 				meta, okMeta := idx.RecMeta(recIdx)
 				if hasCurPause && okMeta && meta.PauseIdx >= 0 {
@@ -1064,7 +1206,7 @@ func mysqlRunShapeBucketQuery(
 				if m == nil {
 					continue
 				}
-				hydratedEligible++
+				sawCandidate = true
 				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
@@ -1073,7 +1215,11 @@ func mysqlRunShapeBucketQuery(
 				}
 				cands := []*models.Mock{m}
 				if idx.NumRecs >= 2 {
-					for offset := 1; offset < idx.NumRecs && len(cands) < 2; offset++ {
+					maxPeerProbe := idx.NumRecs
+					if maxPeerProbe > mysqlBigShapeWindowCap {
+						maxPeerProbe = mysqlBigShapeWindowCap
+					}
+					for offset := 1; offset < maxPeerProbe && len(cands) < 2; offset++ {
 						peerIdx := uint32((int(recIdx) + offset) % idx.NumRecs)
 						if pMeta, okP := idx.RecMeta(peerIdx); okP {
 							if okMeta && pMeta.LoginHash != meta.LoginHash {
@@ -1094,35 +1240,23 @@ func mysqlRunShapeBucketQuery(
 					}
 				}
 				var pm *models.Mock
-				var pauseRef bool
 				if outside {
-					pm, pauseRef = pickMySQLOutsideChangedWriteMockWithPause(
+					pm, _ = pickMySQLOutsideChangedWriteMockWithPause(
 						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
 					)
 				} else {
-					var outcome mysqlOutsidePauseOutcome
-					pm, outcome = decideMySQLOutsidePauseMock(
+					pm, _ = decideMySQLOutsidePauseMock(
 						ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
 					)
-					pauseRef = outcome == mysqlOutsidePauseRefused
 				}
 				if pm != nil {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: pm}
 				}
-				if !idx.AllAnswersHaveData || !isSpent(name) {
-					if pauseRef {
-						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
-					}
-					unspentNoMatch++
-					if unspentNoMatch >= 2 {
-						return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
-					}
-				}
 			}
-			if !outside && hasCurPause && skippedLaterPause > 0 && hydratedEligible == 0 {
+			if !outside && hasCurPause && skippedLaterPause > 0 && !sawCandidate {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
-			if unspentNoMatch > 0 || bigShapeNoWalk {
+			if sawCandidate || bigShapeNoWalk {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
@@ -1142,6 +1276,33 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
 	if res.GiantBucket {
+		if isWrite && !atAppStart && !now.IsZero() && bigShapeNoWalk {
+			// When a live write carries a calendar-only date more than 400 days
+			// from now (far outside any clock shift or fixed-offset date window)
+			// and the complete index proves zero recordings exist within +/-1 day,
+			// refuse directly without loading recordings.
+			const farCalendarCutoff = 400 * 24 * time.Hour
+			for slotPos, sl := range liveSlots {
+				if sl.IsNullOrAbsent || sl.Class != integrations.ShapeBucketSlotDate {
+					continue
+				}
+				lt, okDate := parseMySQLCalendarDate(sl.Value)
+				if !okDate {
+					continue
+				}
+				dNow := lt.Sub(now)
+				if dNow < 0 {
+					dNow = -dNow
+				}
+				if dNow <= farCalendarCutoff {
+					continue
+				}
+				lDay := int32(lt.UTC().Unix() / 86400)
+				if hits, complete := idx.ProbeDateDayRangeComplete(slotPos, lDay-1, lDay+1); complete && len(hits) == 0 {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+				}
+			}
+		}
 		sg, hasSG := mockDb.(integrations.StagingGenerations)
 		isSpent := func(name string) bool {
 			if name == "" {
@@ -1154,11 +1315,15 @@ func mysqlRunShapeBucketQuery(
 		}
 		var picked *models.Mock
 		var served *models.Mock
-		unspentNoMatch := 0
 		skippedLaterPause := 0
-		hydratedEligible := 0
+		sawCandidate := false
+		allowAnyPause := false
+		maxLooks := 0
+		if bigShapeNoWalk {
+			maxLooks = mysqlBigShapeWindowCap
+		}
 		tryGiant := func(recIdx uint32, name string, meta integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
-			if hasCurPause && meta.PauseIdx >= 0 {
+			if !allowAnyPause && hasCurPause && meta.PauseIdx >= 0 {
 				if outside && int(meta.PauseIdx) != curPause {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
@@ -1176,7 +1341,7 @@ func mysqlRunShapeBucketQuery(
 			if m == nil {
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
-			hydratedEligible++
+			sawCandidate = true
 			if !isWrite {
 				picked = m
 				return integrations.ShapeBucketClaimWonKeepUnspent, nil
@@ -1192,13 +1357,17 @@ func mysqlRunShapeBucketQuery(
 			// than returning OutsidePauseFallbackReleased on a singleton slice.
 			cands := []*models.Mock{m}
 			if idx.NumRecs >= 2 {
-				for offset := 1; offset < idx.NumRecs && len(cands) < 2; offset++ {
+				maxPeerProbe := idx.NumRecs
+				if maxPeerProbe > mysqlBigShapeWindowCap {
+					maxPeerProbe = mysqlBigShapeWindowCap
+				}
+				for offset := 1; offset < maxPeerProbe && len(cands) < 2; offset++ {
 					peerIdx := uint32((int(recIdx) + offset) % idx.NumRecs)
 					if pMeta, okP := idx.RecMeta(peerIdx); okP {
 						if pMeta.LoginHash != meta.LoginHash {
 							continue
 						}
-						if hasCurPause && pMeta.PauseIdx >= 0 {
+						if !allowAnyPause && hasCurPause && pMeta.PauseIdx >= 0 {
 							if outside && int(pMeta.PauseIdx) != curPause {
 								continue
 							}
@@ -1213,57 +1382,86 @@ func mysqlRunShapeBucketQuery(
 				}
 			}
 			var pm *models.Mock
-			var pauseRef bool
 			if outside {
-				pm, pauseRef = pickMySQLOutsideChangedWriteMockWithPause(
+				pm, _ = pickMySQLOutsideChangedWriteMockWithPause(
 					ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
 				)
 			} else {
-				var outcome mysqlOutsidePauseOutcome
-				pm, outcome = decideMySQLOutsidePauseMock(
+				pm, _ = decideMySQLOutsidePauseMock(
 					ctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
 				)
-				pauseRef = outcome == mysqlOutsidePauseRefused
 			}
 			if pm != nil {
 				served = pm
 				return integrations.ShapeBucketClaimWon, nil
 			}
-			// Only treat as a deterministic refusal when the candidate was
-			// NOT claimed by a concurrent caller during our check. Cap
-			// unspent non-matches so an Unclear/non-fitting write never
-			// hydrates the entire giant bucket per caller.
-			if !isSpent(name) {
-				if pauseRef {
-					return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
-				}
-				unspentNoMatch++
-				if unspentNoMatch >= 2 {
-					return integrations.ShapeBucketClaimSkipCaller, errShapeBucketWriteRefused
-				}
-			}
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
-		won, _, claimErr := idx.ClaimNextOrdered(
-			ctx,
-			res.BucketSig,
-			liveSlots,
-			qOpts,
-			isSpent,
-			tryGiant,
+		firstQOpts := qOpts
+		if outside && hasCurPause {
+			firstQOpts.PresentPauseOnly = true
+		}
+		wrapQOpts := qOpts
+		wrapQOpts.PresentPauseOnly = false
+		var (
+			claimRes integrations.ShapeBucketClaimResult
+			claimErr error
 		)
-		if !isWrite && !won && claimErr == nil && picked == nil {
-			won, _, claimErr = idx.ClaimNextOrdered(
+		if !isWrite {
+			claimRes, claimErr = idx.ClaimNextOrderedDetailed(
 				ctx,
 				res.BucketSig,
 				liveSlots,
-				qOpts,
-				func(string) bool { return false },
+				firstQOpts,
+				integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: maxLooks},
+				isSpent,
 				tryGiant,
 			)
-		}
-		if errors.Is(claimErr, errShapeBucketWriteRefused) {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			if !claimRes.Won && claimErr == nil && picked == nil &&
+				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll) {
+				// Present pause has no unspent matching read left: wrap once to
+				// the front in recorded order as a repeatable read.
+				allowAnyPause = true
+				claimRes, claimErr = idx.ClaimNextOrderedDetailed(
+					ctx,
+					res.BucketSig,
+					liveSlots,
+					wrapQOpts,
+					integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: maxLooks},
+					nil,
+					tryGiant,
+				)
+			}
+		} else {
+			claimRes, claimErr = idx.ClaimNextOrderedDetailed(
+				ctx,
+				res.BucketSig,
+				liveSlots,
+				firstQOpts,
+				integrations.ShapeBucketClaimOpts{MaxLooks: maxLooks},
+				isSpent,
+				tryGiant,
+			)
+			if !idx.AllAnswersHaveData && !claimRes.Won && claimErr == nil && served == nil &&
+				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll) {
+				// Present pause has no matching bare-OK writes left: wrap once
+				// to the front in recorded order via non-consuming repeatable
+				// lookup so lock renewals keep answering past the recorded count.
+				allowAnyPause = true
+				claimRes, claimErr = idx.ClaimNextOrderedDetailed(
+					ctx,
+					res.BucketSig,
+					liveSlots,
+					wrapQOpts,
+					integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: maxLooks},
+					nil,
+					tryGiant,
+				)
+			}
 		}
 		if claimErr != nil {
 			if bigShapeNoWalk {
@@ -1271,13 +1469,21 @@ func mysqlRunShapeBucketQuery(
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
-		if isWrite && won && served != nil {
+		if isWrite && claimRes.Won && served != nil {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: served}
 		}
-		if !isWrite && (won || picked != nil) && picked != nil {
+		if !isWrite && (claimRes.Won || picked != nil) && picked != nil {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{picked}}
 		}
-		if isWrite && !outside && hasCurPause && skippedLaterPause > 0 && hydratedEligible == 0 && !won {
+		if claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded {
+			// WindowEnded is never NeverRecorded: decide immediately as 3.13.23
+			// without walking the rest of the big shape.
+			if bigShapeNoWalk {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+		}
+		if isWrite && !outside && hasCurPause && skippedLaterPause > 0 && !sawCandidate && !claimRes.Won {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 		}
 		if bigShapeNoWalk {
@@ -1291,6 +1497,229 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 	}
 	return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+}
+
+func isMySQLBeforeFirstTest(mockDb integrations.MockMemDb, openTestName string) bool {
+	if mockDb == nil || openTestName != "" {
+		return false
+	}
+	if cr := integrations.MarkCallRound(mockDb); cr.Read() {
+		if cr.BeforeFirstTest() {
+			return true
+		}
+		if cr.InTest() || cr.Test() != "" {
+			return false
+		}
+	}
+	if b, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
+		return true
+	}
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil && root != mockDb {
+		if b, ok := root.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
+			return true
+		}
+	}
+	if !mockDb.IsTestWindowActive() {
+		placer, ok := mockDb.(integrations.RunPlacer)
+		if (!ok || placer == nil) && unwrapMySQLRootMockDb(mockDb) != nil {
+			placer, ok = unwrapMySQLRootMockDb(mockDb).(integrations.RunPlacer)
+		}
+		if ok && placer != nil && placer.RunPlace().Reached == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isMySQLWeekdayName(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+		"mon", "tue", "wed", "thu", "fri", "sat", "sun":
+		return true
+	}
+	return false
+}
+
+func mysqlSlotCanEchoID(rv string) bool {
+	if looksLikeMySQLUUID36(rv) || looksLikeMySQLRawBinary16(rv) {
+		return true
+	}
+	t := strings.TrimSpace(rv)
+	return len(t) >= 4 && !mysqlValueLooksLikeClockDateOrTime(t)
+}
+
+// mysqlRunUnusableShapeSharedFallback runs a single coalesced shared fallback
+// via integrations.RunShapeBucketSharedFallbackWithOpts when ShapeBucketIndex
+// is unusable (truncated, incomplete, variable arity, or UseSlowPath) on a
+// large shape (>256). It evaluates up to 64 streamed recordings with MySQL's
+// own matcher (never blindly refusing writes without comparing) and arms
+// WhenRestaged automatically inside the shared coalescer.
+func mysqlRunUnusableShapeSharedFallback(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	decodeCtx *wire.DecodeContext,
+	outside bool,
+	outsideSecondLookEval **mysqlOutsideSecondLookEval,
+	viewTag, shapeKey string,
+	hasRedaction bool,
+	isWrite bool,
+	liveSlots []integrations.ShapeBucketSlot,
+	loginHash uint64,
+	streamFn func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error,
+) (mysqlShapeBucketResult, bool) {
+	if mockDb == nil || streamFn == nil || shapeKey == "" {
+		return mysqlShapeBucketResult{}, false
+	}
+	now := integrations.AppClockNow(mockDb, time.Now())
+	appZone := integrations.AppZoneOf(ctx)
+	curPause, _, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	fbOpts := integrations.ShapeBucketFallbackOpts{
+		LoginHash:   loginHash,
+		ExtraKey:    viewTag,
+		CurPause:    curPause,
+		HasCurPause: hasCurPause,
+		IsNothingThere: func(v any) bool {
+			r, ok := v.(mysqlShapeBucketResult)
+			return ok && (r.outcome == mysqlShapeBucketRefused || r.outcome == mysqlShapeBucketNeverRecorded)
+		},
+	}
+	res, _, err := integrations.RunShapeBucketSharedFallbackWithOpts(
+		ctx,
+		mockDb,
+		models.MySQL,
+		shapeKey,
+		liveSlots,
+		now,
+		appZone,
+		fbOpts,
+		nil,
+		func(rctx context.Context) (mysqlShapeBucketResult, error) {
+			const capWindow = 64
+			cands := make([]*models.Mock, 0, capWindow)
+			sawMore := false
+			_ = streamFn(rctx, shapeKey, hasRedaction, func(m *models.Mock) bool {
+				if m == nil {
+					return true
+				}
+				if len(cands) >= capWindow {
+					sawMore = true
+					return false
+				}
+				cands = append(cands, m)
+				return true
+			})
+			if !sawMore {
+				// Small shape (<= 64): let standard slow path handle all candidates.
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}, nil
+			}
+			if isWrite {
+				var pm *models.Mock
+				if outside {
+					pm, _ = pickMySQLOutsideChangedWriteMockWithPause(
+						rctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, outsideSecondLookEval,
+					)
+				} else {
+					pm, _ = decideMySQLOutsidePauseMock(
+						rctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, true, true, outsideSecondLookEval,
+					)
+				}
+				if pm != nil {
+					// Never singleflight-share one consumed write recording across
+					// concurrent callers; return SlowPath so each caller claims
+					// its own recording while concurrent Refused results still coalesce.
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}, nil
+				}
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}, nil
+			}
+			// Read on unusable big shape: judge the up-to-64 streamed candidates
+			// so concurrent never-recorded reads coalesce on Refused (IsNothingThere=true)
+			// instead of returning un-judged slices to every caller.
+			if req.Header != nil && req.Header.Type == comQuery {
+				liveID := sqlStatementIdentity(liveSQL)
+				if liveID != "" {
+					for _, cm := range cands {
+						if cm != nil && sqlStatementIdentity(queryMockSQL(cm)) == liveID {
+							return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{cm}}, nil
+						}
+					}
+				}
+			}
+			pm, outcome := decideMySQLOutsidePauseMock(
+				rctx, mockDb, gate, cands, liveSQL, req, liveParams, decodeCtx, false, !outside, outsideSecondLookEval,
+			)
+			if pm != nil {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{pm}}, nil
+			}
+			if outcome == mysqlOutsidePauseAsToday || outcome == mysqlOutsidePauseFallbackReleased {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{cands[0]}}, nil
+			}
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}, nil
+		},
+	)
+	if err != nil {
+		return mysqlShapeBucketResult{}, false
+	}
+	if res.outcome == mysqlShapeBucketSlowPath {
+		return mysqlShapeBucketResult{}, false
+	}
+	return res, true
+}
+
+// mysqlStreamWholeRecordedSetForShape streams every non-private recording of
+// shapeKey across the entire staged set using RangeAllRecordedSetByKeys (with
+// RangeAllRecordedSet fallback when the key index is unavailable). Returns
+// usedWhole=true when the store answered via the whole staged set.
+func mysqlStreamWholeRecordedSetForShape(
+	mockDb integrations.MockMemDb,
+	shapeKeys []string,
+	shapeKey string,
+	hasRedaction bool,
+	visit func(m *models.Mock) bool,
+) (usedWhole bool, err error) {
+	if mockDb == nil || shapeKey == "" {
+		return false, nil
+	}
+	seen := make(map[string]struct{}, 64)
+	accept := func(name string, load func() (*models.Mock, error)) bool {
+		if name != "" {
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+		}
+		m, lerr := load()
+		if lerr != nil || m == nil || m.Kind != models.MySQL {
+			return true
+		}
+		if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
+			!integrations.InBackground(mockDb, m.Name) &&
+			!integrations.IsWorkerScopeMock(mockDb, m.Name) &&
+			!integrations.IsOutsideEveryTestRecording(mockDb, m) {
+			return true
+		}
+		if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
+			return visit(m)
+		}
+		return true
+	}
+	if len(shapeKeys) > 0 {
+		usedIdx, rerr := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, shapeKeys, accept)
+		if rerr != nil {
+			return false, rerr
+		}
+		if usedIdx {
+			return true, nil
+		}
+	}
+	whole, rerr := integrations.RangeAllRecordedSet(mockDb, accept)
+	if rerr != nil {
+		return false, rerr
+	}
+	return whole, nil
 }
 
 type mysqlShapeBucketPrepWantedSlot struct{}
@@ -1389,11 +1818,12 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 	}
 	isWrite := mysqlCommandIsWrite(req, decodeCtx)
 	subKind := uint8(0)
-	viewTag := "out|disk" + mysqlShapeBucketWinKeysTag(mysqlWinKeys)
+	viewTag := "out|disk"
 	if !outside {
 		subKind = 1
-		viewTag = "open|disk" + mysqlShapeBucketWinKeysTag(mysqlWinKeys)
+		viewTag = "open|disk"
 	}
+	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	resByName := make(map[string]*models.Mock, len(startupTier)+len(resSessionTier))
 	for _, m := range startupTier {
 		if m != nil && m.Name != "" {
@@ -1441,29 +1871,16 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 		return nil
 	}
 	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		stopped := false
-		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
-			for _, m := range chunk {
-				if m == nil {
-					continue
-				}
-				if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == sk {
-					if !visit(m) {
-						stopped = true
-						return false
-					}
-				}
-			}
-			return true
-		}); err != nil {
-			return err
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, sk, hasRedaction, visit)
+		if rerr != nil {
+			return rerr
 		}
-		if stopped {
+		if usedWhole {
 			return nil
 		}
 		return streamResidentFn(bctx, sk, hasRedaction, visit)
 	}
-	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, nil)
+	sbRes := mysqlRunShapeBucketQuery(ctx, logger, mockDb, nil, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, nil)
 	return sbRes.outcome == mysqlShapeBucketNeverRecorded
 }
 
@@ -1493,11 +1910,12 @@ func tryMySQLShapeBucketGiant(
 	}
 	isWrite := mysqlCommandIsWrite(req, decodeCtx)
 	subKind := uint8(0)
-	viewTag := "out|disk" + mysqlShapeBucketWinKeysTag(mysqlWinKeys)
+	viewTag := "out|disk"
 	if !outside {
 		subKind = 1
-		viewTag = "open|disk" + mysqlShapeBucketWinKeysTag(mysqlWinKeys)
+		viewTag = "open|disk"
 	}
+	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	resByName := make(map[string]*models.Mock, len(startupTier)+len(resSessionTier))
 	for _, m := range startupTier {
 		if m != nil && m.Name != "" {
@@ -1545,24 +1963,11 @@ func tryMySQLShapeBucketGiant(
 		return nil
 	}
 	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
-		stopped := false
-		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
-			for _, m := range chunk {
-				if m == nil {
-					continue
-				}
-				if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
-					if !visit(m) {
-						stopped = true
-						return false
-					}
-				}
-			}
-			return true
-		}); err != nil {
-			return err
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, shapeKey, hasRedaction, visit)
+		if rerr != nil {
+			return rerr
 		}
-		if stopped {
+		if usedWhole {
 			return nil
 		}
 		return streamResidentFn(bctx, shapeKey, hasRedaction, visit)
@@ -1577,7 +1982,7 @@ func tryMySQLShapeBucketGiant(
 		}
 		return m
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, streamResidentFn, hydrateOne)
 }
 
 func tryMySQLShapeBucketRAM(
@@ -1607,14 +2012,9 @@ func tryMySQLShapeBucketRAM(
 	viewTag := "out|ram"
 	if !outside {
 		subKind = 3
-		if opts.openTestName != "" {
-			viewTag = "open|ram|t=" + opts.openTestName
-		} else {
-			viewTag = "open|ram"
-		}
-	} else if outRev, okRev := integrations.OutsidePoolRevision(mockDb, models.MySQL); okRev {
-		viewTag = fmt.Sprintf("out|ram|r=%d", outRev)
+		viewTag = "open|ram"
 	}
+	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	var byName map[string]*models.Mock
 	ensureByName := func() map[string]*models.Mock {
 		if byName != nil {
@@ -1631,6 +2031,13 @@ func tryMySQLShapeBucketRAM(
 		return byName
 	}
 	streamFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		usedWhole, rerr := mysqlStreamWholeRecordedSetForShape(mockDb, shapeKeys, shapeKey, hasRedaction, visit)
+		if rerr != nil {
+			return rerr
+		}
+		if usedWhole {
+			return nil
+		}
 		for _, m := range ramBucket {
 			if m == nil {
 				continue
@@ -1646,5 +2053,5 @@ func tryMySQLShapeBucketRAM(
 	hydrateOne := func(name string) *models.Mock {
 		return ensureByName()[name]
 	}
-	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
+	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
 }

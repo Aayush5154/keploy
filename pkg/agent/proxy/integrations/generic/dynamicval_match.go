@@ -602,13 +602,15 @@ type genericStagedSnapshot struct {
 	hasNoiseBgUnf         bool
 	hasUnmaskedOwn        bool
 
-	mu            sync.Mutex
-	gone          []bool
-	firstFiltered int
-	firstOwnUnf   int
-	firstOwnAll   int
-	firstBgUnf    int
-	multiCursor   map[uint64]int
+	mu                sync.Mutex
+	gone              []bool
+	firstFiltered     int
+	firstOwnUnf       int
+	firstOwnAll       int
+	firstBgUnf        int
+	multiCursor       map[uint64]int
+	bgMultiDiffResp   map[uint64]bool
+	bgMultiPollCursor map[uint64]int
 
 	ownLeafMu       sync.Mutex
 	ownLeafIdx      *genericBucketLeafIndex
@@ -1266,6 +1268,151 @@ func (snap *genericStagedSnapshot) pickLiteralByRecorded(single map[uint64]gener
 	return nil
 }
 
+func sameGenericResponses(a, b []models.Payload) bool {
+	return sameRequests(a, b)
+}
+
+// pickLiteralBgRead picks a literal-matching background read from snap.
+// When multiple matching recordings share the key with differing answers
+// (e.g. poll states A1 -> A2 -> A3), it steps through unused recordings in
+// recorded order and repeats the last matching recording once all are served.
+// When all matching recordings share one answer, it stays on the O(1)
+// repeatable-read fast path.
+func (snap *genericStagedSnapshot) pickLiteralBgRead(
+	mockDb integrations.MockMemDb,
+	reqKey uint64,
+	sentReq *sentRequest,
+	reqBuff [][]byte,
+	refused map[any]struct{},
+	nowClock time.Time,
+	mockReplay bool,
+) (matched *models.Mock, answersDiffer bool, newlyClaimed bool) {
+	// Check bgUnfMulti FIRST: insertLiteralSlot keeps the first entry in
+	// bgUnfSingle even when multiple recordings share reqKey in bgUnfMulti.
+	if snap.bgUnfMulti != nil {
+		if bucket := snap.bgUnfMulti[reqKey]; len(bucket) > 0 {
+			snap.mu.Lock()
+			diff, checked := snap.bgMultiDiffResp[reqKey]
+			if !checked {
+				var firstResp []models.Payload
+				hasFirst := false
+				for _, s := range bucket {
+					if s.mock == nil {
+						continue
+					}
+					if !hasFirst {
+						firstResp = s.mock.Spec.GenericResponses
+						hasFirst = true
+					} else if !sameGenericResponses(firstResp, s.mock.Spec.GenericResponses) {
+						diff = true
+						break
+					}
+				}
+				if snap.bgMultiDiffResp == nil {
+					snap.bgMultiDiffResp = make(map[uint64]bool, 8)
+				}
+				snap.bgMultiDiffResp[reqKey] = diff
+			}
+			cursor := 0
+			if diff && snap.bgMultiPollCursor != nil {
+				cursor = snap.bgMultiPollCursor[reqKey]
+				if cursor < 0 || cursor > len(bucket) {
+					cursor = 0
+				}
+			}
+			snap.mu.Unlock()
+
+			if !diff {
+				m := snap.pickLiteral(nil, snap.bgUnfMulti, reqKey, sentReq, refused)
+				return m, false, false
+			}
+
+			// INBOX 20:50 + 20:55 #2: when multiple differing answers exist
+			// across pauses, try recordings from the present pause first;
+			// fall back to full recorded order only if none is in curPause.
+			if !mockReplay && mockDb != nil {
+				if curP, schedP, hasP := integrations.CurrentPauseIndex(unwrapGenericRootDB(mockDb)); hasP && schedP != nil && curP > 0 {
+					var lastCur *models.Mock
+					for i := 0; i < len(bucket); i++ {
+						m := bucket[i].mock
+						if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+							continue
+						}
+						if rp, placed := integrations.RecordingPauseIndex(schedP, m); !placed || rp != curP {
+							continue
+						}
+						if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+							continue
+						}
+						lastCur = m
+						if isOutsideServedOnDB(mockDb, m) || integrations.IsRecordingUsed(mockDb, m) {
+							continue
+						}
+						if tryClaimOutsideServedOnDB(mockDb, m) {
+							return m, true, true
+						}
+					}
+					if lastCur != nil {
+						return lastCur, true, false
+					}
+				}
+			}
+
+			var lastEligible *models.Mock
+			for i := cursor; i < len(bucket); i++ {
+				m := bucket[i].mock
+				if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+					continue
+				}
+				if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+					continue
+				}
+				lastEligible = m
+				if isOutsideServedOnDB(mockDb, m) || integrations.IsRecordingUsed(mockDb, m) {
+					continue
+				}
+				if tryClaimOutsideServedOnDB(mockDb, m) {
+					if refused == nil {
+						snap.mu.Lock()
+						if snap.bgMultiPollCursor == nil {
+							snap.bgMultiPollCursor = make(map[uint64]int, 8)
+						}
+						if i+1 > snap.bgMultiPollCursor[reqKey] {
+							snap.bgMultiPollCursor[reqKey] = i + 1
+						}
+						snap.mu.Unlock()
+					}
+					return m, true, true
+				}
+			}
+			if lastEligible == nil && cursor > 0 {
+				for i := len(bucket) - 1; i >= 0; i-- {
+					m := bucket[i].mock
+					if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+						continue
+					}
+					if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+						continue
+					}
+					lastEligible = m
+					break
+				}
+			}
+			return lastEligible, lastEligible != nil, false
+		}
+	}
+	if s, ok := snap.bgUnfSingle[reqKey]; ok && s.mock != nil {
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if !g && (refused == nil || !isRefusedMock(refused, s.mock)) &&
+			sentReq.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
+			return s.mock, false, false
+		}
+	}
+	return nil, false, false
+}
+
 func (snap *genericStagedSnapshot) pickLiteral(single map[uint64]genericStagedSlot, multi map[uint64][]genericStagedSlot, reqKey uint64, req *sentRequest, refused map[any]struct{}) *models.Mock {
 	if len(single) == 0 && len(multi) == 0 {
 		return nil
@@ -1513,6 +1660,8 @@ type genericDynamicEchoState struct {
 	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
 	tdsSetUUIDOwners              map[string]string
 	tdsSetUUIDScanned             bool
+	pollBucketLast                map[[32]byte]*models.Mock
+	pollBucketDiff                map[[32]byte]bool
 	inFlightLiveTakes             atomic.Int32
 	setNoticed                    bool
 	setUnclearNoticed             bool
@@ -1561,6 +1710,10 @@ type genericDynamicEchoState struct {
 	poolNameMu          sync.Mutex
 	poolNameCache       map[sharedRuleAPoolMetaKey]map[string]int
 	poolNameOrder       []sharedRuleAPoolMetaKey
+	notOwnedMu          sync.Mutex
+	notOwnedCache       map[notOwnedPerTestIndexKey]*notOwnedPerTestIndex
+	notOwnedOrder       []notOwnedPerTestIndexKey
+	notOwnedInFlight    map[notOwnedPerTestIndexKey]*notOwnedPerTestCall
 
 	ephemeralPrepMu      sync.Mutex
 	ephemeralPreps       map[*models.Mock]*outsideWriteEphemeralSlot
@@ -2138,37 +2291,41 @@ type genericRootUnwrapper interface {
 }
 
 func unwrapGenericRootDB(db integrations.MockMemDb) integrations.MockMemDb {
-	cur := db
-	for i := 0; i < 8 && cur != nil; i++ {
-		u, ok := cur.(genericRootUnwrapper)
-		if !ok {
-			break
-		}
-		next := u.RootMockMemDb()
-		if next == nil || next == cur {
-			break
-		}
-		cur = next
+	return unwrapGenericBaseDB(db)
+}
+
+func genericKeepDB(db integrations.MockMemDb) integrations.MockMemDb {
+	if base := unwrapGenericBaseDB(db); base != nil {
+		return base
 	}
-	return cur
+	return db
 }
 
 func genericDynamicSetEpoch(db integrations.MockMemDb) (uint64, bool, bool) {
-	if gen, ok := integrations.RecordedSetGenOf(db); ok && gen != 0 {
-		return gen, false, true
-	}
-	if ep, ok := integrations.StagingEpochOf(db); ok && ep != 0 {
-		return ep, false, true
-	}
-	if call := integrations.MarkCallRound(db); call.Read() {
-		if ep := call.Epoch(); ep != 0 {
+	check := func(d integrations.MockMemDb) (uint64, bool, bool) {
+		if gen, ok := integrations.RecordedSetGenOf(d); ok && gen != 0 {
+			return gen, false, true
+		}
+		if ep, ok := integrations.StagingEpochOf(d); ok && ep != 0 {
 			return ep, false, true
 		}
-	}
-	if integrations.ExactServing(db) {
-		if gen, ok := integrations.StagingGenerationOf(db, models.GENERIC); ok && gen != 0 && integrations.KeptGeneration(gen) {
-			return gen, true, true
+		if call := integrations.MarkCallRound(d); call.Read() {
+			if ep := call.Epoch(); ep != 0 {
+				return ep, false, true
+			}
 		}
+		if integrations.ExactServing(d) {
+			if gen, ok := integrations.StagingGenerationOf(d, models.GENERIC); ok && gen != 0 && integrations.KeptGeneration(gen) {
+				return gen, true, true
+			}
+		}
+		return 0, false, false
+	}
+	if ep, fromGen, ok := check(db); ok {
+		return ep, fromGen, true
+	}
+	if base, unwrapped := unwrapGenericBaseDBWithFlag(db); unwrapped && base != nil {
+		return check(base)
 	}
 	return 0, false, false
 }
@@ -2181,6 +2338,13 @@ func genericDynamicScopeKeyOf(db integrations.MockMemDb) (genericDynamicScopeKey
 	if !hasStg || stagingEp == 0 {
 		if call := integrations.MarkCallRound(db); call.Read() {
 			stagingEp = call.Epoch()
+		}
+	}
+	if stagingEp == 0 {
+		if base, unwrapped := unwrapGenericBaseDBWithFlag(db); unwrapped && base != nil {
+			if ep, ok := integrations.StagingEpochOf(base); ok && ep != 0 {
+				stagingEp = ep
+			}
 		}
 	}
 	scope := integrations.DynamicScopeKeyOf(db)
@@ -2220,6 +2384,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 		}
+		s.pollBucketLast = nil
+		s.pollBucketDiff = nil
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
@@ -2285,6 +2451,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 		}
+		s.pollBucketLast = nil
+		s.pollBucketDiff = nil
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
@@ -2330,6 +2498,10 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.poolNameCache = nil
 		s.poolNameOrder = nil
 		s.poolNameMu.Unlock()
+		s.notOwnedMu.Lock()
+		s.notOwnedCache = nil
+		s.notOwnedOrder = nil
+		s.notOwnedMu.Unlock()
 		return true
 	}
 	return false
@@ -2360,7 +2532,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
 	scopeKey, hasScope := genericDynamicScopeKeyOf(db)
-	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+	kept, ok := integrations.Keep(genericKeepDB(db), genericDynamicEchoSlot{}, func() any {
 		return &genericDynamicEchoState{}
 	})
 	if !ok {
@@ -2451,6 +2623,10 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.poolNameCache = nil
 		st.poolNameOrder = nil
 		st.poolNameMu.Unlock()
+		st.notOwnedMu.Lock()
+		st.notOwnedCache = nil
+		st.notOwnedOrder = nil
+		st.notOwnedMu.Unlock()
 		needArm = true
 	}
 	if hasScope {
@@ -6043,6 +6219,9 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		}
 
 		if hasRedactedNoise {
+			if genericMarkedRowBlockedByRecordedElsewhere(ctx, db, mock, reqBuffs, liveRawForID, baseOpts) {
+				return false, false
+			}
 			nc := mockNC
 			wholeBinMasked = hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc)
 			// When joining the recorded pieces yields valid JSON on both sides,

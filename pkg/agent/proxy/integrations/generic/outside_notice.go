@@ -276,7 +276,8 @@ func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 	if db == nil || m == nil || m.Name == "" {
 		return
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kdb := genericKeepDB(db)
+	kept, ok := integrations.Keep(kdb, genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {
@@ -288,7 +289,7 @@ func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 	if !c.armed {
 		c.armed = true
 		c.mu.Unlock()
-		c.armWhenRestaged(db)
+		c.armWhenRestaged(kdb)
 		c.mu.Lock()
 	}
 	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
@@ -310,7 +311,7 @@ func isOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	if db == nil || m == nil || m.Name == "" {
 		return false
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {
@@ -548,7 +549,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
 	var cache *genericOutsideCache
 	if canCache {
-		if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 			return &genericOutsideCache{}
 		}); ok {
 			cache = kept.(*genericOutsideCache)
@@ -664,7 +665,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 // genericOutsideCacheBuilds returns the number of outside-pool index builds
 // performed for db (for tests verifying O(1) revision caching).
 func genericOutsideCacheBuilds(db integrations.MockMemDb) int64 {
-	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	}); ok {
 		return kept.(*genericOutsideCache).buildCount()
@@ -673,7 +674,7 @@ func genericOutsideCacheBuilds(db integrations.MockMemDb) int64 {
 }
 
 func genericOutsideCacheRetained(db integrations.MockMemDb) int {
-	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	}); ok {
 		return kept.(*genericOutsideCache).retainedCount()
@@ -1274,7 +1275,7 @@ func noteGenericOutsideWriteLimitServe(logger *zap.Logger, db integrations.MockM
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericOutsideLimitNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideLimitNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)
@@ -1332,7 +1333,7 @@ func noteGenericMaskedServe(logger *zap.Logger, db integrations.MockMemDb, mockN
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericMaskedNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericMaskedNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)
@@ -1381,7 +1382,7 @@ func noteGenericOutsideServe(logger *zap.Logger, db integrations.MockMemDb, mock
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericOutsideNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)

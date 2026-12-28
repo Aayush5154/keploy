@@ -3535,17 +3535,67 @@ func findNormalizedReadMatch(cands []*models.Mock, reqBuff [][]byte, baseOpts dy
 }
 
 func findNormalizedReadMatchWithDB(ctx context.Context, db integrations.MockMemDb, cands []*models.Mock, reqBuff [][]byte, baseOpts dynamicval.Options, skipFn func(*models.Mock) bool) (*models.Mock, bool) {
+	chosen, _, _ := findNormalizedBgReadPollWithDB(ctx, db, cands, reqBuff, baseOpts, nil, skipFn, false)
+	return chosen, chosen != nil
+}
+
+// findNormalizedBgReadPollWithDB finds a protocol-normalized read match in
+// cands. When allowPoll is true and multiple normalized matches for the same
+// live request carry differing recorded responses (e.g. SQL Server TDS poll
+// reads with varying packet headers), it serves unused recordings in recorded
+// order and repeats the last answer once all are served.
+func findNormalizedBgReadPollWithDB(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	cands []*models.Mock,
+	reqBuff [][]byte,
+	baseOpts dynamicval.Options,
+	refused map[any]struct{},
+	skipFn func(*models.Mock) bool,
+	allowPoll bool,
+) (chosen *models.Mock, answersDiffer bool, newlyClaimed bool) {
 	if len(cands) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	probe, ok := prepareNormalizedLiveReadProbe(reqBuff)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	// Only needed when protocol framing normalization applies (exact byte
 	// equality was already checked in Pass 1).
 	if !probe.hasAMQPNorm && !probe.hasCQLNorm && !probe.hasLDAPNorm && !probe.hasBoltNorm && !probe.hasCHNorm && !probe.hasTDSNorm && !probe.hasMCBinNorm {
-		return nil, false
+		return nil, false, false
+	}
+	// Only apply differing-answer poll stepping for TDS normalized reads so
+	// CQL stream affinity and Bolt bookmark ordering keep exact semantics.
+	if allowPoll && !probe.hasTDSNorm {
+		allowPoll = false
+	}
+	pickPollOrFirst := func(allMatches []*models.Mock) (*models.Mock, bool, bool) {
+		if len(allMatches) == 0 {
+			return nil, false, false
+		}
+		if allowPoll && len(allMatches) >= 2 && db != nil {
+			firstResp := allMatches[0].Spec.GenericResponses
+			diff := false
+			for i := 1; i < len(allMatches); i++ {
+				if !sameGenericResponses(firstResp, allMatches[i].Spec.GenericResponses) {
+					diff = true
+					break
+				}
+			}
+			if diff {
+				won, claimed := pickGenericPollReadCandidate(db, allMatches, nil)
+				return won, true, claimed
+			}
+		}
+		for _, m := range allMatches {
+			if skipFn != nil && skipFn(m) {
+				continue
+			}
+			return m, false, false
+		}
+		return nil, false, false
 	}
 	// Fast shared singleflight lookup for TDS normalized reads across large pools.
 	if db != nil && !outsideRuleABypassFastPathForTest.Load() && len(cands) >= 16 &&
@@ -3553,39 +3603,39 @@ func findNormalizedReadMatchWithDB(ctx context.Context, db integrations.MockMemD
 		if echo, echoEp, _, _ := getGenericDynamicEcho(db); echo != nil {
 			if idx := echo.getOrBuildSharedBgFastIndex(ctx, db, echoEp, cands); idx != nil {
 				digest := sha256.Sum256(probe.tdsNorm)
-				for _, i := range idx.tdsNormByDigest[digest] {
+				var matches []*models.Mock
+				checkIdx := func(i int) bool {
 					m := cands[i]
 					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
-						continue
+						return false
 					}
-					if skipFn != nil && skipFn(m) {
-						continue
+					if isRefusedMock(refused, m) {
+						return false
+					}
+					if !allowPoll && skipFn != nil && skipFn(m) {
+						return false
 					}
 					if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
-						continue
+						return false
 					}
 					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
 					if okRec && probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
-						return m, true
+						matches = append(matches, m)
+						return !allowPoll
+					}
+					return false
+				}
+				for _, i := range idx.tdsNormByDigest[digest] {
+					if checkIdx(i) {
+						return matches[0], false, false
 					}
 				}
 				for _, i := range idx.tdsNormFallbackIdxs {
-					m := cands[i]
-					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
-						continue
-					}
-					if skipFn != nil && skipFn(m) {
-						continue
-					}
-					if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
-						continue
-					}
-					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
-					if okRec && probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
-						return m, true
+					if checkIdx(i) {
+						return matches[0], false, false
 					}
 				}
-				return nil, false
+				return pickPollOrFirst(matches)
 			}
 		}
 	}
@@ -3599,11 +3649,15 @@ func findNormalizedReadMatchWithDB(ctx context.Context, db integrations.MockMemD
 		rejected = make(map[normMissKey]struct{}, 16)
 	}
 	var firstMatch *models.Mock
+	var allMatches []*models.Mock
 	for _, m := range cands {
 		if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
 			continue
 		}
-		if skipFn != nil && skipFn(m) {
+		if isRefusedMock(refused, m) {
+			continue
+		}
+		if !allowPoll && skipFn != nil && skipFn(m) {
 			continue
 		}
 		if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
@@ -3631,20 +3685,27 @@ func findNormalizedReadMatchWithDB(ctx context.Context, db integrations.MockMemD
 			continue
 		}
 		if probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
-			if !probe.hasCQLNorm || fitIDMatchScore(recRaw, probe.raw) == 4 {
-				return m, true
-			}
-			if firstMatch == nil {
-				firstMatch = m
+			if !allowPoll {
+				if !probe.hasCQLNorm || fitIDMatchScore(recRaw, probe.raw) == 4 {
+					return m, false, false
+				}
+				if firstMatch == nil {
+					firstMatch = m
+				}
+			} else {
+				allMatches = append(allMatches, m)
 			}
 		} else if hasKey {
 			rejected[mk] = struct{}{}
 		}
 	}
-	if firstMatch != nil {
-		return firstMatch, true
+	if allowPoll {
+		return pickPollOrFirst(allMatches)
 	}
-	return nil, false
+	if firstMatch != nil {
+		return firstMatch, false, false
+	}
+	return nil, false, false
 }
 
 // findExactSpentBackgroundRead checks SpentBackground (latest first, skipping

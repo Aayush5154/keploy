@@ -1521,6 +1521,7 @@ type sharedBgFastIndex struct {
 	tdsNormByDigest       map[[32]byte][]int
 	tdsNormFallbackIdxs   []int
 	hasAnyNoise           bool
+	noisyCount            int
 	lastDoorReadEligible  []*models.Mock
 	lastDoorWriteEligible []*models.Mock
 }
@@ -1648,6 +1649,7 @@ func buildSharedBgFastIndex(
 		hasNoise := len(m.Noise) > 0
 		if hasNoise {
 			idx.hasAnyNoise = true
+			idx.noisyCount++
 		}
 
 		if len(m.Spec.GenericRequests) > 0 {
@@ -1731,7 +1733,7 @@ func findBgExactMatchFast(
 		return findExactMatchOutcome(cands, reqBuffs, true)
 	}
 	idx := echo.getOrBuildSharedBgFastIndex(ctx, db, echoEp, cands)
-	if idx == nil || idx.hasAnyNoise {
+	if idx == nil || (idx.hasAnyNoise && idx.noisyCount == len(cands)) {
 		return findExactMatchOutcome(cands, reqBuffs, true)
 	}
 	liveRaw := joinChunksBounded(reqBuffs, total)

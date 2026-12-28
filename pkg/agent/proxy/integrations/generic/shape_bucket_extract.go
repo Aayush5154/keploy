@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -129,6 +130,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	loginHash := GenericShapeBucketLoginHash(m.Spec.Metadata)
 	canonResp := genericCanonicalAnswerBytesForPause(m)
 	answerHasData := len(canonResp) > 0 && !integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, canonResp)
+	answerHash := genericShapeBucketAnswerHash(canonResp)
 
 	if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) || len(m.Spec.GenericRequests) != 1 {
 		if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
@@ -136,6 +138,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 		}
 		return "", integrations.ShapeBucketExtracted{
 			AnswerHasData: answerHasData,
+			AnswerHash:    answerHash,
 			LoginHash:     loginHash,
 			Flags:         flags,
 			Undecided:     true,
@@ -145,6 +148,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	if !okRaw || len(raw) == 0 || len(raw) > maxGenericDynamicValBytes {
 		return "", integrations.ShapeBucketExtracted{
 			AnswerHasData: answerHasData,
+			AnswerHash:    answerHash,
 			LoginHash:     loginHash,
 			Flags:         flags,
 			Undecided:     true,
@@ -153,6 +157,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	if isGenericOutsideHandshakeOrLogin(raw) {
 		return "", integrations.ShapeBucketExtracted{
 			AnswerHasData: answerHasData,
+			AnswerHash:    answerHash,
 			LoginHash:     loginHash,
 			Flags:         flags,
 			Undecided:     true,
@@ -176,6 +181,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	if !ok {
 		return "", integrations.ShapeBucketExtracted{
 			AnswerHasData: answerHasData,
+			AnswerHash:    answerHash,
 			LoginHash:     loginHash,
 			Flags:         flags,
 			Undecided:     true,
@@ -189,9 +195,20 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	return shape, integrations.ShapeBucketExtracted{
 		Slots:         slots,
 		AnswerHasData: answerHasData,
+		AnswerHash:    answerHash,
 		LoginHash:     loginHash,
 		Flags:         flags,
 	}, true
+}
+
+func genericShapeBucketAnswerHash(canonResp []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(canonResp)
+	v := h.Sum64()
+	if v == 0 {
+		return 1
+	}
+	return v
 }
 
 // GenericShapeBucketLoginHash hashes connection/login identity metadata so
@@ -487,8 +504,9 @@ func extractGenericJSONShapeBucket(
 		return "", false, nil, false
 	}
 	var (
-		prefix   string
-		jsonBody []byte
+		prefix    string
+		prefixRaw []rawGenericSlot
+		jsonBody  []byte
 	)
 	if trimmed[0] == '{' {
 		jsonBody = trimmed
@@ -502,6 +520,26 @@ func extractGenericJSONShapeBucket(
 		prefix = genericNormalizedTextShapePrefix(head)
 		if prefix == "" {
 			return "", false, nil, false
+		}
+		// Extract dynamic header tokens (UUIDs, dates, numbers, colon-IDs) as
+		// ordered slots so ShapeBucketIndex indexes them (AllEchoID, date,
+		// RefuseUnknownUUID) instead of hiding them inside the static prefix.
+		for _, tok := range strings.Fields(string(head)) {
+			low := strings.ToLower(tok)
+			if isDynamicTextShapeID(low) || isGenericSlotDate(low) || isPlainNumericWord(low) {
+				prefixRaw = append(prefixRaw, rawGenericSlot{
+					fieldName: "hdr" + strconv.Itoa(len(prefixRaw)),
+					val:       tok,
+				})
+			} else if colon := strings.LastIndexByte(low, ':'); colon > 0 && colon < len(low)-1 {
+				tail := low[colon+1:]
+				if isDynamicTextShapeID(tail) || isPlainNumericWord(tail) {
+					prefixRaw = append(prefixRaw, rawGenericSlot{
+						fieldName: "hdr" + strconv.Itoa(len(prefixRaw)),
+						val:       tok,
+					})
+				}
+			}
 		}
 		jsonBody = bytes.TrimSpace(trimmed[idx:])
 	} else {
@@ -524,6 +562,7 @@ func extractGenericJSONShapeBucket(
 		discParts []string
 		rawSlots  []rawGenericSlot
 	)
+	rawSlots = append(rawSlots, prefixRaw...)
 	if !flattenGenericJSONObject("", obj, 0, isWrite, &discParts, &rawSlots) {
 		return "", false, nil, false
 	}
@@ -1099,6 +1138,76 @@ func isLikelyRandomJSONStaticToken(s string) bool {
 	return dynamicval.IsHighEntropyOpaqueToken(s)
 }
 
+func genericIsValidCalendarYMD(y, m, d int) bool {
+	if y < 1970 || y > 2199 || m < 1 || m > 12 || d < 1 || d > 31 {
+		return false
+	}
+	tm := time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC)
+	return tm.Year() == y && int(tm.Month()) == m && tm.Day() == d
+}
+
+func parseASCIIUint(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
+}
+
+// genericContainsEmbeddedCalendarDate reports whether s embeds a compact or
+// separated calendar date (e.g. "sales_20261228.csv", "20261228101530",
+// "sales_2026_12_28.csv", "report-2026-12-28.json"). Such strings change a day
+// later and must never be hashed as static list words.
+func genericContainsEmbeddedCalendarDate(s string) bool {
+	n := len(s)
+	if n < 8 {
+		return false
+	}
+	for i := 0; i < n; {
+		if s[i] < '0' || s[i] > '9' {
+			i++
+			continue
+		}
+		j := i
+		for j < n && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		runLen := j - i
+		if runLen >= 8 {
+			// Check compact YYYYMMDD (also matches prefix of YYYYMMDDHHMMSS).
+			for off := i; off+8 <= j; off++ {
+				y, okY := parseASCIIUint(s[off : off+4])
+				m, okM := parseASCIIUint(s[off+4 : off+6])
+				d, okD := parseASCIIUint(s[off+6 : off+8])
+				if okY && okM && okD && genericIsValidCalendarYMD(y, m, d) {
+					return true
+				}
+			}
+		} else if runLen == 4 && j+6 <= n {
+			sep := s[j]
+			if (sep == '-' || sep == '_' || sep == '/' || sep == '.') && s[j+3] == sep {
+				if j+6 == n || s[j+6] < '0' || s[j+6] > '9' {
+					y, okY := parseASCIIUint(s[i:j])
+					m, okM := parseASCIIUint(s[j+1 : j+3])
+					d, okD := parseASCIIUint(s[j+4 : j+6])
+					if okY && okM && okD && genericIsValidCalendarYMD(y, m, d) {
+						return true
+					}
+				}
+			}
+		}
+		i = j
+	}
+	return false
+}
+
 // encodeSafeStaticListWordDigest encodes the first 48 bits of sha256(sig) as
 // three 4-consonant lowercase words (14 chars, zero vowels, zero digits), which
 // SafeDifferentBucketKeyWithOptions always classifies as a safe static word.
@@ -1151,8 +1260,11 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 		if genericContainsEmbeddedUUID(t) {
 			return "", false
 		}
-		if isGenericSlotDate(t) {
+		if pd := integrations.ParseShapeBucketDate(t, 0); !isGenericEpochDigits(t) && (pd.Kind == 1 || pd.Kind == 2) {
 			return "<date>", true
+		}
+		if genericContainsEmbeddedCalendarDate(t) || reqBytesContainDateCandidate([]byte(t)) {
+			return "", false
 		}
 		if is24HexObjectID(t) {
 			return "<oid>", true

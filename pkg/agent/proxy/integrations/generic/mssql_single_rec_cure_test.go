@@ -209,7 +209,7 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		mm := setupManager(t, []*models.Mock{recOne, recBare}, 1, "test-2")
 
 		// Timestamp-only fitting call in open test-2 (curPause=1) succeeds once, then refuses.
-		liveNow := time.Now().UTC()
+		liveNow := baseTS.Add(time.Hour + 10*time.Second)
 		liveOne1 := mkTDSExecSQLOneJSONParam(sqlOne, fmt.Sprintf(`{"worker":"mailer-alpha","ts":"%s"}`, liveNow.Format(time.RFC3339Nano)))
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveOne1}, mm); err != nil || !ok {
 			t.Fatalf("open-test call 1 on single fitting data-bearing TDS write must succeed: ok=%v err=%v", ok, err)

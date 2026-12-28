@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"hash/fnv"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -845,6 +846,10 @@ func genericNormalizedTextShapePrefix(raw []byte) string {
 		}
 		if isDynamicTextShapeID(f) {
 			norm = append(norm, "<id>")
+			continue
+		}
+		if isGenericSlotDate(f) {
+			norm = append(norm, "<date>")
 			continue
 		}
 		if colon := strings.LastIndexByte(f, ':'); colon > 0 && colon < len(f)-1 {
@@ -2705,23 +2710,49 @@ type genericBaseUnwrapper interface {
 // unwrapGenericBaseDB unwraps both RootMockMemDb() and BaseMockDb() wrappers
 // (such as heldScope and scopedMockDb) down to the root MockManager.
 func unwrapGenericBaseDB(db integrations.MockMemDb) integrations.MockMemDb {
+	base, _ := unwrapGenericBaseDBWithFlag(db)
+	return base
+}
+
+func unwrapGenericBaseDBWithFlag(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 	cur := db
+	unwrapped := false
 	for i := 0; i < 8 && cur != nil; i++ {
 		if u, ok := cur.(genericRootUnwrapper); ok {
-			if next := u.RootMockMemDb(); next != nil && next != cur {
-				cur = next
-				continue
+			if next := u.RootMockMemDb(); next != nil {
+				if !genericDBSame(next, cur) {
+					cur = next
+					unwrapped = true
+					continue
+				}
 			}
 		}
 		if u, ok := cur.(genericBaseUnwrapper); ok {
-			if next := u.BaseMockDb(); next != nil && next != cur {
-				cur = next
-				continue
+			if next := u.BaseMockDb(); next != nil {
+				if !genericDBSame(next, cur) {
+					cur = next
+					unwrapped = true
+					continue
+				}
 			}
 		}
 		break
 	}
-	return cur
+	return cur, unwrapped
+}
+
+func genericDBSame(a, b integrations.MockMemDb) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb {
+		return false
+	}
+	if !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // genericIsNonExactRealStore reports whether db is a real store (implements
@@ -3158,7 +3189,8 @@ func tryClaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	if db == nil || m == nil || m.Name == "" {
 		return true
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kdb := genericKeepDB(db)
+	kept, ok := integrations.Keep(kdb, genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {
@@ -3170,7 +3202,7 @@ func tryClaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	if !c.armed {
 		c.armed = true
 		c.mu.Unlock()
-		c.armWhenRestaged(db)
+		c.armWhenRestaged(kdb)
 		c.mu.Lock()
 	}
 	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
@@ -3197,7 +3229,7 @@ func unclaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 	if db == nil || m == nil || m.Name == "" {
 		return
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {

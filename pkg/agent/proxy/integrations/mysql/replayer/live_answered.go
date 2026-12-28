@@ -2496,7 +2496,7 @@ func mysqlPlainIntPairMayBeCalendarUnit(rv, lv, col string) bool {
 		n := len(c)
 		i := 0
 		for i < n {
-			for i < n && !((c[i] >= 'a' && c[i] <= 'z') || (c[i] >= 'A' && c[i] <= 'Z')) {
+			for i < n && (c[i] < 'a' || c[i] > 'z') && (c[i] < 'A' || c[i] > 'Z') {
 				i++
 			}
 			if i >= n {

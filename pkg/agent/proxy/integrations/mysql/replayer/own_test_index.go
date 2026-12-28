@@ -2737,11 +2737,6 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	return out
 }
 
-func loadMySQLSetExactAndShapeNoise(mockDb integrations.MockMemDb) (map[[32]byte]struct{}, map[mysqlWriteShapeKey]map[string][]string) {
-	lu := loadMySQLSetExactLookup(mockDb)
-	return lu.keys, lu.shapeNoise
-}
-
 const maxMySQLExecExactCacheStmts = 1024
 
 type mysqlExecExactStmtSlot struct{}

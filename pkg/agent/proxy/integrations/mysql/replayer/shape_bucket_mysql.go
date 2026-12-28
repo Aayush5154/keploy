@@ -1899,7 +1899,7 @@ func mysqlRunShapeBucketQuery(
 						if perr != nil {
 							return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 						}
-						if peer != nil && !(outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, peer)) {
+						if peer != nil && (!outside || !mysqlOutsideWriteBelongsToAnyTest(mockDb, peer)) {
 							cands = append(cands, peer)
 						}
 					}
@@ -2031,7 +2031,6 @@ func mysqlRunShapeBucketQuery(
 		baseSlotCount := len(liveSlots) - 3*totalCompound
 		if baseSlotCount < 0 {
 			baseSlotCount = len(liveSlots)
-			totalCompound = 0
 		}
 		compoundOrd := 0
 		for p, sl := range liveSlots {
@@ -2266,7 +2265,7 @@ func mysqlRunShapeBucketQuery(
 					if perr != nil {
 						return integrations.ShapeBucketClaimStop, perr
 					}
-					if peer != nil && !(outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, peer)) {
+					if peer != nil && (!outside || !mysqlOutsideWriteBelongsToAnyTest(mockDb, peer)) {
 						cands = append(cands, peer)
 					}
 				}

@@ -243,6 +243,7 @@ type matchDiag struct {
 	keptOnly              bool           // exact-URL schema matched only kept-for-repeats recordings (do not fall back to autoURLDynamic)
 	strictSchemaCandidate bool           // ExactMatching miss had >=1 strict SchemaMatch survivor (blocks Pass-1 absent-header fallback)
 	outsidePauseRefused   bool           // shared outside-of-test pause guard hard-refused this call (blocks Rule A second look)
+	shapeBucketRefused    bool           // staging-scoped ShapeBucketIndex hard-refused this never-recorded call in O(1)
 	candidates            int            // HTTP mocks considered
 	schemaMatched         []*models.Mock // candidates alive after schema match (nil if none)
 	// pool is the FULL set match() walked for this attempt (per-test mocks in
@@ -1387,10 +1388,34 @@ func (h *HTTP) noteOutsideTestServe(ctx context.Context, input *req, mockDb inte
 		zap.String("mock", served.Name))
 }
 
-func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (bool, *models.Mock, *matchDiag, error) {
+func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mockDb, base integrations.MockMemDb, headerNoise map[string][]string, userBodyNoise map[string][]string, urlNoise []string, autoURLDynamic bool, schemaNoiseDetection bool, schemaNoiseStrict bool, statefulMocks bool, mockCorrelation bool) (resMatched bool, resServed *models.Mock, resDiag *matchDiag, resErr error) {
 	if base != nil {
 		ctx = context.WithValue(ctx, storeBaseKey{}, base)
 	}
+	var bucketPreRes string
+	var failedBucketPreRes []string
+	defer func() {
+		claims := httpBucketWriteClaimsFor(mockDb)
+		for _, prev := range failedBucketPreRes {
+			if !resMatched || resServed == nil || resServed.Name != prev {
+				claims.unreserve(prev)
+			}
+		}
+		if bucketPreRes != "" && (!resMatched || resServed == nil || resServed.Name != bucketPreRes) {
+			claims.unreserve(bucketPreRes)
+		}
+		// Remember verified outside-every-test lock renewals once served so
+		// renewal N+1 can wrap cleanly after all N unused renewals are spent.
+		if resMatched && resServed != nil && resErr == nil && !isDryMatch(ctx) &&
+			!openAtStopOnly(ctx) && !expectContinueRefusedOnly(ctx) && !absentHeaderFallbackOnly(ctx) &&
+			isHTTPLockRenewalCall(input) &&
+			!integrations.OwnedByOpenTest(mockDb, resServed) &&
+			integrations.IsOutsideEveryTestRecording(mockDb, resServed) &&
+			isHTTPDataFreeWrite(input, resServed) {
+			key := httpLockRenewalWrapKeyFor(input, liveDestination(ctx, input))
+			httpLockRenewalWrapCacheFor(mockDb).record(key, resServed)
+		}
+	}()
 	ctx = withOutsideReadQueryCache(ctx, &outsideRecordedSetQueryCache{})
 	// Hold the in-flight window guard from before EnsureWindowCohort /
 	// pool read until the consume settles or misses.
@@ -1738,20 +1763,30 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					noiseEngine = mocknoise.New(h.MockNoise(), schemaNoiseDetection, schemaNoiseStrict)
 				}
 				kBucketRepeatableRead := false
-				if !httpCompareBypassFastPaths.Load() && len(rd.pass1) >= httpShapeBucketRAMMinMocks {
+				if !httpCompareBypassFastPaths.Load() && (len(rd.pass1) >= httpShapeBucketRAMMinMocks || isHTTPLockRenewalCall(input)) {
 					bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
 						kctx, input, mockDb, rd.pass1, rd.pass1, exactWinKey, coarseWinKey,
 						false, false, false, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
 						schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 					)
 					if preRes != "" {
-						defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+						if bucketPreRes != "" && bucketPreRes != preRes {
+							failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+						}
+						bucketPreRes = preRes
 					}
 					if bOut == httpBucketRefuse {
-						return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+						if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+							if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(kctx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+								return true, wrapped, nil, nil
+							}
+						}
+						return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 					}
 					if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
-						rd.pass1 = bNarrowed
+						narrowedCopy := bNarrowed
+						rd.pass1 = narrowedCopy
+						rd.pass2 = func() ([]*models.Mock, error) { return narrowedCopy, nil }
 						kctx = context.WithValue(kctx, bucketNarrowedKey{}, true)
 						if bOut == httpBucketNarrowedRepeatableRead {
 							kBucketRepeatableRead = true
@@ -1776,6 +1811,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(kctx, diag, nil)
 					if retryBg {
 						continue
+					}
+					if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+						if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(kctx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+							return true, wrapped, nil, nil
+						}
 					}
 					return okBg, servedBg, diagBg, errBg
 				}
@@ -1881,10 +1921,18 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 				)
 				if preRes != "" {
-					defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+					if bucketPreRes != "" && bucketPreRes != preRes {
+						failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+					}
+					bucketPreRes = preRes
 				}
 				if bOut == httpBucketRefuse {
-					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+					if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+						if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+							return true, wrapped, nil, nil
+						}
+					}
+					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 				}
 				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 					rawPathBucket = bNarrowed
@@ -1899,6 +1947,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			var p2Cached []*models.Mock
 			var p2Loaded bool
 			loadP2 := func() []*models.Mock {
+				if isBucketNarrowed(matchCtx) {
+					return p1
+				}
 				if !p2Loaded {
 					p2Cached = otSnap.orderOutsideBucket(mockDb, otSnap.idBucket(method, path))
 					p2Loaded = true
@@ -2017,6 +2068,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if retryBg {
 					continue
 				}
+				if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
 				return okBg, servedBg, diagBg, errBg
 			}
 		}
@@ -2104,9 +2160,6 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			preBucketRepeatableRead bool
 		)
 		if hasOTPool {
-			// Use the store-separated outside-of-test pool alone (never ahead)
-			// so released laxPasses cannot consume next-test recordings.
-			sessionMocks = otPool
 			own = openTestOwner(mockDb, nil)
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
@@ -2119,34 +2172,71 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			own = openTestOwner(mockDb, perTestMocks)
 			ctx = context.WithValue(ctx, ownedKey{}, own)
 			ctx = context.WithValue(ctx, storeKey{}, mockDb)
-			if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
-				(exactGiant || (coarseGiant && coarseWinKey != "")) {
-				outsideForBucket := outsideTest || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
-				bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
-					ctx, input, mockDb, nil, perTestMocks, exactWinKey, coarseWinKey,
-					exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
-					schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
-				)
-				if preRes != "" {
-					defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
-				}
-				if bOut == httpBucketRefuse {
-					return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
-				}
-				if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
-					exactGiant = false
-					coarseGiant = false
-					giantHTTP = false
-					sessionMocks = bNarrowed
-					preBucketNarrowed = true
-					ctx = context.WithValue(ctx, bucketNarrowedKey{}, true)
-					if bOut == httpBucketNarrowedRepeatableRead {
-						preBucketRepeatableRead = true
-						ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+		}
+		if !httpCompareBypassFastPaths.Load() && !openOnly && !refusedOnly && !fallbackOnly &&
+			(exactGiant || (coarseGiant && coarseWinKey != "") || isHTTPLockRenewalCall(input)) {
+			var preResident []*models.Mock
+			// When the route is not off-heap giant (e.g. ~600 lock
+			// renewals inside a 12,000-mock set), pass live resident
+			// TreeDb pointers (unfiltered/session-scoped first, then
+			// startup) so hydrateOne resolves resident mocks directly
+			// with matching tier-local TestModeInfo.ID.
+			if !exactGiant && !coarseGiant {
+				if hasOTPool {
+					preResident = otPool
+				} else {
+					rootDb := unwrapHTTPRootMockDb(mockDb)
+					unf, _ := rootDb.GetSessionScopedMocks()
+					startup, _ := rootDb.GetStartupMocks()
+					if len(unf) > 0 && len(startup) > 0 {
+						preResident = append(append(make([]*models.Mock, 0, len(unf)+len(startup)), unf...), startup...)
+					} else if len(unf) > 0 {
+						preResident = unf
+					} else {
+						preResident = startup
 					}
 				}
 			}
-			if !preBucketNarrowed {
+			outsideForBucket := outsideTest || hasOTPool || h.isHTTPOutsideTestAnyMode(mockDb, mockDb)
+			bOut, bNarrowed, preRes := h.tryHTTPShapeBucketLookup(
+				ctx, input, mockDb, preResident, perTestMocks, exactWinKey, coarseWinKey,
+				exactGiant, coarseGiant, outsideForBucket, openOnly, refusedOnly, fallbackOnly, autoURLDynamic,
+				schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
+			)
+			if bucketPreRes != "" && bucketPreRes != preRes {
+				failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+			}
+			bucketPreRes = preRes
+			if bOut == httpBucketRefuse {
+				if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(ctx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
+			}
+			if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
+				exactGiant = false
+				coarseGiant = false
+				giantHTTP = false
+				sessionMocks = bNarrowed
+				preBucketNarrowed = true
+				ctx = context.WithValue(ctx, bucketNarrowedKey{}, true)
+				if bOut == httpBucketNarrowedRepeatableRead {
+					preBucketRepeatableRead = true
+					ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+				}
+			} else if bucketPreRes != "" {
+				failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+				bucketPreRes = ""
+			}
+		}
+		if !preBucketNarrowed {
+			if hasOTPool {
+				// Use the store-separated outside-of-test pool alone (never ahead)
+				// so released laxPasses cannot consume next-test recordings.
+				sessionMocks = otPool
+			} else {
 				//nolint:staticcheck // SA1019: union of startup + session is the intended reusable pool.
 				sessionMocks, err = mockDb.GetSessionMocks()
 				if err != nil {
@@ -2200,6 +2290,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if !okBg && exactMatch && !integrations.MockReplaySession(mockDb) && !openOnly && !refusedOnly && !isDryMatch(matchCtx) && !strict.noiseStrict {
 				if reclaimed := h.strictReclaimWordStolenMock(matchCtx, input, liveDestination(matchCtx, input), own, mockDb, strict); reclaimed != nil {
 					return true, reclaimed, nil, nil
+				}
+			}
+			if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+				if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+					return true, wrapped, nil, nil
 				}
 			}
 			return okBg, servedBg, diagBg, errBg
@@ -2259,10 +2354,18 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				schemaNoiseStrict, mockCorrelation, headerNoise, userBodyNoise, urlNoise,
 			)
 			if preRes != "" {
-				defer httpBucketWriteClaimsFor(mockDb).unreserve(preRes)
+				if bucketPreRes != "" && bucketPreRes != preRes {
+					failedBucketPreRes = append(failedBucketPreRes, bucketPreRes)
+				}
+				bucketPreRes = preRes
 			}
 			if bOut == httpBucketRefuse {
-				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true}, nil
+				if !openOnly && !refusedOnly && !fallbackOnly && isHTTPLockRenewalCall(input) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
+				return false, nil, &matchDiag{phase: models.MatchPhaseStrict, outsidePauseRefused: true, shapeBucketRefused: true}, nil
 			}
 			if (bOut == httpBucketNarrowed || bOut == httpBucketNarrowedRepeatableRead) && len(bNarrowed) > 0 {
 				exactGiant = false
@@ -2404,6 +2507,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					// fail-closed and never runs Pass-1 absent-header fallback.
 					diagBg.strictSchemaCandidate = true
 				}
+				if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
+					}
+				}
 				return okBg, servedBg, diagBg, errBg
 			}
 			if endTurn == nil {
@@ -2477,6 +2585,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if !okBg && !provenswitch.On() && integrations.TolerateAbsentHeaderKeysFor(mockDb) && diagBg != nil && (diagBg.phase == models.MatchPhaseStrict || (envActive && diagBg.phase == models.MatchPhaseSchema)) {
 					if strictSchema, sErr := h.SchemaMatch(matchCtx, input, diagBg.pool, headerNoise, urlNoise, false); sErr != nil || len(strictSchema) > 0 {
 						diagBg.strictSchemaCandidate = true
+					}
+				}
+				if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+						return true, wrapped, nil, nil
 					}
 				}
 				return okBg, servedBg, diagBg, errBg
@@ -2557,6 +2670,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
 			if retryBg {
 				continue
+			}
+			if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+				if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+					return true, wrapped, nil, nil
+				}
 			}
 			return okBg, servedBg, diagBg, errBg
 		}
@@ -2682,6 +2800,11 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		okBg, servedBg, diagBg, retryBg, errBg := tryExactBackground(ctx, diag, refusedOrderPool)
 		if retryBg {
 			continue
+		}
+		if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+			if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
+				return true, wrapped, nil, nil
+			}
 		}
 		return okBg, servedBg, diagBg, errBg
 	}
@@ -5525,6 +5648,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				}
 			}
 			if !outsideCall {
+				if !readOnlyInput && (integrations.IsOutsideEveryTestRecording(mockDb, m) || httpIsLockRenewalWrite(input, m)) {
+					if httpWriteDiffDisallowed(ctx, mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN), isHTTPDataFreeWrite(input, m)) {
+						continue
+					}
+				}
 				if isTrackerAheadStore(mockDb) && hasOutsideGuardPhaseInfo(mockDb) && (isReadOnlyHTTPInput(input) || isReadOnlyHTTPMock(m)) {
 					if !h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, liveDest, m, strictN, schemaMatched, callReadMemo) {
 						continue
@@ -5560,6 +5688,9 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					}
 				}
 				if multiExactURLPollWrite && !h.outsideDiffsHaveIDOrEcho(ctx, mockDb, input, liveDest, m, strictN) {
+					if !readOnlyInput && httpWriteDiffDisallowed(ctx, mockDb, input, m, strictDiff(ctx, input, liveDest, m, strictN), true) {
+						continue
+					}
 					filtered = append(filtered, m)
 					continue
 				}
@@ -9198,6 +9329,13 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	if !h.updateMock(ctx, m, mockDb, detectedNoise) {
 		return nil, false, nil
 	}
+	// If this non-own write was claimed from the ShapeBucketIndex, keep its
+	// reservation live in httpBucketWriteClaimsFor for the remainder of the
+	// staging so LifetimeSession/worker writes (which MockManager does not
+	// insert into m.spent) are never re-picked on the next renewal call.
+	if m != nil && m.Name != "" && !isReadOnlyHTTPMock(m) && isBucketNarrowed(ctx) && !integrations.OwnedByOpenTest(mockDb, m) {
+		_ = httpBucketWriteClaimsFor(mockDb).tryReserve(m.Name)
+	}
 	bumpHTTPRefusalCacheVersion(mockDb)
 	// Honor request→response correlations: render the live values captured from
 	// this request into the served response (on a copy; never the pooled mock).
@@ -9304,9 +9442,21 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 			}
 		}
 		updated := mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock)
+		if !updated && isBucketNarrowed(ctx) && !integrations.OwnedByOpenTest(origDb, matchedMock) &&
+			integrations.IsOutsideEveryTestRecording(origDb, matchedMock) &&
+			!integrations.RefusesAnswer(origDb, matchedMock) && !integrations.IsRecordingUsed(origDb, matchedMock) {
+			// Bucket-narrowed off-heap / fresh-decoded outside-every-test session
+			// write (e.g. background lock renewal past an open test's own pool):
+			// mark it used once when the store does not refuse it.
+			used := *matchedMock
+			attach(&used.Spec)
+			if mockDb.MarkMockAsUsed(used) {
+				updated = true
+			}
+		}
 		if !updated && !hasNewNoise && isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
 			// Concurrent repeatable outside GET losing UpdateUnFilteredMock to
-			// a sibling serving the same recording is never a miss (SR#206).
+			// a sibling serving the same recording is never a miss.
 			// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
 			used := *matchedMock
 			attach(&used.Spec)
@@ -9375,10 +9525,20 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 	if mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock) {
 		return true
 	}
+	// Bucket-narrowed off-heap / cross-pause outside-every-test recording
+	// hydrated outside the active filtered/unfiltered trees: mark it used once
+	// when the store does not refuse it and it has not already been spent.
+	if isBucketNarrowed(ctx) && !integrations.OwnedByOpenTest(origDb, matchedMock) &&
+		integrations.IsOutsideEveryTestRecording(origDb, matchedMock) &&
+		!integrations.RefusesAnswer(origDb, matchedMock) && !integrations.IsRecordingUsed(origDb, matchedMock) {
+		if mockDb.MarkMockAsUsed(deleteMock) {
+			return true
+		}
+	}
 	if isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) && len(updatedMock.Spec.ReqBodyNoise) == len(matchedMock.Spec.ReqBodyNoise) {
 		// Outside-every-test HTTP GET recorded with LifetimePerTest staged in
 		// the unfiltered pool: concurrent repeatable callers racing on the
-		// same recording must never lose their answer (INBOX 11:50 #1, SR#206).
+		// same recording must never lose their answer.
 		// Check origDb (before ServingIn wrapping) for IsRecordingUsed.
 		if mockDb.MarkMockAsUsed(deleteMock) || integrations.IsRecordingUsed(origDb, matchedMock) {
 			return true

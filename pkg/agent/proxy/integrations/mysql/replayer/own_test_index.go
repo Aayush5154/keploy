@@ -2334,6 +2334,7 @@ type mysqlSetExactReadsState struct {
 	noTestDBKeys        map[[32]byte]struct{}
 	noTestUnknownDBKeys map[[32]byte]struct{}
 	shapeNoise          map[mysqlWriteShapeKey]map[string][]string
+	scopedNoiseEntries  map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
 }
 
 func mysqlKnownSetKey(db integrations.MockMemDb) (uint64, bool) {
@@ -2381,6 +2382,7 @@ func (s *mysqlSetExactReadsState) invalidateIfStale(db integrations.MockMemDb) b
 		s.noTestDBKeys = nil
 		s.noTestUnknownDBKeys = nil
 		s.shapeNoise = nil
+		s.scopedNoiseEntries = nil
 		s.mu.Unlock()
 		return true
 	}
@@ -2464,6 +2466,7 @@ type mysqlSetExactLookup struct {
 	noTestDBKeys        map[[32]byte]struct{}
 	noTestUnknownDBKeys map[[32]byte]struct{}
 	shapeNoise          map[mysqlWriteShapeKey]map[string][]string
+	scopedNoiseEntries  map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
 }
 
 func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup {
@@ -2490,6 +2493,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 				noTestDBKeys:        st.noTestDBKeys,
 				noTestUnknownDBKeys: st.noTestUnknownDBKeys,
 				shapeNoise:          st.shapeNoise,
+				scopedNoiseEntries:  st.scopedNoiseEntries,
 			}
 			st.mu.Unlock()
 			return out
@@ -2504,6 +2508,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	var noTestDBKeys map[[32]byte]struct{}
 	var noTestUnknownDBKeys map[[32]byte]struct{}
 	var shapeNoise map[mysqlWriteShapeKey]map[string][]string
+	var scopedNoiseEntries map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
 	seenMock := make(map[*models.Mock]struct{}, 64)
 	addMock := func(m *models.Mock) {
 		if m == nil || m.Kind != models.MySQL {
@@ -2553,6 +2558,8 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 			}
 		}
 		if len(m.Spec.ReqBodyNoise) > 0 && len(m.Spec.MySQLRequests) > 0 {
+			at := models.PlaceOf(m)
+			lt := m.TestModeInfo.Lifetime
 			for j := range m.Spec.MySQLRequests {
 				rq := &m.Spec.MySQLRequests[j].PacketBundle
 				key, kOK := mysqlRequestBundleShapeKey(rq)
@@ -2568,6 +2575,16 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 					shapeNoise[key] = dst
 				}
 				mergeMySQLReqBodyNoise(dst, m.Spec.ReqBodyNoise)
+				if scopedNoiseEntries == nil {
+					scopedNoiseEntries = make(map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry, 4)
+				}
+				noiseCopy := make(map[string][]string, len(m.Spec.ReqBodyNoise))
+				mergeMySQLReqBodyNoise(noiseCopy, m.Spec.ReqBodyNoise)
+				scopedNoiseEntries[key] = append(scopedNoiseEntries[key], mysqlScopedNoiseEntry{
+					at:       at,
+					lifetime: lt,
+					noise:    noiseCopy,
+				})
 			}
 		}
 	}
@@ -2651,6 +2668,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 		noTestDBKeys:        noTestDBKeys,
 		noTestUnknownDBKeys: noTestUnknownDBKeys,
 		shapeNoise:          shapeNoise,
+		scopedNoiseEntries:  scopedNoiseEntries,
 	}
 	if st != nil {
 		afterKey, afterOK := mysqlKnownSetKey(mockDb)
@@ -2665,6 +2683,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 				st.noTestDBKeys = noTestDBKeys
 				st.noTestUnknownDBKeys = noTestUnknownDBKeys
 				st.shapeNoise = shapeNoise
+				st.scopedNoiseEntries = scopedNoiseEntries
 				st.builtKey = curKey
 				st.built = true
 				shouldArm = true
@@ -2677,6 +2696,7 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 					noTestDBKeys:        st.noTestDBKeys,
 					noTestUnknownDBKeys: st.noTestUnknownDBKeys,
 					shapeNoise:          st.shapeNoise,
+					scopedNoiseEntries:  st.scopedNoiseEntries,
 				}
 			}
 			st.mu.Unlock()
@@ -3977,18 +3997,15 @@ func lookupMySQLShapeReqBodyNoise(mockDb integrations.MockMemDb, reqType, shape 
 	key := mysqlWriteShapeKey{reqType: reqType, shape: shape}
 	shapeNoise, scopedEntries, keyedOK := loadMySQLShapeReqBodyNoiseKeyed(mockDb)
 	if !keyedOK {
-		_, shapeNoise = loadMySQLSetExactAndShapeNoise(mockDb)
+		lu := loadMySQLSetExactLookup(mockDb)
+		shapeNoise = lu.shapeNoise
+		scopedEntries = lu.scopedNoiseEntries
 	}
 	var base map[string][]string
 	if entries := scopedEntries[key]; len(entries) > 0 && mockDb != nil {
-		curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+		outside := !mockDb.IsTestWindowActive()
+		_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 		if sched != nil {
-			outside := !mockDb.IsTestWindowActive()
-			var openWin models.TestWindow
-			hasOpenWin := !outside && hasCurPause && curPause >= 0 && curPause < sched.Len()
-			if hasOpenWin {
-				openWin = sched.Window(curPause)
-			}
 			for _, ent := range entries {
 				if ent.lifetime != models.LifetimeSession && ent.lifetime != models.LifetimeConnection &&
 					!ent.at.IsZero() && sched.Contains(ent.at) {
@@ -4004,8 +4021,6 @@ func lookupMySQLShapeReqBodyNoise(mockDb integrations.MockMemDb, reqType, shape 
 		} else {
 			base = shapeNoise[key]
 		}
-	} else if !keyedOK {
-		base = shapeNoise[key]
 	} else {
 		base = shapeNoise[key]
 	}

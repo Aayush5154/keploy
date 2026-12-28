@@ -326,6 +326,9 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // latency_ms measured
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // [REDACTED] unsafe
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // JSON compound
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual key-sig
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual uuid0
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual uuid1
 			},
 		},
 	}

@@ -3,9 +3,11 @@ package replayer
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -179,20 +181,266 @@ func mysqlMockBelongsToOtherTest(
 	return false
 }
 
+func mysqlCurrentOpenTestWindow(
+	mockDb integrations.MockMemDb,
+	outside bool,
+) (curPause int, sched *models.WindowSchedule, hasCurPause bool, hasOpenWin bool, openWin models.TestWindow) {
+	if mockDb == nil {
+		return 0, nil, false, false, models.TestWindow{}
+	}
+	curPause, sched, hasCurPause = integrations.CurrentPauseIndex(mockDb)
+	if !outside {
+		if ws, we, ok := mysqlActiveRecordedWindow(mockDb); ok {
+			return curPause, sched, hasCurPause, true, models.TestWindow{Start: ws, End: we}
+		}
+		if hasCurPause && sched != nil && curPause >= 0 && curPause < sched.Len() {
+			return curPause, sched, hasCurPause, true, sched.Window(curPause)
+		}
+	}
+	return curPause, sched, hasCurPause, false, models.TestWindow{}
+}
+
 func mysqlMockBelongsToOtherTestForDB(mockDb integrations.MockMemDb, m *models.Mock, outside bool) bool {
 	if mockDb == nil || m == nil {
 		return false
 	}
-	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 	if sched == nil {
 		return false
 	}
-	var openWin models.TestWindow
-	hasOpenWin := !outside && hasCurPause && curPause >= 0 && curPause < sched.Len()
-	if hasOpenWin {
-		openWin = sched.Window(curPause)
-	}
 	return mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin)
+}
+
+type mysqlClosedTestUUIDSlot struct{}
+
+type mysqlClosedTestUUIDState struct {
+	mu       sync.RWMutex
+	armed    bool
+	builtKey uint64
+	byShape  map[string]map[string]struct{}
+}
+
+func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb) {
+	s.mu.Lock()
+	if s.armed {
+		s.mu.Unlock()
+		return
+	}
+	s.armed = true
+	s.mu.Unlock()
+	integrations.WhenRestaged(mockDb, mysqlClosedTestUUIDSlot{}, func() {
+		s.mu.Lock()
+		s.armed = false
+		s.builtKey = 0
+		s.byShape = nil
+		s.mu.Unlock()
+	})
+}
+
+func recordMySQLClosedTestMockUUIDs(mockDb integrations.MockMemDb, shapeKey string, m *models.Mock) {
+	if mockDb == nil || shapeKey == "" || m == nil || len(m.Spec.MySQLRequests) == 0 {
+		return
+	}
+	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+		return
+	}
+	req := m.Spec.MySQLRequests[0]
+	if req.Header == nil {
+		return
+	}
+	var vals []string
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil || qp.Query == "" {
+			return
+		}
+		if sh := extractQueryShape(qp.Query); sh != nil && sh.ok {
+			for _, lit := range sh.literals {
+				vals = append(vals, unquoteSQLLiteral(lit))
+			}
+		}
+	case comStmtExecute:
+		ep, _ := req.Message.(*mysql.StmtExecutePacket)
+		if ep == nil {
+			return
+		}
+		for _, p := range ep.Parameters {
+			if rv, isN, _, ok := mysqlExtractParamSlotRaw(p.Value); ok && !isN {
+				vals = append(vals, rv)
+			}
+		}
+		if recSQL := strings.TrimSpace(req.StoredQuery()); recSQL != "" {
+			if sh := extractQueryShape(recSQL); sh != nil && sh.ok {
+				for _, lit := range sh.literals {
+					vals = append(vals, unquoteSQLLiteral(lit))
+				}
+			}
+		}
+	default:
+		return
+	}
+	var uuids []string
+	for _, raw := range vals {
+		tr := strings.TrimSpace(raw)
+		if looksLikeMySQLUUID36(tr) {
+			uuids = append(uuids, strings.ToLower(tr))
+		} else if looksLikeMySQLRawBinary16(raw) {
+			uuids = append(uuids, strings.ToLower(mysqlFormatRawBinary16UUID([]byte(raw))))
+		} else if mysqlSlotValueIsListOrCompound(tr) {
+			for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(tr) {
+				if kv[1] != "" {
+					uuids = append(uuids, strings.ToLower(kv[1]))
+				}
+			}
+		}
+	}
+	if len(uuids) == 0 {
+		return
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	shouldArm := false
+	st.mu.Lock()
+	if curOK && curKey != 0 && st.builtKey != curKey {
+		st.byShape = nil
+		st.builtKey = curKey
+		shouldArm = true
+	}
+	if st.byShape == nil {
+		st.byShape = make(map[string]map[string]struct{}, 4)
+	}
+	dst := st.byShape[shapeKey]
+	if dst == nil {
+		dst = make(map[string]struct{}, len(uuids))
+		st.byShape[shapeKey] = dst
+	}
+	for _, u := range uuids {
+		dst[u] = struct{}{}
+	}
+	st.mu.Unlock()
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
+}
+
+func mysqlShapeClosedTestHasLiveUUID(mockDb integrations.MockMemDb, shapeKey string, liveSlots []integrations.ShapeBucketSlot) bool {
+	if mockDb == nil || shapeKey == "" || len(liveSlots) == 0 {
+		return false
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return false
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return false
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	st.mu.RLock()
+	if curOK && curKey != 0 && st.builtKey != 0 && st.builtKey != curKey {
+		st.mu.RUnlock()
+		return false
+	}
+	dst := st.byShape[shapeKey]
+	if len(dst) == 0 {
+		st.mu.RUnlock()
+		return false
+	}
+	for _, sl := range liveSlots {
+		if sl.IsNullOrAbsent || sl.Value == "" {
+			continue
+		}
+		tr := strings.TrimSpace(sl.Value)
+		if sl.Class == integrations.ShapeBucketSlotUUID || looksLikeMySQLUUID36(tr) {
+			if _, ok := dst[strings.ToLower(tr)]; ok {
+				st.mu.RUnlock()
+				return true
+			}
+		} else if mysqlSlotValueIsListOrCompound(tr) {
+			for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(tr) {
+				if _, ok := dst[strings.ToLower(kv[1])]; ok {
+					st.mu.RUnlock()
+					return true
+				}
+			}
+		}
+	}
+	st.mu.RUnlock()
+	return false
+}
+
+func mysqlLiveUUIDRecordedElsewhere(
+	mockDb integrations.MockMemDb,
+	idx *integrations.ShapeBucketIndex,
+	shapeKey string,
+	liveSlots []integrations.ShapeBucketSlot,
+	qOpts integrations.ShapeBucketQueryOpts,
+) bool {
+	if idx != nil {
+		if pres := idx.ProbeSlotValuePresence(liveSlots, qOpts); pres.Usable {
+			for p, st := range pres.States {
+				if st == integrations.ShapeBucketSlotPresencePresent && p < len(liveSlots) &&
+					liveSlots[p].Class == integrations.ShapeBucketSlotUUID && !liveSlots[p].IsNullOrAbsent {
+					return true
+				}
+			}
+		}
+	}
+	return mysqlShapeClosedTestHasLiveUUID(mockDb, shapeKey, liveSlots)
+}
+
+func canonicalizeMySQLInGroupSlots(slots []integrations.ShapeBucketSlot, groups [][]int, offset int, isWrite bool) {
+	for _, grp := range groups {
+		if len(grp) < 2 {
+			continue
+		}
+		items := make([]integrations.ShapeBucketSlot, len(grp))
+		valid := true
+		for i, gIdx := range grp {
+			pos := offset + gIdx
+			if pos < 0 || pos >= len(slots) {
+				valid = false
+				break
+			}
+			sl := slots[pos]
+			// Class n (18:15 #1): never sort a list by dates, unsafe/marked/
+			// measured slots, or new-per-run UUIDs on writes.
+			if sl.Class == integrations.ShapeBucketSlotUnsafe ||
+				sl.Class == integrations.ShapeBucketSlotDate ||
+				(isWrite && sl.Class == integrations.ShapeBucketSlotUUID) {
+				valid = false
+				break
+			}
+			items[i] = sl
+		}
+		if !valid {
+			continue
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].IsNullOrAbsent != items[j].IsNullOrAbsent {
+				return !items[i].IsNullOrAbsent
+			}
+			if items[i].Class != items[j].Class {
+				return items[i].Class < items[j].Class
+			}
+			return strings.ToLower(strings.TrimSpace(items[i].Value)) < strings.ToLower(strings.TrimSpace(items[j].Value))
+		})
+		for i, gIdx := range grp {
+			slots[offset+gIdx] = items[i]
+		}
+	}
 }
 
 // mysqlShapeBucketKeyForLive builds the canonical, value-free, pointer-free
@@ -730,6 +978,7 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				false, answerHasData, echoes, marked, isNulls[k], false, rv, scope,
 			)
 		}
+		canonicalizeMySQLInGroupSlots(slots, fnames.litInGroups, 0, isWrite)
 		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, m, isWrite, false, scope, &answerHasData, &flags)
 		return integrations.ShapeBucketExtracted{
 			Slots:         slots,
@@ -849,6 +1098,8 @@ func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) int
 				false, answerHasData, false, marked, isNulls[idxPos], false, rv, scope,
 			)
 		}
+		canonicalizeMySQLInGroupSlots(slots, fnames.paramInGroups, 0, isWrite)
+		canonicalizeMySQLInGroupSlots(slots, fnames.litInGroups, len(ep.Parameters), isWrite)
 		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, markedArr, m, isWrite, false, scope, &answerHasData, &flags)
 		return integrations.ShapeBucketExtracted{
 			Slots:         slots,
@@ -932,6 +1183,7 @@ func extractMySQLShapeBucketLive(
 				true, false, false, marked, isNulls[k], false, rawVals[k], scope,
 			)
 		}
+		canonicalizeMySQLInGroupSlots(slots, fnames.litInGroups, 0, isWrite)
 		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, nil, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
@@ -1022,6 +1274,8 @@ func extractMySQLShapeBucketLive(
 				true, false, false, marked, isNulls[idxPos], false, rawVals[idxPos], scope,
 			)
 		}
+		canonicalizeMySQLInGroupSlots(slots, fnames.paramInGroups, 0, isWrite)
+		canonicalizeMySQLInGroupSlots(slots, fnames.litInGroups, n, isWrite)
 		slots = appendMySQLCompoundJSONUUIDSlots(slots, rawVals, isNulls, nil, nil, isWrite, true, scope, nil, nil)
 		return slots, loginHash, true
 
@@ -1294,12 +1548,7 @@ func mysqlRunShapeBucketQuery(
 	}
 
 	now := integrations.AppClockNow(mockDb, time.Now())
-	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
-	var openWin models.TestWindow
-	hasOpenWin := !outside && hasCurPause && sched != nil && curPause >= 0 && curPause < sched.Len()
-	if hasOpenWin {
-		openWin = sched.Window(curPause)
-	}
+	curPause, sched, hasCurPause, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 	appZone := integrations.AppZoneOf(ctx)
 	baseOpts := dynamicval.Options{
 		Now:     now,
@@ -1420,14 +1669,20 @@ func mysqlRunShapeBucketQuery(
 					unmarkedWriteCands = append(unmarkedWriteCands, recIdx)
 				}
 			}
+			if hasMarkedWriteCand {
+				recordedElsewhere := res.OwnedByRecordedUUID || len(unmarkedWriteCands) > 0
+				if !recordedElsewhere && !atAppStart {
+					recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
+				}
+				if recordedElsewhere {
+					candList = unmarkedWriteCands
+				}
+			}
 			if len(candList) == 0 {
 				if !atAppStart {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 				}
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
-			}
-			if hasMarkedWriteCand && len(unmarkedWriteCands) > 0 {
-				candList = unmarkedWriteCands
 			}
 			sg, hasSG := mockDb.(integrations.StagingGenerations)
 			isSpent := func(name string) bool {
@@ -1582,6 +1837,7 @@ func mysqlRunShapeBucketQuery(
 		out := make([]*models.Mock, 0, len(res.Candidates))
 		var unmarkedOut []*models.Mock
 		hasMarkedNonDate := false
+		sawUnwindowed := false
 		for _, recIdx := range res.Candidates {
 			name := idx.RecName(recIdx)
 			if name == "" {
@@ -1589,6 +1845,14 @@ func mysqlRunShapeBucketQuery(
 			}
 			m := hydrateOne(name)
 			if m == nil {
+				// In big-shape ExactPoolWindow replay, hydrateOne returns nil
+				// when a recording belongs to another pause outside the active
+				// window. Skip it instead of falling back to a full slow-path
+				// disk scan across all recordings of the shape.
+				if bigShapeNoWalk {
+					sawUnwindowed = true
+					continue
+				}
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
 			// With a test open (or outside), a noise-marked recording belonging
@@ -1604,25 +1868,53 @@ func mysqlRunShapeBucketQuery(
 				unmarkedOut = append(unmarkedOut, m)
 			}
 		}
+		// A noise mark on a non-date/ID slot lets a marked recording answer a
+		// never-recorded ID, never an ID recorded elsewhere in the set (even
+		// when that recording is hidden in a closed test window, outside the
+		// active pause window, or filtered out by an unfitting date). Strip
+		// non-date-marked peers whenever the ID is recorded elsewhere.
+		if hasMarkedNonDate {
+			recordedElsewhere := res.OwnedByRecordedUUID || len(unmarkedOut) > 0 || sawUnwindowed
+			if !recordedElsewhere && !atAppStart {
+				recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
+			}
+			if recordedElsewhere {
+				out = unmarkedOut
+			}
+		}
 		if len(out) == 0 {
 			if !atAppStart {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
-		// A noise mark on a non-date/ID slot lets a marked recording answer a
-		// never-recorded ID, never an ID recorded elsewhere in the set. When
-		// exact-slot unmarked candidates exist, drop non-date-marked peers so
-		// the recorded ID gets its own row or is refused as without marks.
-		if hasMarkedNonDate && len(unmarkedOut) > 0 {
-			out = unmarkedOut
-		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
 	if res.GiantBucket {
 		var calReadSlots []int
 		var compoundSlots []int
+		var indexedCompoundReadSlots []int
 		hasCalWeekdayNameSlot := false
+		// Count non-null, non-redacted compound JSON slots in the base prefix
+		// so each raw compound slot p maps cleanly to its fixed 3-slot virtual
+		// group [virtBase, virtBase+1, virtBase+2] appended by
+		// appendMySQLCompoundJSONUUIDSlots.
+		totalCompound := 0
+		for _, sl := range liveSlots {
+			if sl.IsNullOrAbsent {
+				continue
+			}
+			tr := strings.TrimSpace(sl.Value)
+			if !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
+				totalCompound++
+			}
+		}
+		baseSlotCount := len(liveSlots) - 3*totalCompound
+		if baseSlotCount < 0 {
+			baseSlotCount = len(liveSlots)
+			totalCompound = 0
+		}
+		compoundOrd := 0
 		for p, sl := range liveSlots {
 			if idx.PosDroppedForSize(p) {
 				if !isWrite {
@@ -1631,7 +1923,27 @@ func mysqlRunShapeBucketQuery(
 				continue
 			}
 			if sl.Class == integrations.ShapeBucketSlotUnsafe || idx.PosUnsafe(p) {
-				if mysqlSlotValueIsListOrCompound(strings.TrimSpace(sl.Value)) {
+				tr := strings.TrimSpace(sl.Value)
+				if p < baseSlotCount && !sl.IsNullOrAbsent && !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
+					virtBase := baseSlotCount + compoundOrd*3
+					compoundOrd++
+					indexedByVirtual := virtBase+2 < len(liveSlots) &&
+						virtBase+2 < idx.NumSlots &&
+						liveSlots[virtBase].Class == integrations.ShapeBucketSlotPlain &&
+						!idx.PosUnsafe(virtBase) &&
+						liveSlots[virtBase+1].Class == integrations.ShapeBucketSlotUUID &&
+						!idx.PosUnsafe(virtBase+1) &&
+						!idx.PosUnsafe(virtBase+2)
+					if indexedByVirtual {
+						if !isWrite {
+							indexedCompoundReadSlots = append(indexedCompoundReadSlots, p)
+						}
+						continue
+					}
+					compoundSlots = append(compoundSlots, p)
+					continue
+				}
+				if mysqlSlotValueIsListOrCompound(tr) {
 					compoundSlots = append(compoundSlots, p)
 					continue
 				}
@@ -1763,6 +2075,19 @@ func mysqlRunShapeBucketQuery(
 					recEx := extractMySQLShapeBucketRec(m, scope)
 					if !mysqlGiantReadCalendarSlotsFit(recEx.Slots, liveSlots, calReadSlots, m, baseOpts, &seenCalWeekdayNames) {
 						return integrations.ShapeBucketClaimSkipCaller, nil
+					}
+				}
+				for _, cp := range indexedCompoundReadSlots {
+					recRaw, okRaw := mysqlExtractCompoundSlotString(m, cp)
+					if !okRaw {
+						return integrations.ShapeBucketClaimSkipCaller, nil
+					}
+					liveRaw := strings.TrimSpace(liveSlots[cp].Value)
+					if !strings.EqualFold(recRaw, liveRaw) {
+						var a, b any
+						if json.Unmarshal([]byte(recRaw), &a) != nil || json.Unmarshal([]byte(liveRaw), &b) != nil || !reflect.DeepEqual(a, b) {
+							return integrations.ShapeBucketClaimSkipCaller, nil
+						}
 					}
 				}
 				picked = m
@@ -2036,6 +2361,9 @@ func mysqlStreamWholeRecordedSetForShape(
 			!integrations.InBackground(mockDb, m.Name) &&
 			!integrations.IsWorkerScopeMock(mockDb, m.Name) &&
 			!integrations.IsOutsideEveryTestRecording(mockDb, m) {
+			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
+				recordMySQLClosedTestMockUUIDs(mockDb, shapeKey, m)
+			}
 			return true
 		}
 		if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
@@ -2580,12 +2908,7 @@ func mysqlRunCompoundJSONBatchedFallback(
 	firstMismatchName := make([]string, len(liveReqs))
 	firstMismatchUUID := make([]string, len(liveReqs))
 	sawMultiUUID := make([]bool, len(liveReqs))
-	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
-	var openWin models.TestWindow
-	hasOpenWin := !outside && hasCurPause && sched != nil && curPause >= 0 && curPause < sched.Len()
-	if hasOpenWin {
-		openWin = sched.Window(curPause)
-	}
+	_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 	matchFn := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -2752,7 +3075,7 @@ func appendMySQLCompoundJSONUUIDSlots(
 			continue
 		}
 		trimmed := strings.TrimSpace(rawVals[k])
-		if !mysqlSlotValueIsListOrCompound(trimmed) {
+		if isAutoLearnRedactedPlaceholder(trimmed) || !mysqlSlotValueIsListOrCompound(trimmed) {
 			continue
 		}
 		if k < len(markedNoise) && markedNoise[k] {

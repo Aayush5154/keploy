@@ -5367,6 +5367,22 @@ func findDynamicValMatchOutcomeInternal(ctx context.Context, tcsMocks []*models.
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, nil, nil, nil)
 }
 
+var (
+	genericCountCandidateVisitsForTest atomic.Bool
+	genericCandidateVisitsForTest      atomic.Int64
+)
+
+func noteGenericCandidateVisitForTest() {
+	if genericCountCandidateVisitsForTest.Load() {
+		genericCandidateVisitsForTest.Add(1)
+	}
+}
+
+func resetGenericCandidateVisitsForTest(enable bool) {
+	genericCountCandidateVisitsForTest.Store(enable)
+	genericCandidateVisitsForTest.Store(0)
+}
+
 func findDynamicValMatchOutcomeInternalSkipping(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear bool, skipFn func(*models.Mock) bool) genericDynamicMatchOutcome {
 	return findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, false, false, skipFn, nil, nil)
 }
@@ -5553,6 +5569,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			workLimitHit = true
 			return true, false
 		}
+		noteGenericCandidateVisitForTest()
 		var refuseKey dynRefuseSigKey
 		var clockRefuseKey dynRefuseSigKey
 		hasRefuseKey := false

@@ -697,6 +697,7 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 		if mock == nil {
 			continue
 		}
+		noteGenericCandidateVisitForTest()
 		var sig genericReqPayloadSig
 		var hasSig bool
 		if useDedup {
@@ -798,6 +799,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		if mock == nil {
 			continue
 		}
+		noteGenericCandidateVisitForTest()
 		var sig genericReqPayloadSig
 		var hasSig bool
 		var prevEv binaryFilteredEval

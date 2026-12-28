@@ -208,3 +208,14 @@ func SharedOutsideReadBuildsForTest() int64 {
 func SharedTDSDynBuildsForTest() int64 {
 	return sharedTDSDynIndexBuilds.Load()
 }
+
+// ResetCandidateVisitCounterForTest enables/disables and zeroes the per-candidate
+// visit counter used by date/UUID index red-row tests.
+func ResetCandidateVisitCounterForTest(enable bool) {
+	resetGenericCandidateVisitsForTest(enable)
+}
+
+// CandidateVisitCountForTest returns the candidate visits observed since reset.
+func CandidateVisitCountForTest() int64 {
+	return genericCandidateVisitsForTest.Load()
+}

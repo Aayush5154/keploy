@@ -1079,6 +1079,7 @@ func matchOutsideChangedWritePool(
 				allShape = append(allShape, g.mocks...)
 			}
 			if !g.hasDateCand && !liveHasDate {
+				noteGenericCandidateVisitForTest()
 				opts := baseOpts
 				if g.rep != nil {
 					opts.RecordedAt = g.rep.Spec.ReqTimestampMock
@@ -1120,6 +1121,7 @@ func matchOutsideChangedWritePool(
 					limitHit = true
 					break
 				}
+				noteGenericCandidateVisitForTest()
 				opts := baseOpts
 				opts.RecordedAt = m.Spec.ReqTimestampMock
 				res := matchGenericDynamicPreparedWithWriteLookup(ctx, g.repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)

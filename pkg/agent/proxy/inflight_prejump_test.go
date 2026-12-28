@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -418,4 +419,36 @@ func TestClockInFlight_ProvenUnsetDoesNotActivateWindowClose_50Tests(t *testing.
 	}
 	_ = pc.Close()
 	<-pReadDone
+}
+
+func TestWaitProxyInFlight_DescribesHoldingConnections(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	p := &Proxy{logger: zap.NewNop()}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+	c1, s1 := net.Pipe()
+	defer func() { _ = c1.Close(); _ = s1.Close() }()
+	_, tracked := p.acceptedConn(context.Background(), s1)
+	if tracked == nil {
+		t.Fatal("acceptedConn in MODE_TEST must return trackedConn")
+	}
+	defer tracked.forget()
+	tracked.setTraceDst("10.0.0.5:27017")
+	tracked.setTraceStage("mongo_v2")
+	rel := tracked.Hold()
+	defer rel()
+
+	holders := p.describeClockInFlightHolders(time.Now())
+	if len(holders) != 1 {
+		t.Fatalf("describeClockInFlightHolders = %v, want 1 entry", holders)
+	}
+	h := holders[0]
+	for _, want := range []string{"stage=mongo_v2", "dst=10.0.0.5:27017", "held=1", "reading=0", "idle=0"} {
+		if !strings.Contains(h, want) {
+			t.Fatalf("holder description %q missing %q", h, want)
+		}
+	}
+	if n, timedOut := p.WaitProxyInFlight(context.Background(), 30*time.Millisecond); n != 1 || !timedOut {
+		t.Fatalf("WaitProxyInFlight = (%d, %v), want (1, true)", n, timedOut)
+	}
 }

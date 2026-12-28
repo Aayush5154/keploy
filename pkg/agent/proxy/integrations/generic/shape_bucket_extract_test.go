@@ -962,4 +962,37 @@ func TestGenericAndTDS_ShapeBucket_EverydayWrite_UUIDPlusDate(t *testing.T) {
 	if okBad {
 		t.Fatalf("everyday write with changed third value (amount=999) must be refused")
 	}
+
+	// New UUID + never-recorded 2019 old date -> refused in both gap and open states.
+	for _, st := range []string{"between_tests", "open_test"} {
+		t.Run("old_2019_date/"+st, func(t *testing.T) {
+			mm2 := proxy.NewMockManager(nil, nil, logger)
+			t.Cleanup(mm2.Close)
+			mm2.SetExactMatching(true)
+			mm2.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
+			mm2.SeedRecordedWindows(windows)
+			mm2.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
+			if st == "open_test" {
+				mm2.SetMocksWithWindow([]*models.Mock{t2Own}, bg, windows[1].Start, windows[1].End)
+				mm2.ServeExactBackground(models.RecordedWithS12Routing, bgNames, nil)
+				mm2.ServeExactTest("test-2", []*models.Mock{t2Own})
+			} else {
+				mm2.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm2.ServeExactPool("after-test-1", bgNames)
+			}
+			live2019 := buildTDSPauseRPC(
+				"INSERT INTO orders (id, created_at, amount) VALUES (@p1, @p2, @p3)",
+				"@p1 nvarchar(64),@p2 nvarchar(32),@p3 nvarchar(32)",
+				[]string{"@p1", "@p2", "@p3"},
+				[]string{"bbbbbbbb-1111-4111-8111-000000000003", "2019-01-15", "100"},
+			)
+			okOld, _, errOld := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live2019}, mm2)
+			if errOld != nil {
+				t.Fatalf("unexpected err: %v", errOld)
+			}
+			if okOld {
+				t.Fatalf("%s: new UUID + never-recorded 2019 date must be refused", st)
+			}
+		})
+	}
 }

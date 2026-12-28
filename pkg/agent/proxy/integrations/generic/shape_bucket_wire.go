@@ -121,7 +121,7 @@ func makeGenericShapeBucketQueryOpts(
 	}
 	appZone := baseOpts.AppZone
 	if appZone == nil {
-		appZone = integrations.AppZoneOf(ctx, db)
+		appZone = integrations.AppZoneOf(ctx)
 	}
 	var curPause int
 	var hasPause bool
@@ -299,12 +299,14 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		return true, nil, true, nil
 	}
-	if !res.GiantBucket {
-		return false, nil, false, nil
+	liveHasDate := false
+	for p := range live.Slots {
+		if idx.PosIsDate(p) {
+			liveHasDate = true
+			break
+		}
 	}
 
-	// Giant bucket (e.g. 6,000 bare-receipt UUID or TDS receipt writes):
-	// claim the next unspent recording via ClaimNextOrdered (1 visit/caller).
 	allMocks := pool
 	if len(spentBg) > 0 {
 		allMocks = make([]*models.Mock, 0, len(pool)+len(spentBg))
@@ -312,8 +314,51 @@ func tryGenericShapeBucketOutsideWrite(
 		allMocks = append(allMocks, spentBg...)
 	}
 	var byName map[string]int
+
+	if !res.GiantBucket {
+		if liveHasDate && len(res.Candidates) > 0 {
+			// Candidates are ordered by (login -> DateZoneRank -> pause -> recIdx).
+			// If the best-ranked date candidate is actively refused (e.g. a
+			// never-recorded 2019 date), refuse immediately in both gap and open states.
+			limit := 1
+			if live.LoginHash != 0 && len(res.Candidates) > 1 {
+				limit = min(len(res.Candidates), 3)
+			}
+			allRefused := true
+			for ci := 0; ci < limit; ci++ {
+				ri := res.Candidates[ci]
+				pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idx.RecName(ri))
+				if pos < 0 || allMocks[pos] == nil {
+					allRefused = false
+					break
+				}
+				recPrep := echo.getOrPrepareCandidate(allMocks[pos], echoEpoch)
+				if recPrep == nil {
+					allRefused = false
+					break
+				}
+				opts := baseOpts
+				opts.RecordedAt = allMocks[pos].Spec.ReqTimestampMock
+				work := 0
+				mres := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
+				if mres.aborted || mres.matched || !mres.verdict.isRefused() || mres.usedUnnamedPlainNumber {
+					allRefused = false
+					break
+				}
+			}
+			if allRefused {
+				return true, nil, true, nil
+			}
+		}
+		return false, nil, false, nil
+	}
+
+	// Giant bucket (e.g. 6,000 bare-receipt UUID or TDS receipt writes):
+	// claim the next unspent recording via ClaimNextOrdered (1 visit/caller).
 	var wonMock *models.Mock
 	var wonBindings []genericDynamicBinding
+	var refuseBadDate bool
+	var badDateChecks int
 
 	isNameSpent := func(name string) bool {
 		if name == "" {
@@ -353,6 +398,17 @@ func tryGenericShapeBucketOutsideWrite(
 				wonMock = cand
 				return integrations.ShapeBucketClaimWon, nil
 			}
+			if liveHasDate && mres.verdict.isRefused() && !mres.usedUnnamedPlainNumber {
+				badDateChecks++
+				maxChecks := 1
+				if live.LoginHash != 0 {
+					maxChecks = 3
+				}
+				if badDateChecks >= maxChecks {
+					refuseBadDate = true
+					return integrations.ShapeBucketClaimStop, nil
+				}
+			}
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
@@ -364,6 +420,9 @@ func tryGenericShapeBucketOutsideWrite(
 	}
 
 	won, _, err := idx.ClaimNextOrdered(ctx, res.BucketSig, live.Slots, qOpts, isNameSpent, tryClaim)
+	if refuseBadDate {
+		return true, nil, true, nil
+	}
 	if err != nil || !won || wonMock == nil {
 		return false, nil, false, nil
 	}

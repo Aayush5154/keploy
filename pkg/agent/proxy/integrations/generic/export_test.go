@@ -219,3 +219,24 @@ func ResetCandidateVisitCounterForTest(enable bool) {
 func CandidateVisitCountForTest() int64 {
 	return genericCandidateVisitsForTest.Load()
 }
+
+// GenericRefusedKeyForTest exposes genericRefusedKey for external package tests.
+func GenericRefusedKeyForTest(m *models.Mock) any {
+	return genericRefusedKey(m)
+}
+
+// TryGenericShapeBucketOpenReadForTest exposes tryGenericShapeBucketOpenRead
+// for unit tests verifying SkipCaller and KeepUnspent semantics.
+func TryGenericShapeBucketOpenReadForTest(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	liveRaw []byte,
+	bgUnf []*models.Mock,
+	ownUnf []*models.Mock,
+	refused map[any]struct{},
+	baseOpts dynamicval.Options,
+	presentOnly bool,
+) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string) {
+	return tryGenericShapeBucketOpenRead(ctx, mockDb, reqBuff, liveRaw, bgUnf, ownUnf, refused, baseOpts, presentOnly)
+}

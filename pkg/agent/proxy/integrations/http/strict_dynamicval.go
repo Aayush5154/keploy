@@ -3270,14 +3270,44 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		hadOwned := false
 		if own != nil {
 			var owned []dynamicMatchCandidate
+			var nonOwned []dynamicMatchCandidate
 			for _, c := range cands {
 				if own(c.mock) {
 					owned = append(owned, c)
+				} else {
+					nonOwned = append(nonOwned, c)
 				}
 			}
 			if len(owned) > 0 {
-				cands = owned
-				hadOwned = true
+				// Never let an open test's own recording that only matched by
+				// noise-marking a differing non-date/non-unsafe body field
+				// beat a non-own recording that literally owns the live body.
+				preferNonOwnLiteral := false
+				if len(nonOwned) > 0 && len(input.body) > 0 && !n.noiseStrict {
+					allOwnIDMarked := true
+					for _, oc := range owned {
+						if !httpMockNeedsNonDateLearnedBodyMark(oc.mock, input.body, n.userBodyNoiseRaw) {
+							allOwnIDMarked = false
+							break
+						}
+					}
+					if allOwnIDMarked {
+						var literalNonOwn []dynamicMatchCandidate
+						for _, nc := range nonOwned {
+							if !httpMockNeedsNonDateLearnedBodyMark(nc.mock, input.body, n.userBodyNoiseRaw) {
+								literalNonOwn = append(literalNonOwn, nc)
+							}
+						}
+						if len(literalNonOwn) > 0 {
+							cands = literalNonOwn
+							preferNonOwnLiteral = true
+						}
+					}
+				}
+				if !preferNonOwnLiteral {
+					cands = owned
+					hadOwned = true
+				}
 			}
 		}
 		if len(cands) > 1 {

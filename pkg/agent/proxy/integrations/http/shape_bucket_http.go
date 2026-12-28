@@ -149,6 +149,67 @@ func httpBucketWriteClaimsFor(mockDb integrations.MockMemDb) *httpOutsidePauseCl
 	return c
 }
 
+type httpShapeUndecidedNamesSlot struct{}
+
+type httpShapeUndecidedEntry struct {
+	names    []string
+	overflow bool
+}
+
+type httpShapeUndecidedCache struct {
+	mu      sync.RWMutex
+	epoch   uint64
+	entries map[string]httpShapeUndecidedEntry
+}
+
+func httpShapeUndecidedNamesFor(rootDb integrations.MockMemDb) *httpShapeUndecidedCache {
+	if rootDb == nil {
+		return nil
+	}
+	v, ok := integrations.Keep(rootDb, httpShapeUndecidedNamesSlot{}, func() any {
+		return &httpShapeUndecidedCache{}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*httpShapeUndecidedCache)
+	return c
+}
+
+func (c *httpShapeUndecidedCache) store(epoch uint64, shape string, names []string, overflow bool) {
+	if c == nil || shape == "" {
+		return
+	}
+	var cp []string
+	if !overflow && len(names) > 0 {
+		cp = make([]string, len(names))
+		copy(cp, names)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil || c.epoch != epoch || len(c.entries) >= 64 {
+		c.entries = make(map[string]httpShapeUndecidedEntry, 8)
+		c.epoch = epoch
+	}
+	c.entries[shape] = httpShapeUndecidedEntry{names: cp, overflow: overflow}
+}
+
+func (c *httpShapeUndecidedCache) lookup(epoch uint64, shape string) ([]string, bool, bool) {
+	if c == nil || shape == "" {
+		return nil, false, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.epoch != epoch || c.entries == nil {
+		return nil, false, false
+	}
+	e, ok := c.entries[shape]
+	if !ok {
+		return nil, false, false
+	}
+	return e.names, e.overflow, true
+}
+
 var (
 	httpShapeBucketQueryCount    atomic.Int64
 	httpShapeBucketSlowPathCount atomic.Int64
@@ -1599,6 +1660,20 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	}
 	reqKeys := RequestKeysOf(input.method, livePath, amzTarget, spec.useCoarse)
 
+	undCache := httpShapeUndecidedNamesFor(rootDb)
+	stageEpoch, hasStageEpoch := integrations.StagingEpochOf(rootDb)
+	var builtUndecided []string
+	builtUndecidedOverflow := false
+	resetBuiltUndecided := func() {
+		builtUndecided = builtUndecided[:0]
+		builtUndecidedOverflow = false
+	}
+	publishBuiltUndecided := func() {
+		if hasStageEpoch && undCache != nil {
+			undCache.store(stageEpoch, spec.shape, builtUndecided, builtUndecidedOverflow)
+		}
+	}
+
 	streamResidentFn := func(_ context.Context, visit func(*models.Mock) bool) error {
 		return streamHTTPResidentOutsideMocks(rootDb, input.method, liveDest, spec, livePath, visit)
 	}
@@ -1731,6 +1806,27 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return sctx.Err()
 	}
 
+	buildStreamFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
+		resetBuiltUndecided()
+		if err := streamFn(sctx, visit); err != nil {
+			return err
+		}
+		if sctx.Err() == nil {
+			publishBuiltUndecided()
+		}
+		return nil
+	}
+	buildStreamResidentFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
+		resetBuiltUndecided()
+		if err := streamResidentFn(sctx, visit); err != nil {
+			return err
+		}
+		if sctx.Err() == nil {
+			publishBuiltUndecided()
+		}
+		return nil
+	}
+
 	// HTTP/1.1 leaves UUIDSafeInView at default false (never refuses new UUID
 	// reads on same day or app start; posPreferUUID still narrows recorded
 	// UUIDs to their own recordings).
@@ -1740,12 +1836,20 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		IsWrite:        spec.isWrite,
 		UUIDSafeInView: false,
 		Shape:          spec.shape,
-		Stream:         streamFn,
-		StreamResident: streamResidentFn,
+		Stream:         buildStreamFn,
+		StreamResident: buildStreamResidentFn,
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
 			ex := extractHTTPShapeBucketRecord(m, spec, headerNoise)
 			if httpMockIsOutsideForBucket(rootDb, m) {
 				ex.Flags |= integrations.ShapeBucketRecOutside
+			}
+			if ex.Undecided && m != nil && m.Name != "" && !builtUndecidedOverflow {
+				if len(builtUndecided) >= httpShapeBucketBigShapeThreshold {
+					builtUndecidedOverflow = true
+					builtUndecided = builtUndecided[:0]
+				} else {
+					builtUndecided = append(builtUndecided, m.Name)
+				}
 			}
 			return ex
 		},
@@ -1981,8 +2085,66 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		return httpBucketNarrowed
 	}
+	// Check whether any marked/undecided candidate explicitly owns the live
+	// call's non-date/non-unsafe body identity without relying on per-mock
+	// ReqBodyNoise to erase a differing static/ID field. If so, those explicit
+	// owners MUST take precedence over the open test's fallbackOwn.
+	markedOwnsLiveIdentity := func(cands []*models.Mock) []*models.Mock {
+		if len(cands) == 0 || len(input.body) == 0 {
+			return nil
+		}
+		liveJSON := mocknoise.NewJSONBody(input.body)
+		var owners []*models.Mock
+		for _, m := range cands {
+			if m == nil || m.Spec.HTTPReq == nil {
+				continue
+			}
+			if httpMockNeedsNonDateLearnedBodyMark(m, input.body, userBodyNoise) {
+				continue
+			}
+			recBody := recordedBody(m.Spec.HTTPReq)
+			if len(recBody) == 0 {
+				continue
+			}
+			if bytes.Equal(bytes.TrimSpace(recBody), bytes.TrimSpace(input.body)) {
+				owners = append(owners, m)
+				continue
+			}
+			recJSON := mocknoise.NewJSONBody(recBody)
+			drift := mocknoise.SameCallDrift(httpNoiseAdapter{}, m, recJSON, true, liveJSON, userBodyNoise)
+			onlyDyn := true
+			for field := range drift {
+				isDyn := false
+				for p, sl := range spec.liveSlots {
+					if sl.FieldName == field && ((indexUsable && idx.PosIsDate(p)) ||
+						sl.Class == integrations.ShapeBucketSlotDate ||
+						sl.Class == integrations.ShapeBucketSlotUnsafe ||
+						isHTTPBucketWeekdayField(sl.FieldName) || isHTTPBucketWeekdayToken(sl.Value)) {
+						isDyn = true
+						break
+					}
+				}
+				if !isDyn {
+					onlyDyn = false
+					break
+				}
+			}
+			if onlyDyn {
+				owners = append(owners, m)
+			}
+		}
+		return owners
+	}
 	resolveUndecidedOrFallback := func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string) {
 		if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
+			if len(undecidedCands) > 0 && !undecidedOverflow {
+				if owners := markedOwnsLiveIdentity(undecidedCands); len(owners) > 0 {
+					return undecidedOutcome(), owners, ""
+				}
+			}
+			if undecidedOverflow && runWindowEndedBatchedFallback != nil {
+				return runWindowEndedBatchedFallback(ownedByRecordedUUID)
+			}
 			return claimFallbackOwnOrRefuse()
 		}
 		if len(undecidedCands) > 0 && !undecidedOverflow {
@@ -2544,6 +2706,9 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if len(recBody) == 0 {
 				return false
 			}
+			if bytes.Equal(bytes.TrimSpace(recBody), bytes.TrimSpace(input.body)) {
+				return true
+			}
 			// Fast sound pre-filter before JSON unmarshal: any non-dynamic,
 			// non-numeric, non-noise-marked Plain body slot value must appear
 			// verbatim in an unescaped JSON recording body.
@@ -2579,9 +2744,33 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 			return true
 		}
+		batchStreamFn := streamFn
+		if echoOnlyUndecided && hasStageEpoch && undCache != nil {
+			if cachedNames, overflow, ok := undCache.lookup(stageEpoch, spec.shape); ok && !overflow {
+				namesCopy := cachedNames
+				batchStreamFn = func(sctx context.Context, visit func(*models.Mock) bool) error {
+					for _, name := range namesCopy {
+						if sctx.Err() != nil {
+							return sctx.Err()
+						}
+						m, hErr := hydrateOne(name)
+						if hErr != nil {
+							return hErr
+						}
+						if m == nil {
+							continue
+						}
+						if !visit(m) {
+							return nil
+						}
+					}
+					return nil
+				}
+			}
+		}
 		batchRes, fbErr := integrations.RunShapeBucketBatchedFallback(
 			ctx, rootDb, models.HTTP, spec.shape, viewB.String(), liveKey, now, httpAppZoneOf(ctx), nil,
-			streamFn,
+			batchStreamFn,
 			func(m *models.Mock) bool {
 				if m == nil {
 					return false
@@ -2702,6 +2891,12 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		if sawUndecided {
 			if len(undecidedCands) > 0 {
+				if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
+					if owners := markedOwnsLiveIdentity(undecidedCands); len(owners) > 0 {
+						return undecidedOutcome(), owners, ""
+					}
+					return claimFallbackOwnOrRefuse()
+				}
 				return undecidedOutcome(), undecidedCands, ""
 			}
 		}
@@ -2924,7 +3119,11 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	}
 
 	if res.GiantBucket || len(res.Candidates) == 0 {
-		if len(fallbackOwn) > 0 && !res.OwnedByRecordedUUID {
+		// On reads (e.g. 40+ marked tenants during an open test with own rows),
+		// consult the marked/undecided candidates via claimWindowAndDecide
+		// before falling back to fallbackOwn so an open test's own row never
+		// steals an ID recorded elsewhere in a marked recording.
+		if spec.isWrite && len(fallbackOwn) > 0 && !res.OwnedByRecordedUUID {
 			return claimFallbackOwnOrRefuse()
 		}
 		return claimWindowAndDecide(res.BucketSig, spec.liveSlots, res.OwnedByRecordedUUID)

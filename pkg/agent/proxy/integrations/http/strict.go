@@ -357,7 +357,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if !hasOwnExact {
 						for _, fm := range fits {
-							if own(fm) && !fm.TestModeInfo.Concurrent {
+							if own(fm) && !fm.TestModeInfo.Concurrent && !httpMockNeedsNonDateLearnedBodyMark(fm, input.body, n.userBodyNoiseRaw) {
 								ownMarkedFits = append(ownMarkedFits, fm)
 							}
 						}

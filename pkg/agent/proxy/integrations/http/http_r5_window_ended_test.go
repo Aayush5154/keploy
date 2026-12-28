@@ -600,3 +600,115 @@ func TestHTTP_R5_Marked300BareUUIDWriteAndSameDayTS(t *testing.T) {
 		t.Fatalf("[>256 marked UUID write + same-day ts] want 200 mwrite-007, got status=%d mock=%q body=%q", st, mk, rb)
 	}
 }
+
+// TestHTTP_R5_Audit4_OpenMarkedOwnRowNeverStealsElsewhereMarkedTenant verifies
+// Audit #4: when an open test has its own marked recording (with body.tenant
+// or body.ts noise-marked) and Pause 1 holds 40 marked tenants (marked-t000..
+// t039), a live call for tenant-007 during the open test receives marked-t007
+// (200/200), NEVER the open test's own row.
+func TestHTTP_R5_Audit4_OpenMarkedOwnRowNeverStealsElsewhereMarkedTenant(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	outside := make([]*models.Mock, 0, 300)
+	for i := 0; i < 40; i++ {
+		tenant := fmt.Sprintf("tenant-%03d", i)
+		ts := base.Add(45*time.Second + time.Duration(i)*5*time.Millisecond)
+		m := makeR5ProdMock(
+			fmt.Sprintf("marked-t%03d", i),
+			http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+			fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:00:%02dZ"}`, tenant, i%60),
+			fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
+		)
+		m.Spec.ReqBodyNoise = map[string][]string{"body.ts": {}}
+		outside = append(outside, m)
+	}
+	for i := 0; i < 260; i++ {
+		tenant := fmt.Sprintf("filler-%03d", i)
+		ts := base.Add(47*time.Second + time.Duration(i)*5*time.Millisecond)
+		outside = append(outside, makeR5ProdMock(
+			fmt.Sprintf("unmarked-f%03d", i),
+			http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+			fmt.Sprintf(`{"tenant":%q,"ts":"2026-12-27T10:01:00Z"}`, tenant),
+			fmt.Sprintf(`{"tenant":%q,"status":"ready"}`, tenant), ts, false,
+		))
+	}
+
+	// Open test tc-1 has 5 own marked rows (with body.tenant marked as noise!).
+	openOwn := make([]*models.Mock, 0, 5)
+	for i := 0; i < 5; i++ {
+		om := makeR5ProdMock(
+			fmt.Sprintf("tc1-own-marked-%d", i),
+			http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+			fmt.Sprintf(`{"tenant":"open-own-%d","ts":"2026-12-27T10:00:25Z"}`, i),
+			fmt.Sprintf(`{"tenant":"open-own-%d","status":"wrong-own"}`, i),
+			base.Add(time.Duration(25+i)*time.Second), true,
+		)
+		om.Spec.ReqBodyNoise = map[string][]string{"body.tenant": {}, "body.ts": {}}
+		openOwn = append(openOwn, om)
+	}
+
+	mm := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, outside, openOwn, 1, true)
+	h := httpparser.New(zap.NewNop())
+
+	wantBody := `{"tenant":"tenant-007","status":"ready"}`
+	var okCount, stolenOwn, otherErr atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			body := fmt.Sprintf(`{"tenant":"tenant-007","ts":"2026-12-28T12:00:%02dZ"}`, i%60)
+			c, mk, rb := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "", body)
+			if c == http.StatusOK && mk == "marked-t007" && rb == wantBody {
+				okCount.Add(1)
+			} else if strings.Contains(rb, "wrong-own") {
+				stolenOwn.Add(1)
+			} else {
+				otherErr.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if okCount.Load() != 200 || stolenOwn.Load() != 0 || otherErr.Load() != 0 {
+		t.Fatalf("[Audit4 open+own-marked vs elsewhere marked-t007] want 200/200 marked-t007, got ok=%d stolenOwn=%d otherErr=%d",
+			okCount.Load(), stolenOwn.Load(), otherErr.Load())
+	}
+
+	// Brand-new unrecorded tenant during open tc-1 still falls back to tc-1's
+	// own marked row (proving fallbackOwn is preserved when not recorded elsewhere).
+	cNew, mkNew, rbNew := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+		`{"tenant":"never-recorded-xyz","ts":"2026-12-28T12:00:00Z"}`)
+	if cNew != http.StatusOK || !strings.HasPrefix(mkNew, "tc1-own-marked-") || !strings.Contains(rbNew, "wrong-own") {
+		t.Fatalf("[Audit4 brand-new unrecorded tenant] want tc1-own-marked-*, got status=%d mock=%q body=%q", cNew, mkNew, rbNew)
+	}
+
+	// Small-set (<=256, shape index OFF) variant: an open test's own marked
+	// row must STILL never steal an ID recorded in Pause 1 (both marked and
+	// exact unmarked recordings).
+	smallOutside := append([]*models.Mock(nil), outside[:40]...)
+	smallOutside = append(smallOutside, makeR5ProdMock(
+		"unmarked-t099",
+		http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+		`{"tenant":"tenant-099","ts":"2026-12-27T10:01:00Z"}`,
+		`{"tenant":"tenant-099","status":"ready"}`,
+		base.Add(48*time.Second), false,
+	))
+	mmSmall := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, smallOutside, openOwn, 1, true)
+	hSmall := httpparser.New(zap.NewNop())
+	cSm, mkSm, rbSm := sendR5HTTP(t, hSmall, mmSmall, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+		`{"tenant":"tenant-007","ts":"2026-12-28T12:00:00Z"}`)
+	if cSm != http.StatusOK || mkSm != "marked-t007" || rbSm != wantBody {
+		t.Fatalf("[Audit4 small-set <=256 marked] want 200 marked-t007, got status=%d mock=%q body=%q", cSm, mkSm, rbSm)
+	}
+	cSmExact, mkSmExact, rbSmExact := sendR5HTTP(t, hSmall, mmSmall, http.MethodGet, "http://127.0.0.1:8097/v1/poll", "",
+		`{"tenant":"tenant-099","ts":"2026-12-27T10:01:00Z"}`)
+	if cSmExact != http.StatusOK || mkSmExact != "unmarked-t099" || rbSmExact != `{"tenant":"tenant-099","status":"ready"}` {
+		t.Fatalf("[Audit4 small-set <=256 exact unmarked] want 200 unmarked-t099, got status=%d mock=%q body=%q", cSmExact, mkSmExact, rbSmExact)
+	}
+}

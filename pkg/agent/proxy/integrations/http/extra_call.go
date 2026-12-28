@@ -1,7 +1,9 @@
 package http
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -329,7 +331,118 @@ func (h *HTTP) ownCall(ctx context.Context, input *req, db, base integrations.Mo
 			}
 		}
 	}
+	// Do not hide a background/worker recording that literally owns the live
+	// call's identity when every matching open-test own recording only fit
+	// because per-mock ReqBodyNoise erased a differing non-date/non-unsafe
+	// body field.
+	if !schemaNoiseStrict && len(input.body) > 0 && !envrewrite.Active(ctx) {
+		live := liveDestination(ctx, input)
+		ownedNames := make(map[string]struct{}, len(mocks))
+		ownCheck := make([]*models.Mock, 0, len(mocks))
+		for _, m := range filterHTTPPrimary(mocks) {
+			if m == nil {
+				continue
+			}
+			if m.Name != "" {
+				ownedNames[m.Name] = struct{}{}
+			}
+			if !sr.MockSpent(m.Name) {
+				ownCheck = append(ownCheck, m)
+			}
+		}
+		if len(ownCheck) == 0 {
+			ownCheck = filterHTTPPrimary(mocks)
+		}
+		_, plainOwn := splitVariableMocks(ownCheck)
+		if ownFits, fErr := strictFits(ctx, input, live, plainOwn, n, h.verifying()); fErr == nil && len(ownFits) > 0 {
+			allOwnNeededIDMark := true
+			for _, om := range ownFits {
+				if !httpMockNeedsNonDateLearnedBodyMark(om, input.body, bodyNoise) {
+					allOwnNeededIDMark = false
+					break
+				}
+			}
+			if allOwnNeededIDMark {
+				// On large/windowed sets (>256 HTTP mocks), the real owner may
+				// reside off-heap on disk; allow the shape-bucket path to check
+				// the full set (falling back to own rows if unrecorded).
+				if integrations.WindowTotalByKind(db, models.HTTP) > httpShapeBucketRAMMinMocks {
+					return false
+				}
+				seenBg := make(map[string]struct{})
+				var bgPool []*models.Mock
+				addBg := func(list []*models.Mock) {
+					for _, m := range filterHTTPPrimary(list) {
+						if m == nil {
+							continue
+						}
+						if _, isOwn := ownedNames[m.Name]; isOwn {
+							continue
+						}
+						if sr.MockSpent(m.Name) {
+							continue
+						}
+						if m.Name != "" {
+							if _, dup := seenBg[m.Name]; dup {
+								continue
+							}
+							seenBg[m.Name] = struct{}{}
+						}
+						bgPool = append(bgPool, m)
+					}
+				}
+				if startup, sErr := db.GetStartupMocks(); sErr == nil && len(startup) > 0 {
+					addBg(integrations.WithoutSpent(db, startup))
+				}
+				if sess, sErr := db.GetSessionScopedMocks(); sErr == nil && len(sess) > 0 {
+					addBg(integrations.WithoutSpent(db, sess))
+				}
+				if len(bgPool) > 0 {
+					_, plainBg := splitVariableMocks(bgPool)
+					if bgFits, bgErr := strictFits(ctx, input, live, plainBg, n, h.verifying()); bgErr == nil {
+						for _, bm := range bgFits {
+							if !httpMockNeedsNonDateLearnedBodyMark(bm, input.body, bodyNoise) {
+								return false
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	return true
+}
+
+// httpMockNeedsNonDateLearnedBodyMark reports whether m carries per-mock
+// ReqBodyNoise and differs from liveBody on at least one non-date, non-weekday,
+// non-unsafe body field when learned noise is ignored.
+func httpMockNeedsNonDateLearnedBodyMark(m *models.Mock, liveBody []byte, userBodyNoise map[string][]string) bool {
+	if m == nil || m.Spec.HTTPReq == nil || len(m.Spec.ReqBodyNoise) == 0 || len(liveBody) == 0 {
+		return false
+	}
+	recBody := recordedBody(m.Spec.HTTPReq)
+	if len(recBody) == 0 {
+		return false
+	}
+	if bytes.Equal(bytes.TrimSpace(recBody), bytes.TrimSpace(liveBody)) {
+		return false
+	}
+	diffs, comparable := (httpNoiseAdapter{}).Diff(m, recBody, liveBody, userBodyNoise, nil, false, nil)
+	if !comparable || len(diffs) == 0 {
+		return false
+	}
+	bodyVals, _, _, _ := flattenHTTPBucketJSON(liveBody)
+	for field := range diffs {
+		if isHTTPBucketWeekdayField(field) || isHTTPBucketUnsafeFieldName(field) {
+			continue
+		}
+		rawKey := strings.TrimPrefix(field, "body.")
+		if v, ok := bodyVals[rawKey]; ok && (httpBucketValueLooksLikeDate(v) || isHTTPBucketWeekdayToken(v)) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // dryMatchKey marks dry-match calls from ownCall and extraCallOf on

@@ -47,6 +47,9 @@ func getOrBuildGenericShapeBucketIndex(
 	if db == nil || live.ShapeKey == "" {
 		return nil, false
 	}
+	if recGen, okRec := integrations.RecordedSetGenOf(db); !okRec || recGen == 0 || !integrations.KeptGeneration(recGen) {
+		return nil, false
+	}
 	var (
 		memoMock   *models.Mock
 		memoShape  string

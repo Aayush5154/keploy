@@ -768,13 +768,13 @@ func classifyRawGenericSlots(
 			out[i] = sl
 			continue
 		}
-		if isGenericSlotAlwaysUnsafe(rs.fieldName, trimmed) {
-			sl.Class = integrations.ShapeBucketSlotUnsafe
+		if rs.isGUID || isTDSValueUUIDCandidate(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) || genericContainsEmbeddedUUID(trimmed) {
+			sl.Class = integrations.ShapeBucketSlotUUID
 			out[i] = sl
 			continue
 		}
-		if rs.isGUID || isTDSValueUUIDCandidate(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) || genericContainsEmbeddedUUID(trimmed) {
-			sl.Class = integrations.ShapeBucketSlotUUID
+		if isGenericSlotAlwaysUnsafe(rs.fieldName, trimmed) {
+			sl.Class = integrations.ShapeBucketSlotUnsafe
 			out[i] = sl
 			continue
 		}

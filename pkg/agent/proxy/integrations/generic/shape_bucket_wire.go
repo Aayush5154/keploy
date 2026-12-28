@@ -233,9 +233,6 @@ func tryGenericShapeBucketDynamicPreFilter(
 	if scopeHasBindings || baseOpts.IsInboundPair != nil || livePrep == nil {
 		return false, nil
 	}
-	if genericBeforeFirstTest(db) {
-		return false, nil
-	}
 	// Restrict to outside/background pools (servedFn != nil or OutsideTestView)
 	// so own-test unbound INSERT-then-SELECT heuristics stay untouched.
 	if servedFn == nil && !integrations.OutsideTestView(db) {
@@ -245,9 +242,9 @@ func tryGenericShapeBucketDynamicPreFilter(
 	if !ok {
 		return false, nil
 	}
-	// Non-date, non-UUID SQL Server reads are already served in O(1) by
-	// sharedTDSDynIndex with full SQL-batch parity.
-	if live.IsTDS && !genericLiveHasDateOrUUID(live) {
+	// Non-date, non-UUID SQL Server reads (and app-start plain reads) stay on
+	// sharedTDSDynIndex / normal matching with full SQL-batch parity.
+	if (live.IsTDS || genericBeforeFirstTest(db)) && !genericLiveHasDateOrUUID(live) {
 		return false, nil
 	}
 	tag := "dyn:ao=" + strconv.FormatBool(allowOutside)
@@ -607,7 +604,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	viewPrefix string,
 	lists ...[]*models.Mock,
 ) bool {
-	if outsideRuleABypassFastPathForTest.Load() || db == nil || baseOpts.IsInboundPair != nil || genericBeforeFirstTest(db) {
+	if outsideRuleABypassFastPathForTest.Load() || db == nil || baseOpts.IsInboundPair != nil {
 		return false
 	}
 	totalLen := 0
@@ -621,7 +618,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 		return false
 	}
 	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(db))
-	if !ok || live.IsWrite || (live.IsTDS && !genericLiveHasDateOrUUID(live)) {
+	if !ok || live.IsWrite || ((live.IsTDS || genericBeforeFirstTest(db)) && !genericLiveHasDateOrUUID(live)) {
 		return false
 	}
 	viewTag := formatGenericShapeBucketViewTag(viewPrefix, false, lists...)

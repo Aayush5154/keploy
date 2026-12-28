@@ -7593,6 +7593,19 @@ func (p *Proxy) SetRecordedSetGlobalMeta(meta map[models.Kind]any) error {
 	return p.stageOn("recordedSetGlobalMeta", func(m *MockManager) { m.SetRecordedSetGlobalMeta(meta) })
 }
 
+// WarmAppStartShapeBuckets pre-builds bounded app-start ShapeBucketIndex
+// entries for registered protocols once per staging while BeforeFirstTest is
+// active, keeping call #1 after app start off the cold disk-decode path.
+func (p *Proxy) WarmAppStartShapeBuckets(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if m := p.getMockManager(); m != nil {
+		integrations.WarmAppStartShapeBuckets(ctx, m)
+	}
+	return nil
+}
+
 // ResetExactPoolWindowForKeptLearning clears lazily admitted pool mocks on the
 // active MockManager so retry cycles re-decode through disk.SetOnLoad(kept.Into)
 // without detaching ExactPoolWindow.

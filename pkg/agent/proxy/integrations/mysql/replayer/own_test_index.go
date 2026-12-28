@@ -2327,6 +2327,8 @@ type mysqlSetExactReadsState struct {
 	mu                  sync.Mutex
 	built               bool
 	builtKey            uint64
+	flightKey           uint64
+	flightDone          chan struct{}
 	keys                map[[32]byte]struct{}
 	dbKeys              map[[32]byte]struct{}
 	unknownDBKeys       map[[32]byte]struct{}
@@ -2479,22 +2481,51 @@ func loadMySQLSetExactLookup(mockDb integrations.MockMemDb) mysqlSetExactLookup 
 	}
 
 	curKey, curOK := mysqlKnownSetKey(mockDb)
+	var ownFlight chan struct{}
 	if st != nil {
-		st.mu.Lock()
-		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			out := mysqlSetExactLookup{
-				keys:                st.keys,
-				dbKeys:              st.dbKeys,
-				unknownDBKeys:       st.unknownDBKeys,
-				noTestKeys:          st.noTestKeys,
-				noTestDBKeys:        st.noTestDBKeys,
-				noTestUnknownDBKeys: st.noTestUnknownDBKeys,
-				shapeNoise:          st.shapeNoise,
+		for {
+			st.mu.Lock()
+			if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+				out := mysqlSetExactLookup{
+					keys:                st.keys,
+					dbKeys:              st.dbKeys,
+					unknownDBKeys:       st.unknownDBKeys,
+					noTestKeys:          st.noTestKeys,
+					noTestDBKeys:        st.noTestDBKeys,
+					noTestUnknownDBKeys: st.noTestUnknownDBKeys,
+					shapeNoise:          st.shapeNoise,
+				}
+				st.mu.Unlock()
+				return out
+			}
+			if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+				if st.flightDone != nil && st.flightKey == curKey {
+					wait := st.flightDone
+					st.mu.Unlock()
+					<-wait
+					curKey, curOK = mysqlKnownSetKey(mockDb)
+					continue
+				}
+				if st.flightDone == nil {
+					ownFlight = make(chan struct{})
+					st.flightKey = curKey
+					st.flightDone = ownFlight
+				}
 			}
 			st.mu.Unlock()
-			return out
+			break
 		}
-		st.mu.Unlock()
+		if ownFlight != nil {
+			defer func() {
+				st.mu.Lock()
+				if st.flightDone == ownFlight {
+					st.flightDone = nil
+					st.flightKey = 0
+				}
+				st.mu.Unlock()
+				close(ownFlight)
+			}()
+		}
 	}
 
 	keys := make(map[[32]byte]struct{}, 64)
@@ -3841,6 +3872,8 @@ type mysqlShapeNoiseState struct {
 	armed      bool
 	built      bool
 	builtKey   uint64
+	flightKey  uint64
+	flightDone chan struct{}
 	shapeNoise map[mysqlWriteShapeKey]map[string][]string
 }
 
@@ -3878,19 +3911,48 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 		st, _ = v.(*mysqlShapeNoiseState)
 	}
 	curKey, curOK := mysqlKnownSetKey(mockDb)
+	var ownFlight chan struct{}
 	if st != nil {
-		st.mu.Lock()
-		if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
-			out := st.shapeNoise
+		for {
+			st.mu.Lock()
+			if st.built && curOK && curKey != 0 && curKey == st.builtKey && integrations.KeptGeneration(curKey) {
+				out := st.shapeNoise
+				st.mu.Unlock()
+				return out, true
+			}
+			if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+				if st.flightDone != nil && st.flightKey == curKey {
+					wait := st.flightDone
+					st.mu.Unlock()
+					<-wait
+					curKey, curOK = mysqlKnownSetKey(mockDb)
+					continue
+				}
+				if st.flightDone == nil {
+					ownFlight = make(chan struct{})
+					st.flightKey = curKey
+					st.flightDone = ownFlight
+				}
+			}
 			st.mu.Unlock()
-			return out, true
+			break
 		}
-		st.mu.Unlock()
+		if ownFlight != nil {
+			defer func() {
+				st.mu.Lock()
+				if st.flightDone == ownFlight {
+					st.flightDone = nil
+					st.flightKey = 0
+				}
+				st.mu.Unlock()
+				close(ownFlight)
+			}()
+		}
 	}
 
 	var shapeNoise map[mysqlWriteShapeKey]map[string][]string
 	loadErr := false
-	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlReqBodyNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
+	usedIdx, keyErr := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlReqBodyNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
 		if lerr != nil {
 			loadErr = true

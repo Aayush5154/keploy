@@ -818,6 +818,7 @@ var mysqlShapeBucketMinRAMBucket atomic.Int32
 
 func init() {
 	mysqlShapeBucketMinRAMBucket.Store(16)
+	integrations.RegisterAppStartShapeBucketWarmer(models.MySQL, warmMySQLAppStartShapeBuckets)
 }
 
 type mysqlShapeBucketOutcome uint8
@@ -1818,10 +1819,10 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 	}
 	isWrite := mysqlCommandIsWrite(req, decodeCtx)
 	subKind := uint8(0)
-	viewTag := "out|disk"
+	viewTag := "out"
 	if !outside {
 		subKind = 1
-		viewTag = "open|disk"
+		viewTag = "open"
 	}
 	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	resByName := make(map[string]*models.Mock, len(startupTier)+len(resSessionTier))
@@ -1910,10 +1911,10 @@ func tryMySQLShapeBucketGiant(
 	}
 	isWrite := mysqlCommandIsWrite(req, decodeCtx)
 	subKind := uint8(0)
-	viewTag := "out|disk"
+	viewTag := "out"
 	if !outside {
 		subKind = 1
-		viewTag = "open|disk"
+		viewTag = "open"
 	}
 	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	resByName := make(map[string]*models.Mock, len(startupTier)+len(resSessionTier))
@@ -2008,11 +2009,11 @@ func tryMySQLShapeBucketRAM(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	isWrite := mysqlCommandIsWrite(req, decodeCtx)
-	subKind := uint8(2)
-	viewTag := "out|ram"
+	subKind := uint8(0)
+	viewTag := "out"
 	if !outside {
-		subKind = 3
-		viewTag = "open|ram"
+		subKind = 1
+		viewTag = "open"
 	}
 	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
 	var byName map[string]*models.Mock
@@ -2054,4 +2055,92 @@ func tryMySQLShapeBucketRAM(
 		return ensureByName()[name]
 	}
 	return mysqlRunShapeBucketQuery(ctx, logger, mockDb, gate, req, liveSQL, liveParams, decodeCtx, isWrite, outside, opts.openTestName, opts.outsideSecondLook, opts.outsideSecondLookEval, subKind, viewTag, streamFn, nil, hydrateOne)
+}
+
+// warmMySQLAppStartShapeBuckets pre-builds bounded app-start ShapeBucketIndex
+// entries for all non-private MySQL shapes once per staging before app start
+// (while BeforeFirstTest is true), so call #1 after app start hits warm
+// staging indexes instead of decoding from DiskMocks under concurrent load.
+func warmMySQLAppStartShapeBuckets(ctx context.Context, mockDb integrations.MockMemDb) {
+	if mockDb == nil || !mysqlExactMatching(mockDb) || integrations.MockReplaySession(mockDb) || integrations.OwnRepeat(mockDb) {
+		return
+	}
+	if isMySQLOutsideStrictBypassed(mockDb) || mysqlGiantExactBypassForTest.Load() {
+		return
+	}
+	if _, hasOCP := mockDb.(integrations.DynamicValObservedChangingProvider); hasOCP {
+		return
+	}
+	// Warm the keyed ReqBodyNoise map once (O(1) via RangeAllRecordedSetByKeys).
+	// If the store lacks keyed lookup, skip warming rather than triggering a
+	// full-set request scan.
+	shapeNoiseMap, keyedOK := loadMySQLShapeReqBodyNoiseKeyed(mockDb)
+	if !keyedOK {
+		return
+	}
+	integrations.BuildAppStartShapeBucketBatch(
+		ctx, mockDb, models.MySQL, 0, "out|start", false,
+		func(bctx context.Context, visit func(shape string, isWrite bool, m *models.Mock, ext integrations.ShapeBucketExtracted) bool) error {
+			seen := make(map[string]struct{}, 64)
+			_, rerr := integrations.RangeAllRecordedSetOfKind(mockDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+				if bctx != nil && bctx.Err() != nil {
+					return false
+				}
+				if name != "" {
+					if _, dup := seen[name]; dup {
+						return true
+					}
+					seen[name] = struct{}{}
+				}
+				m, lerr := load()
+				if lerr != nil || m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+					return true
+				}
+				if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
+					!integrations.InBackground(mockDb, m.Name) &&
+					!integrations.IsWorkerScopeMock(mockDb, m.Name) &&
+					!integrations.IsOutsideEveryTestRecording(mockDb, m) {
+					return true
+				}
+				shapeKey, ok := mysqlShapeBucketKeyForRec(m, false)
+				if !ok || shapeKey == "" {
+					return true
+				}
+				req := m.Spec.MySQLRequests[0]
+				if req.Header == nil || (req.Header.Type != comQuery && req.Header.Type != comStmtExecute) {
+					return true
+				}
+				isWrite := mysqlCommandIsWrite(req, nil)
+				var perShapeNoise map[string][]string
+				if len(shapeNoiseMap) > 0 {
+					switch req.Header.Type {
+					case comQuery:
+						if qp, okQ := req.Message.(*mysql.QueryPacket); okQ && qp != nil {
+							if id := sqlStatementIdentity(qp.Query); id != "" {
+								perShapeNoise = shapeNoiseMap[mysqlWriteShapeKey{reqType: comQuery, shape: maskSQLLiterals(id)}]
+								if len(perShapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(perShapeNoise, false)) {
+									return true
+								}
+							}
+						}
+					case comStmtExecute:
+						if q := req.StoredQuery(); q != "" {
+							perShapeNoise = shapeNoiseMap[mysqlWriteShapeKey{reqType: comStmtExecute, shape: foldKey(q)}]
+							if len(perShapeNoise) > 0 && (!isWrite || mysqlShapeNoiseHasWholeQueryKey(perShapeNoise, true)) {
+								return true
+							}
+						}
+					}
+				}
+				scope := mysqlShapeBucketScope{
+					inOpenTest: false,
+					atAppStart: true,
+					shapeNoise: perShapeNoise,
+				}
+				ext := extractMySQLShapeBucketRec(m, scope)
+				return visit(shapeKey, isWrite, m, ext)
+			})
+			return rerr
+		},
+	)
 }

@@ -231,6 +231,22 @@ func (m *MockManager) RangeAllRecordedSet(visit func(name string, load func() (*
 	return m.rangeAllRecordedSet(visit, false)
 }
 
+// RangeAllRecordedSetOfKind implements integrations.AllRecordedSetOfKindRanger:
+// visits every recording of kind in the staged test set without hiding
+// later-pause recordings at app start and without decoding other kinds when
+// on-disk kind indexing is active; falls back to RangeAllRecordedSet for
+// resident-only sets.
+func (m *MockManager) RangeAllRecordedSetOfKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if m == nil || m.closed.Load() || kind == "" {
+		return false, nil
+	}
+	var skipped atomic.Bool
+	if ok, err := m.rangeRecordedSetTracked(nil, kind, visit, false, &skipped); ok || err != nil {
+		return ok, err
+	}
+	return m.rangeAllRecordedSet(visit, false)
+}
+
 // RangeAllRecordedSetRequestsOnly implements integrations.AllRecordedSetRequestsOnlyRanger.
 func (m *MockManager) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(m) {
@@ -486,6 +502,22 @@ func (h *heldScope) RangeAllRecordedSet(visit func(name string, load func() (*mo
 	return h.rangeAllRecordedSet(visit, false)
 }
 
+func (h *heldScope) RangeAllRecordedSetOfKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	if h == nil || h.MockManager == nil || h.moved() {
+		return false, nil
+	}
+	whole, err := h.MockManager.RangeAllRecordedSetOfKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+		if h.moved() {
+			return false
+		}
+		return visit(name, load)
+	})
+	if !whole || h.moved() {
+		return false, err
+	}
+	return true, nil
+}
+
 func (h *heldScope) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	if self != nil && self != integrations.MockMemDb(h) {
 		return integrations.RangeAllRecordedSet(self, visit)
@@ -644,6 +676,10 @@ func (s *scopedMockDb) RangeRecordedSetPinned(self integrations.MockMemDb, kind 
 
 func (s *scopedMockDb) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
 	return integrations.RangeAllRecordedSet(s.MockMemDb, visit)
+}
+
+func (s *scopedMockDb) RangeAllRecordedSetOfKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return integrations.RangeAllRecordedSetOfKind(s.MockMemDb, kind, visit)
 }
 
 func (s *scopedMockDb) RangeAllRecordedSetRequestsOnly(self integrations.MockMemDb, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {

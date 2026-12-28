@@ -3296,6 +3296,9 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 		a.propagateStatedKinds()
 		a.setStagedUnfiltered(plan.stagedUnf)
 		a.setStagedStartup(plan.stagedStartup)
+		if open == nil {
+			a.warmAppStartShapeBuckets(ctx)
+		}
 	} else {
 		a.invalidateStagedUnfiltered()
 		if pws, ok := a.Proxy.(exactPoolWindowSetter); ok {
@@ -3306,8 +3309,26 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			return err
 		}
 		a.propagateStatedKinds()
+		if open == nil {
+			a.warmAppStartShapeBuckets(ctx)
+		}
 	}
 	return nil
+}
+
+// warmAppStartShapeBuckets pre-builds bounded app-start ShapeBucketIndex
+// entries once per staging during startup UpdateMockParams (before the user
+// app starts) when the proxy supports WarmAppStartShapeBuckets.
+func (a *Agent) warmAppStartShapeBuckets(ctx context.Context) {
+	if a == nil || a.Proxy == nil {
+		return
+	}
+	type appStartShapeBucketWarmer interface {
+		WarmAppStartShapeBuckets(ctx context.Context) error
+	}
+	if w, ok := a.Proxy.(appStartShapeBucketWarmer); ok {
+		_ = w.WarmAppStartShapeBuckets(ctx)
+	}
 }
 
 // errOpensApart refuses a test's opening on a proxy that keeps the test

@@ -138,6 +138,27 @@ func RangeAllRecordedSet(db MockMemDb, visit func(name string, load func() (*mod
 	return false, nil
 }
 
+// AllRecordedSetOfKindRanger is an optional MockMemDb capability that
+// enumerates EVERY recording of kind in the complete staged test set (both
+// resident and on-disk, each once by name) without hiding later-pause
+// recordings at app start and without decoding other kinds.
+type AllRecordedSetOfKindRanger interface {
+	RangeAllRecordedSetOfKind(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error)
+}
+
+// RangeAllRecordedSetOfKind enumerates every recording of kind in the complete
+// staged test set when db implements AllRecordedSetOfKindRanger, falling back
+// to RangeAllRecordedSet otherwise.
+func RangeAllRecordedSetOfKind(db MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (whole bool, err error) {
+	if db == nil || kind == "" {
+		return false, nil
+	}
+	if r, ok := db.(AllRecordedSetOfKindRanger); ok {
+		return r.RangeAllRecordedSetOfKind(kind, visit)
+	}
+	return RangeAllRecordedSet(db, visit)
+}
+
 // AllRecordedSetRequestsOnlyRanger is an explicit opt-in counterpart to
 // AllRecordedSetRanger for multi-recording index/proof callers that inspect
 // requests or hydrate one ShallowCopy at a time, allowing on-disk stores to

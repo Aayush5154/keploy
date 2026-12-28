@@ -344,19 +344,24 @@ type shapeBucketInFlight struct {
 // on one root MockMemDb with hard 16 MiB total cap (index + rank bytes),
 // 4-concurrent-build cap, singleflight coalescing, and restage invalidation.
 type shapeBucketStore struct {
-	mu            sync.Mutex
-	hooked        bool
-	scopeReader   DynamicScopeKeyReader
-	recGen        uint64
-	stageEpoch    uint64
-	rulesGen      uint64
-	hasSnap       bool
-	maxTotalBytes int64
-	totalBytes    int64
-	entries       map[shapeBucketStoreKey]*shapeBucketStoreEntry
-	order         []shapeBucketStoreKey
-	inFlight      map[shapeBucketStoreKey]*shapeBucketInFlight
-	buildSem      chan struct{}
+	mu               sync.Mutex
+	hooked           bool
+	scopeReader      DynamicScopeKeyReader
+	recGen           uint64
+	stageEpoch       uint64
+	rulesGen         uint64
+	hasSnap          bool
+	warmedRecGen     uint64
+	warmedStageEpoch uint64
+	warmedRulesGen   uint64
+	warmedHasSnap    bool
+	warming          bool
+	maxTotalBytes    int64
+	totalBytes       int64
+	entries          map[shapeBucketStoreKey]*shapeBucketStoreEntry
+	order            []shapeBucketStoreKey
+	inFlight         map[shapeBucketStoreKey]*shapeBucketInFlight
+	buildSem         chan struct{}
 }
 
 func getShapeBucketStore(base MockMemDb) *shapeBucketStore {
@@ -414,6 +419,8 @@ func (st *shapeBucketStore) clearAll() {
 	st.order = nil
 	st.totalBytes = 0
 	st.hasSnap = false
+	st.warmedHasSnap = false
+	st.warming = false
 	st.hooked = false
 	st.mu.Unlock()
 	for _, e := range old {
@@ -449,6 +456,35 @@ func (st *shapeBucketStore) syncStagingLocked(recGen, stageEpoch, rulesGen uint6
 			e.idx.detachStore()
 		}
 	}
+}
+
+func (st *shapeBucketStore) evictBeforeFirstLocked() {
+	if len(st.entries) == 0 {
+		return
+	}
+	kept := st.order[:0]
+	for _, k := range st.order {
+		if !k.beforeFirst {
+			kept = append(kept, k)
+			continue
+		}
+		if e, ok := st.entries[k]; ok {
+			delete(st.entries, k)
+			if e != nil {
+				st.totalBytes -= e.indexBytes + e.rankBytes
+				if st.totalBytes < 0 {
+					st.totalBytes = 0
+				}
+				if e.idx != nil {
+					e.idx.detachStore()
+				}
+			}
+		}
+	}
+	for i := len(kept); i < len(st.order); i++ {
+		st.order[i] = shapeBucketStoreKey{}
+	}
+	st.order = kept
 }
 
 func (st *shapeBucketStore) evictOldestExceptLocked(keep shapeBucketStoreKey) bool {
@@ -1903,6 +1939,9 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 
 		st.mu.Lock()
 		st.syncStagingLocked(snap.recGen, snap.stageEpoch, snap.rulesGen)
+		if !snap.beforeFirst {
+			st.evictBeforeFirstLocked()
+		}
 		if e, ok := st.entries[key]; ok && e != nil && e.idx != nil {
 			idx := e.idx
 			st.mu.Unlock()
@@ -2032,6 +2071,262 @@ func GetOrBuildShapeBucketIndex(ctx context.Context, db MockMemDb, cfg ShapeBuck
 		return &ShapeBucketIndex{Complete: false}, false, nil
 	}
 	return idx, false, nil
+}
+
+// AppStartShapeBucketWarmer pre-populates bounded app-start ShapeBucketIndex
+// entries for a protocol once per staging while BeforeFirstTest is true.
+type AppStartShapeBucketWarmer func(ctx context.Context, db MockMemDb)
+
+var (
+	appStartShapeBucketWarmersMu sync.RWMutex
+	appStartShapeBucketWarmers   = map[models.Kind]AppStartShapeBucketWarmer{}
+)
+
+// RegisterAppStartShapeBucketWarmer registers a staging-time app-start
+// ShapeBucketIndex warmer for kind.
+func RegisterAppStartShapeBucketWarmer(kind models.Kind, fn AppStartShapeBucketWarmer) {
+	if kind == "" || fn == nil {
+		return
+	}
+	appStartShapeBucketWarmersMu.Lock()
+	appStartShapeBucketWarmers[kind] = fn
+	appStartShapeBucketWarmersMu.Unlock()
+}
+
+// WarmAppStartShapeBuckets runs all registered app-start ShapeBucketIndex
+// warmers at most once per staging while BeforeFirstTest is active on db, so
+// call #1 after app start hits warm staging indexes instead of decoding from
+// disk under concurrent load.
+func WarmAppStartShapeBuckets(ctx context.Context, db MockMemDb) {
+	if db == nil {
+		return
+	}
+	base := unwrapShapeScanBase(db)
+	if base == nil {
+		base = db
+	}
+	if shapeBucketBypassedOn(db, base) || !shapeBucketBeforeFirstOn(db, base) {
+		return
+	}
+	st := getShapeBucketStore(base)
+	if st == nil {
+		return
+	}
+	snap := captureShapeBucketStagingSnap(db, base, "")
+	if !snap.kept || !snap.hasRec || !snap.beforeFirst {
+		return
+	}
+	appStartShapeBucketWarmersMu.RLock()
+	if len(appStartShapeBucketWarmers) == 0 {
+		appStartShapeBucketWarmersMu.RUnlock()
+		return
+	}
+	warmers := make([]AppStartShapeBucketWarmer, 0, len(appStartShapeBucketWarmers))
+	for _, fn := range appStartShapeBucketWarmers {
+		warmers = append(warmers, fn)
+	}
+	appStartShapeBucketWarmersMu.RUnlock()
+
+	st.mu.Lock()
+	if st.warming || (st.warmedHasSnap && st.warmedRecGen == snap.recGen && st.warmedStageEpoch == snap.stageEpoch && st.warmedRulesGen == snap.rulesGen) {
+		st.mu.Unlock()
+		return
+	}
+	st.warming = true
+	st.mu.Unlock()
+
+	completed := false
+	defer func() {
+		st.mu.Lock()
+		st.warming = false
+		if completed {
+			st.warmedRecGen = snap.recGen
+			st.warmedStageEpoch = snap.stageEpoch
+			st.warmedRulesGen = snap.rulesGen
+			st.warmedHasSnap = true
+		}
+		st.mu.Unlock()
+	}()
+
+	for _, fn := range warmers {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		if !shapeBucketBeforeFirstOn(db, base) {
+			return
+		}
+		fn(ctx, db)
+	}
+	after := captureShapeBucketStagingSnap(db, base, "")
+	if after.kept && after.hasRec && after.recGen == snap.recGen && after.stageEpoch == snap.stageEpoch && after.rulesGen == snap.rulesGen {
+		completed = true
+	}
+}
+
+// BuildAppStartShapeBucketBatch builds multiple app-start ShapeBucketIndex
+// entries for kind in one single streaming pass and installs them directly
+// into db's shapeBucketStore under the exact same staging keys used by
+// GetOrBuildShapeBucketIndex. Enforces the standard 16 MiB store-wide /
+// 8 MiB per-shape / 64-shape caps and drops shapes with <= 1 recording so zero
+// extra memory is retained.
+func BuildAppStartShapeBucketBatch(
+	ctx context.Context,
+	db MockMemDb,
+	kind models.Kind,
+	subKind uint8,
+	viewTag string,
+	uuidSafeInView bool,
+	stream func(ctx context.Context, visit func(shape string, isWrite bool, m *models.Mock, ext ShapeBucketExtracted) bool) error,
+) int {
+	if db == nil || kind == "" || stream == nil {
+		return 0
+	}
+	base := unwrapShapeScanBase(db)
+	if base == nil {
+		base = db
+	}
+	if shapeBucketBypassedOn(db, base) || !shapeBucketBeforeFirstOn(db, base) {
+		return 0
+	}
+	st := getShapeBucketStore(base)
+	if st == nil {
+		return 0
+	}
+	snap := captureShapeBucketStagingSnap(db, base, kind)
+	if !snap.kept || !snap.hasRec || !snap.beforeFirst {
+		return 0
+	}
+	revBefore, hasRevBefore := shapeBucketOutsidePoolRevOn(db, base, kind)
+	if hasRevBefore && !KeptGeneration(revBefore) {
+		return 0
+	}
+	maxBytes, maxTotalBytes, maxBuckets := shapeBucketNormalizedLimits(ShapeScanLimits{})
+
+	type batchKey struct {
+		shape   string
+		isWrite bool
+	}
+	type batchItem struct {
+		builder   *shapeBucketBuilder
+		truncated bool
+	}
+	builders := make(map[batchKey]*batchItem, 16)
+	var totalProj int64
+	aborted := false
+
+	err := stream(ctx, func(shape string, isWrite bool, m *models.Mock, ext ShapeBucketExtracted) bool {
+		if ctx != nil && ctx.Err() != nil {
+			aborted = true
+			return false
+		}
+		if shape == "" || m == nil {
+			return true
+		}
+		bk := batchKey{shape: shape, isWrite: isWrite}
+		it, exists := builders[bk]
+		if !exists {
+			if len(builders) >= maxBuckets {
+				return true
+			}
+			it = &batchItem{
+				builder: newShapeBucketBuilder(db, isWrite, uuidSafeInView, maxBytes),
+			}
+			builders[bk] = it
+		}
+		if it.truncated {
+			return true
+		}
+		if m.Name != "" && it.builder.hasSeenName(m.Name) {
+			return true
+		}
+		beforeBytes := it.builder.projectedBytes()
+		if !it.builder.add(m, ext) {
+			it.truncated = true
+			totalProj -= beforeBytes
+			if totalProj < 0 {
+				totalProj = 0
+			}
+			return true
+		}
+		afterBytes := it.builder.projectedBytes()
+		totalProj += afterBytes - beforeBytes
+		if totalProj > maxTotalBytes {
+			// Exceeded store-wide build budget; mark this shape truncated so
+			// already-within-budget shapes stay complete and RAM stays capped.
+			it.truncated = true
+			totalProj -= afterBytes
+			if totalProj < 0 {
+				totalProj = 0
+			}
+		}
+		return true
+	})
+	if err != nil || aborted || (ctx != nil && ctx.Err() != nil) {
+		return 0
+	}
+	afterSnap := captureShapeBucketStagingSnap(db, base, kind)
+	if !afterSnap.kept || !afterSnap.hasRec ||
+		afterSnap.recGen != snap.recGen ||
+		afterSnap.stageEpoch != snap.stageEpoch ||
+		afterSnap.rulesGen != snap.rulesGen ||
+		!afterSnap.beforeFirst {
+		return 0
+	}
+	if revAfter, hasRevAfter := shapeBucketOutsidePoolRevOn(db, base, kind); hasRevAfter && (!KeptGeneration(revAfter) || (hasRevBefore && revAfter != revBefore)) {
+		return 0
+	}
+
+	type readyEntry struct {
+		key shapeBucketStoreKey
+		idx *ShapeBucketIndex
+	}
+	ready := make([]readyEntry, 0, len(builders))
+	for bk, it := range builders {
+		if it == nil || it.builder == nil || it.truncated || it.builder.truncated {
+			continue
+		}
+		if len(it.builder.recs) <= 1 {
+			continue
+		}
+		idx := it.builder.finalize(true, false)
+		if idx == nil || !idx.Complete || idx.Truncated || idx.NumRecs <= 1 {
+			continue
+		}
+		shapeHash := shapeBucketStagingShapeHash(ShapeBucketConfig{
+			Kind:           kind,
+			SubKind:        subKind,
+			IsWrite:        bk.isWrite,
+			UUIDSafeInView: uuidSafeInView,
+			Shape:          bk.shape,
+			ViewTag:        viewTag,
+		})
+		key := shapeBucketStoreKey{
+			recGen:      snap.recGen,
+			stageEpoch:  snap.stageEpoch,
+			rulesGen:    snap.rulesGen,
+			beforeFirst: true,
+			kind:        kind,
+			subKind:     subKind,
+			shapeHash:   shapeHash,
+		}
+		ready = append(ready, readyEntry{key: key, idx: idx})
+	}
+	if len(ready) == 0 {
+		return 0
+	}
+
+	st.mu.Lock()
+	st.syncStagingLocked(snap.recGen, snap.stageEpoch, snap.rulesGen)
+	installed := 0
+	for _, re := range ready {
+		if _, exists := st.entries[re.key]; exists {
+			continue
+		}
+		st.storeEntryLocked(re.key, re.idx, maxBuckets, maxTotalBytes)
+		installed++
+	}
+	st.mu.Unlock()
+	return installed
 }
 
 // HydrateWindowMockByName loads ONLY the single recording targetName in O(1):

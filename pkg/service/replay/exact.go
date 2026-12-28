@@ -89,8 +89,9 @@ type exactPlan struct {
 	// on.
 	// worker names the worker-scope mocks of the set; workerSet indexes their
 	// names for O(1) lookup by isWorker.
-	worker    []models.MockEntry
-	workerSet map[string]struct{}
+	worker      []models.MockEntry
+	workerSetMu sync.RWMutex
+	workerSet   map[string]struct{}
 	// idle names the worker-scope mocks whose recorded answer their parser
 	// declares idle (models.IsIdleAnswer): the set's end does not require
 	// them answered (D4).
@@ -821,8 +822,11 @@ func deferredStreaming(tc *models.TestCase) bool {
 // case, the one thing the agent reads it for; nil otherwise, and with no plan
 // (staged is then empty).
 func (p *exactPlan) stagedOrder() []string {
-	for _, e := range p.staged() {
-		if e.Place != "" {
+	if p == nil {
+		return nil
+	}
+	for _, e := range p.worker {
+		if !p.unheld[e.Name] && e.Place != "" {
 			return append([]string(nil), p.order...)
 		}
 	}
@@ -882,34 +886,60 @@ func (p *exactPlan) stagedOwners() map[string]string {
 }
 
 // staged is the worker scope the agent stages: the entries of the mocks it
-// holds, in order.
+// holds, in order. When all worker entries are held (the common case), it
+// returns a read-only full-cap view of p.worker without allocating a copy.
 func (p *exactPlan) staged() []models.MockEntry {
-	if p == nil {
+	if p == nil || len(p.worker) == 0 {
 		return nil
 	}
+	if len(p.unheld) == 0 {
+		return p.worker[:len(p.worker):len(p.worker)]
+	}
+	capHint := len(p.worker) - len(p.unheld)
+	if capHint < 0 {
+		capHint = 0
+	}
 	var out []models.MockEntry
+	if capHint > 0 {
+		out = make([]models.MockEntry, 0, capHint)
+	}
 	for _, e := range p.worker {
 		if !p.unheld[e.Name] {
 			out = append(out, e)
 		}
 	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
-// isWorker reports whether name is one of the set's worker-scope mocks in O(1).
+// isWorker reports whether name is one of the set's worker-scope mocks in O(1),
+// lazily building p.workerSet on first lookup.
 func (p *exactPlan) isWorker(name string) bool {
 	if p == nil || len(p.worker) == 0 {
 		return false
 	}
+	p.workerSetMu.RLock()
+	if ws := p.workerSet; ws != nil {
+		_, ok := ws[name]
+		p.workerSetMu.RUnlock()
+		return ok
+	}
+	p.workerSetMu.RUnlock()
+
+	p.workerSetMu.Lock()
 	if p.workerSet == nil {
-		p.workerSet = make(map[string]struct{}, len(p.worker))
+		ws := make(map[string]struct{}, len(p.worker))
 		for _, e := range p.worker {
 			if e.Name != "" {
-				p.workerSet[e.Name] = struct{}{}
+				ws[e.Name] = struct{}{}
 			}
 		}
+		p.workerSet = ws
 	}
 	_, ok := p.workerSet[name]
+	p.workerSetMu.Unlock()
 	return ok
 }
 
@@ -1507,25 +1537,51 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		owned:    make(map[string][]string, len(mappings)),
 		ownedSet: make(map[string]map[string]bool, len(mappings)),
 	}
+	totalStored := 0
+	for _, list := range stored {
+		totalStored += len(list)
+	}
+	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
+	needStoredByName := liftSessionCalls
+	if !needStoredByName {
+		for _, e := range worker {
+			if e.Name != "" && (models.IsWorkerRuleEntry(e) || models.IsCuratedBackgroundEntry(e)) {
+				needStoredByName = true
+				break
+			}
+		}
+	}
 	// held: the stored mocks by name, true for a test mock
 	// (models.Mock.OutsideTestScopes: data-plane, and no answer the client
 	// never read, nor a recorded HTTP mock answered by egress passthrough,
 	// so whatever mapping lists one, neither its test nor the worker scope
 	// requires it).
-	held := map[string]bool{}
-	storedByName := map[string]*models.Mock{}
+	held := make(map[string]bool, totalStored)
+	var storedByName map[string]*models.Mock
+	if needStoredByName {
+		storedByName = make(map[string]*models.Mock, totalStored)
+	}
+	var idle map[string]bool
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
 				held[mk.Name] = !mk.OutsideTestScopes() && !excluded[mk.Name]
-				if _, seen := storedByName[mk.Name]; !seen {
-					storedByName[mk.Name] = mk
+				if storedByName != nil {
+					if _, seen := storedByName[mk.Name]; !seen {
+						storedByName[mk.Name] = mk
+					}
 				}
 				if models.IsAnswerPlaced(mk) {
 					if p.answerPlaced == nil {
 						p.answerPlaced = map[string]bool{}
 					}
 					p.answerPlaced[mk.Name] = true
+				}
+				if models.IsIdleAnswer(mk) {
+					if idle == nil {
+						idle = map[string]bool{}
+					}
+					idle[mk.Name] = true
 				}
 			}
 		}
@@ -1535,24 +1591,31 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	// entries) are staged in the worker scope so every test may be answered on
 	// exact match, even when a test's mapping also lists them. Message
 	// deliveries and unmarked writes fail closed and remain per-test owned.
-	reusableWorker := map[string]bool{}
-	for _, e := range worker {
-		if e.Name == "" {
-			continue
-		}
-		dataPlane, isStored := held[e.Name]
-		if !isStored || !dataPlane {
-			continue
-		}
-		mk := storedByName[e.Name]
-		if models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk) {
-			reusableWorker[e.Name] = true
-		} else if models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk) {
-			reusableWorker[e.Name] = true
+	var reusableWorker map[string]bool
+	if storedByName != nil {
+		for _, e := range worker {
+			if e.Name == "" {
+				continue
+			}
+			dataPlane, isStored := held[e.Name]
+			if !isStored || !dataPlane {
+				continue
+			}
+			mk := storedByName[e.Name]
+			if (models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk)) ||
+				(models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk)) {
+				if reusableWorker == nil {
+					reusableWorker = map[string]bool{}
+				}
+				reusableWorker[e.Name] = true
+			}
 		}
 	}
-	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
-	mapped := map[string]bool{}
+	totalMapped := len(worker)
+	for _, entries := range mappings {
+		totalMapped += len(entries)
+	}
+	mapped := make(map[string]bool, totalMapped)
 	for test, entries := range mappings {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
@@ -1581,16 +1644,22 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.ownedSet[test] = set
 		}
 	}
-	idle := map[string]bool{}
-	for _, list := range stored {
-		for _, mk := range list {
-			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
-				idle[mk.Name] = true
-			}
+	// Keep worker without a second copy whenever every entry is retained
+	// verbatim; copy only on the first skipped or normalized entry so the
+	// caller's slice is never mutated.
+	keepAll := true
+	var copiedWorker []models.MockEntry
+	copyPrefix := func(upTo int) {
+		if !keepAll {
+			return
 		}
+		keepAll = false
+		copiedWorker = make([]models.MockEntry, upTo, len(worker))
+		copy(copiedWorker, worker[:upTo])
 	}
-	for _, e := range worker {
+	for i, e := range worker {
 		if e.Name == "" || mapped[e.Name] {
+			copyPrefix(i)
 			continue
 		}
 		// A protocol-phase mock is never required. One the agent does not
@@ -1600,12 +1669,14 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		// failure) is not.
 		dataPlane, isStored := held[e.Name]
 		if (isStored && !dataPlane) || (!isStored && isUnassertedMockEntry(e, nil)) {
+			copyPrefix(i)
 			continue
 		}
 		if !isStored {
 			// User worker-rule entries that are not held (or were pruned) are
 			// never required at set end; skip staging them as unheld required.
 			if models.IsWorkerRuleEntry(e) {
+				copyPrefix(i)
 				continue
 			}
 			if p.unheld == nil {
@@ -1617,16 +1688,13 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			// Reachable from test 1 onward regardless of which test recorded
 			// it, and optional so set end never fails if a cold worker did not
 			// call it.
+			copyPrefix(i)
 			e.Place = ""
 			e.Optional = true
 		}
 		mapped[e.Name] = true
-		p.worker = append(p.worker, e)
-		if p.workerSet == nil {
-			p.workerSet = make(map[string]struct{})
-		}
-		if e.Name != "" {
-			p.workerSet[e.Name] = struct{}{}
+		if !keepAll {
+			copiedWorker = append(copiedWorker, e)
 		}
 		if idle[e.Name] {
 			if p.idle == nil {
@@ -1641,11 +1709,21 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.optional[e.Name] = true
 		}
 	}
-	seen := map[string]bool{}
+	if keepAll {
+		if len(worker) > 0 {
+			p.worker = worker[:len(worker):len(worker)]
+		}
+	} else if len(copiedWorker) > 0 {
+		p.worker = copiedWorker
+	}
+	var seen map[string]bool
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk == nil || mk.Name == "" || mapped[mk.Name] || seen[mk.Name] {
 				continue
+			}
+			if seen == nil {
+				seen = map[string]bool{}
 			}
 			seen[mk.Name] = true
 			p.pool = append(p.pool, mk.Name)
@@ -1754,10 +1832,11 @@ func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models
 			Place:    workerPlace,
 			Optional: true,
 		})
-		if p.workerSet == nil {
-			p.workerSet = make(map[string]struct{})
+		p.workerSetMu.Lock()
+		if p.workerSet != nil {
+			p.workerSet[name] = struct{}{}
 		}
-		p.workerSet[name] = struct{}{}
+		p.workerSetMu.Unlock()
 		if models.IsIdleAnswer(mk) {
 			if p.idle == nil {
 				p.idle = make(map[string]bool)

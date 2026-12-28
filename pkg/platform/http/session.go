@@ -2,7 +2,9 @@ package http
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"io"
@@ -798,6 +800,41 @@ func (a *AgentClient) awaitAgentAnswers(ctx context.Context) error {
 	}
 }
 
+// copyMockParamsCompactWorkerThreshold is the worker-list size above which
+// copyMockParams stores Exact.Worker as a compact gzip-gob blob and expands it
+// only if an agent restart actually replays stepExactStage, letting go of the
+// live []models.MockEntry slice (~9 MB at 30k mocks) as soon as staging returns.
+const copyMockParamsCompactWorkerThreshold = 64
+
+func compactWorkerEntries(worker []models.MockEntry) ([]byte, bool) {
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, false
+	}
+	if err := gob.NewEncoder(gw).Encode(worker); err != nil {
+		_ = gw.Close()
+		return nil, false
+	}
+	if err := gw.Close(); err != nil {
+		return nil, false
+	}
+	return bytes.Clone(buf.Bytes()), true
+}
+
+func expandWorkerEntries(gz []byte) []models.MockEntry {
+	gr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = gr.Close() }()
+	var out []models.MockEntry
+	if err := gob.NewDecoder(gr).Decode(&out); err != nil {
+		return nil
+	}
+	return out
+}
+
 // copyMockParams is params sharing no memory with it: the replayer goes on
 // changing the consumed-mocks map it hands over.
 //
@@ -830,6 +867,25 @@ func copyMockParams(params models.MockFilterParams) (_ models.MockFilterParams, 
 		ex.Pool = slices.Clone(ex.Pool)
 		ex.Owned = slices.Clone(ex.Owned)
 		ex.Ahead = slices.Clone(ex.Ahead)
+		if len(ex.Worker) > copyMockParamsCompactWorkerThreshold {
+			if gz, ok := compactWorkerEntries(ex.Worker); ok {
+				ex.Worker = nil
+				prevRebuild := rebuild
+				rebuild = func(p models.MockFilterParams) models.MockFilterParams {
+					p = prevRebuild(p)
+					if p.Exact != nil && len(p.Exact.Worker) == 0 {
+						cp := *p.Exact
+						cp.Worker = expandWorkerEntries(gz)
+						p.Exact = &cp
+					}
+					return p
+				}
+			} else {
+				ex.Worker = slices.Clone(ex.Worker)
+			}
+		} else {
+			ex.Worker = slices.Clone(ex.Worker)
+		}
 		params.Exact = &ex
 	}
 	return params, rebuild

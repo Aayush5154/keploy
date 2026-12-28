@@ -371,7 +371,7 @@ func (r *Replayer) planOverlapCandidatesWithCounts(
 		}
 	}
 	mocksSorted := true
-	hasWorker := len(r.exact.workerSet) > 0
+	hasWorker := len(r.exact.worker) > 0
 	var extraContextMocks []*models.Mock
 	for _, list := range stored {
 		for _, mk := range list {

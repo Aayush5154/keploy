@@ -185,17 +185,6 @@ func recordedValueMismatchCountForTestCtx(ctx context.Context, plan *exactPlan, 
 	return recordedValueMismatchCountWithCtx(ctx, plan, testName, calls, consumed, lookup)
 }
 
-// counterpartDisplayKey returns the canonical recorded-request call key for
-// mock name from lookup (built via models.MockCallKey). Returns "" when no key
-// can be built from the recorded request (unclear -> report notice, never red).
-func counterpartDisplayKey(name string, lookup map[string]mockDisplayInfo) string {
-	info, ok := lookup[name]
-	if !ok {
-		return ""
-	}
-	return info.callKeyOf()
-}
-
 // canShareCallKeyProtocol reports whether a recording with lookup protocol
 // could produce a canonical call key matching closestKey's protocol prefix.
 // Unknown or generic protocols return true so no valid match is ever skipped.
@@ -232,10 +221,6 @@ func canShareCallKeyProtocol(closestKey, protocol string) bool {
 	default:
 		return true
 	}
-}
-
-func recordedValueMismatchCountWith(plan *exactPlan, testName string, calls []models.UnmatchedCall, isConsumed func(string) bool, lookup map[string]mockDisplayInfo) int {
-	return recordedValueMismatchCountWithCtx(context.Background(), plan, testName, calls, isConsumed, lookup)
 }
 
 func recordedValueMismatchCountWithCtx(ctx context.Context, plan *exactPlan, testName string, calls []models.UnmatchedCall, isConsumed func(string) bool, lookup map[string]mockDisplayInfo) int {

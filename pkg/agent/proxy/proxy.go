@@ -3467,7 +3467,7 @@ func (p *Proxy) acceptedConn(ctx context.Context, raw net.Conn) (clientConn net.
 	// the listener gave, for what keys or reads it (countAccept,
 	// pairKey, the paired bytes).
 	clientConn = relay.CountClientWrites(raw)
-	if p.keepsConnections() {
+	if p.tracksInFlight() {
 		tracked = p.inflight.trackTold(clientConn, p.flights())
 		clientConn = tracked
 	}
@@ -4487,9 +4487,18 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// connection from the deferred close.
 		var tlsSrcConn net.Conn
 		// What the handshake, and the client just after it, lose is charged
-		// to the destination (clientTLS).
+		// to the destination (clientTLS). Hold the tracked connection across
+		// the full TLS handshake so pre-jump clock waits never cut a handshake
+		// while it is blocked waiting for client handshake records.
 		hsCtx = p.withClientTLS(hsCtx, dstAddr, srcProcess(outgoingOpts))
+		var hsRelease func()
+		if tracked != nil {
+			hsRelease = tracked.Hold()
+		}
 		tlsSrcConn, isMTLS, err = pTls.HandleTLSConnection(hsCtx, p.logger, srcConn, rule.Backdate)
+		if hsRelease != nil {
+			hsRelease()
+		}
 		probeProxy(p.logger, "tls-handshake-done", clientConnID,
 			zap.Int("srcPort", sourcePort),
 			zap.Int64("dur_ns", time.Since(tlsStart).Nanoseconds()),

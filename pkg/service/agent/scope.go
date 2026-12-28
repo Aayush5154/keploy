@@ -642,6 +642,18 @@ func (a *Agent) withMockActivity(stats models.MockStats) models.MockStats {
 	return stats
 }
 
+// WaitProxyInFlight waits until no accepted replay connection has an active
+// handshake or unanswered request, bounded by maxWait, returning
+// (inFlight, timedOut, tracked).
+func (a *Agent) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool, bool) {
+	w, ok := a.Proxy.(coreAgent.ProxyInFlightWaiter)
+	if !ok {
+		return 0, false, false
+	}
+	n, timedOut := w.WaitProxyInFlight(ctx, maxWait)
+	return n, timedOut, true
+}
+
 type scopeMeta struct {
 	dir     string
 	suite   bool

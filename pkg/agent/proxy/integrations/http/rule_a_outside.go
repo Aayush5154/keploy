@@ -61,6 +61,12 @@ func httpWriteDiffDisallowed(
 	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
+	if !hasOutsideGuardPhaseInfo(mockDb) || isHTTP30cBeforeFirstTest(mockDb) {
+		return false
+	}
+	if !isOutsideCallInGap(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
+		return false
+	}
 	recAt := recordedTimestampOf(m)
 	opts := integrations.DynamicValOptions(mockDb, recAt)
 	if opts.Now.IsZero() {
@@ -98,11 +104,10 @@ func httpWriteDiffDisallowed(
 				if rSeg == lSeg || rSeg == "" || lSeg == "" {
 					continue
 				}
-				if len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
-					hasMovedClock = true
-					continue
-				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rSeg, lSeg, fieldOpts) {
+					if !bareReceipt && len(rSeg) >= 6 && len(lSeg) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rSeg, lSeg, fieldOpts) {
+						hasMovedClock = true
+					}
 					continue
 				}
 				if bareReceipt {
@@ -119,11 +124,10 @@ func httpWriteDiffDisallowed(
 				continue
 			}
 			if recRaw != "" && liveRaw != "" {
-				if len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
-					hasMovedClock = true
-					continue
-				}
 				if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recRaw, liveRaw, fieldOpts) {
+					if !bareReceipt && len(recRaw) >= 6 && len(liveRaw) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(recRaw, liveRaw, fieldOpts) {
+						hasMovedClock = true
+					}
 					continue
 				}
 			}
@@ -141,11 +145,10 @@ func httpWriteDiffDisallowed(
 		if rec == "" || live == "" || rec == live {
 			continue
 		}
-		if len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
-			hasMovedClock = true
-			continue
-		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) {
+			if !bareReceipt && len(rec) >= 6 && len(live) >= 6 && !fieldOpts.RecordedAt.IsZero() && dynamicval.MatchTimestamp(rec, live, fieldOpts) {
+				hasMovedClock = true
+			}
 			continue
 		}
 		if bareReceipt {
@@ -154,6 +157,16 @@ func httpWriteDiffDisallowed(
 		hasUnadmittedOther = true
 	}
 	return hasMovedClock && hasUnadmittedOther
+}
+
+func isHTTP30cBeforeFirstTest(mockDb integrations.MockMemDb) bool {
+	if mockDb == nil {
+		return false
+	}
+	if b, ok := mockDb.(integrations.BeforeFirstTestChecker); ok {
+		return b.BeforeFirstTest()
+	}
+	return integrations.MarkCallRound(mockDb).BeforeFirstTest()
 }
 
 // httpRuleAWriteDiffHasPlainEntityOrEcho reports whether any dynamicval-different

@@ -4098,12 +4098,8 @@ func mysqlHasSameBareOKForRepeat(
 	if mockDb != nil {
 		if shapeKey, okShape := mysqlWriteShapeOfLive(req, liveSQL, -1); okShape {
 			if idx := getMySQLBgWriteIndex(mockDb); idx != nil {
-				if byShape := idx.ensureBuilt(ctx, mockDb, nil); len(byShape[shapeKey]) > 0 {
-					for _, om := range byShape[shapeKey] {
-						if sameBareOK(om) {
-							return true
-						}
-					}
+				if idx.hasBareOKReceipt(ctx, mockDb, shapeKey, liveSQL, okRef.AffectedRows, okRef.Info) {
+					return true
 				}
 			}
 		}

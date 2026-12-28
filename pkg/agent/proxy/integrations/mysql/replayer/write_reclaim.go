@@ -152,7 +152,7 @@ func mysqlNonTxWriteBlocksInTxOwn(
 		return false
 	}
 	bgIdx := getMySQLBgWriteIndex(mockDb)
-	return bgIdx != nil && bgIdx.hasShape(ctx, mockDb, gate, shapeKey)
+	return bgIdx != nil && bgIdx.hasShape(ctx, mockDb, gate, shapeKey, liveSQL)
 }
 
 // mysqlBgWordSkeletonBlocksOwnWrite reports whether a live write during an
@@ -186,18 +186,6 @@ func mysqlBgWordSkeletonBlocksOwnWrite(
 	if !mysqlCommandIsWrite(req, decodeCtx) {
 		return false
 	}
-	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)
-	if !ok {
-		return false
-	}
-	bgIdx := getMySQLBgWriteIndex(mockDb)
-	if bgIdx == nil {
-		return false
-	}
-	skels := bgIdx.wordSkeletonsFor(ctx, mockDb, gate, shapeKey)
-	if len(skels) == 0 {
-		return false
-	}
 	liveVals, ok := extractMySQLLiveSlotScalars(req, liveSQL, liveStatementParams)
 	if !ok || len(liveVals) == 0 {
 		return false
@@ -206,11 +194,24 @@ func mysqlBgWordSkeletonBlocksOwnWrite(
 	if liveSkel == "" {
 		return false
 	}
-	if _, isBg := skels[liveSkel]; !isBg {
+	recSkel := mysqlWriteWordSkeletonMock(m, req.Header.Type, len(liveVals))
+	if recSkel == "" || recSkel == liveSkel {
 		return false
 	}
-	recSkel := mysqlWriteWordSkeletonMock(m, req.Header.Type, len(liveVals))
-	return recSkel != "" && recSkel != liveSkel
+	shapeKey, ok := mysqlWriteShapeOfLive(req, liveSQL, liveStatementParams)
+	if !ok {
+		return false
+	}
+	bgIdx := getMySQLBgWriteIndex(mockDb)
+	if bgIdx == nil {
+		return false
+	}
+	skels := bgIdx.wordSkeletonsFor(ctx, mockDb, gate, shapeKey, liveSQL)
+	if len(skels) == 0 {
+		return false
+	}
+	_, isBg := skels[liveSkel]
+	return isBg
 }
 
 // noteMySQLOwnWriteServedWords records an open test's own write mock when it

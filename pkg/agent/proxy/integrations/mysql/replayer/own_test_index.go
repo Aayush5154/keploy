@@ -3918,6 +3918,13 @@ type mysqlScopedNoiseEntry struct {
 	noise    map[string][]string
 }
 
+type mysqlNoiseWindowScope struct {
+	outside    bool
+	hasOpenWin bool
+	startNano  int64
+	endNano    int64
+}
+
 type mysqlShapeNoiseState struct {
 	mu            sync.Mutex
 	inFlight      chan struct{}
@@ -3927,6 +3934,8 @@ type mysqlShapeNoiseState struct {
 	builtKey      uint64
 	shapeNoise    map[mysqlWriteShapeKey]map[string][]string
 	scopedEntries map[mysqlWriteShapeKey][]mysqlScopedNoiseEntry
+	windowScope   mysqlNoiseWindowScope
+	windowCache   map[mysqlWriteShapeKey]map[string][]string
 }
 
 func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
@@ -3944,6 +3953,8 @@ func (s *mysqlShapeNoiseState) armWhenRestaged(mockDb integrations.MockMemDb) {
 		s.builtKey = 0
 		s.shapeNoise = nil
 		s.scopedEntries = nil
+		s.windowScope = mysqlNoiseWindowScope{}
+		s.windowCache = nil
 		s.mu.Unlock()
 	})
 }
@@ -4057,6 +4068,8 @@ func loadMySQLShapeReqBodyNoiseKeyed(mockDb integrations.MockMemDb) (map[mysqlWr
 				st.scopedEntries = scopedEntries
 				st.builtKey = curKey
 				st.built = true
+				st.windowScope = mysqlNoiseWindowScope{}
+				st.windowCache = nil
 				shouldArm = true
 			} else {
 				shapeNoise = st.shapeNoise
@@ -4091,17 +4104,55 @@ func lookupMySQLShapeReqBodyNoise(mockDb integrations.MockMemDb, reqType, shape 
 		outside := !mockDb.IsTestWindowActive()
 		_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 		if sched != nil {
-			for _, ent := range entries {
-				if ent.lifetime != models.LifetimeSession && ent.lifetime != models.LifetimeConnection &&
-					!ent.at.IsZero() && sched.Contains(ent.at) {
-					if outside || (hasOpenWin && (ent.at.Before(openWin.Start) || ent.at.After(openWin.End))) {
-						continue
+			scopeKey := mysqlNoiseWindowScope{
+				outside:    outside,
+				hasOpenWin: hasOpenWin,
+			}
+			if hasOpenWin {
+				scopeKey.startNano = openWin.Start.UnixNano()
+				scopeKey.endNano = openWin.End.UnixNano()
+			}
+			var st *mysqlShapeNoiseState
+			curKey, curOK := mysqlKnownSetKey(mockDb)
+			if curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
+				if v, kept := integrations.Keep(mockDb, mysqlShapeNoiseSlot{}, func() any {
+					return &mysqlShapeNoiseState{}
+				}); kept {
+					st, _ = v.(*mysqlShapeNoiseState)
+				}
+			}
+			cachedHit := false
+			if st != nil {
+				st.mu.Lock()
+				if st.built && st.builtKey == curKey && st.windowCache != nil && st.windowScope == scopeKey {
+					base, cachedHit = st.windowCache[key]
+				}
+				st.mu.Unlock()
+			}
+			if !cachedHit {
+				for _, ent := range entries {
+					if ent.lifetime != models.LifetimeSession && ent.lifetime != models.LifetimeConnection &&
+						!ent.at.IsZero() && sched.Contains(ent.at) {
+						if outside || (hasOpenWin && (ent.at.Before(openWin.Start) || ent.at.After(openWin.End))) {
+							continue
+						}
 					}
+					if base == nil {
+						base = make(map[string][]string, len(ent.noise))
+					}
+					mergeMySQLReqBodyNoise(base, ent.noise)
 				}
-				if base == nil {
-					base = make(map[string][]string, len(ent.noise))
+				if st != nil {
+					st.mu.Lock()
+					if st.built && st.builtKey == curKey {
+						if st.windowCache == nil || st.windowScope != scopeKey {
+							st.windowScope = scopeKey
+							st.windowCache = make(map[mysqlWriteShapeKey]map[string][]string, 4)
+						}
+						st.windowCache[key] = base
+					}
+					st.mu.Unlock()
 				}
-				mergeMySQLReqBodyNoise(base, ent.noise)
 			}
 		} else {
 			base = shapeNoise[key]

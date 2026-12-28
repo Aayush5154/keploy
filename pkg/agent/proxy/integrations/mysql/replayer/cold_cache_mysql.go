@@ -88,13 +88,17 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 								keys = appendKey(keys, mysqlCoarseKeyPrefix+"e:"+pk.coarseKey)
 							}
 						}
-						if len(m.Noise) > 0 || legacyRecorded(ep) || readsQueryAttributes(q) ||
-							(ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))) {
+						extraBind := ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))
+						canParamKey := !legacyRecorded(ep) && !readsQueryAttributes(q) && !extraBind
+						if len(m.Noise) > 0 || !canParamKey {
 							keys = appendKey(keys, executeParamSkipKey(stmtFold))
-						} else if pk, ok := executeParamKey(stmtFold, ep.Parameters); ok {
-							keys = appendKey(keys, pk)
-						} else {
-							keys = appendKey(keys, executeParamSkipKey(stmtFold))
+						}
+						if canParamKey {
+							if pk, ok := executeParamKey(stmtFold, ep.Parameters); ok {
+								keys = appendKey(keys, pk)
+							} else {
+								keys = appendKey(keys, executeParamSkipKey(stmtFold))
+							}
 						}
 					}
 				}

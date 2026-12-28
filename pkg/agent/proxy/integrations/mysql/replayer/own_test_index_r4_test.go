@@ -200,17 +200,17 @@ func TestAppStartMySQLAllFourIndexFallbacksUseRequestsOnlyAndSkipSeen(t *testing
 	t.Run("mysqlBgWriteIndex", func(t *testing.T) {
 		db := &partialAppStartMySQLDb{recGen: 23, p0: p0, t2: p1}
 		idx := &mysqlBgWriteIndex{}
-		byShape := idx.ensureBuilt(context.Background(), db, nil)
+		idx.ensureBuiltAll(context.Background(), db, nil)
 		foundP1 := false
-		for _, list := range byShape {
-			for _, m := range list {
-				if m != nil && m.Name == p1.Name {
+		for _, meta := range idx.shapeMeta {
+			if meta != nil {
+				if _, ok := meta.names[p1.Name]; ok {
 					foundP1 = true
 				}
 			}
 		}
 		if !foundP1 {
-			t.Fatalf("mysqlBgWriteIndex.ensureBuilt missing hidden write %q", p1.Name)
+			t.Fatalf("mysqlBgWriteIndex.ensureBuiltAll missing hidden write %q", p1.Name)
 		}
 		if db.reqOnlyAll != 1 || db.fullAll != 0 || db.p0Loads != 1 {
 			t.Fatalf("mysqlBgWriteIndex counters reqOnlyAll=%d fullAll=%d p0Loads=%d; want 1/0/1", db.reqOnlyAll, db.fullAll, db.p0Loads)

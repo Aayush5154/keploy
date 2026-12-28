@@ -114,6 +114,7 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 
 func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb, mode genericCallMode) (bool, []models.Payload, error) {
 	ctx = withGenericLivePrepCache(ctx)
+	ctx = withGenericShapeBucketLogger(ctx, logger)
 	serving := integrations.ServingIn(ctx, mockDb)
 	// Decide once at call entry before any retry loop so a mid-match view
 	// close never switches an in-test call onto the released path.
@@ -1496,7 +1497,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								return true, responseMock, nil
 							}
 
-							if matched == nil && bgReadSnapRefuse && !isAMQP091PureHeartbeat(reqBuff) && (fa >= len(snap.ownAll) || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, snap.ownAll[fa:], ownSkipFn, true)) {
+							if matched == nil && bgReadSnapRefuse && !isAMQP091PureHeartbeat(reqBuff) && (fa >= len(snap.ownAll) || canReturnEarlyOnBgSnapRefuse(mockDb, reqBuff, snap.ownAll[fa:], ownSkipFn, false)) {
+								if !outside && !integrations.OutsideTestView(mockDb) {
+									if okCold, coldResp := tryMatchColdCacheRead(ctx, logger, reqBuff, mockDb, dynBaseOpts); okCold {
+										return true, coldResp, nil
+									}
+								}
 								return false, nil, nil
 							}
 

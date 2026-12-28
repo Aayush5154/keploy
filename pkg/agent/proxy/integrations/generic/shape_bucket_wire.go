@@ -21,9 +21,27 @@ var (
 	genericShapeBucketQueryLogged atomic.Bool
 )
 
-func noteGenericShapeBucketQuery(logger *zap.Logger, site string, live GenericShapeBucketLive, res integrations.ShapeBucketQueryResult) {
+type genericShapeBucketLoggerCtxKey struct{}
+
+func withGenericShapeBucketLogger(ctx context.Context, logger *zap.Logger) context.Context {
+	if ctx == nil || logger == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, genericShapeBucketLoggerCtxKey{}, logger)
+}
+
+func genericShapeBucketLoggerOf(ctx context.Context) *zap.Logger {
+	if ctx == nil {
+		return nil
+	}
+	l, _ := ctx.Value(genericShapeBucketLoggerCtxKey{}).(*zap.Logger)
+	return l
+}
+
+func noteGenericShapeBucketQuery(ctx context.Context, site string, live GenericShapeBucketLive, res integrations.ShapeBucketQueryResult) {
 	n := genericShapeBucketQueryCalls.Add(1)
-	if !genericShapeBucketQueryLogged.Swap(true) {
+	if !genericShapeBucketQueryLogged.Swap(true) || n == 200 {
+		logger := genericShapeBucketLoggerOf(ctx)
 		if logger == nil {
 			logger = zap.L()
 		}
@@ -327,7 +345,7 @@ func tryGenericShapeBucketDynamicPreFilter(
 	}
 	qOpts := makeGenericShapeBucketQueryOpts(ctx, db, baseOpts, live.LoginHash, false)
 	res := idx.Query(live.Slots, qOpts)
-	noteGenericShapeBucketQuery(nil, "dyn_prefilter", live, res)
+	noteGenericShapeBucketQuery(ctx, "dyn_prefilter", live, res)
 	if res.UseSlowPath || res.GiantBucket {
 		return false, nil
 	}
@@ -412,7 +430,7 @@ func tryGenericShapeBucketOutsideWrite(
 	// in another pause is never misclassified as NeverRecorded.
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	resAll := idx.Query(live.Slots, qOptsAll)
-	noteGenericShapeBucketQuery(nil, "outside_write_all", live, resAll)
+	noteGenericShapeBucketQuery(ctx, "outside_write_all", live, resAll)
 	if resAll.UseSlowPath {
 		return false, nil, false, nil
 	}
@@ -428,7 +446,7 @@ func tryGenericShapeBucketOutsideWrite(
 	res := resAll
 	if presentOnly {
 		res = idx.Query(live.Slots, qOpts)
-		noteGenericShapeBucketQuery(nil, "outside_write_pause", live, res)
+		noteGenericShapeBucketQuery(ctx, "outside_write_pause", live, res)
 		if res.UseSlowPath {
 			return false, nil, false, nil
 		}
@@ -503,6 +521,7 @@ func tryGenericShapeBucketOutsideWrite(
 	var wonBindings []genericDynamicBinding
 	var refuseBadDate bool
 	var badDateChecks int
+	var mismatchChecks int
 
 	isNameSpent := func(name string) bool {
 		if name == "" {
@@ -551,6 +570,10 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		fits := mres.matched && !mres.opaqueBinaryDiff && mres.unclearReason != "binary_frame_diff" && mres.unclearReason != "token_count_unclear"
 		if !fits {
+			mismatchChecks++
+			if mismatchChecks >= 3 {
+				return integrations.ShapeBucketClaimStop, nil
+			}
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
@@ -731,7 +754,7 @@ func tryGenericShapeBucketReadCanFastRefuse(
 	}
 	qOpts := makeGenericShapeBucketQueryOpts(ctx, db, baseOpts, live.LoginHash, false)
 	res := idx.Query(live.Slots, qOpts)
-	noteGenericShapeBucketQuery(nil, "read_fast_refuse_"+viewPrefix, live, res)
+	noteGenericShapeBucketQuery(ctx, "read_fast_refuse_"+viewPrefix, live, res)
 	return !res.UseSlowPath && res.NeverRecorded
 }
 
@@ -820,7 +843,7 @@ func tryGenericShapeBucketOpenRead(
 	}
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	resAll := idx.Query(live.Slots, qOptsAll)
-	noteGenericShapeBucketQuery(nil, "open_read_all", live, resAll)
+	noteGenericShapeBucketQuery(ctx, "open_read_all", live, resAll)
 	if resAll.UseSlowPath {
 		return false, nil, nil, ""
 	}
@@ -831,7 +854,7 @@ func tryGenericShapeBucketOpenRead(
 	res := resAll
 	if presentOnly {
 		res = idx.Query(live.Slots, qOpts)
-		noteGenericShapeBucketQuery(nil, "open_read_pause", live, res)
+		noteGenericShapeBucketQuery(ctx, "open_read_pause", live, res)
 		if res.UseSlowPath || res.NeverRecorded {
 			return false, nil, nil, ""
 		}

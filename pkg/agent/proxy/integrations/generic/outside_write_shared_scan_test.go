@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,6 +81,19 @@ func newSharedWriteScanKeptMockDB(
 
 func (db *sharedWriteScanKeptMockDB) DynamicValKnownValue(string) bool    { return false }
 func (db *sharedWriteScanKeptMockDB) DynamicValRecordedValue(string) bool { return false }
+
+func (db *sharedWriteScanKeptMockDB) OwnedByTest(m *models.Mock) (bool, bool) {
+	if m == nil || db.sched == nil {
+		return false, false
+	}
+	if db.bgNames[m.Name] {
+		return false, true
+	}
+	if db.sched.Contains(m.Spec.ReqTimestampMock) {
+		return true, true
+	}
+	return false, true
+}
 
 func (db *sharedWriteScanKeptMockDB) GetFilteredMocks() ([]*models.Mock, error) {
 	db.mu.RLock()
@@ -1999,6 +2013,313 @@ func TestShapeBucket_M1_M2_NoiseMarkedReads(t *testing.T) {
 					t.Fatalf("M2 (%dc) failed: %s", callers, e)
 				}
 			})
+		}
+	})
+
+	// INBOX 19:28 #1-#5 + FA1: 40 AND 300 marked recordings, 200 callers with
+	// never-recorded IDs + 200 callers with tenant-7, BOTH states (gap & open),
+	// BOTH Generic JSON and SQL Server TDS. Never-recorded IDs must return
+	// handled=true, won=nil (NO slow path, NO second pass); >256 marked uses
+	// ONE shared batched pass via RunShapeBucketBatchedFallback; marked
+	// recordings owned by another test must NEVER answer while a test is open.
+	t.Run("r24_1928_40_and_300_marked_gap_and_open_gen_and_tds", func(t *testing.T) {
+		sqlStmt := "SELECT val FROM tenant_tbl WHERE tenant = @p1 AND dt = @p2 AND nonce = @p3"
+		paramDecl := "@p1 nvarchar(32),@p2 nvarchar(32),@p3 nvarchar(32)"
+		for _, proto := range []string{"generic", "tds"} {
+			for _, numMarked := range []int{40, 300} {
+				for _, openState := range []bool{false, true} {
+					stateName := "gap"
+					if openState {
+						stateName = "open"
+					}
+					t.Run(fmt.Sprintf("%s_marked%d_%s", proto, numMarked, stateName), func(t *testing.T) {
+						const numUnmarked = 300
+						mocks := make([]*models.Mock, 0, numUnmarked+numMarked+1)
+						bgNames := make(map[string]bool, numUnmarked+numMarked+1)
+						alphaTag := func(prefix string, idx int) string {
+							a := byte('a' + (idx/26)%26)
+							b := byte('a' + idx%26)
+							return fmt.Sprintf("%s_%c%c", prefix, a, b)
+						}
+						for i := 0; i < numUnmarked; i++ {
+							tn := alphaTag("unmarked", i)
+							nm := fmt.Sprintf("r24-unm-%s-%d-%04d", proto, numMarked, i)
+							at := recTS.Add(21*time.Second + time.Duration(i)*time.Millisecond)
+							var m *models.Mock
+							if proto == "tds" {
+								raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{tn, "2026-12-27", "fixed"})
+								m = makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData("own-"+tn), at)
+							} else {
+								req := fmt.Sprintf("READ own {\"tenant\":%q,\"day\":\"2026-12-27\",\"nonce\":\"fixed\"}\n", tn)
+								m = makePlainLineGenericMock(nm, req, fmt.Sprintf("VAL %s\n", tn), at, false)
+							}
+							mocks = append(mocks, m)
+							bgNames[nm] = true
+						}
+						// Add an earlier marked recording of tenant-7 OWNED by test-1
+						// (reqTS + 15s inside test-1 window 10s..20s): while test-2 is
+						// open, this recording MUST NEVER answer (17:38 + 17:48).
+						otherTestName := fmt.Sprintf("r24-other-test1-%s-%d", proto, numMarked)
+						var otherMock *models.Mock
+						if proto == "tds" {
+							raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"tenant_seven", "2026-12-27", "n-other"})
+							otherMock = makeBinaryGenericMock(otherTestName, raw, buildSharedScanTDSTabularData("WRONG-OTHER-TEST"), recTS.Add(15*time.Second))
+						} else {
+							req := "READ own {\"tenant\":\"tenant_seven\",\"day\":\"2026-12-27\",\"nonce\":\"n-other\"}\n"
+							otherMock = makePlainLineGenericMock(otherTestName, req, "VAL WRONG-OTHER-TEST\n", recTS.Add(15*time.Second), false)
+						}
+						otherMock.Spec.Metadata = map[string]string{models.MetadataLifetimeKey: models.MetadataLifetimePerTest}
+						otherMock.TestModeInfo.IsFiltered = true
+						otherMock.Noise = []string{"^n-other$"}
+						mocks = append(mocks, otherMock)
+
+						tenantNames := []string{
+							"tenant_one", "tenant_two", "tenant_three", "tenant_four", "tenant_five",
+							"tenant_six", "tenant_seven", "tenant_eight", "tenant_nine", "tenant_ten",
+						}
+						for i := 0; i < numMarked; i++ {
+							tenant := tenantNames[i%len(tenantNames)]
+							nonce := fmt.Sprintf("n-%04d", i)
+							nm := fmt.Sprintf("r24-mk-%s-%s-%04d", proto, tenant, i)
+							at := recTS.Add(22*time.Second + time.Duration(i)*time.Millisecond)
+							var m *models.Mock
+							if proto == "tds" {
+								raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{tenant, "2026-12-27", nonce})
+								m = makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData("own-"+tenant), at)
+							} else {
+								req := fmt.Sprintf("READ own {\"tenant\":%q,\"day\":\"2026-12-27\",\"nonce\":%q}\n", tenant, nonce)
+								m = makePlainLineGenericMock(nm, req, fmt.Sprintf("VAL %s\n", tenant), at, false)
+							}
+							m.Noise = []string{"^" + nonce + "$"}
+							mocks = append(mocks, m)
+							bgNames[nm] = true
+						}
+
+						db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, !openState)
+						mkLive := func(tenant string) []byte {
+							if proto == "tds" {
+								return buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{tenant, "2026-12-28", "n-live"})
+							}
+							return []byte(fmt.Sprintf("READ own {\"tenant\":%q,\"day\":\"2026-12-28\",\"nonce\":\"n-live\"}\n", tenant))
+						}
+						callOne := func(liveRaw []byte) (bool, *models.Mock) {
+							if openState {
+								h, _, chosen, _ := tryGenericShapeBucketOpenRead(ctx, db, [][]byte{liveRaw}, liveRaw, mocks, nil, nil, baseOpts, false)
+								return h, chosen
+							}
+							return tryGenericShapeBucketGapRead(ctx, db, [][]byte{liveRaw}, mocks, nil, nil, nil, time.Time{}, true, baseOpts, "r24-1928")
+						}
+
+						// 200 concurrent callers with 200 distinct never-recorded IDs.
+						resetGenericMarkedReadBatchedPasses()
+						start := time.Now()
+						var wg sync.WaitGroup
+						gate := make(chan struct{})
+						errs := make(chan string, 400)
+						for c := 0; c < 200; c++ {
+							wg.Add(1)
+							go func(id int) {
+								defer wg.Done()
+								liveRaw := mkLive(alphaTag("never_rec", id))
+								<-gate
+								h, chosen := callOne(liveRaw)
+								if !h || chosen != nil {
+									errs <- fmt.Sprintf("never-rec-%04d: want handled=true chosen=nil (NO slow path), got h=%v chosen=%v", id, h, chosen)
+								}
+							}(c)
+						}
+						close(gate)
+						wg.Wait()
+						durNever := time.Since(start)
+						passesNever := genericMarkedReadBatchedPasses.Load()
+
+						// 200 concurrent callers polling tenant_seven.
+						resetGenericMarkedReadBatchedPasses()
+						startT7 := time.Now()
+						gateT7 := make(chan struct{})
+						wantPrefix := fmt.Sprintf("r24-mk-%s-tenant_seven-", proto)
+						for c := 0; c < 200; c++ {
+							wg.Add(1)
+							go func() {
+								defer wg.Done()
+								liveRaw := mkLive("tenant_seven")
+								<-gateT7
+								h, chosen := callOne(liveRaw)
+								if !h || chosen == nil || !strings.HasPrefix(chosen.Name, wantPrefix) {
+									got := "<nil>"
+									if chosen != nil {
+										got = chosen.Name
+									}
+									errs <- fmt.Sprintf("tenant_seven: want handled=true prefix=%s, got h=%v chosen=%s", wantPrefix, h, got)
+								}
+							}()
+						}
+						close(gateT7)
+						wg.Wait()
+						durT7 := time.Since(startT7)
+						passesT7 := genericMarkedReadBatchedPasses.Load()
+						close(errs)
+						for e := range errs {
+							t.Fatal(e)
+						}
+						t.Logf("%s marked=%d %s: 200x never-rec=%v (batched_passes=%d), 200x tenant-7=%v (batched_passes=%d)",
+							proto, numMarked, stateName, durNever, passesNever, durT7, passesT7)
+						if numMarked > 256 && (passesNever == 0 || passesNever > 8) {
+							t.Fatalf("expected 1..8 shared batched passes for >256 marked never-rec, got %d", passesNever)
+						}
+						if numMarked > 256 && (passesT7 == 0 || passesT7 >= 100) {
+							t.Fatalf("expected 1..99 shared batched passes for >256 marked tenant-7, got %d", passesT7)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	// B1 + FA1: OpenRead on >256 pool with 16 marked recordings + M1 weekday
+	// retry alongside 40 marked recordings (>32).
+	t.Run("r24_b1_open_big_pool_marked_and_fa1_m1_with_40_marked", func(t *testing.T) {
+		sqlStmt := "SELECT val FROM dow_tbl WHERE id = @p1 AND dt = @p2 AND DATEPART(dw, dt) = @p3"
+		paramDecl := "@p1 nvarchar(32),@p2 nvarchar(32),@p3 nvarchar(8)"
+		mocks := make([]*models.Mock, 0, 340)
+		bgNames := make(map[string]bool, 340)
+		for i := 0; i < 300; i++ {
+			id := fmt.Sprintf("rec-%03d", 100+i)
+			dt, dow := "2026-12-27", "0"
+			at := recTS.Add(21*time.Second + time.Duration(i)*time.Millisecond)
+			if i >= 150 {
+				dt, dow = "2026-12-26", "6"
+				at = recTS.Add(-24*time.Hour + 21*time.Second + time.Duration(i)*time.Millisecond)
+			}
+			nm := fmt.Sprintf("fa1-dow-%03d", i)
+			raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{id, dt, dow})
+			mocks = append(mocks, makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData("own-"+id), at))
+			bgNames[nm] = true
+		}
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("mk-id-%02d", i)
+			nm := fmt.Sprintf("fa1-marked-%02d", i)
+			raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{id, "2026-12-27", "0"})
+			m := makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData("own-"+id), recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond))
+			m.Noise = []string{"^2026-12-27$"}
+			mocks = append(mocks, m)
+			bgNames[nm] = true
+		}
+		db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, false)
+		// FA1: weekday retry on rec-100 (Monday dow=1 vs Sunday dow=0) succeeds
+		// in O(1) even alongside 40 marked recordings.
+		liveWD := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"rec-100", "2026-12-28", "1"})
+		if h, _, chosen, _ := tryGenericShapeBucketOpenRead(ctx, db, [][]byte{liveWD}, liveWD, mocks, nil, nil, baseOpts, false); !h || chosen == nil || chosen.Name != "fa1-dow-000" {
+			t.Fatalf("FA1 OpenRead M1 with 40 marked: want fa1-dow-000, got h=%v chosen=%v", h, chosen)
+		}
+		// B1: OpenRead for marked recording mk-id-07 on >256 pool must NOT
+		// hard-refuse at :2689 — must serve fa1-marked-07.
+		liveMk := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"mk-id-07", "2026-12-28", "1"})
+		if h, _, chosen, _ := tryGenericShapeBucketOpenRead(ctx, db, [][]byte{liveMk}, liveMk, mocks, nil, nil, baseOpts, false); !h || chosen == nil || chosen.Name != "fa1-marked-07" {
+			t.Fatalf("B1 OpenRead marked on >256 pool: want fa1-marked-07, got h=%v chosen=%v", h, chosen)
+		}
+	})
+
+	// B2: Recorded-UUID TDS GapRead on >256 pool hitting WindowEnded (matching
+	// recording sits past #64 non-fitting siblings) must NOT hard-refuse at :2382.
+	t.Run("r24_b2_recorded_uuid_tds_gap_read_window_ended", func(t *testing.T) {
+		sqlStmt := "SELECT val FROM uuid_tbl WHERE id = @p1 AND dt = @p2"
+		paramDecl := "@p1 nvarchar(64),@p2 nvarchar(32)"
+		recUUID := "e3a19c20-1a2b-43c4-95e6-123456789abc"
+		mocks := make([]*models.Mock, 0, 300)
+		bgNames := make(map[string]bool, 300)
+		for i := 0; i < 300; i++ {
+			day := "2020-01-01"
+			at := recTS.Add(-365 * 24 * time.Hour)
+			if i == 150 {
+				day = "2026-12-27"
+				at = recTS.Add(21 * time.Second)
+			}
+			nm := fmt.Sprintf("b2-uuid-%04d", i)
+			raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{recUUID, day})
+			mocks = append(mocks, makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData(fmt.Sprintf("val-%04d", i)), at))
+			bgNames[nm] = true
+		}
+		db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, true)
+		b2Opts := baseOpts
+		b2Opts.IsKnownRecordedValue = func(v string) bool { return strings.EqualFold(v, recUUID) }
+		liveRaw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{recUUID, "2026-12-28"})
+		for _, callers := range []int{1, 200} {
+			t.Run(fmt.Sprintf("%dc", callers), func(t *testing.T) {
+				var wg sync.WaitGroup
+				gate := make(chan struct{})
+				errs := make(chan string, callers)
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-gate
+						h, chosen := tryGenericShapeBucketGapRead(ctx, db, [][]byte{liveRaw}, mocks, nil, nil, nil, time.Time{}, false, b2Opts, "b2-winend")
+						if !h || chosen == nil || chosen.Name != "b2-uuid-0150" {
+							got := "<nil>"
+							if chosen != nil {
+								got = chosen.Name
+							}
+							errs <- fmt.Sprintf("want handled=true b2-uuid-0150, got h=%v chosen=%s", h, got)
+						}
+					}()
+				}
+				close(gate)
+				wg.Wait()
+				close(errs)
+				for e := range errs {
+					t.Fatal(e)
+				}
+			})
+		}
+	})
+
+	// FA2 (INBOX 18:50 #3): Open test with own rows, 1 caller x 300 reads on
+	// a 300-mock background pool: verify median per-call latency < 5ms alongside
+	// <= 2 candidate visits/call.
+	t.Run("r24_fa2_open_test_1x300_median_latency", func(t *testing.T) {
+		resetGenericCandidateVisitsForTest(true)
+		defer resetGenericCandidateVisitsForTest(false)
+		sqlStmt := "SELECT val FROM own_fast WHERE id = @p1 AND dt = @p2"
+		paramDecl := "@p1 nvarchar(64),@p2 nvarchar(32)"
+		const n = 300
+		mocks := make([]*models.Mock, 0, n)
+		bgNames := make(map[string]bool, n)
+		uuids := make([]string, n)
+		for i := 0; i < n; i++ {
+			node := (uint64(i+1)*0x9e3779b1 + 0x123456789abc) & 0xffffffffffff
+			uuids[i] = fmt.Sprintf("4b8d1f72-%04x-4%03x-9%03x-%012x", (i*37+0x1a2b)&0xffff, (i*13+0x3c4)&0xfff, (i*29+0x5e6)&0xfff, node)
+			nm := fmt.Sprintf("fa2-own-%04d", i)
+			raw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{uuids[i], "2026-12-27"})
+			mocks = append(mocks, makeBinaryGenericMock(nm, raw, buildSharedScanTDSTabularData("own-"+uuids[i]), recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+			bgNames[nm] = true
+		}
+		db := newSharedWriteScanKeptMockDB(nil, mocks, bgNames, sched, 1, false)
+		// Warm index once (outside per-call median), then measure 1x300.
+		warmRaw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{uuids[0], "2026-12-28"})
+		if h, _, chosen, _ := tryGenericShapeBucketOpenRead(ctx, db, [][]byte{warmRaw}, warmRaw, mocks, nil, nil, baseOpts, false); !h || chosen == nil {
+			t.Fatalf("warm call failed: h=%v chosen=%v", h, chosen)
+		}
+		resetGenericCandidateVisitsForTest(true)
+		durs := make([]time.Duration, n)
+		for i := 0; i < n; i++ {
+			liveRaw := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{uuids[i], "2026-12-28"})
+			t0 := time.Now()
+			h, _, chosen, _ := tryGenericShapeBucketOpenRead(ctx, db, [][]byte{liveRaw}, liveRaw, mocks, nil, nil, baseOpts, false)
+			durs[i] = time.Since(t0)
+			if !h || chosen == nil || chosen.Name != fmt.Sprintf("fa2-own-%04d", i) {
+				t.Fatalf("call %d failed: h=%v chosen=%v", i, h, chosen)
+			}
+		}
+		slices.Sort(durs)
+		med := durs[n/2]
+		visits := genericCandidateVisitsForTest.Load()
+		t.Logf("open-test 1x300 reads: median=%v visits=%d (%.2f/call)", med, visits, float64(visits)/float64(n))
+		if med > 5*time.Millisecond {
+			t.Fatalf("expected median latency <= 5ms, got %v", med)
+		}
+		if visits > int64(n*2) {
+			t.Fatalf("expected <= %d visits, got %d", n*2, visits)
 		}
 	})
 }

@@ -1554,6 +1554,13 @@ type genericDynamicEchoState struct {
 	ruleAMetaCache      map[sharedRuleAPoolMetaKey]*outsideRuleAPoolMetaCache
 	ruleAMetaOrder      []sharedRuleAPoolMetaKey
 	ruleAMetaInFlight   map[sharedRuleAPoolMetaKey]*sharedRuleAPoolMetaCall
+	markedReadMu        sync.Mutex
+	markedReadCache     map[sharedRuleAPoolMetaKey]*sharedMarkedReadPool
+	markedReadOrder     []sharedRuleAPoolMetaKey
+	markedReadInFlight  map[sharedRuleAPoolMetaKey]*sharedMarkedReadCall
+	poolNameMu          sync.Mutex
+	poolNameCache       map[sharedRuleAPoolMetaKey]map[string]int
+	poolNameOrder       []sharedRuleAPoolMetaKey
 
 	ephemeralPrepMu      sync.Mutex
 	ephemeralPreps       map[*models.Mock]*outsideWriteEphemeralSlot
@@ -2315,6 +2322,14 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.ruleAMetaCache = nil
 		s.ruleAMetaOrder = nil
 		s.ruleAMetaMu.Unlock()
+		s.markedReadMu.Lock()
+		s.markedReadCache = nil
+		s.markedReadOrder = nil
+		s.markedReadMu.Unlock()
+		s.poolNameMu.Lock()
+		s.poolNameCache = nil
+		s.poolNameOrder = nil
+		s.poolNameMu.Unlock()
 		return true
 	}
 	return false
@@ -2428,6 +2443,14 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.ruleAMetaCache = nil
 		st.ruleAMetaOrder = nil
 		st.ruleAMetaMu.Unlock()
+		st.markedReadMu.Lock()
+		st.markedReadCache = nil
+		st.markedReadOrder = nil
+		st.markedReadMu.Unlock()
+		st.poolNameMu.Lock()
+		st.poolNameCache = nil
+		st.poolNameOrder = nil
+		st.poolNameMu.Unlock()
 		needArm = true
 	}
 	if hasScope {

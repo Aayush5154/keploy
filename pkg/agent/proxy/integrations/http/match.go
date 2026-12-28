@@ -9447,7 +9447,7 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	// reservation live in httpBucketWriteClaimsFor for the remainder of the
 	// staging so LifetimeSession/worker writes (which MockManager does not
 	// insert into m.spent) are never re-picked on the next renewal call.
-	if m != nil && m.Name != "" && !isReadOnlyHTTPMock(m) && isBucketNarrowed(ctx) && !integrations.OwnedByOpenTest(mockDb, m) {
+	if m != nil && m.Name != "" && !isReadOnlyHTTPMock(m) && isBucketNarrowed(ctx) && !isBucketRepeatableRead(ctx) && !integrations.OwnedByOpenTest(mockDb, m) {
 		_ = httpBucketWriteClaimsFor(mockDb).tryReserve(m.Name)
 	}
 	bumpHTTPRefusalCacheVersion(mockDb)
@@ -9534,7 +9534,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 	if isSessionOrConnection {
 		hadNoise := len(matchedMock.Spec.ReqBodyNoise)
 		hasNewNoise := len(updatedMock.Spec.ReqBodyNoise) > hadNoise
-		if isBucketRepeatableRead(ctx) && !hasNewNoise && isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
+		if isBucketRepeatableRead(ctx) && !hasNewNoise && (isReadOnlyHTTPMock(matchedMock) || matchedMock.TestModeInfo.Consume == models.ConsumeReuse || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
 			used := *matchedMock
 			attach(&used.Spec)
 			if mockDb.MarkMockAsUsed(used) || integrations.IsRecordingUsed(origDb, matchedMock) {

@@ -1960,7 +1960,12 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					}
 				}
 			}
-			p1 := otSnap.orderOutsideBucket(mockDb, rawPathBucket)
+			var p1 []*models.Mock
+			if otBucketRepeatableRead {
+				p1 = rawPathBucket
+			} else {
+				p1 = otSnap.orderOutsideBucket(mockDb, rawPathBucket)
+			}
 			var p2Cached []*models.Mock
 			var p2Loaded bool
 			loadP2 := func() []*models.Mock {
@@ -2112,6 +2117,26 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			residentBucket := otSnap.pathBucket(input.method, input.url.Path)
 			filterFastChunk := func(raw []*models.Mock, sameHostOnly bool, sawOtherHost *bool) []*models.Mock {
 				ch := filterHTTPPrimary(integrations.WithoutSpent(mockDb, raw))
+				if len(ch) > 0 && !isReadOnlyHTTPInput(input) {
+					if wc := httpBucketWriteClaimsFor(mockDb); wc != nil {
+						var filtered []*models.Mock
+						for i, m := range ch {
+							if m != nil && m.Name != "" && wc.isReserved(m.Name) {
+								if filtered == nil {
+									filtered = make([]*models.Mock, 0, len(ch)-1)
+									filtered = append(filtered, ch[:i]...)
+								}
+								continue
+							}
+							if filtered != nil {
+								filtered = append(filtered, m)
+							}
+						}
+						if filtered != nil {
+							ch = filtered
+						}
+					}
+				}
 				if !sameHostOnly || len(ch) == 0 {
 					return ch
 				}
@@ -2293,11 +2318,20 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				}
 			}
 		}
-		combined := make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
-		combined = append(combined, perTestMocks...)
-		combined = append(combined, sessionMocks...)
-		// Less what a test kept for its repeats and is over with.
-		combined = integrations.WithoutSpent(mockDb, combined)
+		var combined []*models.Mock
+		if preBucketNarrowed && len(sessionMocks) > 0 && len(perTestMocks) > 0 && integrations.OwnedByOpenTest(mockDb, sessionMocks[0]) {
+			combined = sessionMocks
+		} else {
+			combined = make([]*models.Mock, 0, len(perTestMocks)+len(sessionMocks))
+			combined = append(combined, perTestMocks...)
+			combined = append(combined, sessionMocks...)
+		}
+		// Less what a test kept for its repeats and is over with (skip when
+		// the shape-bucket index explicitly returned a repeatable outside
+		// lookup/read that already passed RefusesAnswer).
+		if !preBucketRepeatableRead {
+			combined = integrations.WithoutSpent(mockDb, combined)
+		}
 		if !openOnly && !refusedOnly && shouldHoldOpenAtStopRearmFor(input, combined, headerNoise, exactMatch) {
 			return false, nil, nil, nil
 		}
@@ -5371,7 +5405,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 		}
 	}
-	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact {
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact && !isBucketRepeatableRead(ctx) {
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
@@ -5735,7 +5769,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				continue
 			}
 			var appOrClock, hasAppOrClock bool
-			if integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
+			if !isBucketRepeatableRead(ctx) && integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
 				appOrClock = h.outsideDiffsAllowedWithPolicy(ctx, mockDb, input, liveDest, m, strictN, false)
 				hasAppOrClock = true
 				verdict := dynamicval.VerdictUnclear
@@ -5807,9 +5841,11 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					filtered = append(filtered, m)
 					continue
 				}
-				enforceSingle := readOnlyInput || !mockMatchesExactPathAndQuery(input, m)
-				if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock, callReadMemo) {
-					continue
+				if !isBucketRepeatableRead(ctx) {
+					enforceSingle := readOnlyInput || !mockMatchesExactPathAndQuery(input, m)
+					if !h.allowOutsideChangedValueForMockPrechecked(ctx, mockDb, input, liveDest, m, strictN, servedTracker, oneLoginTr, inGap, enforceSingle, appOrClock, hasAppOrClock, callReadMemo) {
+						continue
+					}
 				}
 			}
 			filtered = append(filtered, m)
@@ -5826,7 +5862,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		}
 	}
 	outsideWriteVerified := false
-	if outsideCall && isNarrowOutsideHTTPWrite(input) && !laxExact {
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && !laxExact && !isBucketRepeatableRead(ctx) {
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
@@ -6038,7 +6074,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 	// performFuzzyMatch pick a used or non-fitting recording or jump recorded
 	// order: enforce exact-first, then login renewal, then
 	// DecideOutsideChangedCall.
-	if (outsideCall || (isNarrowOutsideHTTPWrite(input) && allHTTPMocksOutsideEveryTest(mockDb, own, shortListed))) && !laxExact && hasOutsideGuardPhaseInfo(mockDb) && len(shortListed) > 0 {
+	if (outsideCall || (isNarrowOutsideHTTPWrite(input) && allHTTPMocksOutsideEveryTest(mockDb, own, shortListed))) && !laxExact && !(isBucketRepeatableRead(ctx) && len(h.sameCallBodies(shortListed, callBody.get(), userBodyNoise)) > 0) && hasOutsideGuardPhaseInfo(mockDb) && len(shortListed) > 0 {
 		if redactSet && len(shortListed) > 1 {
 			bestTier, minSlots := preferFewerRedactedURLFits(input, shortListed, urlRes)
 			if minSlots > 0 && ambiguousRedactedURLFits(input, bestTier, urlRes, minSlots) {
@@ -9447,7 +9483,7 @@ func (h *HTTP) claim(ctx context.Context, m *models.Mock, mockDb integrations.Mo
 	// reservation live in httpBucketWriteClaimsFor for the remainder of the
 	// staging so LifetimeSession/worker writes (which MockManager does not
 	// insert into m.spent) are never re-picked on the next renewal call.
-	if m != nil && m.Name != "" && !isReadOnlyHTTPMock(m) && isBucketNarrowed(ctx) && !integrations.OwnedByOpenTest(mockDb, m) {
+	if m != nil && m.Name != "" && !isReadOnlyHTTPMock(m) && isBucketNarrowed(ctx) && !isBucketRepeatableRead(ctx) && !integrations.OwnedByOpenTest(mockDb, m) {
 		_ = httpBucketWriteClaimsFor(mockDb).tryReserve(m.Name)
 	}
 	bumpHTTPRefusalCacheVersion(mockDb)
@@ -9534,7 +9570,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 	if isSessionOrConnection {
 		hadNoise := len(matchedMock.Spec.ReqBodyNoise)
 		hasNewNoise := len(updatedMock.Spec.ReqBodyNoise) > hadNoise
-		if isBucketRepeatableRead(ctx) && !hasNewNoise && isReadOnlyHTTPMock(matchedMock) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
+		if isBucketRepeatableRead(ctx) && !hasNewNoise && (isReadOnlyHTTPMock(matchedMock) || matchedMock.TestModeInfo.Consume == models.ConsumeReuse || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
 			used := *matchedMock
 			attach(&used.Spec)
 			if mockDb.MarkMockAsUsed(used) || integrations.IsRecordingUsed(origDb, matchedMock) {
@@ -9568,7 +9604,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 				updated = true
 			}
 		}
-		if !updated && !hasNewNoise && isBucketRepeatableRead(ctx) && isReadOnlyHTTPMock(matchedMock) &&
+		if !updated && !hasNewNoise && (isBucketRepeatableRead(ctx) || (isBucketNarrowed(ctx) && isReadOnlyHTTPMock(matchedMock))) &&
 			!integrations.OwnedByOpenTest(origDb, matchedMock) &&
 			!integrations.OwnRepeat(origDb) &&
 			!integrations.RefusesAnswer(origDb, matchedMock) &&
@@ -9607,7 +9643,13 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		// and neither consumed nor kept, so whichever call comes next may be
 		// served it too.
 		if !ownedBy(ctx)(matchedMock) {
-			return mockDb.MarkMockAsUsed(used)
+			if mockDb.MarkMockAsUsed(used) {
+				return true
+			}
+			return isBucketRepeatableRead(ctx) &&
+				!integrations.OwnRepeat(origDb) &&
+				!integrations.RefusesAnswer(origDb, matchedMock) &&
+				integrations.IsRecordingUsed(origDb, matchedMock)
 		}
 		// The open test's own, matched byte for byte by the exact-body pass,
 		// with stateful mocks on: the cursor that picked it advances, and it
@@ -9659,7 +9701,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 			return true
 		}
 	}
-	if isBucketRepeatableRead(ctx) && isReadOnlyHTTPMock(matchedMock) &&
+	if isBucketRepeatableRead(ctx) &&
 		!integrations.OwnedByOpenTest(origDb, matchedMock) &&
 		!integrations.OwnRepeat(origDb) &&
 		!integrations.RefusesAnswer(origDb, matchedMock) &&

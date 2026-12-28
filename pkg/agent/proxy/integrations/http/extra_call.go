@@ -427,7 +427,9 @@ func httpMockNeedsNonDateLearnedBodyMark(m *models.Mock, liveBody []byte, userBo
 	if bytes.Equal(bytes.TrimSpace(recBody), bytes.TrimSpace(liveBody)) {
 		return false
 	}
-	diffs, comparable := (httpNoiseAdapter{}).Diff(m, recBody, liveBody, userBodyNoise, nil, false, nil)
+	noMark := *m
+	noMark.Spec.ReqBodyNoise = nil
+	diffs, comparable := (httpNoiseAdapter{}).Diff(&noMark, recBody, liveBody, userBodyNoise, nil, false, nil)
 	if !comparable || len(diffs) == 0 {
 		return false
 	}

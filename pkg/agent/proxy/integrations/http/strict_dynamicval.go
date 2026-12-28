@@ -2201,7 +2201,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	var dynIx *dynamicPoolBucketIndex
 	var exactELB *equalLeafBucket
 	var exactELBKey string
-	if metaIx == nil && !transientPool {
+	if metaIx == nil && !transientPool && !isBucketNarrowed(ctx) && len(pool) > 1 {
 		// Reuse the immutable per-test/per-session exact index's equal-leaf
 		// bucket whenever an ExactView is armed so consuming recordings never
 		// forces O(N^2) rebuilds of dynamicPoolBucketIndex / equalLeafBucket.
@@ -3967,16 +3967,31 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		commit func()
 	)
 	outsidePausePicked := false
-	if !appMadeOwnOnly {
+	if !appMadeOwnOnly && h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, fits, pool) {
 		if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, fits); handled {
 			if pAct == integrations.OutsidePauseRefuse {
-				if rollbackHeader != nil {
-					rollbackHeader()
+				// Never refuse when the open test has its own unused recording
+				// sitting in unclearCands (e.g. a low-entropy UUID own bare write
+				// alongside 40 later-pause outside writes in appCands).
+				var ownUnclear []*models.Mock
+				if !isUnclear && own != nil && len(unclearCands) > 0 {
+					for _, uc := range unclearCands {
+						if uc.mock != nil && own(uc.mock) && !integrations.IsRecordingUsed(mockDb, uc.mock) {
+							ownUnclear = append(ownUnclear, uc.mock)
+						}
+					}
 				}
-				if outcome != nil {
-					outcome.outsidePauseRefused = true
+				if len(ownUnclear) > 0 {
+					fits = ownUnclear
+				} else {
+					if rollbackHeader != nil {
+						rollbackHeader()
+					}
+					if outcome != nil {
+						outcome.outsidePauseRefused = true
+					}
+					return nil, nil, false, nil
 				}
-				return nil, nil, false, nil
 			}
 			if pAct == integrations.OutsidePauseServe && pPicked != nil {
 				picked = pPicked

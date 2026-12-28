@@ -432,7 +432,15 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 		return nil
 	}
 
-	byRouteMocks := make(map[string][]*models.Mock, 8)
+	type pathKey struct {
+		kind uint8
+		path string
+	}
+	type fieldStat struct {
+		total  int
+		counts map[uint64]int
+	}
+	statsByRoute := make(map[string]map[pathKey]*fieldStat, 8)
 	seen := make(map[string]struct{}, 64)
 	addMock := func(m *models.Mock) {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
@@ -444,12 +452,31 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 			}
 			seen[m.Name] = struct{}{}
 		}
-		rp, _ := recordedStrictURL(m)
+		rp, _ := recordedURL(m.Spec.HTTPReq)
 		if rp == "" {
 			return
 		}
 		rk := string(m.Spec.HTTPReq.Method) + "\x00" + normalizeExactPath(rp)
-		byRouteMocks[rk] = append(byRouteMocks[rk], m)
+		stats := statsByRoute[rk]
+		if stats == nil {
+			stats = make(map[pathKey]*fieldStat, 8)
+			statsByRoute[rk] = stats
+		}
+		recBody := recordedBody(m.Spec.HTTPReq)
+		if len(recBody) == 0 || len(recBody) > maxWordSkeletonBodyBytes {
+			return
+		}
+		ps := prepareWordSkeleton(recBody)
+		for _, f := range ps.fields {
+			pk := pathKey{kind: ps.kind, path: f.path}
+			fs := stats[pk]
+			if fs == nil {
+				fs = &fieldStat{counts: make(map[uint64]int, 4)}
+				stats[pk] = fs
+			}
+			fs.total++
+			fs.counts[f.hash]++
+		}
 	}
 
 	var rangeCount int
@@ -486,16 +513,28 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 			}
 		}
 	}
-	if len(byRouteMocks) == 0 {
+	if len(statsByRoute) == 0 {
 		return nil
 	}
 
-	byRoute := make(map[string]map[uint64]struct{}, len(byRouteMocks))
-	for rk, list := range byRouteMocks {
-		byRoute[rk] = buildWordSkelEligibleKeys(ctx, list)
+	byRoute := make(map[string]map[uint64]struct{}, len(statsByRoute))
+	for rk, stats := range statsByRoute {
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
+		var eligible map[uint64]struct{}
+		for _, fs := range stats {
+			distinct := len(fs.counts)
+			for h, cnt := range fs.counts {
+				if wordSkelHashEligible(fs.total, distinct, cnt) {
+					if eligible == nil {
+						eligible = make(map[uint64]struct{}, 4)
+					}
+					eligible[h] = struct{}{}
+				}
+			}
+		}
+		byRoute[rk] = eligible
 	}
 
 	if againGen, okAgain := wordSkelCacheGen(mockDb); !okAgain || againGen != gen {

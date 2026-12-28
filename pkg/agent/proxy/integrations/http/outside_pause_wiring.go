@@ -39,6 +39,7 @@ type httpOutsidePauseClaimSlot struct{}
 type httpOutsidePauseClaims struct {
 	mu       sync.Mutex
 	root     integrations.MockMemDb
+	slotKey  any
 	armed    bool
 	reserved map[string]struct{}
 }
@@ -109,7 +110,11 @@ func (c *httpOutsidePauseClaims) tryReserve(name string) bool {
 	root := c.root
 	c.mu.Unlock()
 	if needArm {
-		integrations.WhenRestaged(root, httpOutsidePauseClaimSlot{}, func() {
+		key := c.slotKey
+		if key == nil {
+			key = httpOutsidePauseClaimSlot{}
+		}
+		integrations.WhenRestaged(root, key, func() {
 			c.mu.Lock()
 			c.reserved = nil
 			c.armed = false

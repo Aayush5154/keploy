@@ -712,3 +712,399 @@ func TestHTTP_R5_Audit4_OpenMarkedOwnRowNeverStealsElsewhereMarkedTenant(t *test
 		t.Fatalf("[Audit4 small-set <=256 exact unmarked] want 200 unmarked-t099, got status=%d mock=%q body=%q", cSmExact, mkSmExact, rbSmExact)
 	}
 }
+
+// TestHTTP_R5_Audit2002_PollDifferingAnswers_And_OwnWritesAAB verifies both
+// audit invariants:
+//
+//	(a) Poll on a dated or UUID key whose recordings have DIFFERENT answers
+//	    (PENDING, RUNNING, DONE) among >256 outside rows, in both gap and open
+//	    states, steps PENDING -> RUNNING -> DONE and repeats DONE thereafter.
+//	(b) Own writes A, A, B in one open test serve the second A cleanly instead
+//	    of refusing because unused own write B sits in the open test's pool.
+func TestHTTP_R5_Audit2002_PollDifferingAnswers_And_OwnWritesAAB(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	t.Run("poll_differing_answers_over_256", func(t *testing.T) {
+		const jobUID = "770e8400-e29b-41d4-a716-446655440077"
+		for _, openTest := range []bool{false, true} {
+			state := "gap"
+			if openTest {
+				state = "open"
+			}
+			t.Run(state, func(t *testing.T) {
+				outside := make([]*models.Mock, 0, 270)
+				states := []string{"PENDING", "RUNNING", "DONE"}
+				for i, st := range states {
+					outside = append(outside, makeR5ProdMock(
+						fmt.Sprintf("poll-job-%d-%s", i, st),
+						http.MethodGet,
+						"http://127.0.0.1:8097/v1/jobs/status?job_id="+jobUID+"&date=2026-12-27",
+						"", "", fmt.Sprintf(`{"job_id":%q,"state":%q}`, jobUID, st),
+						base.Add(45*time.Second+time.Duration(i)*100*time.Millisecond), false,
+					))
+				}
+				for i := 0; i < 265; i++ {
+					uid := fmt.Sprintf("770e8400-e29b-41d4-a716-44665545%04x", i)
+					outside = append(outside, makeR5ProdMock(
+						fmt.Sprintf("poll-fill-%03d", i),
+						http.MethodGet,
+						"http://127.0.0.1:8097/v1/jobs/status?job_id="+uid+"&date=2026-12-27",
+						"", "", fmt.Sprintf(`{"job_id":%q,"state":"DONE"}`, uid),
+						base.Add(46*time.Second+time.Duration(i)*5*time.Millisecond), false,
+					))
+				}
+
+				targetGap := 1
+				if openTest {
+					// Open tc-2 (after Pause 1's polls at +45s) so Pause 1 is visible.
+					targetGap = 2
+				}
+				mm := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, outside, nil, targetGap, openTest)
+				h := httpparser.New(zap.NewNop())
+
+				// Live polls with moved date (+24h) must step PENDING -> RUNNING -> DONE -> DONE.
+				liveURL := "http://127.0.0.1:8097/v1/jobs/status?job_id=" + jobUID + "&date=2026-12-28"
+				wantSeq := []string{"PENDING", "RUNNING", "DONE", "DONE"}
+				for step, wantState := range wantSeq {
+					code, mk, body := sendR5HTTP(t, h, mm, http.MethodGet, liveURL, "", "")
+					wantBody := fmt.Sprintf(`{"job_id":%q,"state":%q}`, jobUID, wantState)
+					if code != http.StatusOK || body != wantBody {
+						t.Fatalf("[%s step %d] want 200 %s, got code=%d mock=%q body=%q", state, step, wantBody, code, mk, body)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("open_own_writes_A_A_B", func(t *testing.T) {
+		outside := make([]*models.Mock, 0, 270)
+		for i := 0; i < 270; i++ {
+			uid := fmt.Sprintf("aa0e8400-e29b-41d4-a716-44665544%04x", i)
+			outside = append(outside, makeR5ProdMock(
+				fmt.Sprintf("out-write-a-%03d", i),
+				http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+				fmt.Sprintf(`{"id":%q,"op":"create","date":"2026-12-27"}`, uid),
+				`{"ok":true}`, base.Add(45*time.Second+time.Duration(i)*5*time.Millisecond), false,
+			))
+		}
+		openOwn := []*models.Mock{
+			makeR5ProdMock(
+				"own-write-a1",
+				http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+				`{"id":"bb0e8400-e29b-41d4-a716-446655440001","op":"create","date":"2026-12-27"}`,
+				`{"ok":true}`, base.Add(25*time.Second), true,
+			),
+			makeR5ProdMock(
+				"own-write-b1",
+				http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+				`{"id":"bb0e8400-e29b-41d4-a716-446655440002","op":"delete","date":"2026-12-27"}`,
+				`{"ok":true}`, base.Add(26*time.Second), true,
+			),
+		}
+
+		mm := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, outside, openOwn, 1, true)
+		h := httpparser.New(zap.NewNop())
+
+		// 1st A consumes own-write-a1; 2nd A must still be served (not refused
+		// because own-write-b1 is unused!); 3rd B consumes own-write-b1.
+		c1, mk1, _ := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+			`{"id":"cc0e8400-e29b-41d4-a716-446655440001","op":"create","date":"2026-12-28"}`)
+		if c1 != http.StatusOK || mk1 != "own-write-a1" {
+			t.Fatalf("[AAB 1st A] want 200 own-write-a1, got code=%d mock=%q", c1, mk1)
+		}
+		c2, mk2, _ := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+			`{"id":"cc0e8400-e29b-41d4-a716-446655440002","op":"create","date":"2026-12-28"}`)
+		if c2 != http.StatusOK || !strings.HasPrefix(mk2, "out-write-a-") {
+			t.Fatalf("[AAB 2nd A] want 200 out-write-a-*, got code=%d mock=%q", c2, mk2)
+		}
+		c3, mk3, _ := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+			`{"id":"cc0e8400-e29b-41d4-a716-446655440003","op":"delete","date":"2026-12-28"}`)
+		if c3 != http.StatusOK || mk3 != "own-write-b1" {
+			t.Fatalf("[AAB 3rd B] want 200 own-write-b1, got code=%d mock=%q", c3, mk3)
+		}
+	})
+
+	t.Run("open_own_bare_write_once_sent_twice_40_outside", func(t *testing.T) {
+		outside := make([]*models.Mock, 0, 40)
+		for i := 0; i < 40; i++ {
+			uid := fmt.Sprintf("dd0e8400-e29b-41d4-a716-44665544%04x", i)
+			outside = append(outside, makeR5ProdMock(
+				fmt.Sprintf("out40-write-%02d", i),
+				http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+				fmt.Sprintf(`{"id":%q,"op":"create","date":"2026-12-27"}`, uid),
+				`{"ok":true}`, base.Add(45*time.Second+time.Duration(i)*5*time.Millisecond), false,
+			))
+		}
+		openOwn := []*models.Mock{
+			makeR5ProdMock(
+				"own40-write-1",
+				http.MethodPost, "http://127.0.0.1:8097/v1/ops", "",
+				`{"id":"5e8f12a4-7b3c-4d91-a2e6-19c4b8f03a72","op":"create","date":"2026-12-27"}`,
+				`{"ok":true}`, base.Add(85*time.Second), true,
+			),
+		}
+
+		// Open tc-2 (80s..100s) after Pause 1 (45s) holding 40 outside recordings.
+		mm := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, outside, openOwn, 2, true)
+		h := httpparser.New(zap.NewNop())
+
+		// Open test sends its bare-receipt write TWICE with 40 outside
+		// recordings of the same key: must receive receipt twice (1st own,
+		// 2nd outside).
+		body1 := `{"id":"9c1a7e4b-2f6d-4a83-b5e1-74d9a2c81f30","op":"create","date":"2026-12-28"}`
+		c1, mk1, rb1 := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "", body1)
+		if c1 != http.StatusOK || rb1 != `{"ok":true}` {
+			t.Fatalf("[40-outside 1st] want 200 receipt, got code=%d mock=%q body=%q", c1, mk1, rb1)
+		}
+		c2, mk2, rb2 := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "", body1)
+		if c2 != http.StatusOK || rb2 != `{"ok":true}` {
+			t.Fatalf("[40-outside 2nd] want 200 receipt, got code=%d mock=%q body=%q", c2, mk2, rb2)
+		}
+		// 3rd call with a fresh UUID (app-made retry) also gets receipt from outside pool.
+		body3 := `{"id":"3a7d9b12-8e4c-4f61-9d2a-61e8c4b72a95","op":"create","date":"2026-12-28"}`
+		c3, mk3, rb3 := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/ops", "", body3)
+		if c3 != http.StatusOK || rb3 != `{"ok":true}` {
+			t.Fatalf("[40-outside 3rd fresh-uuid] want 200 receipt, got code=%d mock=%q body=%q", c3, mk3, rb3)
+		}
+		t.Logf("[40-outside bare write x3] 1st=%s 2nd=%s 3rd=%s", mk1, mk2, mk3)
+	})
+}
+
+// TestHTTP_R5_Mark40_EchoIDPost_1x8_200c_And_NeverRecZeroLeak mirrors the real
+// mark40 HTTP/1.1 POST /own/find cell: 40 outside recordings with ReqBodyNoise
+// on body.made + 1 startup-1900001 marked on body.id + 260 unmarked rows,
+// verifying 1x8 and 200c today's-date calls for tenant #7 return 8/8 and
+// 200/200 own-tenant7 (never 1/8 or 1/200), and 200c never-recorded UUIDs
+// NEVER leak any of the 40 foreign tenants' rows.
+func TestHTTP_R5_Mark40_EchoIDPost_1x8_200c_And_NeverRecZeroLeak(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const recDay = "2026-12-27"
+	const liveDay = "2026-12-28"
+	const startUID = "679ca37c-dcf8-4c78-a3e0-fb675dad0b83"
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	wins := []models.TestWindow{
+		{TestCase: "tc-1", Start: base.Add(20 * time.Second), End: base.Add(40 * time.Second)},
+		{TestCase: "tc-2", Start: base.Add(80 * time.Second), End: base.Add(100 * time.Second)},
+	}
+	tc1 := makeR5ProdMock("tc1-seed", http.MethodGet, "http://127.0.0.1:8097/tc/1", "", "", `{"tc":1}`, base.Add(25*time.Second), true)
+	if err := disk.Add(tc1); err != nil {
+		t.Fatal(err)
+	}
+
+	makeFind := func(name, uid string, ts time.Time, markField string) *models.Mock {
+		body := fmt.Sprintf(`{"id":%q,"made":%q,"field":"name"}`, uid, recDay)
+		resp := "own-" + uid
+		m := makeHTTPWindowMock(name, http.MethodPost, "http://127.0.0.1:8097/own/find", resp, ts)
+		m.Spec.HTTPReq.Header = map[string]string{
+			"Host":         "127.0.0.1:8097",
+			"Content-Type": "application/json",
+		}
+		m.Spec.HTTPReq.Body = body
+		m.Spec.HTTPResp.Header = map[string]string{
+			"Content-Type":   "text/plain",
+			"Content-Length": fmt.Sprintf("%d", len(resp)),
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.LifetimeDerived = true
+		m.TestModeInfo.Consume = models.ConsumeCursorSaturate
+		if markField != "" {
+			m.Spec.ReqBodyNoise = map[string][]string{markField: {}}
+		}
+		return m
+	}
+
+	poolNames := make([]string, 0, 310)
+	startMock := makeFind("startup-1900001", startUID, base.Add(5*time.Second), "body.id")
+	if err := disk.Add(startMock); err != nil {
+		t.Fatal(err)
+	}
+	poolNames = append(poolNames, startMock.Name)
+
+	var tenant7UID string
+	foreignResps := make(map[string]bool, 40)
+	for i := 0; i < 40; i++ {
+		uid := fmt.Sprintf("6068d1d9-45bd-42df-a3c0-2c45eaaa%04x", i)
+		if i == 7 {
+			tenant7UID = uid
+		}
+		foreignResps["own-"+uid] = true
+		m := makeFind(fmt.Sprintf("mark40-t%02d", i), uid, base.Add(45*time.Second+time.Duration(i)*5*time.Millisecond), "body.made")
+		if err := disk.Add(m); err != nil {
+			t.Fatal(err)
+		}
+		poolNames = append(poolNames, m.Name)
+	}
+	for i := 0; i < 260; i++ {
+		uid := fmt.Sprintf("6068d1d9-45bd-42df-a3c0-2c45bbbb%04x", i)
+		m := makeFind(fmt.Sprintf("unmarked-f%03d", i), uid, base.Add(47*time.Second+time.Duration(i)*5*time.Millisecond), "")
+		if err := disk.Add(m); err != nil {
+			t.Fatal(err)
+		}
+		poolNames = append(poolNames, m.Name)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	disk.Finalize()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 1, poolNames, false, time.Time{}, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SeedStartupCutoff(base.Add(20 * time.Second))
+	mm.SeedRecordedWindows(wins)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(24 * time.Hour), true })
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(200*time.Second))
+	mm.ServeExactWorker(poolNames)
+	mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+	mm.CloseActiveTestWindow()
+	mm.ServeExactPool("gap-1", poolNames)
+
+	h := httpparser.New(zap.NewNop())
+	wantT7 := "own-" + tenant7UID
+	t7Body := fmt.Sprintf(`{"id":%q,"made":%q,"field":"name"}`, tenant7UID, liveDay)
+
+	// 1x8 sequential: all 8 must return own-tenant7 (never 1/8).
+	for i := 0; i < 8; i++ {
+		c, _, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own/find", "", t7Body)
+		if c != http.StatusOK || strings.TrimSpace(rb) != wantT7 {
+			t.Fatalf("[mark40 1x8 step %d] want 200 %s, got code=%d body=%q", i, wantT7, c, rb)
+		}
+	}
+
+	// 200 concurrent: all 200 must return own-tenant7 (never 1/200).
+	var ok200, wrong200 atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 200; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			c, _, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own/find", "", t7Body)
+			if c == http.StatusOK && strings.TrimSpace(rb) == wantT7 {
+				ok200.Add(1)
+			} else {
+				wrong200.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if ok200.Load() != 200 || wrong200.Load() != 0 {
+		t.Fatalf("[mark40 200c] want 200/200 %s, got ok=%d wrong=%d", wantT7, ok200.Load(), wrong200.Load())
+	}
+
+	// 200 concurrent never-recorded UUIDs: ZERO foreign tenant leaks!
+	var foreignLeaks atomic.Int32
+	start2 := make(chan struct{})
+	for i := 0; i < 200; i++ {
+		uid := fmt.Sprintf("89002100-0000-4000-8000-00000000%04x", i)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start2
+			body := fmt.Sprintf(`{"id":%q,"made":%q,"field":"name"}`, uid, liveDay)
+			c, _, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/own/find", "", body)
+			if c == http.StatusOK && foreignResps[strings.TrimSpace(rb)] {
+				foreignLeaks.Add(1)
+			}
+		}()
+	}
+	close(start2)
+	wg.Wait()
+	if foreignLeaks.Load() != 0 {
+		t.Fatalf("[mark40 changed 200c] leaked %d foreign tenant rows (want 0)", foreignLeaks.Load())
+	}
+}
+
+// TestHTTP_R5_Audit7_Over4096EqualPolls_DifferentAnswers_And_EmbeddedCompactDate
+// verifies two exact-shortcut and list-digest invariants:
+//  1. 4,500 equal GET polls across 4 pauses with DIFFERENT answers called in
+//     Pause 3 MUST skip used recordings, prefer the present pause (Pause 3),
+//     and preserve recorded order past 4,096 equal recordings.
+//  2. A list item carrying an embedded compact calendar date
+//     ("sales_20261228.csv") MUST be treated as undecided by the list digest
+//     (never falsely refused a day later as "sales_20261229.csv").
+func TestHTTP_R5_Audit7_Over4096EqualPolls_DifferentAnswers_And_EmbeddedCompactDate(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+
+	t.Run("over_4096_equal_polls_different_answers_pause3", func(t *testing.T) {
+		outside := make([]*models.Mock, 0, 4500)
+		for p := 1; p <= 4; p++ {
+			pStart := base.Add(time.Duration((p-1)*60+45) * time.Second)
+			count := 1125
+			for j := 0; j < count; j++ {
+				ts := pStart.Add(time.Duration(j) * 10 * time.Millisecond)
+				ans := fmt.Sprintf(`{"pause":%d,"seq":%d}`, p, j)
+				outside = append(outside, makeR5ProdMock(
+					fmt.Sprintf("poll-p%d-%04d", p, j),
+					http.MethodGet, "http://127.0.0.1:8097/v1/outbox/poll?worker=1",
+					"", "", ans, ts, false,
+				))
+			}
+		}
+		// Replay in Pause 3 (targetGap = 3, between tc-3 and tc-4).
+		mm := buildR5MultiPauseEnv(t, base, base.Add(time.Hour), 4, outside, nil, 3, false)
+		h := httpparser.New(zap.NewNop())
+
+		for seq := 0; seq < 3; seq++ {
+			c, mk, rb := sendR5HTTP(t, h, mm, http.MethodGet, "http://127.0.0.1:8097/v1/outbox/poll?worker=1", "", "")
+			wantAns := fmt.Sprintf(`{"pause":3,"seq":%d}`, seq)
+			wantMk := fmt.Sprintf("poll-p3-%04d", seq)
+			if c != http.StatusOK || rb != wantAns || mk != wantMk {
+				t.Fatalf("[4500-poll pause3 step %d] want 200 %s %s, got code=%d mock=%q body=%q",
+					seq, wantMk, wantAns, c, mk, rb)
+			}
+		}
+	})
+
+	t.Run("list_item_embedded_compact_date_not_refused_next_day", func(t *testing.T) {
+		outside := make([]*models.Mock, 0, 270)
+		for i := 0; i < 270; i++ {
+			ts := base.Add(45*time.Second + time.Duration(i)*5*time.Millisecond)
+			m := makeR5ProdMock(
+				fmt.Sprintf("export-%03d", i),
+				http.MethodPost, "http://127.0.0.1:8097/v1/export", "",
+				`{"files":["sales_20261227.csv","summary_20261227.csv"],"region":"us"}`,
+				`{"ok":true}`, ts, false,
+			)
+			m.Spec.ReqBodyNoise = map[string][]string{"body.files[]": {}}
+			outside = append(outside, m)
+		}
+		mm := buildR5MultiPauseEnv(t, base, base.Add(24*time.Hour), 2, outside, nil, 1, false)
+		h := httpparser.New(zap.NewNop())
+
+		c, _, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/export", "",
+			`{"files":["sales_20261228.csv","summary_20261228.csv"],"region":"us"}`)
+		if c != http.StatusOK || rb != `{"ok":true}` {
+			t.Fatalf("[embedded compact date in list] want 200 receipt next day, got code=%d body=%q", c, rb)
+		}
+	})
+}

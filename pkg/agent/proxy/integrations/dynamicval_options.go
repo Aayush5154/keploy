@@ -1824,14 +1824,10 @@ func DecodeAWSChunked(raw []byte) ([]byte, bool) {
 	return nil, false
 }
 
-// indexHTTPResponse indexes resp into ks and returns bodySkipped == true iff
+// indexHTTPResponseWithMemo indexes resp into ks and returns bodySkipped == true iff
 // the response body itself was skipped or stored with an unsupported
 // Content-Encoding; response headers, stream chunks, and binary payloads are
 // always indexed.
-func indexHTTPResponse(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp) (bodySkipped bool) {
-	return indexHTTPResponseWithMemo(ks, epKey, resp, nil)
-}
-
 func indexHTTPResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTPResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {
 	for k, v := range resp.Header {
 		if isTimeResponseHeader(k) {
@@ -1883,10 +1879,6 @@ func indexHTTPResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *mode
 	return false
 }
 
-func indexHTTP2Request(ks *dynamicval.KnownSet, req *models.HTTP2Req) {
-	indexHTTP2RequestWithMemo(ks, req, nil)
-}
-
 func indexHTTP2RequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTP2Req, memo *dynamicval.ScalarTokenMemo) {
 	ks.AddRequestTokensFromText(req.URL)
 	if req.Authority != "" {
@@ -1898,10 +1890,6 @@ func indexHTTP2RequestWithMemo(ks *dynamicval.KnownSet, req *models.HTTP2Req, me
 	if req.Body != "" {
 		ks.AddRequestTokensFromText(req.Body)
 	}
-}
-
-func indexHTTP2Response(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp) {
-	indexHTTP2ResponseWithMemo(ks, epKey, resp, nil)
 }
 
 func indexHTTP2ResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.HTTP2Resp, memo *dynamicval.ScalarTokenMemo) {
@@ -1925,10 +1913,6 @@ func indexHTTP2ResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *mod
 	}
 }
 
-func indexGRPCRequest(ks *dynamicval.KnownSet, req *models.GrpcReq) {
-	indexGRPCRequestWithMemo(ks, req, nil)
-}
-
 func indexGRPCRequestWithMemo(ks *dynamicval.KnownSet, req *models.GrpcReq, memo *dynamicval.ScalarTokenMemo) {
 	for _, v := range req.Headers.PseudoHeaders {
 		memo.AddRequestScalarAndTokens(ks, v)
@@ -1944,10 +1928,6 @@ func indexGRPCRequestWithMemo(ks *dynamicval.KnownSet, req *models.GrpcReq, memo
 			ks.AddRequestTokensFromText(req.AdditionalMessages[i].DecodedData)
 		}
 	}
-}
-
-func indexGRPCResponse(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp) (bodySkipped bool) {
-	return indexGRPCResponseWithMemo(ks, epKey, resp, nil)
 }
 
 func indexGRPCResponseWithMemo(ks *dynamicval.KnownSet, epKey string, resp *models.GrpcResp, memo *dynamicval.ScalarTokenMemo) (bodySkipped bool) {

@@ -610,18 +610,6 @@ func equalColdCacheHTTPHeaders(a, b map[string]string) bool {
 	return true
 }
 
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func sameColdCacheCallShape(askedKey, ownKey, hitShape, ownSummary string) bool {
 	if askedKey != "" && ownKey != "" {
 		if askedKey == ownKey {

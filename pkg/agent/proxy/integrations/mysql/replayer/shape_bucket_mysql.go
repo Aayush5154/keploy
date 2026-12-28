@@ -1609,7 +1609,7 @@ func mysqlRunShapeBucketQuery(
 	// by exact request key BEFORE any ShapeBucketIndex build or mark handling,
 	// even when that recording carries noise marks.
 	if !atAppStart && hydrateOne != nil {
-		if exactCands := tryMySQLExactKeyBeforeShapeBucket(ctx, mockDb, req, liveSQL, liveParams, isWrite, outside, loginHash, isHidden); len(exactCands) > 0 {
+		if exactCands := tryMySQLExactKeyBeforeShapeBucket(ctx, mockDb, req, liveSQL, liveParams, isWrite, outside, loginHash, isHidden, hydrateOne); len(exactCands) > 0 {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: exactCands}
 		}
 	}
@@ -3332,11 +3332,75 @@ func mysqlRunCompoundJSONBatchedFallback(
 
 type mysqlScalarWindowCacheSlot struct{}
 
-// tryMySQLExactKeyBeforeShapeBucket looks up recordings matching the exact
-// live request key (queryIndexKey for COM_QUERY, executeParamKey for
+type mysqlExactKeyReadSlot struct{}
+
+type mysqlExactKeyReadFlight struct {
+	done     chan struct{}
+	mockName string
+	absent   bool
+}
+
+// mysqlExactKeyReadCache stores ONLY mock names (never *models.Mock) and
+// coalesces concurrent exact-key read lookups so 200 concurrent callers on a
+// 15k-copy exact key (e.g. same_between JSON lists) perform ONE single-mock
+// RangeRecordedSetByKeys lookup and hydrate that single mock by name.
+type mysqlExactKeyReadCache struct {
+	mu       sync.Mutex
+	armed    bool
+	gen      uint64
+	names    map[[32]byte]string // "" means proved absent in this view
+	inFlight map[[32]byte]*mysqlExactKeyReadFlight
+}
+
+func (c *mysqlExactKeyReadCache) arm(db integrations.MockMemDb) {
+	c.mu.Lock()
+	if c.armed {
+		c.mu.Unlock()
+		return
+	}
+	c.armed = true
+	c.mu.Unlock()
+	integrations.WhenRestaged(db, mysqlExactKeyReadSlot{}, func() {
+		c.mu.Lock()
+		c.armed = false
+		c.gen = 0
+		c.names = nil
+		c.mu.Unlock()
+	})
+}
+
+func mysqlExactKeyReadCacheKey(
+	exactKey string,
+	outside bool,
+	hasOpenWin bool,
+	openWin models.TestWindow,
+	loginHash uint64,
+) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(exactKey))
+	_, _ = h.Write([]byte{0})
+	var buf [26]byte
+	if outside {
+		buf[0] = 1
+	}
+	if hasOpenWin {
+		buf[1] = 1
+		binary.LittleEndian.PutUint64(buf[2:10], uint64(openWin.Start.UnixNano()))
+		binary.LittleEndian.PutUint64(buf[10:18], uint64(openWin.End.UnixNano()))
+	}
+	binary.LittleEndian.PutUint64(buf[18:26], loginHash)
+	_, _ = h.Write(buf[:])
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// tryMySQLExactKeyBeforeShapeBucket looks up a single recording matching the
+// exact live request key (queryIndexKey for COM_QUERY, executeParamKey for
 // COM_STMT_EXECUTE) via RangeRecordedSetByKeys BEFORE building or querying
-// ShapeBucketIndex. An equal call to a marked or unmarked recording therefore
-// resolves in O(1) without touching the shape index or scanning marked peers.
+// ShapeBucketIndex. For reads (!isWrite), a bounded name-only single-flight
+// cache coalesces concurrent callers so 200 callers on a giant exact bucket
+// decode ONE mock instead of 200*16.
 func tryMySQLExactKeyBeforeShapeBucket(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3347,6 +3411,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 	outside bool,
 	loginHash uint64,
 	isHidden func(m *models.Mock) bool,
+	hydrateOne func(name string) (*models.Mock, error),
 ) []*models.Mock {
 	if mockDb == nil || req.Header == nil || liveSQL == "" {
 		return nil
@@ -3383,9 +3448,88 @@ func tryMySQLExactKeyBeforeShapeBucket(
 		rootDb = mockDb
 	}
 	_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
+
+	var (
+		readCache  *mysqlExactKeyReadCache
+		readGen    uint64
+		readKey    [32]byte
+		readFlight *mysqlExactKeyReadFlight
+	)
+	if !isWrite && hydrateOne != nil {
+		readKey = mysqlExactKeyReadCacheKey(exactKey, outside, hasOpenWin, openWin, loginHash)
+		if gen, okGen := mysqlKnownSetKey(rootDb); okGen && gen != 0 && integrations.KeptGeneration(gen) {
+			if raw, kept := integrations.Keep(rootDb, mysqlExactKeyReadSlot{}, func() any {
+				return &mysqlExactKeyReadCache{}
+			}); kept {
+				if rc, okRC := raw.(*mysqlExactKeyReadCache); okRC && rc != nil {
+					readCache = rc
+					readGen = gen
+					rc.arm(rootDb)
+					for {
+						rc.mu.Lock()
+						if rc.gen != gen {
+							rc.gen = gen
+							rc.names = nil
+						}
+						if rc.names != nil {
+							if cachedName, hit := rc.names[readKey]; hit {
+								rc.mu.Unlock()
+								if cachedName == "" {
+									return nil
+								}
+								if m, herr := hydrateOne(cachedName); herr == nil && m != nil {
+									return []*models.Mock{m}
+								}
+								return nil
+							}
+						}
+						if fl := rc.inFlight[readKey]; fl != nil {
+							rc.mu.Unlock()
+							if ctx == nil {
+								<-fl.done
+							} else {
+								select {
+								case <-fl.done:
+								case <-ctx.Done():
+									return nil
+								}
+							}
+							if fl.absent {
+								return nil
+							}
+							if fl.mockName != "" {
+								if m, herr := hydrateOne(fl.mockName); herr == nil && m != nil {
+									return []*models.Mock{m}
+								}
+								return nil
+							}
+							continue
+						}
+						if rc.inFlight == nil {
+							rc.inFlight = make(map[[32]byte]*mysqlExactKeyReadFlight, 8)
+						}
+						readFlight = &mysqlExactKeyReadFlight{done: make(chan struct{})}
+						rc.inFlight[readKey] = readFlight
+						rc.mu.Unlock()
+						break
+					}
+					defer func() {
+						readCache.mu.Lock()
+						if readCache.inFlight[readKey] == readFlight {
+							delete(readCache.inFlight, readKey)
+						}
+						close(readFlight.done)
+						readCache.mu.Unlock()
+					}()
+				}
+			}
+		}
+	}
+
 	sg, hasSG := mockDb.(integrations.StagingGenerations)
-	const maxExact = 16
-	var out []*models.Mock
+	const maxWriteSpentSkips = 32
+	var found *models.Mock
+	spentSkipped := 0
 	seen := make(map[string]struct{}, 4)
 	usedIdx, err := integrations.RangeRecordedSetByKeys(rootDb, models.MySQL, []string{exactKey}, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
@@ -3401,7 +3545,8 @@ func tryMySQLExactKeyBeforeShapeBucket(
 					isMySQLMockServedInReplay(mockDb, name) ||
 					mysqlStoreOutsideUsed(mockDb, name) ||
 					(hasSG && sg.MockSpent(name)) {
-					return true
+					spentSkipped++
+					return spentSkipped < maxWriteSpentSkips
 				}
 			}
 			if !outside {
@@ -3442,13 +3587,42 @@ func tryMySQLExactKeyBeforeShapeBucket(
 				return true
 			}
 		}
-		out = append(out, m)
-		return len(out) < maxExact
+		found = m
+		return false
 	})
-	if err != nil || !usedIdx || len(out) == 0 {
+	if err != nil || !usedIdx {
 		return nil
 	}
-	return out
+	if found == nil {
+		if readCache != nil && readFlight != nil {
+			readFlight.absent = true
+			readCache.mu.Lock()
+			if readCache.gen == readGen {
+				if readCache.names == nil {
+					readCache.names = make(map[[32]byte]string, 8)
+				}
+				if len(readCache.names) < 256 {
+					readCache.names[readKey] = ""
+				}
+			}
+			readCache.mu.Unlock()
+		}
+		return nil
+	}
+	if readCache != nil && readFlight != nil && found.Name != "" {
+		readFlight.mockName = found.Name
+		readCache.mu.Lock()
+		if readCache.gen == readGen {
+			if readCache.names == nil {
+				readCache.names = make(map[[32]byte]string, 8)
+			}
+			if len(readCache.names) < 256 {
+				readCache.names[readKey] = found.Name
+			}
+		}
+		readCache.mu.Unlock()
+	}
+	return []*models.Mock{found}
 }
 
 func mysqlSlotInIntSlice(xs []int, p int) bool {

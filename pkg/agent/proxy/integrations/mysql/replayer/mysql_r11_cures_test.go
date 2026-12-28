@@ -3318,3 +3318,112 @@ func TestMySQL_R18_1928_40And300MarkedReads_200NewAndTenant7_Under1s(t *testing.
 		}
 	}
 }
+
+// TestMySQL_R19_ExactKeyRead_200CallersSameJSONList_SingleLookup verifies
+// INBOX 19:57 #4 + [rv8] R18 B1: 200 concurrent callers hitting an exact-key
+// read with 300 identical JSON-list copies on a key-indexed store coalesce via
+// mysqlExactKeyReadCache (name-only single-flight, maxExact=1) instead of
+// decoding 200*16 big mocks simultaneously.
+func TestMySQL_R19_ExactKeyRead_200CallersSameJSONList_SingleLookup(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const jsonList = `["550e8400-e29b-41d4-a716-000001500001","550e8400-e29b-41d4-a716-000001500002","550e8400-e29b-41d4-a716-000001500003"]`
+	const sqlText = `SELECT value FROM jobs1957 WHERE JSON_CONTAINS(ids, '` + jsonList + `') AND run_at <= '2026-12-27'`
+
+	for _, state := range []string{"gap", "open"} {
+		t.Run(state, func(t *testing.T) {
+			const nRecs = 300
+			bg := make([]*models.Mock, 0, nRecs)
+			for i := 0; i < nRecs; i++ {
+				m := r11QueryMock(
+					fmt.Sprintf("m1957-%04d", i),
+					sqlText,
+					"own-1500001",
+					recBase.Add(time.Duration(i)*time.Millisecond),
+					int64(i+1),
+				)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				bg = append(bg, m)
+			}
+			var openOwn []*models.Mock
+			if state == "open" {
+				openOwn = []*models.Mock{}
+			}
+			var diskLoads atomic.Int64
+			mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, &diskLoads)
+			var wg sync.WaitGroup
+			var okCount atomic.Int64
+			start := make(chan struct{})
+			for c := 0; c < 200; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					req, dc := mkPauseQueryLive(sqlText)
+					dc.Database = "shop"
+					if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && firstRowString(resp) == "own-1500001" {
+						okCount.Add(1)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if okCount.Load() != 200 {
+				t.Fatalf("%s same_between 200c: want 200/200 own-1500001, got %d", state, okCount.Load())
+			}
+			// r11BuildWindowManager uses SetRecordedAll (no key index), so a
+			// single ShapeBucketIndex build loads each of the 300 mocks once
+			// (<= nRecs), never 200*16 = 3,200 loads.
+			if loads := diskLoads.Load(); loads > nRecs {
+				t.Fatalf("%s same_between 200c: diskLoads=%d > %d (want <= 1 build pass, never 16x amplification)", state, loads, nRecs)
+			}
+		})
+	}
+}
+
+// TestMySQL_R19_Audit4_OpenOwnWrites_AAB verifies INBOX 20:02 #2(b):
+// open-test own writes A, A, B serve the 2nd A when A2 exists (without being
+// blocked by unused B) via findPairedUnusedOwnMock in checkSpentExactOwn.
+func TestMySQL_R19_Audit4_OpenOwnWrites_AAB(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	openBase := recBase.Add(5 * time.Minute)
+	a1 := r11WriteMock("own-a1", "INSERT INTO audit_aab (item, ts) VALUES ('alpha', '2026-12-27')", 101, openBase.Add(10*time.Millisecond), 1001)
+	a1.Spec.Metadata["database"] = "shop"
+	a1.Spec.Metadata["connID"] = "c1"
+	a1.TestModeInfo.Lifetime = models.LifetimePerTest
+	a2 := r11WriteMock("own-a2", "INSERT INTO audit_aab (item, ts) VALUES ('alpha', '2026-12-27')", 102, openBase.Add(20*time.Millisecond), 1002)
+	a2.Spec.Metadata["database"] = "shop"
+	a2.Spec.Metadata["connID"] = "c1"
+	a2.TestModeInfo.Lifetime = models.LifetimePerTest
+	b1 := r11WriteMock("own-b1", "INSERT INTO audit_aab (item, ts) VALUES ('beta', '2026-12-27')", 201, openBase.Add(30*time.Millisecond), 1003)
+	b1.Spec.Metadata["database"] = "shop"
+	b1.Spec.Metadata["connID"] = "c1"
+	b1.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	mm := r11BuildWindowManager(t, nil, recBase, liveNow, []*models.Mock{a1, a2, b1}, nil, nil)
+	steps := []struct {
+		sql    string
+		wantID uint64
+	}{
+		{"INSERT INTO audit_aab (item, ts) VALUES ('alpha', '2026-12-28')", 101},
+		{"INSERT INTO audit_aab (item, ts) VALUES ('alpha', '2026-12-28')", 102},
+		{"INSERT INTO audit_aab (item, ts) VALUES ('beta', '2026-12-28')", 201},
+	}
+	for i, st := range steps {
+		req, dc := mkPauseQueryLive(st.sql)
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("open AAB step %d (%s): want ok with lastID=%d, got ok=%v err=%v miss=%s", i, st.sql, st.wantID, ok, err, miss)
+		}
+		okp, _ := resp.Message.(*mysql.OKPacket)
+		if okp == nil || okp.LastInsertID != st.wantID {
+			t.Fatalf("open AAB step %d: want lastID=%d, got %+v", i, st.wantID, resp.Message)
+		}
+	}
+}

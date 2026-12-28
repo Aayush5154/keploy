@@ -3372,6 +3372,8 @@ func (c *mysqlExactKeyReadCache) arm(db integrations.MockMemDb) {
 func mysqlExactKeyReadCacheKey(
 	exactKey string,
 	outside bool,
+	hasCurPause bool,
+	curPause int,
 	hasOpenWin bool,
 	openWin models.TestWindow,
 	loginHash uint64,
@@ -3379,7 +3381,7 @@ func mysqlExactKeyReadCacheKey(
 	h := sha256.New()
 	_, _ = h.Write([]byte(exactKey))
 	_, _ = h.Write([]byte{0})
-	var buf [26]byte
+	var buf [35]byte
 	if outside {
 		buf[0] = 1
 	}
@@ -3389,18 +3391,28 @@ func mysqlExactKeyReadCacheKey(
 		binary.LittleEndian.PutUint64(buf[10:18], uint64(openWin.End.UnixNano()))
 	}
 	binary.LittleEndian.PutUint64(buf[18:26], loginHash)
+	if hasCurPause {
+		buf[26] = 1
+		binary.LittleEndian.PutUint64(buf[27:35], uint64(curPause))
+	}
 	_, _ = h.Write(buf[:])
 	var sum [32]byte
 	h.Sum(sum[:0])
 	return sum
 }
 
-// tryMySQLExactKeyBeforeShapeBucket looks up a single recording matching the
-// exact live request key (queryIndexKey for COM_QUERY, executeParamKey for
+// tryMySQLExactKeyBeforeShapeBucket looks up a recording matching the exact
+// live request key (queryIndexKey for COM_QUERY, executeParamKey for
 // COM_STMT_EXECUTE) via RangeRecordedSetByKeys BEFORE building or querying
-// ShapeBucketIndex. For reads (!isWrite), a bounded name-only single-flight
-// cache coalesces concurrent callers so 200 callers on a giant exact bucket
-// decode ONE mock instead of 200*16.
+// ShapeBucketIndex. For reads (!isWrite):
+//   - A zero-decode key scan counts matching names first; giant exact groups
+//     (>64 copies, e.g. 4,500+ outbox polls across gaps) return nil immediately
+//     with zero mock decodes so ShapeBucketIndex serves current-gap unused
+//     recordings in recorded order.
+//   - Small exact groups (<=64 copies) skip used recordings, prefer the
+//     present pause, and repeat the last spent copy only after all copies are
+//     used; only a sole copy (len==1) is cached in mysqlExactKeyReadCache so
+//     multi-copy polls advance A1, A2, A3 instead of pinning A1.
 func tryMySQLExactKeyBeforeShapeBucket(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3447,7 +3459,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 	if rootDb == nil {
 		rootDb = mockDb
 	}
-	_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
+	curPause, sched, hasCurPause, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
 
 	var (
 		readCache  *mysqlExactKeyReadCache
@@ -3456,7 +3468,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 		readFlight *mysqlExactKeyReadFlight
 	)
 	if !isWrite && hydrateOne != nil {
-		readKey = mysqlExactKeyReadCacheKey(exactKey, outside, hasOpenWin, openWin, loginHash)
+		readKey = mysqlExactKeyReadCacheKey(exactKey, outside, hasCurPause, curPause, hasOpenWin, openWin, loginHash)
 		if gen, okGen := mysqlKnownSetKey(rootDb); okGen && gen != 0 && integrations.KeptGeneration(gen) {
 			if raw, kept := integrations.Keep(rootDb, mysqlExactKeyReadSlot{}, func() any {
 				return &mysqlExactKeyReadCache{}
@@ -3527,6 +3539,165 @@ func tryMySQLExactKeyBeforeShapeBucket(
 	}
 
 	sg, hasSG := mockDb.(integrations.StagingGenerations)
+	isUsed := func(name string) bool {
+		return name != "" && (isMySQLOutsideUsedByEitherLedger(mockDb, name) ||
+			isMySQLMockServedInReplay(mockDb, name) ||
+			mysqlStoreOutsideUsed(mockDb, name) ||
+			(hasSG && sg.MockSpent(name)))
+	}
+	validExactMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+			return false
+		}
+		if isHidden != nil && isHidden(m) {
+			return false
+		}
+		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+			return false
+		}
+		if mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
+			return false
+		}
+		r := m.Spec.MySQLRequests[0]
+		if r.Header == nil || r.Header.Type != req.Header.Type {
+			return false
+		}
+		if req.Header.Type == comQuery {
+			rqp, ok := r.Message.(*mysql.QueryPacket)
+			if !ok || rqp == nil || sqlStatementIdentity(rqp.Query) != id {
+				return false
+			}
+		} else if foldKey(sqlStatementIdentity(r.StoredQuery())) != stmtFold {
+			return false
+		}
+		if loginHash != 0 {
+			recDB, recUser := mysqlRecordedDBAndUser(m)
+			if recLogin := mysqlShapeBucketLoginHash(recDB, recUser); recLogin != 0 && recLogin != loginHash {
+				return false
+			}
+		}
+		return true
+	}
+
+	if !isWrite {
+		const maxExactReadKeys = 64
+		seen := make(map[string]struct{}, 8)
+		readNames := make([]string, 0, 8)
+		tooManyReads := false
+		usedIdx, err := integrations.RangeRecordedSetByKeys(rootDb, models.MySQL, []string{exactKey}, func(name string, _ func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			if name == "" {
+				return true
+			}
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+			if !outside {
+				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+					return true
+				}
+			}
+			readNames = append(readNames, name)
+			if len(readNames) > maxExactReadKeys {
+				tooManyReads = true
+				return false
+			}
+			return true
+		})
+		if err != nil || !usedIdx {
+			return nil
+		}
+		if tooManyReads || len(readNames) == 0 {
+			if readCache != nil && readFlight != nil {
+				readFlight.absent = true
+				readCache.mu.Lock()
+				if readCache.gen == readGen {
+					if readCache.names == nil {
+						readCache.names = make(map[[32]byte]string, 8)
+					}
+					if len(readCache.names) < 256 {
+						readCache.names[readKey] = ""
+					}
+				}
+				readCache.mu.Unlock()
+			}
+			return nil
+		}
+		var (
+			curGapUnused *models.Mock
+			anyGapUnused *models.Mock
+			lastSpent    *models.Mock
+		)
+		for _, name := range readNames {
+			if ctx != nil && ctx.Err() != nil {
+				return nil
+			}
+			m, herr := hydrateOne(name)
+			if herr != nil || !validExactMock(m) {
+				continue
+			}
+			if !isUsed(m.Name) {
+				if outside && hasCurPause && sched != nil {
+					if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
+						curGapUnused = m
+						break
+					}
+					if anyGapUnused == nil {
+						anyGapUnused = m
+					}
+				} else {
+					anyGapUnused = m
+					break
+				}
+			} else {
+				lastSpent = m
+			}
+		}
+		found := curGapUnused
+		if found == nil {
+			found = anyGapUnused
+		}
+		if found == nil {
+			found = lastSpent
+		}
+		if found == nil {
+			if readCache != nil && readFlight != nil {
+				readFlight.absent = true
+				readCache.mu.Lock()
+				if readCache.gen == readGen {
+					if readCache.names == nil {
+						readCache.names = make(map[[32]byte]string, 8)
+					}
+					if len(readCache.names) < 256 {
+						readCache.names[readKey] = ""
+					}
+				}
+				readCache.mu.Unlock()
+			}
+			return nil
+		}
+		// Only cache a sole exact recording (len(readNames)==1) so multi-copy
+		// reads (A1, A2, A3) never pin a spent copy in cache.
+		if len(readNames) == 1 && readCache != nil && readFlight != nil && found.Name != "" {
+			readFlight.mockName = found.Name
+			readCache.mu.Lock()
+			if readCache.gen == readGen {
+				if readCache.names == nil {
+					readCache.names = make(map[[32]byte]string, 8)
+				}
+				if len(readCache.names) < 256 {
+					readCache.names[readKey] = found.Name
+				}
+			}
+			readCache.mu.Unlock()
+		}
+		return []*models.Mock{found}
+	}
+
 	const maxWriteSpentSkips = 32
 	var found *models.Mock
 	spentSkipped := 0
@@ -3540,14 +3711,9 @@ func tryMySQLExactKeyBeforeShapeBucket(
 				return true
 			}
 			seen[name] = struct{}{}
-			if isWrite {
-				if isMySQLOutsideUsedByEitherLedger(mockDb, name) ||
-					isMySQLMockServedInReplay(mockDb, name) ||
-					mysqlStoreOutsideUsed(mockDb, name) ||
-					(hasSG && sg.MockSpent(name)) {
-					spentSkipped++
-					return spentSkipped < maxWriteSpentSkips
-				}
+			if isUsed(name) {
+				spentSkipped++
+				return spentSkipped < maxWriteSpentSkips
 			}
 			if !outside {
 				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
@@ -3557,70 +3723,14 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			}
 		}
 		m, lerr := load()
-		if lerr != nil || m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+		if lerr != nil || !validExactMock(m) {
 			return true
-		}
-		if isHidden != nil && isHidden(m) {
-			return true
-		}
-		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
-			return true
-		}
-		if mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
-			return true
-		}
-		r := m.Spec.MySQLRequests[0]
-		if r.Header == nil || r.Header.Type != req.Header.Type {
-			return true
-		}
-		if req.Header.Type == comQuery {
-			rqp, ok := r.Message.(*mysql.QueryPacket)
-			if !ok || rqp == nil || sqlStatementIdentity(rqp.Query) != id {
-				return true
-			}
-		} else if foldKey(sqlStatementIdentity(r.StoredQuery())) != stmtFold {
-			return true
-		}
-		if loginHash != 0 {
-			recDB, recUser := mysqlRecordedDBAndUser(m)
-			if recLogin := mysqlShapeBucketLoginHash(recDB, recUser); recLogin != 0 && recLogin != loginHash {
-				return true
-			}
 		}
 		found = m
 		return false
 	})
-	if err != nil || !usedIdx {
+	if err != nil || !usedIdx || found == nil {
 		return nil
-	}
-	if found == nil {
-		if readCache != nil && readFlight != nil {
-			readFlight.absent = true
-			readCache.mu.Lock()
-			if readCache.gen == readGen {
-				if readCache.names == nil {
-					readCache.names = make(map[[32]byte]string, 8)
-				}
-				if len(readCache.names) < 256 {
-					readCache.names[readKey] = ""
-				}
-			}
-			readCache.mu.Unlock()
-		}
-		return nil
-	}
-	if readCache != nil && readFlight != nil && found.Name != "" {
-		readFlight.mockName = found.Name
-		readCache.mu.Lock()
-		if readCache.gen == readGen {
-			if readCache.names == nil {
-				readCache.names = make(map[[32]byte]string, 8)
-			}
-			if len(readCache.names) < 256 {
-				readCache.names[readKey] = found.Name
-			}
-		}
-		readCache.mu.Unlock()
 	}
 	return []*models.Mock{found}
 }
@@ -3678,7 +3788,7 @@ func mysqlMarkedReadFitsUnmarkedSlots(
 		if ls.Class == integrations.ShapeBucketSlotDate || rs.Class == integrations.ShapeBucketSlotDate || isCal {
 			recAt := models.PlaceOf(m)
 			if recAt.IsZero() || baseOpts.Now.IsZero() {
-				return false
+				continue
 			}
 			cOpts := baseOpts
 			cOpts.RecordedAt = recAt
@@ -3693,7 +3803,17 @@ func mysqlMarkedReadFitsUnmarkedSlots(
 		if ls.Class == integrations.ShapeBucketSlotUnsafe || rs.Class == integrations.ShapeBucketSlotUnsafe {
 			continue
 		}
-		return false
+		if ls.Class == integrations.ShapeBucketSlotUUID || rs.Class == integrations.ShapeBucketSlotUUID {
+			return false
+		}
+		cOpts := baseOpts
+		cOpts.RecordedAt = models.PlaceOf(m)
+		cOpts.FieldName = ls.FieldName
+		cOpts.ClockZonePinReadOnly = true
+		v, _, _ := dynamicval.MatchFieldValueVerdict(cOpts.FieldName, rv, lv, cOpts)
+		if v == dynamicval.VerdictDifferent {
+			return false
+		}
 	}
 	return true
 }
@@ -4056,7 +4176,7 @@ func mysqlRunScalarWindowBatchedFallback(
 			if ls.Class == integrations.ShapeBucketSlotDate || rs.Class == integrations.ShapeBucketSlotDate {
 				recAt := models.PlaceOf(m)
 				if recAt.IsZero() || baseOpts.Now.IsZero() {
-					return false
+					continue
 				}
 				cOpts := baseOpts
 				cOpts.RecordedAt = recAt
@@ -4071,7 +4191,7 @@ func mysqlRunScalarWindowBatchedFallback(
 			if calSlotSet[p] {
 				recAt := models.PlaceOf(m)
 				if recAt.IsZero() || baseOpts.Now.IsZero() {
-					return false
+					continue
 				}
 				cOpts := baseOpts
 				cOpts.RecordedAt = recAt
@@ -4089,7 +4209,17 @@ func mysqlRunScalarWindowBatchedFallback(
 			if isWrite && len(scope.shapeNoise) > 0 && mysqlShapeNoiseCoversSlot(scope.shapeNoise, isQueryReq, p) {
 				continue
 			}
-			return false
+			if !isWrite && (ls.Class == integrations.ShapeBucketSlotUUID || rs.Class == integrations.ShapeBucketSlotUUID) {
+				return false
+			}
+			cOpts := baseOpts
+			cOpts.RecordedAt = models.PlaceOf(m)
+			cOpts.FieldName = ls.FieldName
+			cOpts.ClockZonePinReadOnly = true
+			v, _, _ := dynamicval.MatchFieldValueVerdict(cOpts.FieldName, rv, lv, cOpts)
+			if v == dynamicval.VerdictDifferent {
+				return false
+			}
 		}
 		if matchedCount >= capCandidates {
 			capHit = true

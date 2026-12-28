@@ -383,7 +383,8 @@ func updateMySQLBgWriteShapeMeta(meta *mysqlBgWriteShapeMeta, k mysqlBgWriteShap
 		if meta.allEqualOK && !mysqlWriteAnswersEqualIgnoringReceipt(prevRef, m) {
 			meta.allEqualOK = false
 		}
-		if meta.allSameAuth && (m.Spec.Metadata["database"] != meta.refDB || m.Spec.Metadata["user"] != meta.refUser || m.Spec.Metadata["connID"] != meta.refConn) {
+		sameConn := (meta.refDB != "" || meta.refUser != "") || m.Spec.Metadata["connID"] == meta.refConn
+		if meta.allSameAuth && (m.Spec.Metadata["database"] != meta.refDB || m.Spec.Metadata["user"] != meta.refUser || !sameConn) {
 			meta.allSameAuth = false
 		}
 	}
@@ -600,7 +601,7 @@ func (idx *mysqlBgWriteIndex) ensureShapeBuilt(ctx context.Context, mockDb integ
 		}
 		if usedIdx && keyErr == nil {
 			idx.mu.Lock()
-			if setKey != 0 && idx.setKey != 0 && idx.setKey != setKey {
+			if idx.setKey != setKey {
 				idx.resetLocked()
 			}
 			idx.setKey = setKey

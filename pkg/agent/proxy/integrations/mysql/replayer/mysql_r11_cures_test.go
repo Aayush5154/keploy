@@ -112,8 +112,9 @@ func r11BuildWindowManager(t *testing.T, bg []*models.Mock, recBase, liveNow tim
 			})
 		})
 	})
-	mm.SetRecordedOfKind(disk.RangeKind)
 	mm.SetRecordingSource(countedKeys)
+	mm.SetAppStartRecordingSource(countedKeys)
+	mm.SetRecordedOfKind(disk.RangeKind)
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
 	ks := dynamicval.NewKnownSet()
 	ks.Freeze()
@@ -3425,5 +3426,288 @@ func TestMySQL_R19_Audit4_OpenOwnWrites_AAB(t *testing.T) {
 		if okp == nil || okp.LastInsertID != st.wantID {
 			t.Fatalf("open AAB step %d: want lastID=%d, got %+v", i, st.wantID, resp.Message)
 		}
+	}
+}
+
+// TestMySQL_R20_CC1_Blocker_GiantEqualReadAcrossGaps_Parity reproduces the cc1
+// blocker in delta-mysql-6c7873ec.md: 4,500 equal outbox polls across 4 gaps
+// (1,125/gap) where unused leftovers remain in gap 1 and gap 3 holds distinct
+// event rows. Calling in gap 3 must serve gap 3's recordings in order (never
+// pinned to gap 1's oldest recording) and match the full path by answer/name.
+func TestMySQL_R20_CC1_Blocker_GiantEqualReadAcrossGaps_Parity(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const sqlText = "SELECT id, payload FROM outbox WHERE sent=0 ORDER BY id LIMIT 100"
+
+	// Four test windows T1..T4, producing four gaps after T1, T2, T3, T4.
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+	}
+	gapStarts := []time.Time{
+		t0.Add(2 * time.Minute),  // gap 1 (after T1)
+		t0.Add(12 * time.Minute), // gap 2 (after T2)
+		t0.Add(22 * time.Minute), // gap 3 (after T3)
+		t0.Add(32 * time.Minute), // gap 4 (after T4)
+	}
+
+	buildMocks := func() []*models.Mock {
+		// 4,500 equal reads across 4 gaps (> 4,096 giant threshold):
+		// gap 1 has 1,500 unused leftovers, gap 2 has 0 (already drained so
+		// neither fast nor full prefers prev-gap over gap 3), gap 3 has 1,500
+		// recordings with distinct row names, gap 4 has 1,500 recordings.
+		counts := []int{1500, 0, 1500, 1500}
+		out := make([]*models.Mock, 0, 4500)
+		var seq int64 = 1
+		for g, cnt := range counts {
+			for i := 0; i < cnt; i++ {
+				mockName := fmt.Sprintf("outbox-g%d-%04d", g+1, i)
+				m := r11QueryMock(
+					mockName,
+					sqlText,
+					mockName, // row value == exact recording name for direct name-level parity
+					gapStarts[g].Add(time.Duration(i)*time.Millisecond),
+					seq,
+				)
+				seq++
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	runMode := func(fastPath bool) []string {
+		mocks := buildMocks()
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+
+		if fastPath {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(64 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			bgNames := make([]string, 0, len(mocks))
+			for i, m := range mocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add %d: %v", i, err)
+				}
+				bgNames = append(bgNames, m.Name)
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+			pw, err := proxy.NewExactPoolWindow(disk, 64<<10, bgNames, false, t0, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewExactPoolWindow: %v", err)
+			}
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		} else {
+			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+		}
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		// Advance to gap 3 (after T3), leaving all gap 1 & gap 2 recordings unused.
+		bgNamesAll := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			bgNamesAll = append(bgNamesAll, m.Name)
+		}
+		for _, tc := range []struct {
+			name string
+			end  time.Time
+		}{
+			{"T1", windows[0].End},
+			{"T2", windows[1].End},
+			{"T3", windows[2].End},
+		} {
+			mm.ServeExactTest(tc.name, nil)
+			mm.ReleaseExactTest(tc.name, tc.end)
+		}
+		mm.ServeExactPool("gap3", bgNamesAll)
+
+		got := make([]string, 0, 3)
+		for step := 0; step < 3; step++ {
+			req, dc := mkPauseQueryLive(sqlText)
+			dc.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("fastPath=%v step %d: want ok, got ok=%v err=%v miss=%s", fastPath, step, ok, err, miss)
+			}
+			got = append(got, firstRowString(resp))
+		}
+		return got
+	}
+
+	fastGot := runMode(true)
+	fullGot := runMode(false)
+	want := []string{"outbox-g3-0000", "outbox-g3-0001", "outbox-g3-0002"}
+	for i := range want {
+		if fastGot[i] != want[i] {
+			t.Fatalf("fast path step %d: got recording %q, want %q (all fast=%v full=%v)", i, fastGot[i], want[i], fastGot, fullGot)
+		}
+		if fastGot[i] != fullGot[i] {
+			t.Fatalf("parity mismatch step %d: fast=%q full=%q (all fast=%v full=%v)", i, fastGot[i], fullGot[i], fastGot, fullGot)
+		}
+	}
+}
+
+// TestMySQL_R20_CC1_SmallExactRead_AdvancesAndRepeatsLast verifies that when
+// an exact read has multiple (<= 64) copies with different answers (A1, A2, A3),
+// tryMySQLExactKeyBeforeShapeBucket does NOT pin A1: it advances A1, A2, A3
+// and repeats A3 once all copies are spent, matching the full path, and
+// refuses a never-recorded d2 after d1, d1.
+func TestMySQL_R20_CC1_SmallExactRead_AdvancesAndRepeatsLast(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const sqlD1 = "SELECT status FROM jobs_poll_r20 WHERE id = '550e8400-e29b-41d4-a716-000002000001' AND day = '2026-12-27'"
+	const sqlD2 = "SELECT status FROM jobs_poll_r20 WHERE id = '550e8400-e29b-41d4-a716-000002000001' AND day = '2026-12-20'"
+
+	buildBG := func() []*models.Mock {
+		answers := []string{"pending", "running", "done"}
+		bg := make([]*models.Mock, 0, len(answers)+350)
+		for i, ans := range answers {
+			m := r11QueryMock(
+				fmt.Sprintf("poll-d1-%d", i+1),
+				sqlD1,
+				ans,
+				recBase.Add(time.Duration(i+1)*time.Millisecond),
+				int64(i+1),
+			)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			bg = append(bg, m)
+		}
+		// Add filler of the same shape so the shape bucket stays giant-eligible.
+		for i := 0; i < 350; i++ {
+			q := fmt.Sprintf("SELECT status FROM jobs_poll_r20 WHERE id = '%s' AND day = '2026-12-27'", r11UUID(9000+i))
+			m := r11QueryMock(fmt.Sprintf("poll-fill-%04d", i), q, "other", recBase.Add(time.Duration(100+i)*time.Millisecond), int64(100+i))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			bg = append(bg, m)
+		}
+		return bg
+	}
+
+	mm := r11BuildWindowManager(t, buildBG(), recBase, liveNow, nil, nil, nil)
+	want := []string{"pending", "running", "done", "done", "done"}
+	for i, w := range want {
+		req, dc := mkPauseQueryLive(sqlD1)
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("poll step %d: want %q, got ok=%v err=%v miss=%s", i, w, ok, err, miss)
+		}
+		if got := firstRowString(resp); got != w {
+			t.Fatalf("poll step %d: got %q, want %q", i, got, w)
+		}
+	}
+	// Never-recorded date d2 must be refused.
+	req2, dc2 := mkPauseQueryLive(sqlD2)
+	dc2.Database = "shop"
+	if resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err2 != nil || ok2 {
+		t.Fatalf("d2 after d1: want refused, got ok=%v err=%v resp=%q", ok2, err2, firstRowString(resp2))
+	}
+}
+
+// TestMySQL_R20_CC1_MarkedRead_DynamicPlainAndZeroTime_NotRefused verifies that
+// mysqlMarkedReadFitsUnmarkedSlots and mysqlRunScalarWindowBatchedFallback do
+// not refuse a marked read on missing recorded timestamp or a dynamic unmarked
+// value without consulting dynamicval, while still refusing a never-recorded UUID.
+func TestMySQL_R20_CC1_MarkedRead_DynamicPlainAndZeroTime_NotRefused(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	recUUID := r11UUID(2010001)
+	missUUID := r11UUID(2099999)
+
+	bg := make([]*models.Mock, 0, 45)
+	for i := 0; i < 40; i++ {
+		u := r11UUID(2010001 + i)
+		q := fmt.Sprintf("SELECT val FROM marked_r20 WHERE id = '%s' AND run_at <= '2026-12-27'", u)
+		m := r11QueryMock(fmt.Sprintf("mk-r20-%03d", i), q, fmt.Sprintf("own-%d", 2010001+i), recBase.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.1": nil}
+		bg = append(bg, m)
+	}
+	mm := r11BuildWindowManager(t, bg, recBase, liveNow, nil, nil, nil)
+	// Clear app clock so baseOpts.Now.IsZero() is exercised on marked reads:
+	// mysqlMarkedReadFitsUnmarkedSlots and mysqlRunScalarWindowBatchedFallback
+	// must NOT refuse solely because the clock is unavailable.
+	mm.SetAppClock(nil)
+
+	// Target marked recording with today's date must still answer even with no app clock.
+	liveQ := fmt.Sprintf("SELECT val FROM marked_r20 WHERE id = '%s' AND run_at <= '2026-12-28'", recUUID)
+	req, dc := mkPauseQueryLive(liveQ)
+	dc.Database = "shop"
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+	if err != nil || !ok || firstRowString(resp) != "own-2010001" {
+		t.Fatalf("marked read with zero clock: want own-2010001, got ok=%v err=%v row=%q miss=%s", ok, err, firstRowString(resp), miss)
+	}
+
+	// Never-recorded UUID must still be refused.
+	missQ := fmt.Sprintf("SELECT val FROM marked_r20 WHERE id = '%s' AND run_at <= '2026-12-28'", missUUID)
+	reqM, dcM := mkPauseQueryLive(missQ)
+	dcM.Database = "shop"
+	if respM, okM, _, errM := replayer.MatchForTest(ctx, zap.NewNop(), reqM, mm, dcM); errM != nil || okM {
+		t.Fatalf("never-recorded UUID on marked read: want refused, got ok=%v err=%v row=%q", okM, errM, firstRowString(respM))
+	}
+}
+
+// TestMySQL_R20_MeasureBgWriteReloadLatency measures INBOX 20:27 #1 / cc1
+// FA (BG:1428, :1664): per-call latency of an in-test background heartbeat
+// write with 5,000 recordings on disk across pooled connections (c1/c2).
+func TestMySQL_R20_MeasureBgWriteReloadLatency(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const nBg = 5000
+	bg := make([]*models.Mock, 0, nBg)
+	for i := 0; i < nBg; i++ {
+		q := fmt.Sprintf("INSERT INTO hb_r20 (id, seen_at) VALUES ('%s', '2026-12-27')", r11UUID(300000+i))
+		m := r11WriteMock(fmt.Sprintf("hb-bg-%04d", i), q, 0, recBase.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = fmt.Sprintf("c%d", (i%2)+1)
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		bg = append(bg, m)
+	}
+	var diskLoads atomic.Int64
+	mm := r11BuildWindowManager(t, bg, recBase, liveNow, []*models.Mock{}, nil, &diskLoads)
+	// Warm build pass with call 0, then time 5 subsequent in-test heartbeats.
+	for i := 0; i < 6; i++ {
+		liveQ := fmt.Sprintf("INSERT INTO hb_r20 (id, seen_at) VALUES ('%s', '2026-12-28')", r11UUID(900000+i))
+		req, dc := mkPauseQueryLive(liveQ)
+		dc.Database = "shop"
+		loadsBefore := diskLoads.Load()
+		tStart := time.Now()
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		dur := time.Since(tStart)
+		loadsDelta := diskLoads.Load() - loadsBefore
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("hb call %d: want ok, got ok=%v err=%v miss=%s", i, ok, err, miss)
+		}
+		t.Logf("BG_WRITE_MEASURE call=%d dur=%v diskLoads=%d", i, dur, loadsDelta)
 	}
 }

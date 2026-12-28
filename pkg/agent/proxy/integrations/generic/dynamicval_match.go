@@ -1554,6 +1554,90 @@ type genericDynamicEchoState struct {
 	ruleAMetaCache      map[sharedRuleAPoolMetaKey]*outsideRuleAPoolMetaCache
 	ruleAMetaOrder      []sharedRuleAPoolMetaKey
 	ruleAMetaInFlight   map[sharedRuleAPoolMetaKey]*sharedRuleAPoolMetaCall
+
+	ephemeralPrepMu      sync.Mutex
+	ephemeralPreps       [4]*outsideWriteEphemeralSlot
+	ephemeralNext        int
+	truncatedWriteShapes map[string]struct{}
+	truncatedWriteEpoch  uint64
+}
+
+type outsideWriteEphemeralSlot struct {
+	mock          *models.Mock
+	prep          *preparedGenericPayload
+	bareAssigned  atomic.Bool
+	activeWaiters atomic.Int32
+}
+
+func (s *genericDynamicEchoState) putEphemeralPrep(m *models.Mock, prep *preparedGenericPayload) (int, *outsideWriteEphemeralSlot) {
+	slot := &outsideWriteEphemeralSlot{mock: m, prep: prep}
+	if s == nil {
+		return -1, slot
+	}
+	s.ephemeralPrepMu.Lock()
+	idx := s.ephemeralNext & 3
+	s.ephemeralNext++
+	s.ephemeralPreps[idx] = slot
+	s.ephemeralPrepMu.Unlock()
+	return idx, slot
+}
+
+func (s *genericDynamicEchoState) clearEphemeralPrep(idx int, slot *outsideWriteEphemeralSlot) {
+	if s == nil || idx < 0 || idx >= len(s.ephemeralPreps) {
+		return
+	}
+	s.ephemeralPrepMu.Lock()
+	if s.ephemeralPreps[idx] == slot {
+		s.ephemeralPreps[idx] = nil
+	}
+	s.ephemeralPrepMu.Unlock()
+}
+
+func (s *genericDynamicEchoState) getEphemeralPrep(m *models.Mock) *outsideWriteEphemeralSlot {
+	if s == nil || m == nil {
+		return nil
+	}
+	s.ephemeralPrepMu.Lock()
+	for i := range s.ephemeralPreps {
+		if sl := s.ephemeralPreps[i]; sl != nil && sl.mock == m {
+			s.ephemeralPrepMu.Unlock()
+			return sl
+		}
+	}
+	s.ephemeralPrepMu.Unlock()
+	return nil
+}
+
+func (s *genericDynamicEchoState) isTruncatedWriteShape(epoch uint64, shape string) bool {
+	if s == nil || shape == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.truncatedWriteEpoch != epoch || s.truncatedWriteShapes == nil {
+		return false
+	}
+	_, ok := s.truncatedWriteShapes[shape]
+	return ok
+}
+
+func (s *genericDynamicEchoState) markTruncatedWriteShape(epoch uint64, shape string) {
+	if s == nil || shape == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.truncatedWriteEpoch != epoch {
+		s.truncatedWriteEpoch = epoch
+		s.truncatedWriteShapes = nil
+	}
+	if s.truncatedWriteShapes == nil {
+		s.truncatedWriteShapes = make(map[string]struct{}, 4)
+	}
+	if len(s.truncatedWriteShapes) >= 64 {
+		return
+	}
+	s.truncatedWriteShapes[shape] = struct{}{}
 }
 
 func (s *genericDynamicEchoState) bgLeafHint(bg []*models.Mock, baseOffset int, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool) *genericLeafIndexHint {

@@ -909,7 +909,8 @@ func tryGenericShapeBucketOutsideWrite(
 			for p, st := range pres.States {
 				if st == integrations.ShapeBucketSlotPresenceAbsent && p < len(live.Slots) &&
 					live.Slots[p].Class != integrations.ShapeBucketSlotDate &&
-					live.Slots[p].Class != integrations.ShapeBucketSlotUUID {
+					live.Slots[p].Class != integrations.ShapeBucketSlotUUID &&
+					live.Slots[p].Class != integrations.ShapeBucketSlotUnsafe {
 					absentIdx = append(absentIdx, p)
 					repRecIdx = pres.RepresentativeRecIdx
 					hasRep = true
@@ -918,7 +919,9 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		if len(absentIdx) == 0 && !baseOpts.IndexIncomplete && baseOpts.IsKnownRecordedValue != nil && idx.NumRecs > 0 {
 			for p, sl := range live.Slots {
-				if sl.IsNullOrAbsent || sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUUID {
+				if sl.IsNullOrAbsent || sl.Class == integrations.ShapeBucketSlotDate ||
+					sl.Class == integrations.ShapeBucketSlotUUID ||
+					sl.Class == integrations.ShapeBucketSlotUnsafe {
 					continue
 				}
 				if pres.Usable && p < len(pres.States) && pres.States[p] == integrations.ShapeBucketSlotPresencePresent {

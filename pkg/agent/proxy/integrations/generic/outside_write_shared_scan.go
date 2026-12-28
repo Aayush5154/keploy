@@ -3,15 +3,18 @@ package generic
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -21,6 +24,7 @@ const genericOutsideWriteScanSubKind uint8 = 1
 var (
 	genericSharedOutsideWriteScanBuilds  atomic.Int64
 	genericSharedOutsideWriteScanHits    atomic.Int64
+	genericOutsideWriteFallbackPasses    atomic.Int64
 	genericDisableSharedWriteScanForTest atomic.Bool
 )
 
@@ -31,6 +35,7 @@ func genericSharedOutsideWriteScanStats() (builds, hits int64) {
 func resetGenericSharedOutsideWriteScanStats() {
 	genericSharedOutsideWriteScanBuilds.Store(0)
 	genericSharedOutsideWriteScanHits.Store(0)
+	genericOutsideWriteFallbackPasses.Store(0)
 }
 
 func withGenericDisableSharedWriteScan(disabled bool) func() {
@@ -208,6 +213,10 @@ func runSharedOutsideWriteShapeScan(
 	if scanShape == "" {
 		return integrations.PreparedShapeScanResult[outsideWriteScanItem, outsideWriteScanSummary]{}, false, false, nil
 	}
+	echo, echoEpoch, _, _ := getGenericDynamicEcho(mockDb)
+	if echo != nil && echo.isTruncatedWriteShape(echoEpoch, scanShape) {
+		return integrations.PreparedShapeScanResult[outsideWriteScanItem, outsideWriteScanSummary]{Truncated: true}, true, true, nil
+	}
 
 	key := integrations.ShapeScanKey{
 		Kind:    models.GENERIC,
@@ -374,6 +383,9 @@ func runSharedOutsideWriteShapeScan(
 	)
 	if err != nil {
 		return res, fromCache, false, err
+	}
+	if res.Truncated && echo != nil {
+		echo.markTruncatedWriteShape(echoEpoch, scanShape)
 	}
 	if fromCache {
 		genericSharedOutsideWriteScanHits.Add(1)
@@ -824,4 +836,400 @@ func m0OpenTestBinaryFallbackBlocked(mockDb integrations.MockMemDb, cand *models
 		}
 	}
 	return hasNumDiff
+}
+
+type outsideWriteScoredCand struct {
+	m       *models.Mock
+	res     dynamicMatchResult
+	byNoise bool
+}
+
+type outsideWriteBatchedFallbackResult struct {
+	handled               bool
+	fits                  []outsideWriteScoredCand
+	allShape              []*models.Mock
+	bindingsByMock        map[*models.Mock][]genericDynamicBinding
+	sawRefusedPlainNumber bool
+	sawRefusedTDSWhereKey bool
+	sawNonWhereKeyCand    bool
+	sawRefusedBareReceipt bool
+	limitHit              bool
+}
+
+// runOutsideWriteBatchedFallback coalesces concurrent large-pool outside write
+// callers (such as 200 SQL Server list writes between tests whose shape exceeds
+// the 4 MiB shared-scan cache cap) into ONE shared streaming pass over
+// candidates via integrations.RunShapeBucketBatchedFallback. Each candidate is
+// prepared ephemerally on the leader stack (zero retained echo.parsed copies
+// across 30k mocks) and shared across waiting callers through a fixed 4-slot
+// ring for the duration of visit(m).
+func runOutsideWriteBatchedFallback(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	root integrations.MockMemDb,
+	reqBuff [][]byte,
+	liveRaw []byte,
+	livePrep *preparedGenericPayload,
+	liveShapeKey string,
+	candidates []*models.Mock,
+	inOpenTest bool,
+	atAppStart bool,
+	nonExact bool,
+	includeSpentBg bool,
+	scopeTag string,
+	extraTag string,
+	echo *genericDynamicEchoState,
+	scopeKey genericDynamicScopeKey,
+	hasScope bool,
+	baseOpts dynamicval.Options,
+	isUsed func(*models.Mock) bool,
+	enforceBareReceiptAdmit bool,
+	isLockShape bool,
+) outsideWriteBatchedFallbackResult {
+	var out outsideWriteBatchedFallbackResult
+	if outsideRuleABypassFastPathForTest.Load() || mockDb == nil || livePrep == nil || len(candidates) <= genericShapeBucketBigShapeThreshold {
+		return out
+	}
+	shapeKey := liveShapeKey
+	if shapeKey == "" {
+		if v := genericPlainTextLeadingVerb(liveRaw); v != "" && isKnownPlainTextWriteVerb(v) {
+			shapeKey = "t:" + strings.ToLower(v)
+		} else {
+			return out
+		}
+	}
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+	openTag := "0"
+	if inOpenTest {
+		openTag = "1"
+	}
+	startTag := "0"
+	if atAppStart {
+		startTag = "1"
+	}
+	nonExactTag := "0"
+	if nonExact {
+		nonExactTag = "1"
+	}
+	spentTag := "0"
+	if includeSpentBg {
+		spentTag = "1"
+	}
+	viewTag := "owb:" + scopeTag + "|" + openTag + "|" + startTag + "|" + nonExactTag + "|" + spentTag +
+		"|" + strconv.Itoa(curPause) + "|" + strconv.Itoa(len(candidates)) + "|" + extraTag
+	exactLiveKey := sha256.Sum256(liveRaw)
+	nowAt := baseOpts.Now
+	if nowAt.IsZero() {
+		nowAt = integrations.AppClockNow(mockDb, time.Now())
+	}
+	appZone := baseOpts.AppZone
+	if appZone == nil {
+		appZone = integrations.AppZoneOf(ctx)
+	}
+	sentReq := newSentRequest(reqBuff)
+	liveHasDate := reqBytesContainDateCandidate(liveRaw)
+
+	// Waiter-local state (evaluated synchronously inside the wave leader or
+	// directly in runDirect, never mutated concurrently).
+	const maxBatchedFitsPerWaiter = 8
+	const maxOutsideWriteBatchedLooks = 64
+	var (
+		wWork            int
+		wLooks           int
+		wSatisfied       bool
+		wSkippedAssigned bool
+		wBackupAssigned  *models.Mock
+		wBackupUsed      *models.Mock
+		wFirstShapeMock  *models.Mock
+		wMockByName      = make(map[string]*models.Mock, 4)
+	)
+
+	evalOne := func(m *models.Mock, recPrep *preparedGenericPayload, slot *outsideWriteEphemeralSlot) bool {
+		if m == nil || len(m.Spec.GenericRequests) == 0 {
+			return false
+		}
+		if wFirstShapeMock == nil {
+			wFirstShapeMock = m
+		}
+		var candNoise *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			candNoise = util.NewNoiseChecker(m.Noise)
+			if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
+				if len(out.fits) < maxBatchedFitsPerWaiter {
+					out.fits = append(out.fits, outsideWriteScoredCand{m: m, byNoise: true})
+					wMockByName[m.Name] = m
+					return true
+				}
+				wSatisfied = true
+				return false
+			}
+		}
+		if recPrep == nil {
+			raw, okR := mockRecordedRawBounded(m)
+			if !okR {
+				return false
+			}
+			recPrep = prepareGenericPayload(raw, false)
+			if recPrep == nil {
+				return false
+			}
+			if liveShapeKey != "" && recPrep.outsidePauseShapeKey() != liveShapeKey {
+				return false
+			}
+		}
+		noteGenericCandidateVisitForTest()
+		candIsUsed := isUsed(m)
+		if !candIsUsed {
+			wLooks++
+		}
+		opts := baseOpts
+		opts.RecordedAt = m.Spec.ReqTimestampMock
+		res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &wWork)
+		if res.aborted {
+			if ctx == nil || ctx.Err() == nil {
+				out.limitHit = true
+			}
+			wSatisfied = true
+			return false
+		}
+		candIsBareReceipt := genericMockIsBareReceipt(m)
+		if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+			if res.usedUnnamedPlainNumber {
+				out.sawRefusedPlainNumber = true
+			}
+			if res.verdict.refusedTDSWhereKey {
+				out.sawRefusedTDSWhereKey = true
+			} else {
+				out.sawNonWhereKeyCand = true
+			}
+			if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
+				out.sawRefusedBareReceipt = true
+			}
+			if wLooks >= maxOutsideWriteBatchedLooks && len(out.fits) == 0 {
+				wSatisfied = true
+			}
+			return false
+		}
+		if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
+			out.sawRefusedBareReceipt = true
+			if wLooks >= maxOutsideWriteBatchedLooks && len(out.fits) == 0 {
+				wSatisfied = true
+			}
+			return false
+		}
+		if candIsUsed {
+			if wBackupUsed == nil {
+				wBackupUsed = m
+			}
+			return false
+		}
+		if !isLockShape && candIsBareReceipt && !res.echoConflict && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
+			if slot != nil && !slot.bareAssigned.CompareAndSwap(false, true) {
+				wSkippedAssigned = true
+				if wBackupAssigned == nil {
+					wBackupAssigned = m
+				}
+				return false
+			}
+			if sc := genericShapeBucketStoreClaimOf(ctx); sc != nil && sc.claim != nil {
+				if !sc.claim(m) {
+					wSkippedAssigned = true
+					if wBackupAssigned == nil {
+						wBackupAssigned = m
+					}
+					return false
+				}
+				sc.claimed = m
+			}
+			if len(res.bindings) > 0 {
+				if out.bindingsByMock == nil {
+					out.bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 2)
+				}
+				out.bindingsByMock[m] = res.bindings
+			}
+			out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
+			wMockByName[m.Name] = m
+			wSatisfied = true
+			return true
+		}
+		if len(out.fits) < maxBatchedFitsPerWaiter {
+			if len(res.bindings) > 0 {
+				if out.bindingsByMock == nil {
+					out.bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
+				}
+				out.bindingsByMock[m] = res.bindings
+			}
+			out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
+			wMockByName[m.Name] = m
+			return true
+		}
+		wSatisfied = true
+		return false
+	}
+
+	stream := func(sCtx context.Context, visit func(m *models.Mock) bool) error {
+		genericOutsideWriteFallbackPasses.Add(1)
+		prioritizePresent := !inOpenTest && !atAppStart && hasSched && sched != nil && curPause >= 0
+		var lastIdx = -1
+		var lastSlot *outsideWriteEphemeralSlot
+		defer func() {
+			if lastSlot != nil {
+				echo.clearEphemeralPrep(lastIdx, lastSlot)
+			}
+		}()
+
+		visitPhase := func(wantPresent bool) (done bool, err error) {
+			for i, m := range candidates {
+				if i&63 == 0 && sCtx != nil && sCtx.Err() != nil {
+					return true, sCtx.Err()
+				}
+				if m == nil || len(m.Spec.GenericRequests) == 0 {
+					continue
+				}
+				if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
+					continue
+				}
+				if prioritizePresent {
+					pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+					inPres := okP && pIdx == curPause
+					if inPres != wantPresent {
+						continue
+					}
+				}
+				var rp *preparedGenericPayload
+				if len(m.Noise) == 0 {
+					raw, okR := mockRecordedRawBounded(m)
+					if !okR {
+						continue
+					}
+					rp = prepareGenericPayload(raw, false)
+					if rp == nil {
+						continue
+					}
+					if liveShapeKey != "" && rp.outsidePauseShapeKey() != liveShapeKey {
+						continue
+					}
+				}
+				if lastSlot != nil {
+					echo.clearEphemeralPrep(lastIdx, lastSlot)
+				}
+				lastIdx, lastSlot = echo.putEphemeralPrep(m, rp)
+				if !visit(m) {
+					return true, nil
+				}
+				if lastSlot != nil && lastSlot.activeWaiters.Load() == 0 {
+					return true, nil
+				}
+			}
+			return false, nil
+		}
+
+		if prioritizePresent {
+			if done, err := visitPhase(true); done || err != nil {
+				return err
+			}
+			_, err := visitPhase(false)
+			return err
+		}
+		_, err := visitPhase(false)
+		return err
+	}
+
+	match := func(m *models.Mock) bool {
+		if wSatisfied || out.limitHit {
+			return false
+		}
+		if wWork >= genericDynamicTotalNodesLimit {
+			out.limitHit = true
+			return false
+		}
+		slot := echo.getEphemeralPrep(m)
+		if slot != nil {
+			slot.activeWaiters.Add(1)
+		}
+		if isUsed(m) {
+			if wBackupUsed != nil {
+				return false
+			}
+		} else if !isLockShape && genericMockIsBareReceipt(m) && slot != nil && slot.bareAssigned.Load() {
+			wSkippedAssigned = true
+			if wBackupAssigned == nil {
+				wBackupAssigned = m
+			}
+			return false
+		}
+		var rp *preparedGenericPayload
+		if slot != nil {
+			rp = slot.prep
+		}
+		return evalOne(m, rp, slot)
+	}
+
+	batchRes, batchErr := integrations.RunShapeBucketBatchedFallback(
+		ctx, mockDb, models.GENERIC, "ow_fb:"+shapeKey, viewTag, exactLiveKey, nowAt, appZone, nil, stream, match,
+	)
+	if batchErr != nil {
+		return out
+	}
+
+	// Deduplicated identical-bytes followers never ran match(m) directly:
+	// evaluate only the 1..8 CandidateNames returned by their wave leader.
+	if len(batchRes.CandidateNames) > 0 && len(out.fits) == 0 {
+		need := make(map[string]struct{}, len(batchRes.CandidateNames))
+		for _, nm := range batchRes.CandidateNames {
+			need[nm] = struct{}{}
+		}
+		for _, m := range candidates {
+			if m == nil {
+				continue
+			}
+			if _, ok := need[m.Name]; !ok {
+				continue
+			}
+			evalOne(m, nil, nil)
+			if len(out.fits) >= len(need) {
+				break
+			}
+		}
+	}
+
+	// If fewer unused bare-receipt recordings existed than concurrent callers
+	// in this wave (or all recordings were already spent), fall back to
+	// evaluating our saved candidate so callers still reach
+	// DecideOutsideChangedCall's repeat/exhaustion rule cleanly.
+	if len(out.fits) == 0 && wSkippedAssigned && wBackupAssigned != nil {
+		evalOne(wBackupAssigned, nil, nil)
+	}
+	if len(out.fits) == 0 && wBackupUsed != nil {
+		// Re-evaluate our saved used recording into out.fits directly.
+		m := wBackupUsed
+		if raw, okR := mockRecordedRawBounded(m); okR {
+			if rp := prepareGenericPayload(raw, false); rp != nil {
+				opts := baseOpts
+				opts.RecordedAt = m.Spec.ReqTimestampMock
+				res := matchGenericDynamicPreparedWithWriteLookup(ctx, rp, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &wWork)
+				if res.matched && !res.opaqueBinaryDiff && res.unclearReason != "binary_frame_diff" && res.unclearReason != "token_count_unclear" &&
+					!genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, genericMockIsBareReceipt(m), m, res) {
+					if len(res.bindings) > 0 {
+						if out.bindingsByMock == nil {
+							out.bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 2)
+						}
+						out.bindingsByMock[m] = res.bindings
+					}
+					out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
+				}
+			}
+		}
+	}
+
+	out.handled = true
+	if len(out.fits) > 0 {
+		out.allShape = make([]*models.Mock, 0, len(out.fits))
+		for _, f := range out.fits {
+			out.allShape = append(out.allShape, f.m)
+		}
+	} else if wFirstShapeMock != nil {
+		out.allShape = []*models.Mock{wFirstShapeMock}
+	}
+	return out
 }

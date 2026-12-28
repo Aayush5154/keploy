@@ -1140,12 +1140,7 @@ func matchOutsideChangedWritePool(
 	inOpenTest := !integrations.OutsideTestView(mockDb) && !genericIsNonExactWindowClosed(mockDb)
 	nonExact := genericIsNonExactRealStore(mockDb)
 
-	type scoredCand struct {
-		m       *models.Mock
-		res     dynamicMatchResult
-		byNoise bool
-	}
-	exactRepeatSwitchAllowed := func(f scoredCand) bool {
+	exactRepeatSwitchAllowed := func(f outsideWriteScoredCand) bool {
 		if f.byNoise {
 			return true
 		}
@@ -1158,14 +1153,15 @@ func matchOutsideChangedWritePool(
 		return !hasNonDate
 	}
 
-	var fits []scoredCand
+	var fits []outsideWriteScoredCand
 	var fitSet map[*models.Mock]bool
-	var scoredByMock map[*models.Mock]scoredCand
+	var scoredByMock map[*models.Mock]outsideWriteScoredCand
 	var allShape []*models.Mock
 	var bindingsByMock map[*models.Mock][]genericDynamicBinding
 	work := 0
 	limitHit := false
 	usedShared := false
+	usedBatchedFallback := false
 	sharedAllShape := false
 	hasSharedReceiptOnly := false
 	sharedShapeReceiptOnly := false
@@ -1217,7 +1213,7 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		fitSet = make(map[*models.Mock]bool, 4)
-		scoredByMock = make(map[*models.Mock]scoredCand, 4)
+		scoredByMock = make(map[*models.Mock]outsideWriteScoredCand, 4)
 		bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
 		for _, m := range st.noisyMocks {
 			if ctx != nil && ctx.Err() != nil {
@@ -1232,7 +1228,7 @@ func matchOutsideChangedWritePool(
 				if liveShapeKey != "" {
 					allShape = append(allShape, m)
 				}
-				sc := scoredCand{m: m, byNoise: true}
+				sc := outsideWriteScoredCand{m: m, byNoise: true}
 				fitSet[m] = true
 				scoredByMock[m] = sc
 				fits = append(fits, sc)
@@ -1280,7 +1276,7 @@ func matchOutsideChangedWritePool(
 			if len(res.bindings) > 0 {
 				bindingsByMock[m] = res.bindings
 			}
-			sc := scoredCand{m: m, res: res}
+			sc := outsideWriteScoredCand{m: m, res: res}
 			fitSet[m] = true
 			scoredByMock[m] = sc
 			fits = append(fits, sc)
@@ -1340,7 +1336,7 @@ func matchOutsideChangedWritePool(
 					if len(res.bindings) > 0 {
 						bindingsByMock[m] = res.bindings
 					}
-					sc := scoredCand{m: m, res: res}
+					sc := outsideWriteScoredCand{m: m, res: res}
 					fitSet[m] = true
 					scoredByMock[m] = sc
 					fits = append(fits, sc)
@@ -1388,7 +1384,7 @@ func matchOutsideChangedWritePool(
 				if len(res.bindings) > 0 {
 					bindingsByMock[m] = res.bindings
 				}
-				sc := scoredCand{m: m, res: res}
+				sc := outsideWriteScoredCand{m: m, res: res}
 				fitSet[m] = true
 				scoredByMock[m] = sc
 				fits = append(fits, sc)
@@ -1404,84 +1400,110 @@ func matchOutsideChangedWritePool(
 		if len(candidates) == 0 {
 			return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 		}
-		fitSet = make(map[*models.Mock]bool, 4)
-		scoredByMock = make(map[*models.Mock]scoredCand, 4)
-		bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
-		for i, m := range candidates {
-			if i&63 == 0 && ctx != nil && ctx.Err() != nil {
-				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+		if bRes := runOutsideWriteBatchedFallback(
+			ctx, mockDb, root, reqBuff, liveRaw, livePrep, liveShapeKey, candidates,
+			inOpenTest, atAppStart, nonExact, includeSpentBg, scopeTag, extraTag,
+			echo, scopeKey, hasScope, baseOpts, isUsed, enforceBareReceiptAdmit, isLockShape,
+		); bRes.handled {
+			usedBatchedFallback = true
+			fits = bRes.fits
+			allShape = bRes.allShape
+			bindingsByMock = bRes.bindingsByMock
+			if bindingsByMock == nil {
+				bindingsByMock = make(map[*models.Mock][]genericDynamicBinding)
 			}
-			if work >= genericDynamicTotalNodesLimit {
-				limitHit = true
-				break
+			fitSet = make(map[*models.Mock]bool, len(fits))
+			scoredByMock = make(map[*models.Mock]outsideWriteScoredCand, len(fits))
+			for _, f := range fits {
+				fitSet[f.m] = true
+				scoredByMock[f.m] = f
 			}
-			if m == nil || len(m.Spec.GenericRequests) == 0 {
-				continue
-			}
-			if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
-				continue
-			}
-			var candNoise *util.NoiseChecker
-			if len(m.Noise) > 0 {
-				candNoise = util.NewNoiseChecker(m.Noise)
-				if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
-					if liveShapeKey != "" {
-						allShape = append(allShape, m)
-					}
-					sc := scoredCand{m: m, byNoise: true}
-					fitSet[m] = true
-					scoredByMock[m] = sc
-					fits = append(fits, sc)
-					continue
-				}
-			}
-			recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
-			if recPrep == nil {
-				continue
-			}
-			if liveShapeKey != "" {
-				candKey := recPrep.outsidePauseShapeKey()
-				if candKey != liveShapeKey {
-					continue
-				}
-				allShape = append(allShape, m)
-			}
-			opts := baseOpts
-			opts.RecordedAt = m.Spec.ReqTimestampMock
-			res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
-			if res.aborted {
-				if ctx != nil && ctx.Err() != nil {
+			sawRefusedPlainNumber = bRes.sawRefusedPlainNumber
+			sawRefusedTDSWhereKey = bRes.sawRefusedTDSWhereKey
+			sawNonWhereKeyCand = bRes.sawNonWhereKeyCand
+			sawRefusedBareReceipt = bRes.sawRefusedBareReceipt
+			limitHit = bRes.limitHit
+		} else {
+			genericOutsideWriteFallbackPasses.Add(1)
+			fitSet = make(map[*models.Mock]bool, 4)
+			scoredByMock = make(map[*models.Mock]outsideWriteScoredCand, 4)
+			bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
+			for i, m := range candidates {
+				if i&63 == 0 && ctx != nil && ctx.Err() != nil {
 					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
 				}
-				limitHit = true
-				break
-			}
-			candIsBareReceipt := genericMockIsBareReceipt(m)
-			if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
-				if res.usedUnnamedPlainNumber {
-					sawRefusedPlainNumber = true
+				if work >= genericDynamicTotalNodesLimit {
+					limitHit = true
+					break
 				}
-				if res.verdict.refusedTDSWhereKey {
-					sawRefusedTDSWhereKey = true
-				} else {
-					sawNonWhereKeyCand = true
+				if m == nil || len(m.Spec.GenericRequests) == 0 {
+					continue
+				}
+				if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
+					continue
+				}
+				var candNoise *util.NoiseChecker
+				if len(m.Noise) > 0 {
+					candNoise = util.NewNoiseChecker(m.Noise)
+					if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
+						if liveShapeKey != "" {
+							allShape = append(allShape, m)
+						}
+						sc := outsideWriteScoredCand{m: m, byNoise: true}
+						fitSet[m] = true
+						scoredByMock[m] = sc
+						fits = append(fits, sc)
+						continue
+					}
+				}
+				recPrep := echo.getOrPrepareCandidate(m, echoEpoch)
+				if recPrep == nil {
+					continue
+				}
+				if liveShapeKey != "" {
+					candKey := recPrep.outsidePauseShapeKey()
+					if candKey != liveShapeKey {
+						continue
+					}
+					allShape = append(allShape, m)
+				}
+				opts := baseOpts
+				opts.RecordedAt = m.Spec.ReqTimestampMock
+				res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, candNoise, nil, &work)
+				if res.aborted {
+					if ctx != nil && ctx.Err() != nil {
+						return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+					}
+					limitHit = true
+					break
+				}
+				candIsBareReceipt := genericMockIsBareReceipt(m)
+				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
+					if res.usedUnnamedPlainNumber {
+						sawRefusedPlainNumber = true
+					}
+					if res.verdict.refusedTDSWhereKey {
+						sawRefusedTDSWhereKey = true
+					} else {
+						sawNonWhereKeyCand = true
+					}
+					if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
+						sawRefusedBareReceipt = true
+					}
+					continue
 				}
 				if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
 					sawRefusedBareReceipt = true
+					continue
 				}
-				continue
+				if len(res.bindings) > 0 {
+					bindingsByMock[m] = res.bindings
+				}
+				sc := outsideWriteScoredCand{m: m, res: res}
+				fitSet[m] = true
+				scoredByMock[m] = sc
+				fits = append(fits, sc)
 			}
-			if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, candIsBareReceipt, m, res) {
-				sawRefusedBareReceipt = true
-				continue
-			}
-			if len(res.bindings) > 0 {
-				bindingsByMock[m] = res.bindings
-			}
-			sc := scoredCand{m: m, res: res}
-			fitSet[m] = true
-			scoredByMock[m] = sc
-			fits = append(fits, sc)
 		}
 	}
 	if sawRefusedTDSWhereKey && !sawNonWhereKeyCand && len(fits) == 0 {
@@ -1505,8 +1527,8 @@ func matchOutsideChangedWritePool(
 	// Narrow fitting candidates only over unused fits when any unused fit
 	// exists, so a better-fitting used recording can never hide unused
 	// recordings of the same shape.
-	bestUnusedFits := func() []scoredCand {
-		var pool []scoredCand
+	bestUnusedFits := func() []outsideWriteScoredCand {
+		var pool []outsideWriteScoredCand
 		for _, f := range fits {
 			if !isUsed(f.m) {
 				pool = append(pool, f)
@@ -1523,7 +1545,7 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if hasNoConflict {
-			tmp := make([]scoredCand, 0, len(pool))
+			tmp := make([]outsideWriteScoredCand, 0, len(pool))
 			for _, f := range pool {
 				if !f.res.echoConflict {
 					tmp = append(tmp, f)
@@ -1540,7 +1562,7 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if maxSameDist > 0 && len(pool) > 1 {
-			tmp := make([]scoredCand, 0, len(pool))
+			tmp := make([]outsideWriteScoredCand, 0, len(pool))
 			for _, f := range pool {
 				if f.res.sameDistDateCount == maxSameDist {
 					tmp = append(tmp, f)
@@ -1557,7 +1579,7 @@ func matchOutsideChangedWritePool(
 					minZoneRank = f.res.dateZoneRank
 				}
 			}
-			tmp := make([]scoredCand, 0, len(pool))
+			tmp := make([]outsideWriteScoredCand, 0, len(pool))
 			for _, f := range pool {
 				if f.res.dateZoneRank == minZoneRank {
 					tmp = append(tmp, f)
@@ -1578,7 +1600,7 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if minDiffs >= 0 && len(pool) > 1 {
-			tmp := make([]scoredCand, 0, len(pool))
+			tmp := make([]outsideWriteScoredCand, 0, len(pool))
 			for _, f := range pool {
 				d := 0
 				if !f.byNoise {
@@ -1598,7 +1620,7 @@ func matchOutsideChangedWritePool(
 		return pool
 	}
 
-	pickBestDiffs := func(pool []scoredCand) []integrations.OutsideWriteDiff {
+	pickBestDiffs := func(pool []outsideWriteScoredCand) []integrations.OutsideWriteDiff {
 		if len(pool) == 0 {
 			return nil
 		}
@@ -1626,7 +1648,7 @@ func matchOutsideChangedWritePool(
 		shapeReceiptOnly = len(shapeCheckCands) > 0 && genericShapeIsReceiptOnly(echo, echoEpoch, liveShapeKey, shapeCheckCands)
 	}
 	if len(fits) > 0 {
-		keptFits := make([]scoredCand, 0, len(fits))
+		keptFits := make([]outsideWriteScoredCand, 0, len(fits))
 		for _, f := range fits {
 			if !f.byNoise && f.res.usedUnnamedPlainNumber && (!shapeReceiptOnly || !genericReleasedWouldAnswer(f.m, reqBuff)) {
 				prunedPlainNumber = true
@@ -1646,7 +1668,7 @@ func matchOutsideChangedWritePool(
 	var shapeCands []*models.Mock
 	var preferredUnused []*models.Mock
 	var diffs []integrations.OutsideWriteDiff
-	var diffPool []scoredCand
+	var diffPool []outsideWriteScoredCand
 
 	if liveShapeKey != "" && len(allShape) > 0 {
 		// Pass all recordings of the shape (used and unused) in recorded order
@@ -2117,6 +2139,16 @@ func matchOutsideChangedWritePool(
 		}
 		if !inOpenTest && !fitSet[chosen] && echo != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
+		}
+		if usedBatchedFallback && chosen != nil {
+			if storeClaim := genericShapeBucketStoreClaimOf(ctx); storeClaim != nil {
+				if storeClaim.claimed == chosen || (storeClaim.claim != nil && storeClaim.claim(chosen)) {
+					storeClaim.claimed = chosen
+					noteLimit(chosen)
+					sc, hasSC := scoredByMock[chosen]
+					return chosen, false, false, hasSC && (!dec.AnswersHasData || exactRepeatSwitchAllowed(sc)), bindingsByMock[chosen], scopeKey, hasScope
+				}
+			}
 		}
 		noteLimit(chosen)
 		sc, hasSC := scoredByMock[chosen]

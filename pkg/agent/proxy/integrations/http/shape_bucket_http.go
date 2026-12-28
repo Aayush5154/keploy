@@ -1533,7 +1533,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	spec, specOK := buildHTTPBucketLiveSpec(input, liveDest, exactWinKey, coarseWinKey, exactGiant, autoURLDynamic, exactMatch, headerNoise)
 	isLockInput := httpInputIsLockRenewal(input)
 	useGiant := exactGiant || (coarseGiant && coarseWinKey != "")
-	if outsideTest && !exactGiant && !spec.hasDateSlot && !isLockInput && len(input.body) == 0 && len(residentMocks) <= 256 && outsideReadCannotMatchDifferentPath(ctx, mockDb, input, urlNoise) {
+	if outsideTest && !exactGiant && !spec.hasDateSlot && !isLockInput && len(input.body) == 0 && (!exactMatch || len(residentMocks) <= 256) && outsideReadCannotMatchDifferentPath(ctx, mockDb, input, urlNoise) {
 		return httpBucketFallback, nil, ""
 	}
 	if !useGiant && !integrations.WindowKindActive(rootDb, models.HTTP) && len(residentMocks) <= 256 {
@@ -1887,7 +1887,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	now := integrations.AppClockNow(mockDb, time.Now())
 	dateChanged := spec.hasDateSlot && (!indexUsable || !httpBucketLiveDateMatchesAnyRecordedDay(idx, spec.liveSlots))
 	beforeFirst := isHTTPBeforeFirstTest(mockDb)
-	candidatePauseVisible := func(m *models.Mock) bool {
+	candidatePauseVisible := func(m *models.Mock, allSlotsEqual bool) bool {
 		if m == nil {
 			return false
 		}
@@ -1905,12 +1905,15 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			return true
 		}
 		if outsideTest {
-			if !dateChanged && !spec.hasUUIDSlot {
+			// A byte-/slot-equal request is always visible regardless of which
+			// pause it was recorded in; pause filtering applies only when a
+			// UUID-bearing request has a moved date or changed slot.
+			if allSlotsEqual || (!dateChanged && !spec.hasUUIDSlot) {
 				return true
 			}
 			return recPause == curPause || recPause == 0
 		}
-		if spec.hasUUIDSlot && dateChanged {
+		if spec.hasUUIDSlot && dateChanged && !allSlotsEqual {
 			return recPause <= curPause
 		}
 		return true
@@ -1943,7 +1946,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	var undecidedSeen map[string]struct{}
 	undecidedOverflow := false
 	recordUndecided := func(m *models.Mock) {
-		if m == nil || !candidatePauseVisible(m) {
+		if m == nil || !candidatePauseVisible(m, false) {
 			return
 		}
 		if spec.isWrite && isWriteSpent(m.Name) {
@@ -2001,32 +2004,36 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		return false
 	}
-	candidateFitsLive := func(m *models.Mock, allowUUIDSameDay, allowEphemeralOnly, requireExactDate bool) bool {
+	candidateFitsLive := func(m *models.Mock, allowUUIDSameDay, allowEphemeralOnly, requireExactDate bool) (bool, bool) {
 		if m == nil || !httpBucketMockMatchesRoute(rootDb, m, input.method, liveDest, spec, livePath) {
-			return false
+			return false, false
 		}
 		recEx := extractHTTPShapeBucketRecord(m, spec, headerNoise)
 		if recEx.Undecided {
 			sawUndecided = true
 			recordUndecided(m)
-			return false
+			return false, false
 		}
 		if len(recEx.Slots) != len(spec.liveSlots) {
-			return false
+			return false, false
 		}
 		if spec.loginHash != 0 {
 			if recEx.LoginHash != 0 && recEx.LoginHash != spec.loginHash {
-				return false
+				return false, false
 			}
 			if livePerson != "" {
 				if recPerson := h.cachedMockPerson(m); recPerson != "" && recPerson != livePerson {
-					return false
+					return false, false
 				}
 			}
 		}
+		allSlotsEqual := true
 		for p, liveSl := range spec.liveSlots {
 			lv := strings.TrimSpace(liveSl.Value)
 			rv := strings.TrimSpace(recEx.Slots[p].Value)
+			if lv != rv {
+				allSlotsEqual = false
+			}
 			if isHTTPBucketUnsafeFieldName(liveSl.FieldName) {
 				if allowEphemeralOnly || spec.isWrite {
 					continue
@@ -2050,7 +2057,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				if dateChanged && httpBucketWeekdayMatchesLiveDate(lv, spec.liveSlots) {
 					continue
 				}
-				return false
+				return false, false
 			}
 			if !spec.isWrite && allowUUIDSameDay && !dateChanged &&
 				(liveSl.Class == integrations.ShapeBucketSlotUUID || dynamicval.IsWrappedOrBareStructuredID(lv)) &&
@@ -2061,7 +2068,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				// HTTP/1.1 query lock-owner diffs are always refused by
 				// strict_dynamicval (matching v3.13.23 address lock renewals).
 				if spec.slotKeys[p].origin == httpBucketFromQuery && isHTTPBucketLockOwnerFieldName(liveSl.FieldName) {
-					return false
+					return false, false
 				}
 				isDateCol := (indexUsable && idx.PosIsDate(p)) || liveSl.Class == integrations.ShapeBucketSlotDate
 				// Echo-ID writes never accept a different non-date ID, and
@@ -2069,7 +2076,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				// non-date value; equal recorded IDs (with or without a moved
 				// date) still match cleanly above via lv == rv.
 				if !isDateCol && (recEx.Flags&integrations.ShapeBucketRecEchoesID != 0 || (recEx.AnswerHasData && !outsideTest)) {
-					return false
+					return false, false
 				}
 				// Frozen shared admit list alone decides every differing column.
 				opts := integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
@@ -2085,9 +2092,9 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					continue
 				}
 			}
-			return false
+			return false, false
 		}
-		return true
+		return true, allSlotsEqual
 	}
 
 	// Always hydrate through live store lookup (HydrateWindowMockByName checks
@@ -2176,12 +2183,14 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 						if m == nil {
 							return true
 						}
-						if candidateFitsLive(m, false, false, false) {
+						if fits, allEq := candidateFitsLive(m, false, false, false); fits && candidatePauseVisible(m, allEq) {
 							found = m
 							return false
 						}
-						if sameDayUUIDRead && uuidFallback == nil && candidateFitsLive(m, true, false, false) {
-							uuidFallback = m
+						if sameDayUUIDRead && uuidFallback == nil {
+							if fits, _ := candidateFitsLive(m, true, false, false); fits {
+								uuidFallback = m
+							}
 						}
 						return true
 					})
@@ -2215,7 +2224,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					if isWriteSpent(m.Name) || integrations.IsRecordingUsed(mockDb, m) {
 						return true
 					}
-					if !candidateFitsLive(m, false, false, false) {
+					if fits, _ := candidateFitsLive(m, false, false, false); !fits {
 						return true
 					}
 					matched = append(matched, m.Name)
@@ -2236,8 +2245,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					continue
 				}
 				m, hErr := hydrateOne(name)
-				if hErr == nil && m != nil && !integrations.IsRecordingUsed(mockDb, m) && candidateFitsLive(m, false, false, false) {
-					return httpBucketNarrowed, []*models.Mock{m}, name
+				if hErr == nil && m != nil && !integrations.IsRecordingUsed(mockDb, m) {
+					if fits, _ := candidateFitsLive(m, false, false, false); fits {
+						return httpBucketNarrowed, []*models.Mock{m}, name
+					}
 				}
 				if wClaims != nil {
 					wClaims.unreserve(name)
@@ -2341,8 +2352,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if name == "" {
 				continue
 			}
-			if picked, hErr := hydrateOne(name); hErr == nil && picked != nil && candidateFitsLive(picked, allowUUIDSameDay, allowEphemeralOnly, false) {
-				return picked
+			if picked, hErr := hydrateOne(name); hErr == nil && picked != nil {
+				if fits, _ := candidateFitsLive(picked, allowUUIDSameDay, allowEphemeralOnly, false); fits {
+					return picked
+				}
 			}
 		}
 		return nil
@@ -2402,7 +2415,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					if m == nil {
 						return integrations.ShapeBucketClaimSkipCaller, nil
 					}
-					if !candidateFitsLive(m, false, ephemeralEqualRead, requireExactDate) {
+					if fits, allEq := candidateFitsLive(m, false, ephemeralEqualRead, requireExactDate); !fits || !candidatePauseVisible(m, allEq) {
 						return integrations.ShapeBucketClaimSkipCaller, nil
 					}
 					if m.TestModeInfo.Consume == models.ConsumeCursorSaturate && integrations.IsRecordingUsed(mockDb, m) {
@@ -2433,7 +2446,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			integrations.ShapeBucketClaimOpts{MaxLooks: httpShapeBucketWindow64}, isWriteSpent,
 			func(_ uint32, name string, _ integrations.ShapeBucketRecMeta) (integrations.ShapeBucketClaimStatus, error) {
 				if isWriteSpent(name) {
-					return integrations.ShapeBucketClaimSkipCaller, nil
+					return integrations.ShapeBucketClaimAlreadySpent, nil
 				}
 				m, hErr := hydrateOne(name)
 				if hErr != nil {
@@ -2454,7 +2467,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					}
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
-				if !candidateFitsLive(m, false, false, false) {
+				if fits, _ := candidateFitsLive(m, false, false, false); !fits {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if wClaims != nil && !wClaims.tryReserve(name) {
@@ -2507,24 +2520,19 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if out == httpBucketNarrowed || out == httpBucketNarrowedRepeatableRead {
 			return out, narrowed, preRes
 		}
-		if ownedByRecordedUUID && (!beforeFirst || isLockRenewal) {
-			return httpBucketRefuse, nil, ""
-		}
-		if sawUndecided {
-			return resolveUndecidedOrFallback()
-		}
 		if outcome == integrations.ShapeBucketClaimOutcomeNotUsable {
 			return runUnusableSharedFallback()
 		}
-		// Pause wrap: if a gap bare-receipt write exhausted the present pause,
-		// try once across all pauses via ClaimNextOrderedDetailed(MaxLooks:64).
-		if spec.isWrite && outsideTest && (outcome == integrations.ShapeBucketClaimOutcomeNoCandidates || outcome == integrations.ShapeBucketClaimOutcomeAllSpent) {
+		// Pause wrap: if a gap bare-receipt or fixed-UUID write exhausted the
+		// present pause, try once across all pauses via
+		// ClaimNextOrderedDetailed(MaxLooks:64) before any refusal or fallback.
+		// When the UUID was never recorded in the present pause (NoCandidates)
+		// AND the live date moved, enforce pause isolation instead of wrapping.
+		if spec.isWrite && outsideTest && (outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
+			(outcome == integrations.ShapeBucketClaimOutcomeNoCandidates && (!ownedByRecordedUUID || !dateChanged))) {
 			out, narrowed, preRes, outcome = claimOrderedWindow(sig, claimSlots, false, false)
 			if out == httpBucketNarrowed {
 				return out, narrowed, preRes
-			}
-			if sawUndecided {
-				return resolveUndecidedOrFallback()
 			}
 			if outcome == integrations.ShapeBucketClaimOutcomeNotUsable {
 				return runUnusableSharedFallback()
@@ -2534,10 +2542,17 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			httpLockRenewalWrapCacheFor(mockDb).lookup(httpLockRenewalWrapKeyFor(input, liveDest)) != nil {
 			return httpBucketRefuse, nil, ""
 		}
+		// Refuse an owned recorded UUID only on terminal non-AllSpent outcomes
+		// (e.g. date misfit or hidden pause) AFTER the all-pauses retry; when
+		// all recordings are spent, fall back so the matcher saturates on the
+		// last session recording.
+		if ownedByRecordedUUID && claimTerminalRefusal(outcome) && (!beforeFirst || isLockRenewal) {
+			return httpBucketRefuse, nil, ""
+		}
+		if sawUndecided {
+			return resolveUndecidedOrFallback()
+		}
 		if claimTerminalRefusal(outcome) && (!beforeFirst || isLockRenewal) {
-			if ownedByRecordedUUID {
-				return httpBucketRefuse, nil, ""
-			}
 			return terminalParityDecision()
 		}
 		httpShapeBucketSlowPathCount.Add(1)
@@ -2620,13 +2635,17 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		if m != nil {
 			hydratedAny = true
-			if (!spec.isWrite || res.OwnedByRecordedUUID) && !candidatePauseVisible(m) {
+			fits, allEq := candidateFitsLive(m, false, false, false)
+			if !fits {
+				continue
+			}
+			if (!spec.isWrite || res.OwnedByRecordedUUID) && !candidatePauseVisible(m, allEq) {
 				hiddenByPause = true
 				continue
 			}
-			if candidateFitsLive(m, false, false, false) {
-				narrowed = append(narrowed, m)
-				if preferExactDate && candidateFitsLive(m, false, false, true) {
+			narrowed = append(narrowed, m)
+			if preferExactDate {
+				if exactFits, _ := candidateFitsLive(m, false, false, true); exactFits {
 					exactDateNarrowed = append(exactDateNarrowed, m)
 				}
 			}

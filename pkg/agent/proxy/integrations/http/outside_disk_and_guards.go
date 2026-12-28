@@ -1827,23 +1827,6 @@ func isOutsideCallInGap(mockDb integrations.MockMemDb) bool {
 //   - On URL-varied routes, reads, or gap data-bearing calls, an unproved
 //     changed value is allowed ONLY before the first test AND while m is
 //     unused (delegated to integrations.AllowSingleRecordedOutsideValue).
-func (h *HTTP) allowOutsideChangedValueForMockWithPool(
-	ctx context.Context,
-	mockDb integrations.MockMemDb,
-	input *req,
-	live destination,
-	m *models.Mock,
-	n strictNoise,
-	servedTracker *servedInReplayTracker,
-	enforceSingleValueRule bool,
-	pool []*models.Mock,
-) bool {
-	return h.allowOutsideChangedValueForMockWithPoolAndDataFree(
-		ctx, mockDb, input, live, m, n, servedTracker, enforceSingleValueRule,
-		pool, isHTTPShapeDataFreeFromAnswers(input, pool), nil,
-	)
-}
-
 func (h *HTTP) allowOutsideChangedValueForMockWithPoolAndDataFree(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,

@@ -1266,7 +1266,7 @@ func preferHigherTextOverlapInTopTier(ctx context.Context, mockDb integrations.M
 	if len(topTier) <= 1 {
 		return fits
 	}
-	bestTop := topTier
+	var bestTop []*models.Mock
 	if input.url != nil && input.url.RawQuery != "" {
 		bestTop = preferFewestRawQueryDiffsAndOverlap(input, topTier)
 	} else {
@@ -2593,7 +2593,7 @@ func isNumberedBusinessID(path, recStr, liveStr string, opts dynamicval.Options)
 		}
 		for i := 0; i < sep; i++ {
 			c := s[i]
-			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 				return "", false
 			}
 		}

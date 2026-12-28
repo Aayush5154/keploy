@@ -2397,7 +2397,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						ctx,
 						mockDb,
 						scanKey,
-						integrations.DefaultShapeScanLimits(),
+						integrations.ShapeScanLimits{},
 						func(_ context.Context, emit func(*models.Mock, int64) bool) error {
 							return integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 								for _, om := range chunk {

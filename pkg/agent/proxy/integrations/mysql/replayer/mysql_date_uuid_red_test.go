@@ -1770,3 +1770,98 @@ func TestMySQL_EchoIDDataBearingWrite_RefusedBothStates(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQL_ShapeBucket_AppStartBuildDoesNotHidePause2Value verifies that an
+// index first built during app start (when only pause-0 recordings are visible
+// in the view) streams the whole staged set so a value recorded only in pause 2
+// is still answered when asked in pause 2 (never falsely refused as never
+// recorded).
+func TestMySQL_ShapeBucket_AppStartBuildDoesNotHidePause2Value(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	liveBase := recBase.Add(24 * time.Hour)
+
+	pool := make([]*models.Mock, 0, 4201)
+	p0Names := make([]string, 0, 4200)
+	allNames := make([]string, 0, 4201)
+	for i := 0; i < 4200; i++ {
+		name := fmt.Sprintf("p0-%d", i)
+		m := mkCountedSelectQueryMock(
+			name,
+			fmt.Sprintf("SELECT val FROM stage_items WHERE id = %d AND day = '2026-12-25'", 10000+i),
+			fmt.Sprintf("own-%d", 10000+i),
+			recBase.Add(time.Duration(i)*time.Microsecond),
+			int64(i+1),
+		)
+		pool = append(pool, m)
+		p0Names = append(p0Names, name)
+		allNames = append(allNames, name)
+	}
+	p2Only := mkCountedSelectQueryMock(
+		"p2-only-2000099",
+		"SELECT val FROM stage_items WHERE id = 2000099 AND day = '2026-12-25'",
+		"own-2000099",
+		recBase.Add(35*time.Second),
+		4201,
+	)
+	pool = append(pool, p2Only)
+	allNames = append(allNames, p2Only.Name)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range pool {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+	pw, err := proxy.NewExactPoolWindow(disk, 2<<20, allNames, false, recBase, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+		{TestCase: "T2", Start: recBase.Add(20 * time.Second), End: recBase.Add(24 * time.Second)},
+	})
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, recBase.Add(time.Hour))
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	// Step 1: First index call runs at app start with ONLY pause-0 mocks visible.
+	mm.ServeExactPool(models.PoolKeyNone, p0Names)
+	reqStart, dcStart := mkPauseQueryLive("SELECT val FROM stage_items WHERE id = 10000 AND day = '2026-12-26'")
+	respStart, okStart, _, errStart := replayer.MatchForTest(ctx, zap.NewNop(), reqStart, mm, dcStart)
+	if errStart != nil || !okStart || respStart == nil {
+		t.Fatalf("app-start call failed: ok=%v err=%v", okStart, errStart)
+	}
+
+	// Step 2: Advance through T1 and T2 into pause 2 where id=2000099 was recorded.
+	mm.ServeExactTest("T1", nil)
+	mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+	mm.ServeExactTest("T2", nil)
+	mm.ReleaseExactTest("T2", recBase.Add(24*time.Second))
+	mm.ServeExactPool("gap2", allNames)
+
+	reqP2, dcP2 := mkPauseQueryLive("SELECT val FROM stage_items WHERE id = 2000099 AND day = '2026-12-26'")
+	respP2, okP2, _, errP2 := replayer.MatchForTest(ctx, zap.NewNop(), reqP2, mm, dcP2)
+	if errP2 != nil || !okP2 || respP2 == nil || !strings.Contains(fmt.Sprintf("%v", respP2), "own-2000099") {
+		t.Fatalf("pause-2-only value must not be hidden by app-start index build, got ok=%v err=%v resp=%v", okP2, errP2, respP2)
+	}
+}

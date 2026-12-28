@@ -1355,6 +1355,9 @@ func mysqlRunShapeBucketQuery(
 				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 					continue
 				}
+				if mysqlOutsideAuthDiffers(mockDb, m, decodeCtx) {
+					continue
+				}
 				if isExactCall(m) {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: []*models.Mock{m}}
 				}
@@ -1551,6 +1554,9 @@ func mysqlRunShapeBucketQuery(
 				}
 				hydratedEligible++
 				if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
+				if mysqlOutsideAuthDiffers(mockDb, m, decodeCtx) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				// Adapter Rule 3: judge with MySQL's own matcher AND win the
@@ -1787,6 +1793,28 @@ func tryMySQLShapeBucketGiantPreparedNeverRecorded(
 	}
 	streamFn := func(bctx context.Context, sk string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		stopped := false
+		usedAll, errAll := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, mysqlWinKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil || m == nil {
+				return true
+			}
+			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == sk {
+				if !visit(m) {
+					stopped = true
+					return false
+				}
+			}
+			return true
+		})
+		if errAll != nil {
+			return errAll
+		}
+		if usedAll {
+			if stopped {
+				return nil
+			}
+			return streamResidentFn(bctx, sk, hasRedaction, visit)
+		}
 		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
@@ -1891,6 +1919,28 @@ func tryMySQLShapeBucketGiant(
 	}
 	streamFn := func(bctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
 		stopped := false
+		usedAll, errAll := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, mysqlWinKeys, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil || m == nil {
+				return true
+			}
+			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
+				if !visit(m) {
+					stopped = true
+					return false
+				}
+			}
+			return true
+		})
+		if errAll != nil {
+			return errAll
+		}
+		if usedAll {
+			if stopped {
+				return nil
+			}
+			return streamResidentFn(bctx, shapeKey, hasRedaction, visit)
+		}
 		if err := integrations.StreamWindowOffHeapCohort(mockDb, models.MySQL, mysqlWinKeys, 512, func(chunk []*models.Mock) bool {
 			for _, m := range chunk {
 				if m == nil {
@@ -1957,6 +2007,8 @@ func tryMySQLShapeBucketRAM(
 		} else {
 			viewTag = "open|ram"
 		}
+	} else if outRev, okRev := integrations.OutsidePoolRevision(mockDb, models.MySQL); okRev {
+		viewTag = fmt.Sprintf("out|ram|r=%d", outRev)
 	}
 	var byName map[string]*models.Mock
 	ensureByName := func() map[string]*models.Mock {
@@ -1974,6 +2026,24 @@ func tryMySQLShapeBucketRAM(
 		return byName
 	}
 	streamFn := func(_ context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error {
+		whole, errAll := integrations.RangeAllRecordedSet(mockDb, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil || m == nil || m.Kind != models.MySQL {
+				return true
+			}
+			if rk, ok := mysqlShapeBucketKeyForRec(m, hasRedaction); ok && rk == shapeKey {
+				if !visit(m) {
+					return false
+				}
+			}
+			return true
+		})
+		if errAll != nil {
+			return errAll
+		}
+		if whole {
+			return nil
+		}
 		for _, m := range ramBucket {
 			if m == nil {
 				continue

@@ -236,7 +236,7 @@ func buildAMQPConfirmSelectOkFrame(channel uint16) []byte {
 	return buildAMQPFrameStrict(1, channel, []byte{0x00, 0x55, 0x00, 0x0b})
 }
 
-func runGenericExchangeOnPipe(t *testing.T, mm *proxy.MockManager, connID string, preamble []byte, sendChunks [][]byte, closeWithoutRead bool, keepOpen bool) (resp []byte, connErr error, closeFn func()) {
+func runGenericExchangeOnPipe(t *testing.T, mm *proxy.MockManager, connID string, preamble []byte, sendChunks [][]byte, closeWithoutRead bool, keepOpen bool) (resp []byte, closeFn func(), connErr error) {
 	t.Helper()
 	client, server := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -284,7 +284,7 @@ func runGenericExchangeOnPipe(t *testing.T, mm *proxy.MockManager, connID string
 		err := <-done
 		_ = server.Close()
 		cancel()
-		return nil, err, func() {}
+		return nil, func() {}, err
 	}
 
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -296,16 +296,16 @@ func runGenericExchangeOnPipe(t *testing.T, mm *proxy.MockManager, connID string
 		_ = server.Close()
 		cancel()
 		if rerr != nil && rerr != io.EOF {
-			return buf[:n], rerr, func() {}
+			return buf[:n], func() {}, rerr
 		}
-		return buf[:n], err, func() {}
+		return buf[:n], func() {}, err
 	}
-	return buf[:n], rerr, func() {
+	return buf[:n], func() {
 		_ = client.Close()
 		<-done
 		_ = server.Close()
 		cancel()
-	}
+	}, rerr
 }
 
 func TestGenericAMQPReconnect_EqualPublishResendAfterOldConnClosed(t *testing.T) {
@@ -366,7 +366,7 @@ func TestGenericAMQPReconnect_EqualPublishResendAfterOldConnClosed(t *testing.T)
 
 	pubMsg2Ch2 := buildAMQPPublishFrames(2, "clock3-q", "msg-2")
 	getCh2 := buildAMQPBasicGetFrame(2, "clock3-q")
-	gotResp, err, _ := runGenericExchangeOnPipe(t, mm, "conn-2", nil, [][]byte{pubMsg2Ch2, getCh2}, false, false)
+	gotResp, _, err := runGenericExchangeOnPipe(t, mm, "conn-2", nil, [][]byte{pubMsg2Ch2, getCh2}, false, false)
 	if len(gotResp) == 0 || err != nil {
 		t.Fatalf("equal AMQP publish resend on NEW conn after old conn closed MUST be served: gotLen=%d err=%v", len(gotResp), err)
 	}
@@ -381,7 +381,7 @@ func TestGenericAMQPReconnect_EqualPublishResendAfterOldConnClosed(t *testing.T)
 
 	// 2. Pure confirmed publish with bare Basic.Ack: Conn 3 sends publish and stays OPEN;
 	//    concurrent Conn 4 sending same publish while Conn 3 is still open MUST be REFUSED!
-	gotAck, err3, closeConn3 := runGenericExchangeOnPipe(t, mm, "conn-3", confirmSel, [][]byte{pubConfirm}, false, true)
+	gotAck, closeConn3, err3 := runGenericExchangeOnPipe(t, mm, "conn-3", confirmSel, [][]byte{pubConfirm}, false, true)
 	if !bytes.Equal(gotAck, ackResp) || err3 != nil {
 		closeConn3()
 		t.Fatalf("initial confirmed publish on conn-3 must succeed: got=%x err=%v", gotAck, err3)
@@ -395,7 +395,7 @@ func TestGenericAMQPReconnect_EqualPublishResendAfterOldConnClosed(t *testing.T)
 	// 3. Now close Conn 3 -> Conn 5 resending equal confirmed publish MUST be served,
 	//    while Conn 6 sending a DIFFERENT payload MUST be REFUSED.
 	closeConn3()
-	gotResendAck, err5, _ := runGenericExchangeOnPipe(t, mm, "conn-5", confirmSel, [][]byte{pubConfirm}, false, false)
+	gotResendAck, _, err5 := runGenericExchangeOnPipe(t, mm, "conn-5", confirmSel, [][]byte{pubConfirm}, false, false)
 	if !bytes.Equal(gotResendAck, ackResp) || err5 != nil {
 		t.Fatalf("equal confirmed publish resend on conn-5 after conn-3 closed MUST be served: got=%x err=%v", gotResendAck, err5)
 	}

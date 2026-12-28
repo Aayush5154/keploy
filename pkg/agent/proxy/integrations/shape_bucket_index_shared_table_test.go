@@ -186,8 +186,8 @@ var all13ProtocolSpecs = []sharedTableProtocolSpec{
 		name:                  "Pulsar",
 		kind:                  models.Kind("Pulsar"),
 		shapePrefix:           "pulsar",
-		uuidOnlyRead31323:     "refused",
-		uuidPlusDateRead31323: "refused",
+		uuidOnlyRead31323:     "answered", // 3.13.23 answers 200|200
+		uuidPlusDateRead31323: "answered", // 3.13.23 answers 200|200
 		write31323:            "receipt_answered", // 3.13.23 answers 200|200 receipts on Produce
 	},
 	{
@@ -195,15 +195,15 @@ var all13ProtocolSpecs = []sharedTableProtocolSpec{
 		kind:                  models.REDIS,
 		shapePrefix:           "redis",
 		uuidOnlyRead31323:     "answered", // 3.13.23 answers 200|200
-		uuidPlusDateRead31323: "answered", // 3.13.23 answers 200|200
+		uuidPlusDateRead31323: "answered", // 3.13.23 answers 200|200 (all kit-vals reads answered)
 		write31323:            "refused",
 	},
 	{
 		name:                  "Kafka",
 		kind:                  models.KAFKA,
 		shapePrefix:           "kafka",
-		uuidOnlyRead31323:     "answered", // conservative UNSAFE until kit-vals closes
-		uuidPlusDateRead31323: "answered",
+		uuidOnlyRead31323:     "refused", // 3.13.23 refuses 1/199|5/195
+		uuidPlusDateRead31323: "refused",
 		write31323:            "refused",
 	},
 	{
@@ -496,7 +496,11 @@ func TestShapeBucket_All13Protocols_Point193_SharedJudgeAnd31323_BothModes(t *te
 
 									uuidUnsafe := false
 									if !isWrite {
-										if vc.withDate {
+										// Open-test reads on HTTP/1.1 and HTTP/2 are SAFE (refused)
+										// after asking own recordings; between-tests follows 3.13.23.
+										if st.openTest != "" && (proto.name == "HTTP_1_1" || proto.name == "HTTP_2") {
+											uuidUnsafe = false
+										} else if vc.withDate {
 											uuidUnsafe = proto.uuidPlusDateRead31323 == "answered"
 										} else {
 											uuidUnsafe = proto.uuidOnlyRead31323 == "answered"
@@ -783,6 +787,9 @@ func TestShapeBucket_All13_SharedJudge_FuzzOracle_BothModes(t *testing.T) {
 		{"1798436000.123", "1798522400.456"},
 		{"42", "43"},
 		{"USD", "EUR"},
+		{"1234", "cafe"},
+		{"alice", "bob@example.com"},
+		{"1001", "order-1002"},
 		{"$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", "$2a$10$7EqJtq98hPqEX7fNZaFWoOHi6X1Z8S5l2x8G9f9Q1v5Y3u9B2K1mC"},
 	}
 

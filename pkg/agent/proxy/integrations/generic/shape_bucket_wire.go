@@ -321,35 +321,26 @@ func tryGenericShapeBucketOutsideWrite(
 	if !res.GiantBucket {
 		if liveHasDate && len(res.Candidates) > 0 {
 			// Candidates are ordered by (login -> DateZoneRank -> pause -> recIdx).
-			// If the best-ranked date candidate is actively refused (e.g. a
+			// If the best-ranked date candidate mismatches the clock (e.g. a
 			// never-recorded 2019 date), refuse immediately in both gap and open states.
 			limit := 1
 			if live.LoginHash != 0 && len(res.Candidates) > 1 {
 				limit = min(len(res.Candidates), 3)
 			}
-			allRefused := true
+			allBadDate := true
 			for ci := 0; ci < limit; ci++ {
 				ri := res.Candidates[ci]
 				pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idx.RecName(ri))
 				if pos < 0 || allMocks[pos] == nil {
-					allRefused = false
+					allBadDate = false
 					break
 				}
-				recPrep := echo.getOrPrepareCandidate(allMocks[pos], echoEpoch)
-				if recPrep == nil {
-					allRefused = false
-					break
-				}
-				opts := baseOpts
-				opts.RecordedAt = allMocks[pos].Spec.ReqTimestampMock
-				work := 0
-				mres := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
-				if mres.aborted || mres.matched || !mres.verdict.isRefused() || mres.usedUnnamedPlainNumber {
-					allRefused = false
+				if !genericCandidateDateMismatchesClock(idx, allMocks[pos], live, qOpts) {
+					allBadDate = false
 					break
 				}
 			}
-			if allRefused {
+			if allBadDate {
 				return true, nil, true, nil
 			}
 		}
@@ -381,6 +372,18 @@ func tryGenericShapeBucketOutsideWrite(
 		if cand == nil || isUsed(cand) {
 			return integrations.ShapeBucketClaimAlreadySpent, nil
 		}
+		if liveHasDate && genericCandidateDateMismatchesClock(idx, cand, live, qOpts) {
+			badDateChecks++
+			maxChecks := 1
+			if live.LoginHash != 0 {
+				maxChecks = 3
+			}
+			if badDateChecks >= maxChecks {
+				refuseBadDate = true
+				return integrations.ShapeBucketClaimStop, nil
+			}
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
 		recPrep := echo.getOrPrepareCandidate(cand, echoEpoch)
 		if recPrep == nil {
 			return integrations.ShapeBucketClaimSkipCaller, nil
@@ -401,17 +404,6 @@ func tryGenericShapeBucketOutsideWrite(
 				wonMock = cand
 				return integrations.ShapeBucketClaimWon, nil
 			}
-			if liveHasDate && mres.verdict.isRefused() && !mres.usedUnnamedPlainNumber {
-				badDateChecks++
-				maxChecks := 1
-				if live.LoginHash != 0 {
-					maxChecks = 3
-				}
-				if badDateChecks >= maxChecks {
-					refuseBadDate = true
-					return integrations.ShapeBucketClaimStop, nil
-				}
-			}
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		if mres.usedUnnamedPlainNumber && (idx.AllAnswersHaveData || !genericReleasedWouldAnswer(cand, reqBuff)) {
@@ -430,6 +422,45 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	return true, wonMock, false, wonBindings
+}
+
+// genericCandidateDateMismatchesClock reports whether any date slot on live
+// differs from cand's recorded date AND fails ClockDateZoneRankParsed (e.g. a
+// never-recorded 2019 date on an everyday write).
+func genericCandidateDateMismatchesClock(
+	idx *integrations.ShapeBucketIndex,
+	cand *models.Mock,
+	live GenericShapeBucketLive,
+	qOpts integrations.ShapeBucketQueryOpts,
+) bool {
+	if idx == nil || cand == nil || qOpts.Now.IsZero() || cand.Spec.ReqTimestampMock.IsZero() {
+		return false
+	}
+	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
+	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
+		return false
+	}
+	for p, lsl := range live.Slots {
+		if !idx.PosIsDate(p) || lsl.IsNullOrAbsent {
+			continue
+		}
+		rsl := ext.Slots[p]
+		if rsl.IsNullOrAbsent {
+			continue
+		}
+		rDate := integrations.ParseShapeBucketDate(rsl.Value, 0)
+		lDate := integrations.ParseShapeBucketDate(lsl.Value, 0)
+		if (rDate.Kind != 1 && rDate.Kind != 2) || (lDate.Kind != 1 && lDate.Kind != 2) {
+			continue
+		}
+		if rDate.DayEpoch == lDate.DayEpoch {
+			continue
+		}
+		if integrations.ClockDateZoneRankParsed(rDate, lDate, cand.Spec.ReqTimestampMock, qOpts.Now, qOpts.AppZone) == dynamicval.DateZoneRankMismatch {
+			return true
+		}
+	}
+	return false
 }
 
 // tryGenericShapeBucketReadCanFastRefuse proves NeverRecorded in O(log N) for

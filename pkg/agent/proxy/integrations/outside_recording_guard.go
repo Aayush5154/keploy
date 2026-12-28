@@ -345,10 +345,10 @@ func IsRecordingUsed(db MockMemDb, mk *models.Mock) bool {
 }
 
 // IsKnownLockTableName reports whether table (optionally schema-qualified or
-// quoted, e.g. `"public"."shedlock"` or `` `job_locks` ``) names a known
-// distributed lock or lease table/collection/set. Ordinary table names that
-// happen to contain "lock" as a substring (such as "blocks", "clocks",
-// "stocks", or "unlock") return false.
+// quoted, e.g. "public"."shedlock" or job_locks) names a known distributed
+// lock or lease table/collection/set. Ordinary table names that happen to
+// contain "lock" as a substring (such as "blocks", "clocks", "stocks", or
+// "unlock") return false.
 func IsKnownLockTableName(table string) bool {
 	t := strings.TrimSpace(table)
 	if t == "" {

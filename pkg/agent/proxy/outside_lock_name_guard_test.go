@@ -123,9 +123,9 @@ func TestMockManager_SharedLockNameRefusedInAllStatesM0AndM1(t *testing.T) {
 				mm.SetMocksWithWindow([]*models.Mock{lockInTest1, ordInTest1, h2LockInTest1}, []*models.Mock{lockBoot}, w1.Start, w1.End)
 			}
 			openHeld, _ := integrations.HoldToRound(mm, mm.MarkCallRound())
-			stagedOpen, err := openHeld.GetFilteredMocksInWindow()
+			stagedOpen, err := openHeld.GetPerTestMocksInWindow()
 			if err != nil {
-				t.Fatalf("GetFilteredMocksInWindow: %v", err)
+				t.Fatalf("GetPerTestMocksInWindow: %v", err)
 			}
 			byName := make(map[string]*models.Mock, len(stagedOpen))
 			for _, mk := range stagedOpen {

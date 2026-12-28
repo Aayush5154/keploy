@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -125,7 +126,7 @@ func fmtUUID(prefix string, i int) string {
 // TestMySQL_DateAndUUID_CountedRedRows verifies the load/visit budgets for
 // MySQL date-bearing and UUID-bearing calls on a giant off-heap cohort
 // (4,200 recordings > 4,096 giant threshold), for 200 callers and 1 caller,
-// across reads and writes, between tests and inside an open test — including
+// across reads and writes, between tests and inside an open test -- including
 // the open-test new-UUID + new-amount/mail rows.
 func TestMySQL_DateAndUUID_CountedRedRows(t *testing.T) {
 	ctx := context.Background()
@@ -1317,7 +1318,7 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 		{TestCase: "T1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
 	})
 	mmRAM.SetMocksWithWindow(nil, smallPool, models.BaseTime, recTS.Add(time.Hour))
-	mmRAM.ServeExactWorker([]string{"boot-0", "boot-1", "boot-2", "boot-3"})
+	mmRAM.ServeExactPool(models.PoolKeyNone, []string{"boot-0", "boot-1", "boot-2", "boot-3"})
 	ks := dynamicval.NewKnownSet()
 	ks.Freeze()
 	mmRAM.SetInboundOrigin(ks, false)
@@ -1356,8 +1357,9 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 	mmDisk.SetRecordingSource(disk.RangeKeys)
 	mmDisk.SetMocksWithWindow(nil, nil, models.BaseTime, recTS.Add(time.Hour))
 	mmDisk.SetInboundOrigin(ks, false)
-	mmDisk.ServeExactWorker(giantNames)
+	mmDisk.ServeExactPool(models.PoolKeyNone, giantNames)
 
+	beforeCalls := replayer.MySQLShapeBucketQueryCallsForTest()
 	req, dc := mkPauseQueryLive(fmt.Sprintf("SELECT cfg FROM boot_cfg WHERE instance_id = '%s' AND day = '2026-12-26'", bootUUID))
 	respRAM, okRAM, _, errRAM := replayer.MatchForTest(ctx, zap.NewNop(), req, mmRAM, dc)
 	if errRAM != nil {
@@ -1367,7 +1369,212 @@ func TestMySQL_AppStart_BootUUIDRead_DefaultFlags(t *testing.T) {
 	if errDisk != nil {
 		t.Fatalf("app-start Disk err: %v", errDisk)
 	}
-	if (okRAM && respRAM != nil) != (okDisk && respDisk != nil) {
-		t.Fatalf("app-start boot-UUID read parity mismatch: unindexed ok=%v vs indexed ok=%v", okRAM && respRAM != nil, okDisk && respDisk != nil)
+	gotCalls := replayer.MySQLShapeBucketQueryCallsForTest() - beforeCalls
+	if !okRAM || respRAM == nil {
+		t.Fatalf("expected unindexed app-start boot-UUID read to be answered, got ok=%v", okRAM)
 	}
+	if !okDisk || respDisk == nil {
+		t.Fatalf("expected indexed app-start boot-UUID read to be answered (queryCalls=%d), got ok=%v", gotCalls, okDisk)
+	}
+	if gotCalls <= 0 {
+		t.Fatalf("expected ShapeBucketIndex Query calls > 0 on indexed app-start boot-UUID read, got %d", gotCalls)
+	}
+}
+
+// TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3 verifies the R2 review closures:
+//   - B1 (SR#206 + 11:26 #3 Q1 + 11:50 #2 / 11:53): Giant-bucket repeatable
+//     reads use ClaimNextOrderedRepeatable with a no-op isSpent and validate
+//     each hydrated mock with MySQL's own read/clock/auth judge, skipping a
+//     non-fitting Rec 0 (e.g. off-clock 2019-01-15) to serve fitting Rec 1..N
+//     with own row for 200 concurrent callers across 5 rounds (even when Rec 1
+//     is already marked spent).
+//   - B2 + FA1 (SR#195, Adapter Rule 1): A mixed bare-OK + data-bearing write
+//     bucket where early candidates do not fit falls back cleanly to the slow
+//     path rather than setting outsidePauseRefused and blocking later matches.
+//   - B3 (SR#194): Open-test RAM ShapeBucketIndex caches are isolated by
+//     openTestName so Test 2 never reuses Test 1's RAM snapshot in the same
+//     staging generation.
+func TestMySQL_ShapeBucket_R2Blockers_B1_B2_B3(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("B1_giant_read_skips_bad_rec0_and_repeats_200c_5rounds", func(t *testing.T) {
+		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		liveBase := recBase.Add(24 * time.Hour)
+		recUUID := fmtUUID("15000010", 1)
+
+		pool := make([]*models.Mock, 0, 4200)
+		names := make([]string, 0, 4200)
+		// Rec 0 is an off-clock 2019-01-15 read (fails clock-distance judge).
+		bad0 := mkCountedSelectQueryMock(
+			"bad-rec-0",
+			fmt.Sprintf("SELECT val FROM items WHERE id = '%s' AND day = '2019-01-15'", recUUID),
+			"wrong-2019",
+			recBase.Add(15*time.Second),
+			1,
+		)
+		pool = append(pool, bad0)
+		names = append(names, bad0.Name)
+		// Rec 1..4199 are valid recorded-id + yesterday reads.
+		for i := 1; i < 4200; i++ {
+			ts := recBase.Add(15*time.Second + time.Duration(i)*time.Microsecond)
+			m := mkCountedSelectQueryMock(
+				fmt.Sprintf("good-rec-%d", i),
+				fmt.Sprintf("SELECT val FROM items WHERE id = '%s' AND day = '2026-12-25'", recUUID),
+				"own-1500001",
+				ts,
+				int64(i+1),
+			)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+
+		liveSQL := fmt.Sprintf("SELECT val FROM items WHERE id = '%s' AND day = '2026-12-26'", recUUID)
+		// Warm once so Rec 1 is already recorded in replay ledgers, proving
+		// ClaimNextOrderedRepeatable never skips already-served reads (SR#206).
+		wReq, wDC := mkPauseQueryLive(liveSQL)
+		wResp, wOK, _, wErr := replayer.MatchForTest(ctx, zap.NewNop(), wReq, env.mm, wDC)
+		if wErr != nil || !wOK || wResp == nil || !strings.Contains(fmt.Sprintf("%v", wResp), "own-1500001") {
+			t.Fatalf("warm call failed: ok=%v err=%v resp=%v", wOK, wErr, wResp)
+		}
+		for round := 0; round < 5; round++ {
+			var wg sync.WaitGroup
+			var okCount atomic.Int64
+			var badRow atomic.Int64
+			for c := 0; c < 200; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req, dc := mkPauseQueryLive(liveSQL)
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+					if err != nil || !ok || resp == nil {
+						return
+					}
+					if strings.Contains(fmt.Sprintf("%v", resp), "own-1500001") {
+						okCount.Add(1)
+					} else {
+						badRow.Add(1)
+					}
+				}()
+			}
+			wg.Wait()
+			if okCount.Load() != 200 || badRow.Load() != 0 {
+				t.Fatalf("round %d: want 200/200 own-1500001, got ok=%d badRow=%d", round+1, okCount.Load(), badRow.Load())
+			}
+		}
+	})
+
+	t.Run("B2_FA1_mixed_write_bucket_falls_back_not_refused", func(t *testing.T) {
+		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		liveBase := recBase.Add(24 * time.Hour)
+		pool := make([]*models.Mock, 0, 4200)
+		names := make([]string, 0, 4200)
+		// First 2 recordings are bare-OK writes with a mismatched 2019 date.
+		for i := 0; i < 2; i++ {
+			ts := recBase.Add(15*time.Second + time.Duration(i)*time.Microsecond)
+			m := mkPauseQueryMock(
+				fmt.Sprintf("bare-old-%d", i),
+				fmt.Sprintf("INSERT INTO mixed_log (id, made) VALUES ('%s', '2019-01-15')", fmtUUID("aaaaaaaa", i+1)),
+				0, 1, 0x0002, ts, nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		// Remaining recordings are data-bearing writes (LastInsertID > 0) with
+		// a valid yesterday date, so the bucket mixes bare-OK and data-bearing.
+		for i := 2; i < 4200; i++ {
+			ts := recBase.Add(15*time.Second + time.Duration(i)*time.Microsecond)
+			m := mkPauseQueryMock(
+				fmt.Sprintf("data-ok-%d", i),
+				fmt.Sprintf("INSERT INTO mixed_log (id, made) VALUES ('%s', '2026-12-25')", fmtUUID("bbbbbbbb", i+1)),
+				uint64(1000+i), 1, 0x0002, ts, nil,
+			)
+			m.Spec.Metadata["type"] = "mocks"
+			m.TestModeInfo.SortOrder = int64(i + 1)
+			pool = append(pool, m)
+			names = append(names, m.Name)
+		}
+		env := setupCountedGiantMySQL(t, recBase, liveBase, pool, names, false)
+		liveSQL := fmt.Sprintf("INSERT INTO mixed_log (id, made) VALUES ('%s', '2026-12-26')", fmtUUID("cccccccc", 99))
+		req, dc := mkPauseQueryLive(liveSQL)
+		resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, env.mm, dc)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if !ok || resp == nil {
+			t.Fatalf("mixed write bucket must fall back and serve fitting data-bearing rec instead of refusing on first 2 bare-OK misses")
+		}
+	})
+
+	t.Run("B3_open_ram_isolated_by_open_test_name", func(t *testing.T) {
+		recBase := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+		liveBase := recBase.Add(24 * time.Hour)
+		// Build 80 recordings in pause 0 (visible to T1 and T2) and 1 recording
+		// in pause 1 (between T1 and T2, visible to T2 but NOT to T1).
+		pool := make([]*models.Mock, 0, 81)
+		t1Names := make([]string, 0, 80)
+		t2Names := make([]string, 0, 81)
+		for i := 0; i < 80; i++ {
+			name := fmt.Sprintf("p0-item-%d", i)
+			m := mkCountedSelectQueryMock(
+				name,
+				fmt.Sprintf("SELECT name FROM ram_items WHERE id = %d AND day = '2026-12-25'", 1000+i),
+				fmt.Sprintf("row-%d", 1000+i),
+				recBase.Add(time.Duration(i)*time.Millisecond),
+				int64(i+1),
+			)
+			pool = append(pool, m)
+			t1Names = append(t1Names, name)
+			t2Names = append(t2Names, name)
+		}
+		p1Mock := mkCountedSelectQueryMock(
+			"p1-item-9999",
+			"SELECT name FROM ram_items WHERE id = 9999 AND day = '2026-12-25'",
+			"row-9999",
+			recBase.Add(20*time.Second),
+			81,
+		)
+		pool = append(pool, p1Mock)
+		t2Names = append(t2Names, p1Mock.Name)
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "T1", Start: recBase.Add(8 * time.Second), End: recBase.Add(12 * time.Second)},
+			{TestCase: "T2", Start: recBase.Add(28 * time.Second), End: recBase.Add(32 * time.Second)},
+		})
+		mm.SetMocksWithWindow(nil, pool, models.BaseTime, recBase.Add(time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// Open T1 with only pause-0 worker mocks (80 recs -> triggers open|ram cache).
+		mm.ServeExactWorker(t1Names)
+		mm.ServeExactTest("T1", nil)
+		reqMiss, dc1 := mkPauseQueryLive("SELECT name FROM ram_items WHERE id = 9999 AND day = '2026-12-26'")
+		resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), reqMiss, mm, dc1)
+		if err1 != nil {
+			t.Fatalf("T1 err: %v", err1)
+		}
+		if ok1 && resp1 != nil {
+			t.Fatalf("T1 should not see pause-1 mock 9999")
+		}
+		mm.ReleaseExactTest("T1", recBase.Add(12*time.Second))
+
+		// Open T2 in the SAME staging generation with pause-1 mock included.
+		mm.ServeExactWorker(t2Names)
+		mm.ServeExactTest("T2", nil)
+		reqHit, dc2 := mkPauseQueryLive("SELECT name FROM ram_items WHERE id = 9999 AND day = '2026-12-26'")
+		resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), reqHit, mm, dc2)
+		if err2 != nil {
+			t.Fatalf("T2 err: %v", err2)
+		}
+		if !ok2 || resp2 == nil || !strings.Contains(fmt.Sprintf("%v", resp2), "row-9999") {
+			t.Fatalf("T2 must see its own open|ram snapshot with pause-1 mock 9999, got ok=%v resp=%v", ok2, resp2)
+		}
+	})
 }

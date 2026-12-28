@@ -2797,6 +2797,7 @@ type httpArrayRouteIndex struct {
 	otherTestUUIDOwners      map[uint64][]string
 	otherTestUnorderedOwners map[uint64][]string
 	bareWriteByNonDyn        map[[32]byte]*httpArrayBareWritePool
+	hasAnyBareWrite          bool
 	specialNames             []string
 	specialOverflow          bool
 }
@@ -2927,6 +2928,57 @@ func summarizeHTTPArrayBodyCached(raw string) (httpArrayBodySummary, bool) {
 	httpArrayBodySummaryCache.entries[idx].ok = ok
 	httpArrayBodySummaryCache.mu.Unlock()
 	return sum, ok
+}
+
+// httpArrayRawURLParts extracts host, path, and rawQuery from a recorded HTTP
+// URL with pure string slicing (zero url.Parse allocations and zero parsedOf
+// global-cache retention across 30k-recording array routes).
+func httpArrayRawURLParts(rawURL string) (host, path, rawQuery string) {
+	s := rawURL
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+		if slash := strings.IndexByte(s, '/'); slash >= 0 {
+			host = s[:slash]
+			s = s[slash:]
+		} else if q := strings.IndexByte(s, '?'); q >= 0 {
+			host = s[:q]
+			s = "/" + s[q:]
+		} else {
+			return s, "/", ""
+		}
+	}
+	if q := strings.IndexByte(s, '?'); q >= 0 {
+		path = s[:q]
+		rawQuery = s[q+1:]
+	} else {
+		path = s
+	}
+	if path == "" {
+		path = "/"
+	}
+	return host, path, rawQuery
+}
+
+func httpArrayMockSameEndpointFast(m *models.Mock, method string, liveDest destination, livePath string) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if string(m.Spec.HTTPReq.Method) != method {
+		return false
+	}
+	recHost, recPath, _ := httpArrayRawURLParts(m.Spec.HTTPReq.URL)
+	if recPath != livePath {
+		return false
+	}
+	if liveDest.host != "" {
+		if recHost != "" && strings.EqualFold(recHost, liveDest.host) {
+			return true
+		}
+		if hdrHost := m.Spec.HTTPReq.Header["Host"]; hdrHost != "" && strings.EqualFold(strings.TrimSpace(hdrHost), liveDest.host) {
+			return true
+		}
+	}
+	return sameDestination(liveDest, recordedDestination(m))
 }
 
 func httpArrayLeafFieldName(path string) string {
@@ -3501,17 +3553,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	}
 
 	routeSameEndpoint := func(m *models.Mock) bool {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
-			return false
-		}
-		if string(m.Spec.HTTPReq.Method) != input.method {
-			return false
-		}
-		if !sameDestination(liveDest, recordedDestination(m)) {
-			return false
-		}
-		recPath, _ := recordedStrictURL(m)
-		return recPath == livePath
+		return httpArrayMockSameEndpointFast(m, input.method, liveDest, livePath)
 	}
 
 	streamFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
@@ -3720,6 +3762,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					}
 				}
 				if !echoesUUID {
+					idx.hasAnyBareWrite = true
 					pool := idx.bareWriteByNonDyn[recSum.nonDynHash]
 					if pool == nil {
 						pool = &httpArrayBareWritePool{
@@ -3863,7 +3906,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				return false
 			}
 		}
-		if len(liveQuery) > 0 || strings.Contains(m.Spec.HTTPReq.URL, "?") {
+		if _, _, recRawQuery := httpArrayRawURLParts(m.Spec.HTTPReq.URL); len(liveQuery) > 0 || recRawQuery != "" {
 			_, recQuery := recordedStrictURL(m)
 			if len(recQuery) != len(liveQuery) {
 				return false
@@ -4436,6 +4479,23 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		}
 		if len(specialMocks) > 0 {
 			return httpBucketNarrowed, specialMocks, ""
+		}
+	}
+
+	// Before streaming all recordings on the route in Step 6, check two exact
+	// O(1) proofs when routeIdx indexed 100% of the route (!specialOverflow)
+	// and Step 5 already checked all <=64 special/marked recordings:
+	//  1. Zero recordings share liveSum.nonListHash (outer non-list static
+	//     fields + array length), e.g. changedw with a changed static field.
+	//  2. Moved date + new UUID on a non-bare-write route (e.g. gap changed
+	//     reads / data-bearing writes), which Step 6's own matchFn would skip
+	//     for every non-special recording anyway (outside_disk_and_guards:424).
+	if !routeIdx.specialOverflow {
+		if len(routeIdx.nonListIdx.find(liveSum.nonListHash)) == 0 {
+			return httpBucketRefuse, nil, ""
+		}
+		if len(liveSum.dates) > 0 && len(liveSum.uuids) > 0 && (!isWrite || !routeIdx.hasAnyBareWrite) {
+			return httpBucketRefuse, nil, ""
 		}
 	}
 

@@ -581,6 +581,54 @@ func TestHTTP_1819_ArrayIndexMemory_30kZeroCopiedBodies(t *testing.T) {
 	if deltaBytes > 16<<20 {
 		t.Fatalf("30k httpArrayRouteIndex live heap delta %.2f MiB exceeded 16 MiB budget", float64(deltaBytes)/(1<<20))
 	}
+
+	// INBOX 18:39 #1 peak-heap & gap changed/changedw regression guard:
+	// 200 concurrent gap callers with new UUID + today's date (changed) AND
+	// 200 concurrent callers with changed static tag + today's date (changedw)
+	// must refuse in O(1) with ZERO Step-6 disk streams and <1s wall.
+	for _, tc := range []struct {
+		name string
+		tag  string
+	}{
+		{name: "gap_changed_200c_new_uuid_today", tag: "orders"},
+		{name: "gap_changedw_200c_changed_static_today", tag: "other-tag"},
+	} {
+		db.streamCalls.Store(0)
+		db.streamMocks.Store(0)
+		var refN atomic.Int32
+		start2 := make(chan struct{})
+		var wg2 sync.WaitGroup
+		t1 := time.Now()
+		for i := 0; i < 200; i++ {
+			i := i
+			wg2.Add(1)
+			go func() {
+				defer wg2.Done()
+				<-start2
+				uid := fmt.Sprintf("89010000-0000-4000-8000-%012x", i+1)
+				liveBody := fmt.Sprintf(`{"ids":[%q,"extra-1"],"before":"2026-12-28","tag":%q}`, uid, tc.tag)
+				c, _, _ := sendRealDoorHTTP(t, h, db, http.MethodPost, "http://127.0.0.1:8097/own/find", liveBody)
+				if c != http.StatusOK {
+					refN.Add(1)
+				}
+			}()
+		}
+		close(start2)
+		wg2.Wait()
+		d2 := time.Since(t1)
+		t.Logf("[18:39 30k %s] wall=%v ref=%d/200 streamCalls=%d streamMocks=%d",
+			tc.name, d2, refN.Load(), db.streamCalls.Load(), db.streamMocks.Load())
+		if refN.Load() != 200 {
+			t.Fatalf("%s want 200/200 refused, got %d/200", tc.name, refN.Load())
+		}
+		if db.streamCalls.Load() > 0 {
+			t.Fatalf("%s streamed disk on O(1) provable miss: streamCalls=%d streamMocks=%d",
+				tc.name, db.streamCalls.Load(), db.streamMocks.Load())
+		}
+		if d2 > 1*time.Second {
+			t.Fatalf("%s exceeded 1s wall: %v", tc.name, d2)
+		}
+	}
 }
 
 // TestHTTP_1835_ClassN_Part2_SingleCaller300Inserts_CountAndLatency verifies

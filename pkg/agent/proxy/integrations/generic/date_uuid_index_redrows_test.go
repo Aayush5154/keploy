@@ -2,6 +2,7 @@ package generic_test
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -714,6 +715,16 @@ func TestGenericShapeBucket_RecordedUUIDPlusTodayDateWrite_BeatsFirstUnspent(t *
 	mm.SetExactMatching(true)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveDay, true })
 	mm.SeedRecordedWindows(windows)
+	allRecs := append([]*models.Mock{t1Own}, bg...)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range allRecs {
+			mc := m
+			if !visit(mc.Name, func() (*models.Mock, error) { return mc, nil }) {
+				break
+			}
+		}
+		return nil
+	})
 	mm.SetMocksWithWindow([]*models.Mock{t1Own}, bg, models.BaseTime, liveDay.Add(time.Hour))
 	mm.ServeExactTest("test-1", []*models.Mock{t1Own})
 	mm.ServeExactPool("after-test-1", bgNames)
@@ -723,10 +734,17 @@ func TestGenericShapeBucket_RecordedUUIDPlusTodayDateWrite_BeatsFirstUnspent(t *
 	if err != nil {
 		t.Fatalf("unexpected err: %v", err)
 	}
-	if !ok || len(resp) == 0 {
+	if !ok || len(resp) == 0 || len(resp[0].Message) == 0 {
 		t.Fatalf("expected recorded UUID + today date write to answer, got ok=%v", ok)
 	}
-	got := string(resp[0].Message[0].Data)
+	got := resp[0].Message[0].Data
+	if resp[0].Message[0].Type == "binary" {
+		b, decErr := base64.StdEncoding.DecodeString(got)
+		if decErr != nil {
+			t.Fatalf("base64 decode: %v", decErr)
+		}
+		got = string(b)
+	}
 	if got != "{\"ack\":\"ok-17\"}\n" {
 		t.Fatalf("recorded UUID + today date got %q, want ok-17 (must beat first unspent rec 0)", got)
 	}

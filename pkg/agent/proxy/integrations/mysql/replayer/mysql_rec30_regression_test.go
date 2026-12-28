@@ -203,3 +203,83 @@ func TestMySQL_Rec30RealBytes_Frozen30x2RepeatedRenewal(t *testing.T) {
 		}
 	})
 }
+
+func TestMySQL_Rec30RealBytes_ShapeBucketFires(t *testing.T) {
+	ctx := context.Background()
+	mocks := loadRec30SampleMocks(t)
+	liveClock := time.Date(2026, 12, 28, 13, 2, 21, 0, time.UTC)
+	baseAt := time.Date(2026, 12, 27, 13, 2, 19, 6000000, time.UTC)
+
+	for _, openTest := range []bool{false, true} {
+		mode := "gap"
+		if openTest {
+			mode = "open_test"
+		}
+		t.Run(mode, func(t *testing.T) {
+			mm := stageRec30RealMockManager(t, mocks, liveClock, openTest)
+			qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
+
+			for i := 0; i < 8; i++ {
+				at := baseAt.Add(time.Duration(i) * 30 * time.Millisecond)
+				until := at.Add(time.Minute)
+
+				lockSQL := fmt.Sprintf(
+					"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job1'",
+					until.Format("2006-01-02 15:04:05.000"),
+					at.Format("2006-01-02 15:04:05.000"),
+				)
+				reqL, dcL := mkPauseQueryLive(lockSQL)
+				dcL.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqL, mm, dcL); err != nil || !ok || resp == nil {
+					t.Fatalf("rec30 %s lock call %d refused: ok=%v err=%v miss=%s", mode, i, ok, err, miss)
+				}
+
+				writeSQL := fmt.Sprintf(
+					"UPDATE stock SET seen_at = '%s' WHERE sku = 'lamp-1'",
+					at.Format("2006-01-02 15:04:05.000"),
+				)
+				reqW, dcW := mkPauseQueryLive(writeSQL)
+				dcW.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqW, mm, dcW); err != nil || !ok || resp == nil {
+					t.Fatalf("rec30 %s write call %d refused: ok=%v err=%v miss=%s", mode, i, ok, err, miss)
+				}
+
+				readSQL := fmt.Sprintf(
+					"SELECT v FROM price WHERE item = 'desk-1' AND since < '%s'",
+					at.Format("2006-01-02 15:04:05.000"),
+				)
+				reqR, dcR := mkPauseQueryLive(readSQL)
+				dcR.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqR, mm, dcR); err != nil || !ok || resp == nil {
+					t.Fatalf("rec30 %s read call %d refused: ok=%v err=%v miss=%s", mode, i, ok, err, miss)
+				}
+			}
+
+			badLockSQL := fmt.Sprintf(
+				"UPDATE shedlock SET lock_until = '%s', locked_at = '%s', locked_by = 'shop-7d9f6c5b8-x2k4q' WHERE name = 'job9'",
+				baseAt.Add(time.Minute).Format("2006-01-02 15:04:05.000"),
+				baseAt.Format("2006-01-02 15:04:05.000"),
+			)
+			reqBL, dcBL := mkPauseQueryLive(badLockSQL)
+			dcBL.Database = "shop"
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBL, mm, dcBL); err == nil && ok {
+				t.Fatalf("rec30 %s unknown lock job9 must be refused", mode)
+			}
+
+			badStockSQL := fmt.Sprintf(
+				"UPDATE stock SET seen_at = '%s' WHERE sku = 'lamp-9'",
+				baseAt.Format("2006-01-02 15:04:05.000"),
+			)
+			reqBS, dcBS := mkPauseQueryLive(badStockSQL)
+			dcBS.Database = "shop"
+			if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBS, mm, dcBS); err == nil && ok {
+				t.Fatalf("rec30 %s unknown sku lamp-9 must be refused", mode)
+			}
+
+			qDelta := replayer.MySQLShapeBucketQueryCallsForTest() - qBefore
+			if qDelta < 4 {
+				t.Fatalf("rec30 %s expected ShapeBucketIndex Query calls >= 4 on real rec30 lifetime:perTest + noise.req mocks, got %d", mode, qDelta)
+			}
+		})
+	}
+}

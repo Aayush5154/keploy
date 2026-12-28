@@ -2717,19 +2717,38 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									mysqlSessionShapeFastRejectCount.Add(1)
 								}
 								sg, hasSG := mockDb.(integrations.StagingGenerations)
+								liveMasked := maskSQLLiterals(liveStatement)
 								candidates = func(yield func(*models.Mock) bool) {
 									stopped := false
+									yieldedOwnOfShape := 0
+									visitOwn := func(mk *models.Mock) bool {
+										if mk == nil || mk.Kind != models.MySQL || len(mk.Spec.MySQLRequests) == 0 || mk.Spec.MySQLRequests[0].Header == nil {
+											return true
+										}
+										if mk.Spec.MySQLRequests[0].Header.Type != comQuery {
+											return true
+										}
+										if len(mk.Noise) == 0 {
+											if qp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+												if maskSQLLiterals(sqlStatementIdentity(qp.Query)) != liveMasked {
+													return true
+												}
+											}
+										}
+										if !hasSG || !sg.MockSpent(mk.Name) {
+											yieldedOwnOfShape++
+										}
+										stopped = !yield(mk)
+										return !stopped
+									}
 									if ranges {
-										if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-											stopped = !yield(mk)
-											return !stopped
-										}); err != nil {
+										if err := ranger.RangePerTestMocksInWindow(visitOwn); err != nil {
 											walkErr = err
 											return
 										}
 									} else {
 										for _, mk := range perTestTier {
-											if stopped = !yield(mk); stopped {
+											if !visitOwn(mk) {
 												break
 											}
 										}
@@ -2754,8 +2773,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 											}
 										case mysqlShapeBucketServed:
 											if sbRes.served != nil {
-												shapeBucketServed = sbRes.served
-												return
+												if yieldedOwnOfShape > 0 {
+													ramCands = []*models.Mock{sbRes.served}
+													shapeNarrowed = true
+												} else {
+													shapeBucketServed = sbRes.served
+													return
+												}
 											}
 										case mysqlShapeBucketNarrowed:
 											ramCands = sbRes.candidates
@@ -2817,19 +2841,36 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									pass1ShapeUsed = true
 									sg, hasSG := mockDb.(integrations.StagingGenerations)
 									isExecWrite := mysqlCommandIsWrite(req, decodeCtx)
+									liveFold := foldKey(liveExec.identity)
 									candidates = func(yield func(*models.Mock) bool) {
 										stopped := false
+										yieldedOwnOfShape := 0
+										visitOwn := func(mk *models.Mock) bool {
+											if mk == nil || mk.Kind != models.MySQL || len(mk.Spec.MySQLRequests) == 0 || mk.Spec.MySQLRequests[0].Header == nil {
+												return true
+											}
+											if mk.Spec.MySQLRequests[0].Header.Type != comStmtExecute {
+												return true
+											}
+											if stored := mk.Spec.MySQLRequests[0].StoredQuery(); stored != "" && len(mk.Noise) == 0 {
+												if foldKey(sqlStatementIdentity(stored)) != liveFold {
+													return true
+												}
+											}
+											if !hasSG || !sg.MockSpent(mk.Name) {
+												yieldedOwnOfShape++
+											}
+											stopped = !yield(mk)
+											return !stopped
+										}
 										if ranges {
-											if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-												stopped = !yield(mk)
-												return !stopped
-											}); err != nil {
+											if err := ranger.RangePerTestMocksInWindow(visitOwn); err != nil {
 												walkErr = err
 												return
 											}
 										} else {
 											for _, mk := range perTestTier {
-												if stopped = !yield(mk); stopped {
+												if !visitOwn(mk) {
 													break
 												}
 											}
@@ -2853,8 +2894,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 											}
 										case mysqlShapeBucketServed:
 											if sbRes.served != nil {
-												shapeBucketServed = sbRes.served
-												return
+												if yieldedOwnOfShape > 0 {
+													ramCands = []*models.Mock{sbRes.served}
+													shapeNarrowed = true
+												} else {
+													shapeBucketServed = sbRes.served
+													return
+												}
 											}
 										case mysqlShapeBucketNarrowed:
 											ramCands = sbRes.candidates
@@ -5278,19 +5324,38 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								mysqlSessionShapeFastRejectCount.Add(1)
 							}
 							sg, hasSG := mockDb.(integrations.StagingGenerations)
+							liveMasked := maskSQLLiterals(liveStatement)
 							candidates = func(yield func(*models.Mock) bool) {
 								stopped := false
+								yieldedOwnOfShape := 0
+								visitOwn := func(mk *models.Mock) bool {
+									if mk == nil || mk.Kind != models.MySQL || len(mk.Spec.MySQLRequests) == 0 || mk.Spec.MySQLRequests[0].Header == nil {
+										return true
+									}
+									if mk.Spec.MySQLRequests[0].Header.Type != comQuery {
+										return true
+									}
+									if len(mk.Noise) == 0 {
+										if qp, ok := mk.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+											if maskSQLLiterals(sqlStatementIdentity(qp.Query)) != liveMasked {
+												return true
+											}
+										}
+									}
+									if !hasSG || !sg.MockSpent(mk.Name) {
+										yieldedOwnOfShape++
+									}
+									stopped = !yield(mk)
+									return !stopped
+								}
 								if ranges {
-									if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-										stopped = !yield(mk)
-										return !stopped
-									}); err != nil {
+									if err := ranger.RangePerTestMocksInWindow(visitOwn); err != nil {
 										walkErr = err
 										return
 									}
 								} else {
 									for _, mk := range perTestTier {
-										if stopped = !yield(mk); stopped {
+										if !visitOwn(mk) {
 											break
 										}
 									}
@@ -5315,8 +5380,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										}
 									case mysqlShapeBucketServed:
 										if sbRes.served != nil {
-											shapeBucketServed = sbRes.served
-											return
+											if yieldedOwnOfShape > 0 {
+												ramCands = []*models.Mock{sbRes.served}
+												shapeNarrowed = true
+											} else {
+												shapeBucketServed = sbRes.served
+												return
+											}
 										}
 									case mysqlShapeBucketNarrowed:
 										ramCands = sbRes.candidates
@@ -5354,19 +5424,36 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						usedSessionShapePass = true
 						useShapeCands = true
 						sg, hasSG := mockDb.(integrations.StagingGenerations)
+						liveFold := foldKey(liveExec.identity)
 						candidates = func(yield func(*models.Mock) bool) {
 							stopped := false
+							yieldedOwnOfShape := 0
+							visitOwn := func(mk *models.Mock) bool {
+								if mk == nil || mk.Kind != models.MySQL || len(mk.Spec.MySQLRequests) == 0 || mk.Spec.MySQLRequests[0].Header == nil {
+									return true
+								}
+								if mk.Spec.MySQLRequests[0].Header.Type != comStmtExecute {
+									return true
+								}
+								if stored := mk.Spec.MySQLRequests[0].StoredQuery(); stored != "" && len(mk.Noise) == 0 {
+									if foldKey(sqlStatementIdentity(stored)) != liveFold {
+										return true
+									}
+								}
+								if !hasSG || !sg.MockSpent(mk.Name) {
+									yieldedOwnOfShape++
+								}
+								stopped = !yield(mk)
+								return !stopped
+							}
 							if ranges {
-								if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-									stopped = !yield(mk)
-									return !stopped
-								}); err != nil {
+								if err := ranger.RangePerTestMocksInWindow(visitOwn); err != nil {
 									walkErr = err
 									return
 								}
 							} else {
 								for _, mk := range perTestTier {
-									if stopped = !yield(mk); stopped {
+									if !visitOwn(mk) {
 										break
 									}
 								}
@@ -5391,8 +5478,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 							case mysqlShapeBucketServed:
 								if sbRes.served != nil {
-									shapeBucketServed = sbRes.served
-									return
+									if yieldedOwnOfShape > 0 {
+										ramCands = []*models.Mock{sbRes.served}
+										shapeNarrowed = true
+									} else {
+										shapeBucketServed = sbRes.served
+										return
+									}
 								}
 							case mysqlShapeBucketNarrowed:
 								ramCands = sbRes.candidates

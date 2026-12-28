@@ -197,11 +197,11 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			maxVisits: 64,
 			wantAns:   0,
 			mkRec: func(i int) ([]byte, []byte) {
-				id := fmt.Sprintf("ord-%d", 1500000+i)
+				id := fmt.Sprintf("%d", 1500000+i)
 				return buildTDSDatedSelectRPC(id, recDateStr), mkTDSPauseRowResp("row-" + id)
 			},
 			mkLive: func(i int) []byte {
-				return buildTDSDatedSelectRPC(fmt.Sprintf("ord-%d", 8900000+i), liveDateStr)
+				return buildTDSDatedSelectRPC(fmt.Sprintf("%d", 8900000+i), liveDateStr)
 			},
 		},
 		{
@@ -211,11 +211,11 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			maxVisits: 6400,
 			wantAns:   0,
 			mkRec: func(i int) ([]byte, []byte) {
-				id := fmt.Sprintf("ord-%d", 1500000+i)
+				id := fmt.Sprintf("%d", 1500000+i)
 				return buildTDSDatedSelectRPC(id, recDateStr), mkTDSPauseRowResp("row-" + id)
 			},
 			mkLive: func(i int) []byte {
-				return buildTDSDatedSelectRPC(fmt.Sprintf("ord-%d", 8900000+i), liveDateStr)
+				return buildTDSDatedSelectRPC(fmt.Sprintf("%d", 8900000+i), liveDateStr)
 			},
 		},
 		{
@@ -225,10 +225,10 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			maxVisits: 64,
 			wantAns:   -1,
 			mkRec: func(i int) ([]byte, []byte) {
-				return buildTDSDatedInsertRPC(fmt.Sprintf("log-%d", 1600000+i), recDateStr), tdsReceipt
+				return buildTDSDatedInsertRPC(fmt.Sprintf("%d", 1600000+i), recDateStr), tdsReceipt
 			},
 			mkLive: func(i int) []byte {
-				return buildTDSDatedInsertRPC(fmt.Sprintf("log-%d", 8900000+i), liveDateStr)
+				return buildTDSDatedInsertRPC(fmt.Sprintf("%d", 8900000+i), liveDateStr)
 			},
 		},
 		{
@@ -238,10 +238,10 @@ func TestGenericAndTDS_Date_IndexPrep_RedCounts(t *testing.T) {
 			maxVisits: 6400,
 			wantAns:   -1,
 			mkRec: func(i int) ([]byte, []byte) {
-				return buildTDSDatedInsertRPC(fmt.Sprintf("log-%d", 1600000+i), recDateStr), tdsReceipt
+				return buildTDSDatedInsertRPC(fmt.Sprintf("%d", 1600000+i), recDateStr), tdsReceipt
 			},
 			mkLive: func(i int) []byte {
-				return buildTDSDatedInsertRPC(fmt.Sprintf("log-%d", 8900000+i), liveDateStr)
+				return buildTDSDatedInsertRPC(fmt.Sprintf("%d", 8900000+i), liveDateStr)
 			},
 		},
 	}

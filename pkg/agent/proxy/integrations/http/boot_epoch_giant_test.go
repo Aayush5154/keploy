@@ -678,8 +678,8 @@ func TestStartupBootEpoch_GiantMultiBootEarlyStopAndCorrelationFastPath(t *testi
 				if got.Name != "early-boot1-chunk1" {
 					t.Fatalf("early-stop match got %s, want early-boot1-chunk1", got.Name)
 				}
-				if counting.streamedChunks != 1 {
-					t.Fatalf("multi-boot max-epoch fit streamed %d chunks, want 1", counting.streamedChunks)
+				if counting.streamedChunks < 1 || counting.streamedChunks > 4 || counting.streamedMocks > 128 {
+					t.Fatalf("multi-boot max-epoch fit streamed %d chunks (%d mocks), want 1..4 chunks (<=128 mocks of 4403)", counting.streamedChunks, counting.streamedMocks)
 				}
 			})
 		}
@@ -801,6 +801,84 @@ func TestStartupBootEpoch_GiantMultiBootEarlyStopAndCorrelationFastPath(t *testi
 		}
 		if counting.streamedChunks < 2 {
 			t.Fatalf("unkeyed config strict giant match streamed %d chunks, want >= 2", counting.streamedChunks)
+		}
+	})
+
+	// Regression: on a multi-boot giant route (exactWinKey >4096, bodyWinKey <=4096),
+	// a resident literal boot-0 mock in bodyWinKey MUST NOT bypass streaming when
+	// exactWinKey has a higher pre-cutoff boot_epoch=1 mock whose body differs in
+	// a learned noisy field (different bodyWinKey, stays off-heap).
+	t.Run("multiboot_noisy_boot1_outranks_literal_boot0", func(t *testing.T) {
+		for _, proven := range []string{"", "1"} {
+			t.Run("proven="+proven, func(t *testing.T) {
+				t.Setenv(provenswitch.Env, proven)
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 64<<10)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(8 << 20)
+				disk.SetSortByReqTime()
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+				for i := 0; i < 4400; i++ {
+					m := makeGiantPollMock(
+						fmt.Sprintf("mb-pad-%05d", i), "POST", "http://config-service.internal/v1/mb-noise",
+						200, fmt.Sprintf(`{"n":%d}`, i), fmt.Sprintf(`{"q":"pad-%d"}`, i),
+						gb.Add(time.Duration(i)*time.Millisecond+time.Microsecond),
+					)
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Boot-0 failure matches live body verbatim (admitted resident via bodyWinKey).
+				boot0 := makeGiantPollMock(
+					"mb-boot0-literal-500", "POST", "http://config-service.internal/v1/mb-noise",
+					500, `{"err":"stale-boot0"}`, `{"q":"target","nonce":"n0"}`, gb.Add(100*time.Millisecond),
+				)
+				boot0.Spec.Metadata[models.BootEpochMetadataKey] = "0"
+				if err := disk.Add(boot0); err != nil {
+					t.Fatal(err)
+				}
+				// Boot-1 success has a different nonce excused by ReqBodyNoise (different
+				// bodyWinKey -> stays off-heap in exactWinKey chunk).
+				boot1 := makeGiantPollMock(
+					"mb-boot1-noisy-200", "POST", "http://config-service.internal/v1/mb-noise",
+					200, `{"ok":"boot1"}`, `{"q":"target","nonce":"n1"}`, gb.Add(3000*time.Millisecond),
+				)
+				boot1.Spec.Metadata[models.BootEpochMetadataKey] = "1"
+				boot1.Spec.ReqBodyNoise = map[string][]string{"body.nonce": nil}
+				if err := disk.Add(boot1); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+
+				win, err := proxy.NewUnfilteredWindow(disk, 64<<10, nil, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetUnfilteredWindow(win)
+				mm.SeedStartupCutoff(cutoff)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, cutoff.Add(time.Hour))
+
+				counting := &countingGiantMockDB{MockManager: mm}
+				ok, got, _, _, mErr := httpparser.MatchForWindowTest(
+					ctx, "POST", "http://config-service.internal/v1/mb-noise", hdrs,
+					[]byte(`{"q":"target","nonce":"n0"}`), counting, counting, nil, true, true,
+				)
+				if mErr != nil || !ok || got == nil {
+					t.Fatalf("multi-boot noisy boot-1 match failed: ok=%v got=%v err=%v", ok, got, mErr)
+				}
+				if got.Name != "mb-boot1-noisy-200" {
+					t.Fatalf("multi-boot noisy boot-1 got %s (status=%d), want mb-boot1-noisy-200 (200); bodyWinKey served stale boot-0",
+						got.Name, got.Spec.HTTPResp.StatusCode)
+				}
+				if counting.streamedChunks < 2 {
+					t.Fatalf("multi-boot noisy boot-1 streamed %d chunks, want >= 2", counting.streamedChunks)
+				}
+			})
 		}
 	})
 }

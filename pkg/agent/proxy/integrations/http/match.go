@@ -2167,7 +2167,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				// to matchGiantStrict otherwise; allowDynamic stays false so
 				// body-filtered candidates never bypass dynamic matching on the
 				// open test's own recordings.
-				if bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(unfilteredMocks) > 0 && !openOnly && !refusedOnly && !isDryMatch(matchCtx) {
+				if bodyWinKey != "" && !bodyGiant && len(userBodyNoise) == 0 && len(unfilteredMocks) > 0 && !openOnly && !refusedOnly && !isDryMatch(matchCtx) && httpGiantBodyWinKeyAllowed(mockDb, exactWinKey) {
 					var (
 						exactBodyPool []*models.Mock
 						urlRes        []*regexp.Regexp
@@ -4212,7 +4212,7 @@ func (h *HTTP) matchGiantLax(
 			httpGiantPlainWriteBodyAbsentInHomogeneousCohort(ctx, mockDb, input, coarseWinKey, urlNoise, len(userBodyNoise) == 0) {
 			skipExactBodyPass = true
 		} else if !dynID && len(perTestMocks) == 0 && bodyWinKey != "" && !bodyGiant && len(input.body) > 0 && len(input.body) <= httpWindowMaxBodyKeyBytes &&
-			len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant {
+			len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant && httpGiantBodyWinKeyAllowed(mockDb, exactWinKey) {
 			if em := httpCohortMetaOf(mockDb, coarseWinKey); em != nil && (em.flags&httpCohortHasNoiseOrRedacted) == 0 {
 				skipExactBodyPass = true
 			}
@@ -4304,7 +4304,7 @@ func (h *HTTP) matchGiantLax(
 	}
 
 	tryBodyWinKeyFast := func(sameHostOnly bool, sawOtherHost *bool) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
-		if bodyWinKey == "" || bodyGiant || len(userBodyNoise) != 0 || len(unfilteredMocks) == 0 {
+		if bodyWinKey == "" || bodyGiant || len(userBodyNoise) != 0 || len(unfilteredMocks) == 0 || !httpGiantBodyWinKeyAllowed(mockDb, exactWinKey) {
 			return false, nil, nil, false, nil
 		}
 		resCh := filterChunk(unfilteredMocks, sameHostOnly, sawOtherHost)
@@ -12707,6 +12707,17 @@ func pickClosestCandidate(request *http.Request, liveOp string, schemaSurvivors,
 // /ingest} POST) was removed: both paths are built-in telemetry defaults now, so
 // models.ResolvePassThrough handles them — and, unlike the legacy check, it
 // honours a user mode:"off" override instead of unconditionally re-skipping.
+
+// httpGiantBodyWinKeyAllowed reports whether the giant-route bodyWinKey fast
+// path may run without skipping a later startup boot epoch. When exactWinKey
+// contains recordings from multiple startup boots (maxBootEpoch > 0) or the
+// epoch is unknown, bodyWinKey can only see literal-body candidates and would
+// miss a later-boot noisy/dynamic recording on the same route, so callers must
+// fall through to exactWinKey streaming where startup-boot precedence applies.
+func httpGiantBodyWinKeyAllowed(mockDb integrations.MockMemDb, exactWinKey string) bool {
+	maxBootEpoch, maxBootKnown := integrations.MaxStartupBootEpochOf(mockDb, integrations.StartupCutoffOf(mockDb), models.HTTP, exactWinKey)
+	return maxBootKnown && maxBootEpoch <= 0
+}
 
 // mockNamesOf is the names of mocks, in order, for a debug entry.
 func mockNamesOf(mocks []*models.Mock) []string {

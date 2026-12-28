@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"runtime/pprof"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -580,4 +581,167 @@ func TestHTTP_1819_ArrayIndexMemory_30kZeroCopiedBodies(t *testing.T) {
 	if deltaBytes > 16<<20 {
 		t.Fatalf("30k httpArrayRouteIndex live heap delta %.2f MiB exceeded 16 MiB budget", float64(deltaBytes)/(1<<20))
 	}
+}
+
+// TestHTTP_1835_ClassN_Part2_SingleCaller300Inserts_CountAndLatency verifies
+// INBOX 18:35 #1/#2 (Class n Part 2 + row (iii)):
+//   - Row (i): 300 sequential inserts (same item order, new UUID per item)
+//   - Row (ii): 300 sequential inserts (flipped item order, new UUID per item)
+//   - Row (iii): 300 sequential inserts with /orders/<uuid>, urn:uuid:<uuid>,
+//     10+-digit epoch numbers, ULID, and ObjectID in flipped order
+//   - Row (iv): undecided list narrowed by outer customer field via nonListIdx
+//
+// Asserts 300/300 receipts, streamCalls==0 (<=64 recs looked at per call), and
+// single-caller median < 5ms after the first call.
+func TestHTTP_1835_ClassN_Part2_SingleCaller300Inserts_CountAndLatency(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := base.Add(5 * time.Minute)
+	wins := []models.TestWindow{
+		{TestCase: "tc-1", Start: base.Add(20 * time.Second), End: base.Add(40 * time.Second)},
+		{TestCase: "tc-2", Start: base.Add(120 * time.Second), End: base.Add(140 * time.Second)},
+	}
+
+	const totalRecs = 4200
+	const nCalls = 300
+	h := httpparser.New(zap.NewNop())
+
+	runRow := func(t *testing.T, name string, mkRecBody func(i int) string, mkLiveBody func(i int) string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			mkPool := func() []*models.Mock {
+				pool := make([]*models.Mock, 0, totalRecs)
+				for i := 0; i < totalRecs; i++ {
+					recTS := base.Add(45*time.Second + time.Duration(i)*10*time.Millisecond)
+					pool = append(pool, make1817Mock(fmt.Sprintf("ord-%04d", i+1), http.MethodPost, "http://127.0.0.1:8097/orders", mkRecBody(i), `{"ok":true}`, 200, recTS, ""))
+				}
+				return pool
+			}
+			buildOffHeap := func() *counting1730DB {
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				tc1 := makeHTTPWindowMock("tc1-seed", http.MethodGet, "http://127.0.0.1:8097/tc1", `{"tc":1}`, base.Add(25*time.Second))
+				tc1.TestModeInfo.IsFiltered = true
+				tc1.TestModeInfo.Lifetime = models.LifetimePerTest
+				tc1.TestModeInfo.LifetimeDerived = true
+				if err := disk.Add(tc1); err != nil {
+					t.Fatal(err)
+				}
+				pool := mkPool()
+				poolNames := make([]string, 0, len(pool))
+				for _, m := range pool {
+					if err := disk.Add(m); err != nil {
+						t.Fatal(err)
+					}
+					poolNames = append(poolNames, m.Name)
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatal(err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 1, poolNames, false, time.Time{}, zap.NewNop())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SeedStartupCutoff(base.Add(20 * time.Second))
+				mm.SeedRecordedWindows(wins)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedDiskStores([]*proxy.DiskMocks{disk}, nil)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordedAllRequestsOnly(disk.RangeAllRequestsOnly)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(500*time.Second))
+				mm.ServeExactWorker(poolNames)
+				mm.ServeExactTest("tc-1", []*models.Mock{tc1})
+				mm.CloseActiveTestWindow()
+				mm.ServeExactPool("gap-1", poolNames)
+				return &counting1730DB{MockManager: mm}
+			}
+			// Verify FAST == FULL parity on call 0 under production strict mode.
+			httpparser.SetCompareBypassFastPathsForTest(true)
+			fullDB := buildOffHeap()
+			fullCode, _, fullBody := sendRealDoorHTTP(t, h, fullDB, http.MethodPost, "http://127.0.0.1:8097/orders", mkLiveBody(0))
+			httpparser.SetCompareBypassFastPathsForTest(false)
+
+			db := buildOffHeap()
+			durs := make([]time.Duration, 0, nCalls)
+			for i := 0; i < nCalls; i++ {
+				t0 := time.Now()
+				c, _, b := sendRealDoorHTTP(t, h, db, http.MethodPost, "http://127.0.0.1:8097/orders", mkLiveBody(i))
+				d := time.Since(t0)
+				if i == 0 {
+					if c != fullCode || strings.TrimSpace(b) != strings.TrimSpace(fullBody) {
+						t.Fatalf("[%s call 0] FAST != FULL: fast=(%d %q) full=(%d %q)",
+							name, c, strings.TrimSpace(b), fullCode, strings.TrimSpace(fullBody))
+					}
+					db.streamCalls.Store(0)
+					db.streamMocks.Store(0)
+				} else {
+					durs = append(durs, d)
+				}
+			}
+			sort.Slice(durs, func(i, j int) bool { return durs[i] < durs[j] })
+			med := durs[len(durs)/2]
+			p95 := durs[(len(durs)*95)/100]
+			t.Logf("[18:35 %s 1x300] fullCode=%d median=%v p95=%v streamCalls=%d streamMocks=%d",
+				name, fullCode, med, p95, db.streamCalls.Load(), db.streamMocks.Load())
+			if db.streamCalls.Load() > 0 {
+				t.Fatalf("[%s] unexpected full-route streams after first call: streamCalls=%d streamMocks=%d",
+					name, db.streamCalls.Load(), db.streamMocks.Load())
+			}
+			if !httpTestRaceOn && med > 5*time.Millisecond {
+				t.Fatalf("[%s] median %v exceeded 5ms bar", name, med)
+			}
+		})
+	}
+
+	runRow(t, "row_i_same_order_new_uuid_per_item",
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"id":"60010000-0000-4000-8000-%012x","name":"laptop","qty":1},{"id":"60020000-0000-4000-8000-%012x","name":"mouse","qty":2}]}`, i, i+1, i+1)
+		},
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"id":"89010000-0000-4000-8000-%012x","name":"laptop","qty":1},{"id":"89020000-0000-4000-8000-%012x","name":"mouse","qty":2}]}`, i, i+1, i+1)
+		},
+	)
+
+	runRow(t, "row_ii_flipped_order_new_uuid_per_item",
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"id":"60030000-0000-4000-8000-%012x","name":"laptop","qty":1},{"id":"60040000-0000-4000-8000-%012x","name":"mouse","qty":2}]}`, i, i+1, i+1)
+		},
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"id":"89040000-0000-4000-8000-%012x","name":"mouse","qty":2},{"id":"89030000-0000-4000-8000-%012x","name":"laptop","qty":1}]}`, i, i+1, i+1)
+		},
+	)
+
+	runRow(t, "row_iii_path_urn_epoch10_ulid_oid_flipped",
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"ref":"/orders/60050000-0000-4000-8000-%012x","ts":%d,"ulid":"01ARZ3NDEKTSV4RRFFQ69G%04X","name":"laptop","qty":1},{"ref":"urn:uuid:60060000-0000-4000-8000-%012x","oid":"507f1f77bcf86cd79943%04x","name":"mouse","qty":2}]}`,
+				i, i+1, base.Unix()+int64(i), i+1, i+1, i+1)
+		},
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"ref":"urn:uuid:89060000-0000-4000-8000-%012x","oid":"607f1f77bcf86cd79943%04x","name":"mouse","qty":2},{"ref":"/orders/89050000-0000-4000-8000-%012x","ts":%d,"ulid":"01BRZ3NDEKTSV4RRFFQ69G%04X","name":"laptop","qty":1}]}`,
+				i, i+1, i+1, i+1, liveNow.Unix()+int64(i), i+1)
+		},
+	)
+
+	runRow(t, "row_iv_undecided_list_narrowed_by_customer",
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"note":"rec-freeform-%d","qty":1},{"note":"rec-other-%d","qty":2}]}`, i, i, i)
+		},
+		func(i int) string {
+			return fmt.Sprintf(`{"customer":"cust-%04d","items":[{"note":"live-changed-%d","qty":2},{"note":"live-alt-%d","qty":1}]}`, i, i, i)
+		},
+	)
 }

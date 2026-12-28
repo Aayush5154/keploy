@@ -2683,11 +2683,13 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 }
 
 type httpArrayBodySummary struct {
-	nonDynHash    [32]byte
-	unorderedHash uint64
-	uuids         map[string]string
-	dates         map[string]string
-	hasLargeArray bool
+	nonDynHash          [32]byte
+	unorderedHash       uint64
+	stableUnorderedHash uint64
+	nonListHash         uint64
+	uuids               map[string]string
+	dates               map[string]string
+	hasLargeArray       bool
 }
 
 // httpArrayBodySummaryCache keeps only parsed hash summaries keyed by the
@@ -2786,6 +2788,8 @@ type httpArrayRouteIndex struct {
 	exactIdx                 httpArrayHashIndex
 	uuidIdx                  httpArrayHashIndex
 	unorderedIdx             httpArrayHashIndex
+	stableUnorderedIdx       httpArrayHashIndex
+	nonListIdx               httpArrayHashIndex
 	knownNonSpecialUUIDs     []uint64
 	noUUIDByNonDyn           map[[32]byte][]uint32
 	unorderedMu              sync.Mutex
@@ -2976,6 +2980,42 @@ func httpArrayStrLooksLikeTraceHex(s string) bool {
 		}
 	}
 	return hasDigit && hasHexAlpha
+}
+
+func httpArrayNumIsTenPlusDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '-' || s[0] == '+' {
+		s = s[1:]
+	}
+	if dot := strings.IndexAny(s, ".eE"); dot >= 0 {
+		s = s[:dot]
+	}
+	if len(s) < 10 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func httpArrayStrIsUnstable(path, trimmed string, inArr bool) bool {
+	if httpArrayFieldIsUnsafe(path) {
+		return true
+	}
+	if trimmed == "" {
+		return false
+	}
+	if reSegUUID.MatchString(trimmed) || dynamicval.IsUUID(trimmed) || dynamicval.IsUUIDNoDash(trimmed) ||
+		dynamicval.IsULID(trimmed) || dynamicval.IsObjectID(trimmed) || dynamicval.IsKSUID(trimmed) ||
+		(inArr && httpArrayStrLooksLikeTraceHex(trimmed)) {
+		return true
+	}
+	return dynamicval.IsAppMintedOrRuntimeBucketValue(httpArrayLeafFieldName(path), trimmed)
 }
 
 func httpArrayFieldIsUnsafe(path string) bool {
@@ -3212,6 +3252,99 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 		return u.Sum64()
 	}
 	out.unorderedHash = unorderedValHash("", root, false, 0)
+
+	// stableUnorderedHash masks ALL unstable/runtime values (using
+	// dynamicval.IsAppMintedOrRuntimeBucketValue + 10+-digit rule + dates) and
+	// sorts array elements by their stable-value hash (INBOX 18:35 #1/#2).
+	// nonListHash strips JSON array contents out of the key while keeping outer
+	// stable fields (customer, route, array lengths) so undecided lists still
+	// narrow to <=64 candidates instead of scanning the route (INBOX 18:35 #1a).
+	var stableHash func(path string, v any, inArr bool, omitArrElems bool, depth int) uint64
+	stableHash = func(path string, v any, inArr bool, omitArrElems bool, depth int) uint64 {
+		u := fnv.New64a()
+		if depth > 12 {
+			_, _ = u.Write([]byte("*"))
+			return u.Sum64()
+		}
+		switch tv := v.(type) {
+		case nil:
+			_, _ = u.Write([]byte("N"))
+		case bool:
+			if tv {
+				_, _ = u.Write([]byte("B1"))
+			} else {
+				_, _ = u.Write([]byte("B0"))
+			}
+		case json.Number:
+			s := tv.String()
+			if httpArrayFieldIsUnsafe(path) || httpArrayNumLooksLikeEpoch(s) || httpArrayNumIsTenPlusDigits(s) {
+				_, _ = u.Write([]byte("U"))
+				return u.Sum64()
+			}
+			if len(s) <= 64 && strings.ContainsAny(s, ".eE") && !hasLargeExponent(s) {
+				if r, ok := new(big.Rat).SetString(s); ok {
+					s = r.RatString()
+				}
+			}
+			_, _ = u.Write([]byte("D:"))
+			_, _ = u.Write([]byte(s))
+		case string:
+			trimmedVal := strings.TrimSpace(tv)
+			if httpBucketValueLooksLikeDate(trimmedVal) || httpArrayStrIsUnstable(path, trimmedVal, inArr) {
+				_, _ = u.Write([]byte("U"))
+				return u.Sum64()
+			}
+			_, _ = u.Write([]byte("S:"))
+			_, _ = u.Write([]byte(strconv.Itoa(len(tv))))
+			_, _ = u.Write([]byte{':'})
+			_, _ = u.Write([]byte(tv))
+		case map[string]any:
+			keys := make([]string, 0, len(tv))
+			for k := range tv {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			_, _ = u.Write([]byte("O"))
+			var buf [8]byte
+			for _, k := range keys {
+				_, _ = u.Write([]byte{0})
+				_, _ = u.Write([]byte(strconv.Itoa(len(k))))
+				_, _ = u.Write([]byte{':'})
+				_, _ = u.Write([]byte(k))
+				_, _ = u.Write([]byte{'='})
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				eh := stableHash(child, tv[k], inArr, omitArrElems, depth+1)
+				for b := 0; b < 8; b++ {
+					buf[b] = byte(eh >> (8 * b))
+				}
+				_, _ = u.Write(buf[:])
+			}
+		case []any:
+			_, _ = u.Write([]byte("A:"))
+			_, _ = u.Write([]byte(strconv.Itoa(len(tv))))
+			if omitArrElems {
+				return u.Sum64()
+			}
+			elemHashes := make([]uint64, len(tv))
+			for i, elem := range tv {
+				elemHashes[i] = stableHash("", elem, true, false, depth+1)
+			}
+			sort.Slice(elemHashes, func(i, j int) bool { return elemHashes[i] < elemHashes[j] })
+			var buf [8]byte
+			for _, eh := range elemHashes {
+				for b := 0; b < 8; b++ {
+					buf[b] = byte(eh >> (8 * b))
+				}
+				_, _ = u.Write(buf[:])
+			}
+		}
+		return u.Sum64()
+	}
+	out.stableUnorderedHash = stableHash("", root, false, false, 0)
+	out.nonListHash = stableHash("", root, false, true, 0)
 	return out, true
 }
 
@@ -3574,6 +3707,8 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				idx.noUUIDByNonDyn[recSum.nonDynHash] = append(idx.noUUIDByNonDyn[recSum.nonDynHash], recIdx)
 			}
 			idx.unorderedIdx.append(recSum.unorderedHash, recIdx)
+			idx.stableUnorderedIdx.append(recSum.stableUnorderedHash, recIdx)
+			idx.nonListIdx.append(recSum.nonListHash, recIdx)
 			if isWrite && isHTTPDataFreeWrite(input, m) {
 				echoesUUID := false
 				if m.Spec.HTTPResp != nil && m.Spec.HTTPResp.Body != "" {
@@ -3610,6 +3745,8 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		idx.exactIdx.sort()
 		idx.uuidIdx.sort()
 		idx.unorderedIdx.sort()
+		idx.stableUnorderedIdx.sort()
+		idx.nonListIdx.sort()
 		if len(idx.knownNonSpecialUUIDs) > 1 {
 			sort.Slice(idx.knownNonSpecialUUIDs, func(i, j int) bool {
 				return idx.knownNonSpecialUUIDs[i] < idx.knownNonSpecialUUIDs[j]
@@ -4176,6 +4313,92 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		}
 	}
 
+	// Step 4.5 (INBOX 18:35 #1/#2 Class n Part 2):
+	// (a) stableUnorderedIdx narrows reordered lists carrying per-item new
+	//     UUIDs, path/URN ids (/orders/<uuid>, urn:uuid:<uuid>), 10+-digit
+	//     numbers, ULID, or ObjectID in O(1) by stable outer + sorted item
+	//     values.
+	// (b) nonListIdx takes the list contents out of the key and narrows by
+	//     non-list fields (customer, name, array lengths) to <=64 candidates
+	//     when the list itself is undecided, avoiding a full-route scan.
+	if !closedOtherTestUUID && !hiddenByPause && !openOwnExhausted && (outsideTest || len(fallbackOwn) == 0) {
+		tryNarrowIdx := func(hits []uint32, requireSmall bool) (httpShapeBucketOutcome, []*models.Mock, string, bool) {
+			if len(hits) == 0 || (requireSmall && len(hits) > httpShapeBucketWindow64) {
+				return httpBucketFallback, nil, "", false
+			}
+			looks := 0
+			narrowed := make([]*models.Mock, 0, min(len(hits), 8))
+			var spentFallback []uint32
+			for _, rIdx := range hits {
+				if looks >= httpShapeBucketWindow64 {
+					break
+				}
+				name := routeIdx.recName(rIdx)
+				if name == "" {
+					continue
+				}
+				if isWrite && ((wClaims != nil && wClaims.isReserved(name)) || (outClaims != nil && outClaims.isReserved(name)) ||
+					integrations.IsRecordingUsed(mockDb, &models.Mock{Name: name})) {
+					spentFallback = append(spentFallback, rIdx)
+					continue
+				}
+				looks++
+				m, hErr := hydrateOne(name)
+				if hErr != nil {
+					httpShapeBucketSlowPathCount.Add(1)
+					return httpBucketFallback, nil, "", true
+				}
+				if m == nil || !arrPauseVisible(m, false) || !arrMetaFits(m) {
+					continue
+				}
+				if isWrite {
+					if !isHTTPDataFreeWrite(input, m) {
+						continue
+					}
+					if wClaims != nil && !wClaims.tryReserve(name) {
+						spentFallback = append(spentFallback, rIdx)
+						continue
+					}
+					return httpBucketNarrowed, []*models.Mock{m}, name, true
+				}
+				narrowed = append(narrowed, m)
+				if len(narrowed) >= 8 {
+					break
+				}
+			}
+			if len(narrowed) > 0 {
+				return httpBucketNarrowed, narrowed, "", true
+			}
+			for i := len(spentFallback) - 1; i >= 0 && i >= len(spentFallback)-8; i-- {
+				name := routeIdx.recName(spentFallback[i])
+				if name == "" {
+					continue
+				}
+				m, hErr := hydrateOne(name)
+				if hErr != nil {
+					httpShapeBucketSlowPathCount.Add(1)
+					return httpBucketFallback, nil, "", true
+				}
+				if m != nil && arrPauseVisible(m, false) && arrMetaFits(m) &&
+					(!isWrite || isHTTPDataFreeWrite(input, m)) &&
+					!integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Lifetime == models.LifetimeSession {
+					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, "", true
+				}
+			}
+			return httpBucketFallback, nil, "", false
+		}
+		if hits := routeIdx.stableUnorderedIdx.find(liveSum.stableUnorderedHash); len(hits) > 0 {
+			if out, narrowed, preRes, decided := tryNarrowIdx(hits, false); decided {
+				return out, narrowed, preRes
+			}
+		}
+		if hits := routeIdx.nonListIdx.find(liveSum.nonListHash); len(hits) > 0 {
+			if out, narrowed, preRes, decided := tryNarrowIdx(hits, true); decided {
+				return out, narrowed, preRes
+			}
+		}
+	}
+
 	// Step 5: few noise-marked outside recordings (<= 64) are narrowed directly
 	// to match.go when the live call is NOT owned by another pause/test and NOT
 	// an open test with exhausted own rows (17:38 #1, 17:48 #1, 18:21 #4).
@@ -4222,9 +4445,14 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	// waiting callers, zero per-caller copies) and hands any matching
 	// candidates to the full matcher in match.go.
 	shapeKey := "h1arr:" + input.method + ":" + liveDest.key + ":" + livePath
-	viewTag := fmt.Sprintf("w=%t|o=%t|p=%d|xm=%t", isWrite, outsideTest, arrCurPause, excludeMarked)
-	exactLiveKey := sha256.Sum256([]byte(viewTag + "\x00" + liveTrimmedStr))
+	viewTag := fmt.Sprintf("w=%t|o=%t|p=%d|xm=%t|lh=%x|q=%s|co=%t|oe=%t",
+		isWrite, outsideTest, arrCurPause, excludeMarked, loginHash, input.url.RawQuery, closedOtherTestUUID, openOwnExhausted)
+	var exactLiveKey [32]byte
+	if !liveHasSelHdr {
+		exactLiveKey = sha256.Sum256([]byte(viewTag + "\x00" + liveTrimmedStr))
+	}
 	var candCount atomic.Int32
+	var spentStep6Count atomic.Int32
 	bRes, bErr := integrations.RunShapeBucketBatchedFallback(
 		ctx, rootDb, models.HTTP, shapeKey, viewTag, exactLiveKey,
 		now, httpAppZoneOf(ctx), nil, streamFn,
@@ -4241,14 +4469,33 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			if !arrMetaFits(m) {
 				return false
 			}
+			// FA1: skip permanently spent non-reusable writes before consuming
+			// the 64-candidate budget (keeping at most 1 spent session fallback
+			// so B2 repeat still works when every candidate is spent).
+			isSpentWrite := isWrite && m.TestModeInfo.Consume != models.ConsumeReuse &&
+				((wClaims != nil && wClaims.isReserved(m.Name)) ||
+					(outClaims != nil && outClaims.isReserved(m.Name)) ||
+					integrations.IsRecordingUsed(mockDb, m))
+			if isSpentWrite && spentStep6Count.Load() >= 1 {
+				return false
+			}
+			recordMatch := func() bool {
+				if isSpentWrite {
+					if spentStep6Count.Add(1) > 1 {
+						return false
+					}
+					return true
+				}
+				candCount.Add(1)
+				return true
+			}
 			isSpecial := len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Correlations) > 0 ||
 				httpNoiseAffectsRequest(m.Noise) || hasVariables(m) || httpMockHasPIIMasks(m)
 			if isSpecial {
 				if excludeMarked || !arrPauseVisible(m, false) {
 					return false
 				}
-				candCount.Add(1)
-				return true
+				return recordMatch()
 			}
 			if closedOtherTestUUID || openOwnExhausted {
 				return false
@@ -4258,13 +4505,11 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				if !arrPauseVisible(m, true) {
 					return false
 				}
-				candCount.Add(1)
-				return true
+				return recordMatch()
 			}
 			recSum, okRec := summarizeHTTPArrayBodyCached(recBodyStr)
 			if !okRec {
-				candCount.Add(1)
-				return true
+				return recordMatch()
 			}
 			// Moved date + different UUID on a data-bearing call is never
 			// served by the full matcher (outside_disk_and_guards.go:424).
@@ -4295,9 +4540,9 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			}
 			if dataFree || (!isWrite && !dateDiff) ||
 				recSum.nonDynHash == liveSum.nonDynHash ||
-				recSum.unorderedHash == liveSum.unorderedHash {
-				candCount.Add(1)
-				return true
+				recSum.unorderedHash == liveSum.unorderedHash ||
+				recSum.stableUnorderedHash == liveSum.stableUnorderedHash {
+				return recordMatch()
 			}
 			return false
 		},
@@ -4341,7 +4586,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			return httpBucketNarrowed, narrowed, ""
 		}
 		if lastSpent != "" {
-			if m, hErr := hydrateOne(lastSpent); hErr == nil && m != nil {
+			m, hErr := hydrateOne(lastSpent)
+			if hErr != nil {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
+			if m != nil {
 				if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Lifetime == models.LifetimeSession {
 					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
 				}

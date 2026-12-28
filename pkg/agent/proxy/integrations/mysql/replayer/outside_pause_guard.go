@@ -682,15 +682,6 @@ func mysqlSQLPrimaryTableName(sqlText string) string {
 	return strings.ToLower(tbl)
 }
 
-func isMySQLStrictIDColumnName(col string) bool {
-	c := strings.ToLower(strings.Trim(col, "`\" "))
-	switch c {
-	case "id", "pk", "key", "k", "uid", "uuid", "guid":
-		return true
-	}
-	return strings.HasSuffix(c, "_id") || strings.HasSuffix(c, "_pk") || strings.HasSuffix(c, "_key")
-}
-
 func mysqlLooksLike12HexID(s string) bool {
 	t := strings.TrimSpace(s)
 	if len(t) != 12 {
@@ -831,7 +822,6 @@ func mysqlClassifyOutsideSlotDiff(
 	if isWrite && (v == dynamicval.VerdictUnclear || (v == dynamicval.VerdictDifferent && mysqlMockIsPlainOKNoData(m))) {
 		if v == dynamicval.VerdictUnclear &&
 			!mysqlMockIsPlainOKNoData(m) &&
-			!isMySQLStrictIDColumnName(colName) &&
 			!mysqlLooksLike12HexID(rv) && !mysqlLooksLike12HexID(lv) {
 			return integrations.OutsideWriteDiff{Verdict: v, Kind: tr.outsideGuardKind()}, true
 		}
@@ -1057,6 +1047,7 @@ func decideMySQLOutsidePauseMock(
 	liveHasClock := mysqlReqHasClockDateOrTime(req, liveSQL)
 	var matched []mysqlOutsidePauseCand
 	var nonFitCands []mysqlOutsidePauseCand
+	strictHexReject := false
 	liveKnownFromOther := func(bOpts dynamicval.Options, lv string) bool {
 		if lv == "" {
 			return false
@@ -1296,9 +1287,12 @@ func decideMySQLOutsidePauseMock(
 								return slotVariesFn(k)
 							})
 							if !ok {
-								if isWrite && ((role == mysqlSlotRoleRowKey && !isInsertSQL) ||
-									(isInsertSQL && (isMySQLStrictIDColumnName(colName) || mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)))) {
+								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
+								}
+								if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)) {
+									rowKeyMismatch = true
+									strictHexReject = true
 								}
 								okSlots = false
 								if isWrite && !isInsertSQL && !rowKeyMismatch && rolesOK {
@@ -1404,9 +1398,12 @@ func decideMySQLOutsidePauseMock(
 							}
 							d, ok := mysqlClassifyOutsideSlotDiff(ctx, mockDb, m, true, k, colName, role, false, isWrite, isInsertSQL, inOpenTest, atAppStart, colObservedChanging(bOpts, colName), rv, lv, cOpts, false, false, canonHasMovedClock, canonNonClockEqualCount > 0, canonNonClockDiffCount == 1, nil, nil)
 							if !ok {
-								if isWrite && ((role == mysqlSlotRoleRowKey && !isInsertSQL) ||
-									(isInsertSQL && (isMySQLStrictIDColumnName(colName) || mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)))) {
+								if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 									rowKeyMismatch = true
+								}
+								if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rv) || mysqlLooksLike12HexID(lv)) {
+									rowKeyMismatch = true
+									strictHexReject = true
 								}
 								okSlots = false
 								if isWrite && !isInsertSQL && !rowKeyMismatch && canonRolesOK {
@@ -1607,9 +1604,12 @@ func decideMySQLOutsidePauseMock(
 					return slotVariesFn(k)
 				})
 				if !ok {
-					if isWrite && ((role == mysqlSlotRoleRowKey && !isInsertSQL) ||
-						(isInsertSQL && (isMySQLStrictIDColumnName(colName) || mysqlLooksLike12HexID(rs) || mysqlLooksLike12HexID(ls)))) {
+					if isWrite && role == mysqlSlotRoleRowKey && !isInsertSQL {
 						rowKeyMismatch = true
+					}
+					if isWrite && isInsertSQL && (mysqlLooksLike12HexID(rs) || mysqlLooksLike12HexID(ls)) {
+						rowKeyMismatch = true
+						strictHexReject = true
 					}
 					okSlots = false
 					if isWrite && !isInsertSQL && !rowKeyMismatch && rolesOK {
@@ -1673,8 +1673,7 @@ func decideMySQLOutsidePauseMock(
 			continue
 		}
 		if gate != nil && gate.engine != nil && gate.engine.StrictEnabled() {
-			if !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) &&
-				!(isWrite && mysqlMockIsPlainOKNoData(m) && mysqlAllNoDataOutsideDiffsAllowed(diffs)) {
+			if !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) {
 				onlyExempt := true
 				for _, d := range diffs {
 					if !d.MarkedOrMasked && !d.ListOrderOnly {
@@ -1727,17 +1726,12 @@ func decideMySQLOutsidePauseMock(
 		}
 		if !inOpenTest && isWrite && len(nonFitCands) > 0 && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
 			eligible := make([]mysqlOutsidePauseCand, 0, len(nonFitCands))
-			hasStrictRowKeyReject := false
 			for i := range nonFitCands {
-				if nonFitCands[i].rowKeyMismatch {
-					hasStrictRowKeyReject = true
-					continue
-				}
-				if !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
+				if !nonFitCands[i].rowKeyMismatch && !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
 					eligible = append(eligible, nonFitCands[i])
 				}
 			}
-			if len(eligible) == 0 && hasStrictRowKeyReject {
+			if len(eligible) == 0 && strictHexReject {
 				return nil, refusedOutcome
 			}
 			if len(eligible) > 0 {
@@ -2445,7 +2439,8 @@ func decideMySQLOutsidePauseMock(
 				}
 			}
 			if inOpenTest && isWrite && !dec.AnswersHasData && mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) &&
-				len(fittingGroup) > 0 && mysqlAllSameCanonicalNoDataAnswer(group) {
+				len(fittingGroup) > 0 && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) &&
+				mysqlAllSameCanonicalNoDataAnswer(group) {
 				hasPresentOrEarlier := !hasSched
 				if hasSched {
 					for i := range fittingGroup {
@@ -2490,7 +2485,7 @@ func decideMySQLOutsidePauseMock(
 					}
 				}
 				if hasPresentOrEarlier {
-					if mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) {
+					if mysqlAllOpenTestOutsideDiffsAllowed(repDiffs) && mysqlMockIsPlainOKNoData(fittingGroup[0].mock) {
 						if picked := pickMySQLNoDataOutsideRepeatMock(mockDb, fittingGroup, domMode, liveSlotVals, liveSlotValid, getBaseOpts().ClockZonePin); picked != nil {
 							return picked, mysqlOutsidePauseServed
 						}

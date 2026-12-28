@@ -329,26 +329,30 @@ func classifyMySQLShapeBucketSlot(
 		return slot
 	}
 	// Data-bearing writes (LastInsertID > 0) allow differing non-row-key
-	// plain ints in outside_pause_guard (e.g. qty/counter/code); keep strict
-	// ID columns (id, *_id, pk, key) and non-int scalars (such as 12-hex
-	// identifiers) indexed so never-recorded data-bearing ID writes refuse in
-	// O(log N) in both gap and open states. Only checked on recordings
-	// (!isLive) so plain-OK writes remain SAFE on the live side.
+	// plain ints in outside_pause_guard (e.g. qty/counter/code/id); keep
+	// 12-char hex identifiers and non-int scalars indexed so never-recorded
+	// data-bearing 12-hex writes refuse in O(log N) in both gap and open
+	// states. Only checked on recordings (!isLive) so plain-OK writes remain
+	// SAFE on the live side.
 	if !isLive && isWrite && answerHasData && isMySQLPlainNonDateInt(trimmed) &&
-		!isMySQLStrictIDColumnName(colName) &&
+		len(trimmed) < 12 &&
 		((!scope.inOpenTest && (isInsert || role != mysqlSlotRoleRowKey)) ||
 			(scope.inOpenTest && role != mysqlSlotRoleRowKey)) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
-	// Bare-OK heartbeat / lock-renewal writes whose column is admitted by the
-	// shared lock-owner admit list (e.g. locked_by, pod_name, hostname beside
-	// a clock slot) must stay Unsafe so the index does not fast-reject a new
-	// pod/container name before the sliding window checks the admit list.
-	if isWrite && !answerHasData && hasClockSlot && !hasUUIDSlot && colName != "" {
+	// Bare-OK heartbeat / lock-renewal writes whose non-row-key column is
+	// admitted by the shared lock-owner admit list (e.g. SET locked_by=...
+	// beside a clock slot) must stay Unsafe so the index does not fast-reject
+	// a new pod/container name before the sliding window checks the admit list.
+	if isWrite && !answerHasData && hasClockSlot && !hasUUIDSlot && colName != "" && role != mysqlSlotRoleRowKey {
 		tbl := mysqlSQLPrimaryTableName(sqlText)
 		qField := mysqlQualifyTableCol(tbl, colName)
-		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, "pod-alpha-1", "pod-beta-2", dynamicval.Options{FieldName: qField}) {
+		other := "pod-7d9f6c5b8-x2k4q"
+		if trimmed == other {
+			other = "pod-5c8d7f9b4-m7n2p"
+		}
+		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, trimmed, other, dynamicval.Options{FieldName: qField}) {
 			slot.Class = integrations.ShapeBucketSlotUnsafe
 			return slot
 		}

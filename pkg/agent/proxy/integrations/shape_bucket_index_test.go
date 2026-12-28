@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -2405,5 +2406,371 @@ func TestShapeBucketIndex_RecordedUUIDWithOlderDateBeatsOtherUUIDWithBetterDate(
 				}
 			})
 		}
+	}
+}
+
+// TestShapeBucketIndex_SharedJudgeParityTable compares ShapeBucketIndex
+// directly against the shared dynamicval.MatchFieldValueVerdict judge (never
+// against the index's own hash). Hard invariant: whenever MatchFieldValueVerdict
+// does NOT return VerdictDifferent (i.e. VerdictUnclear, VerdictAppMinted, or
+// VerdictEqual), ShapeBucketIndex MUST NOT return NeverRecorded. Covers every
+// non-Different value family (numbered text, 12-hex container names, private
+// IPs, calendar units, batch numbers, wrapped UUIDs, bcrypt, thread names,
+// reordered lists/JSON, >14-digit IDs, pid/port/otp/expires_in, weekdays,
+// dated filenames, unnamed SQL numbers), fixed birth date beside today's date,
+// and a single recording in another pause, plus VerdictDifferent controls.
+func TestShapeBucketIndex_SharedJudgeParityTable(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := recTS.Add(24 * time.Hour)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+
+	type judgeRow struct {
+		name      string
+		fieldName string
+		recVal    string
+		liveVal   string
+		class     ShapeBucketSlotClass
+		withDate  bool
+	}
+	rows := []judgeRow{
+		// 8 required mixed-with-date & edge rows:
+		{name: "date_plus_order_1001_1002", fieldName: "order_no", recVal: "order-1001", liveVal: "order-1002", withDate: true},
+		{name: "date_plus_12hex_container", fieldName: "host", recVal: "3f2a9c1b7d4e", liveVal: "9b1c7d2e4f60", withDate: true},
+		{name: "date_plus_private_ip", fieldName: "ip", recVal: "10.42.0.17", liveVal: "10.42.0.23", withDate: true},
+		{name: "date_plus_day_of_week_5_6", fieldName: "day_of_week", recVal: "5", liveVal: "6", withDate: true},
+		{name: "date_plus_batch_202612270001", fieldName: "batch_no", recVal: "202612270001", liveVal: "202612280001", withDate: true},
+		{name: "date_plus_sess_wrapped_uuid", fieldName: "key", recVal: "sess:550e8400-e29b-41d4-a716-446655440001", liveVal: "sess:6ba7b810-9dad-41d1-80b4-00c04fd430c8", withDate: true},
+		// Additional non-Different families from dynamicval judge tables:
+		{name: "numbered_email_user1_user2", fieldName: "email", recVal: "user1@example.com", liveVal: "user2@example.com", withDate: true},
+		{name: "bcrypt_password_hash", fieldName: "password", recVal: "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", liveVal: "$2a$10$7EqJtq98hPqEX7fNZaFWoOHi6X1Z8S5l2x8G9f9Q1v5Y3u9B2K1mC", withDate: true},
+		{name: "thread_name_exec_1_2", fieldName: "thread", recVal: "http-nio-8080-exec-1", liveVal: "http-nio-8080-exec-2", withDate: true},
+		{name: "reordered_csv_list", fieldName: "ids", recVal: "1,2,3", liveVal: "3,2,1", withDate: true},
+		{name: "json_in_value_reordered", fieldName: "payload", recVal: `{"a":1,"b":2}`, liveVal: `{"b":2,"a":1}`, withDate: true},
+		{name: "long_18digit_id", fieldName: "snowflake_id", recVal: "184467440737095516", liveVal: "184467440737095517", withDate: true},
+		{name: "pid_field", fieldName: "pid", recVal: "4123", liveVal: "4125", withDate: true},
+		{name: "client_port_field", fieldName: "client_port", recVal: "51001", liveVal: "51002", withDate: true},
+		{name: "expires_in_countdown", fieldName: "expires_in", recVal: "3598", liveVal: "3597", withDate: true},
+		{name: "otp_field", fieldName: "otp", recVal: "482913", liveVal: "917204", withDate: true},
+		{name: "calendar_unit_hour", fieldName: "hour", recVal: "10", liveVal: "11", withDate: true},
+		{name: "calendar_unit_month", fieldName: "month", recVal: "11", liveVal: "12", withDate: true},
+		{name: "weekday_name_fri_sat", fieldName: "weekday", recVal: "FRIDAY", liveVal: "SATURDAY", withDate: true},
+		{name: "dated_filename_inv", fieldName: "file", recVal: "/downloads/INV-2026122701.pdf", liveVal: "/downloads/INV-2026122801.pdf", withDate: true},
+		{name: "compact_14digit_clock", fieldName: "ts_compact", recVal: "20261227103045", liveVal: "20261228103045", withDate: true},
+		{name: "fractional_epoch_score", fieldName: "score", recVal: "1798436000.123", liveVal: "1798522400.456", withDate: true},
+		{name: "unnamed_sql_number", fieldName: "", recVal: "42", liveVal: "43", withDate: true},
+		// Genuine VerdictDifferent controls (must still be allowed to refuse):
+		{name: "control_plain_id_number", fieldName: "id", recVal: "1001", liveVal: "1002", withDate: true},
+		{name: "control_plain_region_word", fieldName: "region", recVal: "us", liveVal: "eu", withDate: true},
+		{name: "control_plain_letter_email", fieldName: "email", recVal: "alice@example.com", liveVal: "bob@example.com", withDate: true},
+		{name: "control_plain_currency", fieldName: "currency", recVal: "USD", liveVal: "EUR", withDate: true},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			judgeOpts := dynamicval.Options{
+				RecordedAt: recTS,
+				Now:        nowTS,
+				FieldName:  row.fieldName,
+			}
+			verdict, _, reason := dynamicval.MatchFieldValueVerdict(row.fieldName, row.recVal, row.liveVal, judgeOpts)
+
+			recMocks := []*models.Mock{
+				makeTestRecMock("rec-0", recTS, map[string]string{"v": row.recVal, "day": "2026-12-27"}),
+				makeTestRecMock("rec-1", recTS.Add(time.Second), map[string]string{"v": row.recVal, "day": "2026-12-27"}),
+			}
+			db := newShapeBucketTestDB(recMocks)
+			db.outsideView = true
+			db.curPause = 1
+			db.hasPause = true
+
+			cfg := ShapeBucketConfig{
+				Kind:    models.HTTP,
+				IsWrite: true,
+				Shape:   "shared-judge-parity-" + row.name,
+				Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+					for _, m := range recMocks {
+						if !visit(m) {
+							break
+						}
+					}
+					return nil
+				},
+				Extract: func(m *models.Mock) ShapeBucketExtracted {
+					slots := []ShapeBucketSlot{
+						{FieldName: row.fieldName, Value: m.Spec.Metadata["v"], Class: row.class},
+					}
+					if row.withDate {
+						slots = append(slots, ShapeBucketSlot{
+							FieldName: "day",
+							Value:     m.Spec.Metadata["day"],
+							Class:     ShapeBucketSlotDate,
+						})
+					}
+					return ShapeBucketExtracted{
+						Slots:         slots,
+						AnswerHasData: true,
+						LoginHash:     1,
+						Flags:         ShapeBucketRecOutside | ShapeBucketRecHasData,
+					}
+				},
+			}
+			idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+			if err != nil || !idx.Complete {
+				t.Fatalf("build failed: %v", err)
+			}
+			liveSlots := []ShapeBucketSlot{
+				{FieldName: row.fieldName, Value: row.liveVal, Class: row.class},
+			}
+			if row.withDate {
+				liveSlots = append(liveSlots, ShapeBucketSlot{
+					FieldName: "day",
+					Value:     "2026-12-28",
+					Class:     ShapeBucketSlotDate,
+				})
+			}
+			res := idx.Query(liveSlots, ShapeBucketQueryOpts{
+				Now:       nowTS,
+				AppZone:   time.UTC,
+				LoginHash: 1,
+			})
+			if verdict != dynamicval.VerdictDifferent && res.NeverRecorded {
+				t.Fatalf("INDEX STRICTER THAN SHARED JUDGE for %s (%q -> %q): MatchFieldValueVerdict=%v (%q), but ShapeBucketIndex returned NeverRecorded=true",
+					row.name, row.recVal, row.liveVal, verdict, reason)
+			}
+		})
+	}
+
+	// Row 7: Fixed birth date (equal) beside today's moved date, BOTH known IST
+	// AppZone and unknown nil AppZone -> MUST NOT refuse and MUST rank today's
+	// moved row first.
+	t.Run("fixed_birth_date_beside_today_known_and_unknown_zone", func(t *testing.T) {
+		for _, zc := range []struct {
+			name string
+			zone *time.Location
+		}{
+			{name: "known_IST", zone: ist},
+			{name: "unknown_nil", zone: nil},
+		} {
+			t.Run(zc.name, func(t *testing.T) {
+				mocks := []*models.Mock{
+					makeTestRecMock("rec-other-day", recTS, map[string]string{"dob": "1990-05-15", "visit": "2026-12-20"}),
+					makeTestRecMock("rec-today-fit", recTS.Add(time.Second), map[string]string{"dob": "1990-05-15", "visit": "2026-12-27"}),
+				}
+				db := newShapeBucketTestDB(mocks)
+				cfg := ShapeBucketConfig{
+					Kind:  models.HTTP,
+					Shape: "fixed-dob-beside-today-" + zc.name,
+					Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+						for _, m := range mocks {
+							if !visit(m) {
+								break
+							}
+						}
+						return nil
+					},
+					Extract: func(m *models.Mock) ShapeBucketExtracted {
+						return ShapeBucketExtracted{
+							Slots: []ShapeBucketSlot{
+								{FieldName: "dob", Value: m.Spec.Metadata["dob"], Class: ShapeBucketSlotDate},
+								{FieldName: "visit", Value: m.Spec.Metadata["visit"], Class: ShapeBucketSlotDate},
+							},
+							AnswerHasData: true,
+							LoginHash:     1,
+							Flags:         ShapeBucketRecOutside | ShapeBucketRecHasData,
+						}
+					},
+				}
+				idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+				if err != nil || !idx.Complete {
+					t.Fatalf("build failed: %v", err)
+				}
+				live := []ShapeBucketSlot{
+					{FieldName: "dob", Value: "1990-05-15", Class: ShapeBucketSlotDate},
+					{FieldName: "visit", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+				}
+				res := idx.Query(live, ShapeBucketQueryOpts{
+					Now:                nowTS,
+					AppZone:            zc.zone,
+					LoginHash:          1,
+					RejectDateMismatch: true,
+				})
+				if res.NeverRecorded || len(res.Candidates) == 0 {
+					t.Fatalf("fixed equal birth date beside moved today (%s) must NOT refuse, got %+v", zc.name, res)
+				}
+				if got := idx.RecName(res.Candidates[0]); got != "rec-today-fit" {
+					t.Fatalf("fixed equal birth date beside moved today (%s): want rec-today-fit first, got %q", zc.name, got)
+				}
+			})
+		}
+	})
+
+	// Row 8: A call recorded once in pause 1, asked in pause 2 -> MUST NOT return
+	// NeverRecorded (pause filter must never collapse into NeverRecorded).
+	t.Run("single_recording_in_other_pause_never_returns_NeverRecorded", func(t *testing.T) {
+		sched := models.NewWindowSchedule([]models.TestWindow{
+			{TestCase: "tc-1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+			{TestCase: "tc-2", Start: recTS.Add(60 * time.Second), End: recTS.Add(70 * time.Second)},
+		})
+		only := []*models.Mock{
+			makeTestRecMock("only-p1", recTS.Add(30*time.Second), map[string]string{
+				"id":  "550e8400-e29b-41d4-a716-446655440001",
+				"day": "2026-12-27",
+			}),
+		}
+		db := newShapeBucketTestDB(only)
+		db.sched = sched
+		db.outsideView = true
+		db.curPause = 2
+		db.hasPause = true
+
+		cfg := ShapeBucketConfig{
+			Kind:    models.HTTP,
+			IsWrite: true,
+			Shape:   "single-rec-other-pause",
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range only {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				return ShapeBucketExtracted{
+					Slots: []ShapeBucketSlot{
+						{FieldName: "id", Value: m.Spec.Metadata["id"], Class: ShapeBucketSlotUUID},
+						{FieldName: "day", Value: m.Spec.Metadata["day"], Class: ShapeBucketSlotDate},
+					},
+					AnswerHasData: true,
+					LoginHash:     1,
+					Flags:         ShapeBucketRecOutside | ShapeBucketRecHasData,
+				}
+			},
+		}
+		idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+		if err != nil || !idx.Complete {
+			t.Fatalf("build failed: %v", err)
+		}
+		res := idx.Query([]ShapeBucketSlot{
+			{FieldName: "id", Value: "6ba7b810-9dad-41d1-80b4-00c04fd430c8", Class: ShapeBucketSlotUUID},
+			{FieldName: "day", Value: "2026-12-28", Class: ShapeBucketSlotDate},
+		}, ShapeBucketQueryOpts{
+			Now:              nowTS,
+			AppZone:          time.UTC,
+			LoginHash:        1,
+			CurPause:         2,
+			HasCurPause:      true,
+			PresentPauseOnly: true,
+		})
+		if res.NeverRecorded {
+			t.Fatalf("single recording in pause 1 asked in pause 2 must NOT return NeverRecorded: %+v", res)
+		}
+	})
+}
+
+// TestShapeBucketIndex_SharedJudgeFuzzInvariant verifies the core safety
+// property across 500 seeded (fieldName, recVal, liveVal) combinations drawn
+// from all token families: whenever ShapeBucketIndex returns NeverRecorded on
+// a non-empty cohort, dynamicval.MatchFieldValueVerdict MUST return
+// VerdictDifferent.
+func TestShapeBucketIndex_SharedJudgeFuzzInvariant(t *testing.T) {
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	nowTS := recTS.Add(24 * time.Hour)
+	rng := rand.New(rand.NewSource(20261228))
+
+	fieldNames := []string{
+		"", "id", "user_id", "region", "email", "order_no", "host", "ip",
+		"day_of_week", "hour", "month", "pid", "client_port", "expires_in",
+		"otp", "batch_no", "key", "payload", "thread", "weekday", "score",
+		"password", "file", "currency", "amount", "status",
+	}
+	pairPools := [][2]string{
+		{"1001", "1002"},
+		{"us", "eu"},
+		{"alice@example.com", "bob@example.com"},
+		{"user1@example.com", "user2@example.com"},
+		{"order-1001", "order-1002"},
+		{"3f2a9c1b7d4e", "9b1c7d2e4f60"},
+		{"10.42.0.17", "10.42.0.23"},
+		{"5", "6"},
+		{"202612270001", "202612280001"},
+		{"sess:550e8400-e29b-41d4-a716-446655440001", "sess:6ba7b810-9dad-41d1-80b4-00c04fd430c8"},
+		{"http-nio-8080-exec-1", "http-nio-8080-exec-2"},
+		{"1,2,3", "3,2,1"},
+		{`{"a":1,"b":2}`, `{"b":2,"a":1}`},
+		{"184467440737095516", "184467440737095517"},
+		{"4123", "4125"},
+		{"51001", "51002"},
+		{"3598", "3597"},
+		{"FRIDAY", "SATURDAY"},
+		{"/downloads/INV-2026122701.pdf", "/downloads/INV-2026122801.pdf"},
+		{"20261227103045", "20261228103045"},
+		{"1798436000.123", "1798522400.456"},
+		{"42", "43"},
+		{"USD", "EUR"},
+		{"$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy", "$2a$10$7EqJtq98hPqEX7fNZaFWoOHi6X1Z8S5l2x8G9f9Q1v5Y3u9B2K1mC"},
+	}
+
+	violations := 0
+	for trial := 0; trial < 500; trial++ {
+		fn := fieldNames[rng.Intn(len(fieldNames))]
+		pair := pairPools[rng.Intn(len(pairPools))]
+		recVal, liveVal := pair[0], pair[1]
+
+		verdict, _, reason := dynamicval.MatchFieldValueVerdict(fn, recVal, liveVal, dynamicval.Options{
+			RecordedAt: recTS,
+			Now:        nowTS,
+			FieldName:  fn,
+		})
+		if verdict == dynamicval.VerdictDifferent {
+			continue
+		}
+
+		mocks := []*models.Mock{
+			makeTestRecMock("r0", recTS, map[string]string{"v": recVal}),
+			makeTestRecMock("r1", recTS.Add(time.Second), map[string]string{"v": recVal}),
+		}
+		db := newShapeBucketTestDB(mocks)
+		db.outsideView = true
+		cfg := ShapeBucketConfig{
+			Kind:    models.HTTP,
+			IsWrite: true,
+			Shape:   fmt.Sprintf("fuzz-%d", trial),
+			Stream: func(_ context.Context, visit func(*models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						break
+					}
+				}
+				return nil
+			},
+			Extract: func(m *models.Mock) ShapeBucketExtracted {
+				return ShapeBucketExtracted{
+					Slots:         []ShapeBucketSlot{{FieldName: fn, Value: m.Spec.Metadata["v"]}},
+					AnswerHasData: true,
+					LoginHash:     1,
+					Flags:         ShapeBucketRecOutside | ShapeBucketRecHasData,
+				}
+			},
+		}
+		idx, _, err := GetOrBuildShapeBucketIndex(context.Background(), db, cfg)
+		if err != nil || !idx.Complete {
+			t.Fatalf("trial %d build failed: %v", trial, err)
+		}
+		res := idx.Query([]ShapeBucketSlot{{FieldName: fn, Value: liveVal}}, ShapeBucketQueryOpts{
+			Now:       nowTS,
+			AppZone:   time.UTC,
+			LoginHash: 1,
+		})
+		if res.NeverRecorded {
+			violations++
+			if violations <= 15 {
+				t.Errorf("trial %d: field=%q (%q -> %q): MatchFieldValueVerdict=%v (%q), but index returned NeverRecorded=true",
+					trial, fn, recVal, liveVal, verdict, reason)
+			}
+		}
+	}
+	if violations > 0 {
+		t.Fatalf("total shared-judge safety violations: %d / 500", violations)
 	}
 }

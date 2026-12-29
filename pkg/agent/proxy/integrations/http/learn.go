@@ -1885,7 +1885,7 @@ func (h *HTTP) streamCanSkipOrderMiss(ctx context.Context, mockDb integrations.M
 		if rp.method != live.method || segmentCount(n.maskedPath(rp.path)) != liveSegs {
 			return true, nil
 		}
-		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Noise) > 0 ||
+		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || httpMockHasRequestNoise(m) ||
 			(n.sources != nil && len(n.sources(m.Name)) > 0) ||
 			rp.header["content-encoding"] != "" ||
 			hasGzipMagic(rp.body) {

@@ -760,7 +760,7 @@ func buildLearnIndex(key learnIndexKey, perTest, session []*models.Mock, n learn
 // learnsWide reports whether a segment of m's path may be excused
 // (learnSieve.shapes): an index files it under its segment count too.
 func learnsWide(m *models.Mock) bool {
-	return learnsURL(m) || len(m.Noise) > 0
+	return learnsURL(m) || httpMockHasRequestNoise(m)
 }
 
 // filePath lazily files byPath[key] by learnPlainPrint and learnMaskedPrint,
@@ -1177,7 +1177,7 @@ func exactGroupFromEntriesFast(
 		// Fast path 2: when bodies are not byte-equal and the recording has no
 		// obfuscation noise, reject via streaming body print before building
 		// JSON DOM shapes (handles single-entry buckets and unindexed reads).
-		if len(e.m.Noise) == 0 {
+		if !httpMockHasRequestNoise(e.m) {
 			if liveSum, printed := livePrintFn(); printed {
 				if recSum, ok := learnPlainPrint(e.m, rp, n); ok {
 					if recSum != liveSum {
@@ -1203,7 +1203,7 @@ func exactGroupFromEntriesFast(
 		// obfuscation noise, no declared sources, and same media type, stream
 		// the JSON body comparison without building multi-GB DOM shapes.
 		const largeLearnStreamBytes = 32 << 10
-		if n.hold == nil && n.body.Empty() && len(e.m.Noise) == 0 && len(e.m.Spec.Clocks) == 0 &&
+		if n.hold == nil && n.body.Empty() && !httpMockHasRequestNoise(e.m) && len(e.m.Spec.Clocks) == 0 &&
 			!declaresSources && rp.mediaType == live.mediaType &&
 			rp.mediaType != "application/x-www-form-urlencoded" &&
 			!strings.HasPrefix(rp.mediaType, "multipart/") &&

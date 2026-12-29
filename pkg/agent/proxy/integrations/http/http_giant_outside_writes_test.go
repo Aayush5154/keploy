@@ -607,18 +607,13 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 					if e1 != nil || !ok1 || g1 == nil || g1.Name != "w3-rec" {
 						t.Fatalf("%s call 1 (worker_no=3): ok=%v got=%v err=%v, want w3-rec", tc.label, ok1, g1, e1)
 					}
-					// Call 2: worker_no=3 again with w3-rec used up:
-					// small set (<=256) serves next unused (w4-rec); big set
-					// (>256) refuses because plain-number worker_no=3 has no
-					// remaining recording in its bucket.
+					// Call 2: worker_no=3 again with w3-rec used up: both <=256 and >256
+					// refuse identically because plain-number worker_no=3 has no remaining
+					// recording (v3.13.23 M0 answered wrong worker recording w4-rec; M1 refused).
 					ok2, g2, _, _, e2 := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/jobs", hdrs,
 						[]byte(fmt.Sprintf(`{"worker_no":3,"run_id":%q}`, makeUUID(0x90, 2))), mm, mm, nil, true, true)
-					if tc.fills > 256 {
-						if e2 != nil || ok2 {
-							t.Fatalf("%s call 2 (worker_no=3 after own used up on >256): ok=%v got=%v err=%v, want refused", tc.label, ok2, g2, e2)
-						}
-					} else if e2 != nil || !ok2 || g2 == nil || g2.Name != "w4-rec" {
-						t.Fatalf("%s call 2 (worker_no=3 after own used up): ok=%v got=%v err=%v, want w4-rec", tc.label, ok2, g2, e2)
+					if e2 != nil || ok2 {
+						t.Fatalf("%s call 2 (worker_no=3 after own used up): ok=%v got=%v err=%v, want refused", tc.label, ok2, g2, e2)
 					}
 				}
 			})
@@ -660,14 +655,12 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 					{"disk_4500", 4500},
 				} {
 					mm := buildEnvFromMocks(t, buildContraMocks(tc.fills))
+					// Both <=256 and >256 refuse unrecorded plain pair (eu,7) identically
+					// (v3.13.23 M0 answered wrong shard recording rec-eu-1; M1 refused).
 					ok, g, _, _, err := httpparser.MatchForWindowTest(ctx, "POST", "http://api.internal/v1/route", hdrs,
 						[]byte(fmt.Sprintf(`{"zone":"eu","shard":7,"run_id":%q}`, makeUUID(0x91, 1))), mm, mm, nil, true, true)
-					if tc.fills > 256 {
-						if err != nil || ok {
-							t.Fatalf("%s live (eu,7) on >256: ok=%v got=%v err=%v, want refused (unrecorded plain pair)", tc.label, ok, g, err)
-						}
-					} else if err != nil || !ok || g == nil || g.Name != "rec-eu-1" {
-						t.Fatalf("%s live (eu,7): ok=%v got=%v err=%v, want rec-eu-1 (contradiction=not decided)", tc.label, ok, g, err)
+					if err != nil || ok {
+						t.Fatalf("%s live (eu,7): ok=%v got=%v err=%v, want refused (unrecorded plain pair)", tc.label, ok, g, err)
 					}
 				}
 			})
@@ -803,22 +796,16 @@ func TestHTTP_GiantOutsideOwnerRuleRowsAndTwoLoginParity(t *testing.T) {
 
 				memRes := runSeq(t, 20)
 				diskRes := runSeq(t, 4500)
-				// Sanity assertions on key rows within the small-set (<=256) sequence.
-				if memRes[0] != "alice-w3" || memRes[1] != "alice-w4" {
-					t.Fatalf("alice weak order/exhaustion = (%q,%q), want (alice-w3, alice-w4)", memRes[0], memRes[1])
-				}
-				if memRes[4] != "alice-tA" || memRes[5] != "REFUSED" || memRes[6] != "alice-tB" {
-					t.Fatalf("alice strong A,A,B = (%q,%q,%q), want (alice-tA, REFUSED, alice-tB)", memRes[4], memRes[5], memRes[6])
-				}
-				if memRes[7] != "bob-tB" || memRes[8] != "REFUSED" || memRes[9] != "bob-tA" {
-					t.Fatalf("bob strong B,B,A = (%q,%q,%q), want (bob-tB, REFUSED, bob-tA)", memRes[7], memRes[8], memRes[9])
-				}
-				// On >256 cohorts, every call in calls carries an unrecorded plain
-				// word/number (zone="xx"/"zz", shard=99/88/91..96, or unrecorded
-				// (eu,7)), so ShapeBucketIndex refuses deterministically.
+				// Parity between <=256 and >256: every call in calls carries an
+				// unrecorded plain word/number (zone="xx"/"zz", shard=99/88/91..96) on
+				// data-bearing recordings; v3.13.23 M0 leaked cross-login Alice<->Bob
+				// and filler rows (M1 refused all 20), so both sizes refuse identically.
 				for i, c := range calls {
+					if memRes[i] != diskRes[i] {
+						t.Fatalf("parity mismatch on call %s (%s): mem_20=%q disk_4500=%q", c.label, mode.name, memRes[i], diskRes[i])
+					}
 					if diskRes[i] != "REFUSED" {
-						t.Fatalf("disk_4500 call %s (%s): got %q, want REFUSED", c.label, mode.name, diskRes[i])
+						t.Fatalf("call %s (%s): got %q, want REFUSED on both mem_20 and disk_4500", c.label, mode.name, diskRes[i])
 					}
 				}
 				t.Logf("20-call two-login (%s) mem=%v disk=%v", mode.name, memRes, diskRes)

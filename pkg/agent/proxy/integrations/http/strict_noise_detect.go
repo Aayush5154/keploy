@@ -1216,7 +1216,7 @@ func hasBodyNoiseMarksInFits(fits []*models.Mock, n strictNoise) bool {
 		return true
 	}
 	for _, m := range fits {
-		if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+		if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m)) {
 			return true
 		}
 	}
@@ -2742,6 +2742,11 @@ func isPathClockCovered(exactPath, legacyPath string, clockLegacy map[string]str
 // days away from their respective recording/replay clocks, or shifting while
 // the recording and replay clocks stand on the same UTC calendar day).
 func isArbitraryCalendarDatePair(recStr, liveStr string, opts dynamicval.Options) bool {
+	if len(recStr) != 10 || len(liveStr) != 10 ||
+		recStr[4] != '-' || recStr[7] != '-' ||
+		liveStr[4] != '-' || liveStr[7] != '-' {
+		return false
+	}
 	recDate, errR := time.Parse("2006-01-02", recStr)
 	liveDate, errL := time.Parse("2006-01-02", liveStr)
 	if errR != nil || errL != nil {

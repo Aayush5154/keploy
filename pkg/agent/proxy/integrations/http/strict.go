@@ -250,7 +250,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		uniformPlain bool
 	)
 	if !knownNoFits || h.verifying() {
-		if !h.verifying() && allowDynamic && len(pool) > 16 {
+		if !h.verifying() && allowDynamic && (len(pool) > 16 || (!testDisableLargeBodyFastPaths.Load() && len(input.body) >= 32<<10)) {
 			if !isDryMatch(ctx) {
 				dynIx = h.dynPoolIx.get(mockDb, pool, n)
 			}
@@ -490,7 +490,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				hasPoolNoiseMarks := hasGlobalNoiseMarkings(n)
 				if !hasPoolNoiseMarks {
 					for _, pm := range pool {
-						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || len(pm.Noise) > 0) {
+						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(pm)) {
 							hasPoolNoiseMarks = true
 							break
 						}
@@ -2053,7 +2053,7 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
 	if !hasEnv && dynIx != nil && input != nil && input.url != nil {
-		if cands, ok := dynIx.exactPrintCandidates(input.method, input.url.Path, input.body, n, db); ok {
+		if cands, ok := dynIx.exactPrintCandidates(input, input.method, input.url.Path, input.body, n, db); ok {
 			strictVisits.Add(int64(len(cands)))
 			var fits []*models.Mock
 			for _, m := range cands {
@@ -2083,9 +2083,9 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 	)
 	if !hasEnv && len(input.body) > 0 && !integrations.DeclaresSources(db) {
 		if n.body.Empty() {
-			liveSum, livePrinted = bodyPrint(input.body, nil)
+			liveSum, livePrinted = input.cachedPlainBodyPrint()
 		} else if m, mk, bks, ok := buildUserBodyNoiseMask(n); ok && m != nil && jsonBodyFlatExactKeys(input.body, bks) {
-			if sum, ok := streamBodyPrintMasked(input.body, m); ok {
+			if sum, ok := input.cachedMaskedBodyPrint(m); ok {
 				liveSum, livePrinted = sum, true
 				userMask, maskKey, bareKeys = m, mk, bks
 			}
@@ -2109,6 +2109,15 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 			var rOK bool
 			if userMask == nil {
 				rSum, rOK = recordedPlainPrint(m)
+				if !rOK && !testDisableLargeBodyFastPaths.Load() {
+					if mMask, mSum, mOK := recordedStrictMaskedPrint(m); mOK {
+						if mMask == nil {
+							rSum, rOK = mSum, true
+						} else if lMSum, lMOK := input.cachedMaskedBodyPrint(mMask); lMOK && mSum != lMSum {
+							continue
+						}
+					}
+				}
 			} else {
 				rSum, rOK = recordedMaskedPrint(m, userMask, maskKey, bareKeys)
 			}
@@ -2258,6 +2267,25 @@ func learnsURL(m *models.Mock) bool {
 	}
 	for k := range clocksOf(m) {
 		if strings.HasPrefix(k, "url") {
+			return true
+		}
+	}
+	return pathHasRedactedSegment(m)
+}
+
+// learnsURLPath reports whether m has URL-path-level learned noise or clocks
+// (excluding query-only "url.query.*" keys that leave the HTTP path static).
+func learnsURLPath(m *models.Mock) bool {
+	isPathURLKey := func(k string) bool {
+		return strings.HasPrefix(k, "url") && !strings.HasPrefix(k, "url.query.") && k != "url.query"
+	}
+	for k := range m.Spec.ReqBodyNoise {
+		if isPathURLKey(k) {
+			return true
+		}
+	}
+	for k := range clocksOf(m) {
+		if isPathURLKey(k) {
 			return true
 		}
 	}

@@ -508,7 +508,15 @@ func allowHTTPChangedDiffInPhase(
 		emitAPIKeyQueryNotice(mockDb, m, diffs)
 		return true
 	}
-	if markedNoise || nonEntity || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateOK || (cand.allMaskedURLUnclear && !provenswitch.On()) {
+	wordTemplateAllowed := wordTemplateOK
+	if wordTemplateAllowed && !integrations.OutsideTestView(mockDb) &&
+		integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+		isReadOnlyOrLookupHTTPInput(input) &&
+		!dataFreeWrite &&
+		httpCandHasNonEphemeralUUIDDiff(cand) {
+		wordTemplateAllowed = false
+	}
+	if markedNoise || nonEntity || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateAllowed || (cand.allMaskedURLUnclear && !provenswitch.On()) {
 		return true
 	}
 	if isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb)) {
@@ -1001,21 +1009,53 @@ func isHTTPShapeDataFreeFromAnswers(input *req, shapeCands []*models.Mock) bool 
 	if input.method == http.MethodGet || input.method == http.MethodHead || isReadOnlyHTTPInput(input) {
 		return false
 	}
-	if len(shapeCands) == 1 {
-		return isHTTPDataFreeWrite(input, shapeCands[0])
-	}
-	ref := httpRespOf(shapeCands[0])
-	if ref == nil || ref.StatusCode < 200 || ref.StatusCode >= 300 {
-		return false
-	}
-	for _, m := range shapeCands[1:] {
-		if m == nil || isReadOnlyHTTPMock(m) {
+	var (
+		first    *models.Mock
+		ref      *models.HTTPResp
+		seenName map[string]struct{}
+		seenPtr  map[*models.Mock]struct{}
+		distinct int
+	)
+	for _, m := range shapeCands {
+		if m == nil {
+			continue
+		}
+		if m.Name != "" {
+			if seenName == nil {
+				seenName = make(map[string]struct{}, len(shapeCands))
+			}
+			if _, dup := seenName[m.Name]; dup {
+				continue
+			}
+			seenName[m.Name] = struct{}{}
+		} else {
+			if seenPtr == nil {
+				seenPtr = make(map[*models.Mock]struct{}, len(shapeCands))
+			}
+			if _, dup := seenPtr[m]; dup {
+				continue
+			}
+			seenPtr[m] = struct{}{}
+		}
+		distinct++
+		if first == nil {
+			first = m
+			ref = httpRespOf(m)
+			continue
+		}
+		if isReadOnlyHTTPMock(m) || ref == nil || ref.StatusCode < 200 || ref.StatusCode >= 300 {
 			return false
 		}
 		resp := httpRespOf(m)
 		if resp == nil || !httpOutsideResponsesEqualIgnoringReceiptHeaders(ref, resp) {
 			return false
 		}
+	}
+	if distinct == 0 {
+		return false
+	}
+	if distinct == 1 {
+		return isHTTPDataFreeWrite(input, first)
 	}
 	return true
 }
@@ -1798,7 +1838,7 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	// query, or body.
 	fastRejectAllowed := clockOnly || !requestHasAppMintedIDToken(input)
 	if fastRejectAllowed && !envrewrite.Active(ctx) &&
-		len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) &&
+		!httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) &&
 		len(n.url) == 0 && n.body.Empty() &&
 		!requestHasClockDateOrTime(input) && !requestHasOutsideLoginOrEphemeralKey(input) {
 		if !mockMatchesExactPathAndQuery(input, m) {
@@ -1846,6 +1886,9 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	evalAllowed := func(opts dynamicval.Options) bool {
 		if opts.Now.IsZero() {
 			opts.Now = integrations.AppClockNow(mockDb, time.Now())
+		}
+		if allStrictDiffsEmbeddedDatedTextSameNonDate(input, m, diffs, recAt, opts.Now) {
+			return true
 		}
 		cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, dynamicBindingSnapshot{})
 		if !ok || cand.hasClockMismatch {
@@ -2736,4 +2779,65 @@ func recordHTTPUnmatchedRedactedURLNotice(mockDb integrations.MockMemDb, input *
 			})
 		}
 	}
+}
+
+// httpArrayBodyNonClockDiffsAdmitted checks whether a mutating JSON array
+// write differs from m only on dates and bare-receipt-admitted UUIDs (same
+// non-dynamic skeleton), without skipping unverified list UUID changes.
+func httpArrayBodyNonClockDiffsAdmitted(input *req, m *models.Mock, fieldOpts dynamicval.Options) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(input.body) == 0 {
+		return false
+	}
+	recSum, okRec := summarizeHTTPArrayBodyCached(strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq))))
+	liveSum, okLive := summarizeHTTPArrayBodyCached(strings.TrimSpace(string(input.body)))
+	if !okRec || !okLive || recSum.stableUnorderedHash != liveSum.stableUnorderedHash {
+		return false
+	}
+	for k, lv := range liveSum.uuids {
+		rv := recSum.uuids[k]
+		if rv == lv {
+			continue
+		}
+		if !dynamicval.AdmitBareReceiptWriteDiffWithOptions(k, rv, lv, fieldOpts) {
+			return false
+		}
+	}
+	for k, lv := range liveSum.listUUIDs {
+		rv := recSum.listUUIDs[k]
+		if rv == lv {
+			continue
+		}
+		if !dynamicval.AdmitBareReceiptWriteDiffWithOptions(k, rv, lv, fieldOpts) {
+			return false
+		}
+	}
+	return true
+}
+
+// httpCandHasNonEphemeralUUIDDiff reports whether any differing field in cand
+// carries a UUID-shaped value on a non-ephemeral field (so wordTemplateOK does
+// not bypass outside-recording lookup guards when an entity/list UUID differs).
+func httpCandHasNonEphemeralUUIDDiff(cand dynamicMatchCandidate) bool {
+	n := len(cand.fields)
+	if len(cand.recVals) < n {
+		n = len(cand.recVals)
+	}
+	for i := 0; i < n; i++ {
+		fp := strings.TrimSpace(cand.fields[i])
+		trimmedPath := strings.TrimPrefix(fp, "body.")
+		if httpArrayFieldIsUnsafe(trimmedPath) || isHTTPBucketUnsafeFieldName(trimmedPath) {
+			continue
+		}
+		rv := strings.TrimSpace(cand.recVals[i])
+		if isUUID36(rv) || dynamicval.IsUUID(rv) || dynamicval.IsUUIDNoDash(rv) {
+			return true
+		}
+		if i < len(cand.liveVals) {
+			lv := strings.TrimSpace(cand.liveVals[i])
+			if isUUID36(lv) || dynamicval.IsUUID(lv) || dynamicval.IsUUIDNoDash(lv) {
+				return true
+			}
+		}
+	}
+	return false
 }

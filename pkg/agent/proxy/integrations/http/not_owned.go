@@ -66,7 +66,7 @@ func notOwnedRecordingBefore(ctx context.Context, input *req, mockDb integration
 		if !hasEnv && !sieve.mayBe(m) {
 			return false
 		}
-		if checkPlainBody && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 &&
+		if checkPlainBody && !httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 &&
 			plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body) {
 			return false
 		}

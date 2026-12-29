@@ -57,7 +57,7 @@ func (n learnNoise) learnLivePrint(live httpParts) (uint64, bool) {
 // returns (mask, sum, true) when simple body.* paths are masked; returns
 // (nil, 0, false) to fail closed into rest.
 func learnMaskedPrint(m *models.Mock, rp httpParts, n learnNoise, cache map[string]*bodyNoiseMask) (*bodyNoiseMask, uint64, bool) {
-	if len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
+	if len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) || httpMockHasRequestNoise(m) {
 		return nil, 0, false
 	}
 	if rp.mediaType == "application/x-www-form-urlencoded" || strings.HasPrefix(rp.mediaType, "multipart/") {

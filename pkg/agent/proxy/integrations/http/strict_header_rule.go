@@ -1075,19 +1075,13 @@ func (h *HTTP) filterLoginWallFits(
 	liveInInbound := func(rawVal, normVal string) bool {
 		return integrations.LiveValueInInboundOrigin(mockDb, rawVal, normVal)
 	}
-	isMaskedOrSameWithCookie := func(lk, recRaw, liveRaw string) bool {
-		if isMaskedOrSame(lk, recRaw, liveRaw) {
-			return true
-		}
-		return lk == "cookie" && idx.SameCookieLogin(host, liveRaw, recRaw)
-	}
-	anyDiffReadable := func(recLower map[string]string) bool {
+	anyDiffReadable := func(m *models.Mock, recLower map[string]string) bool {
 		for lk, liveRaw := range liveH {
 			if !models.IsLoginWallHeader(lk) || isNoise(lk) {
 				continue
 			}
 			recRaw, ok := recLower[lk]
-			if !ok || isMaskedOrSame(lk, recRaw, liveRaw) {
+			if !ok || httpLoginHeaderRedactedForMock(m, lk, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw) {
 				continue
 			}
 			if models.HasDifferentReadableLoginUser(lk, recRaw, liveRaw) || hasDiffReadable(lk, recRaw, liveRaw) {
@@ -1123,7 +1117,19 @@ func (h *HTTP) filterLoginWallFits(
 			}
 		}
 		isMaskedForMock := func(lk, recRaw, liveRaw string) bool {
-			return isRecordedHeaderMasked(m, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
+			return httpLoginHeaderRedactedForMock(m, lk, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
+		}
+		isMaskedOrSameWithCookieForMock := func(lk, recRaw, liveRaw string) bool {
+			if isMaskedForMock(lk, recRaw, liveRaw) {
+				return true
+			}
+			return lk == "cookie" && idx.SameCookieLogin(host, liveRaw, recRaw)
+		}
+		hasDiffReadableForMock := func(lk, recRaw, liveRaw string) bool {
+			if httpLoginHeaderRedactedForMock(m, lk, recRaw) {
+				return false
+			}
+			return hasDiffReadable(lk, recRaw, liveRaw)
 		}
 		tier, hdrs := idx.ClassifyLoginReadCandidate(models.LoginReadQuery{
 			Host:                     host,
@@ -1137,7 +1143,7 @@ func (h *HTTP) filterLoginWallFits(
 			MatchedKeys:              matchedKeys,
 			IsNoise:                  isNoise,
 			IsMaskedOrSameUser:       isMaskedForMock,
-			HasDifferentReadableUser: hasDiffReadable,
+			HasDifferentReadableUser: hasDiffReadableForMock,
 			LiveInOpenTestInbound:    liveInInbound,
 		})
 		// Overlapping tests share their window's recordings with
@@ -1150,9 +1156,9 @@ func (h *HTTP) filterLoginWallFits(
 		// multi-user overlap, tenant, inbound, and readable-user walls).
 		if isOwnMock && m.TestModeInfo.Concurrent && !used {
 			if tier == models.LoginReadTierFallbackWall &&
-				models.SameLoginHeaders(liveH, recLower, isNoise, isMaskedOrSameWithCookie) {
+				models.SameLoginHeaders(liveH, recLower, isNoise, isMaskedOrSameWithCookieForMock) {
 				tier = models.LoginReadTierOwnUnusedSame
-			} else if tier == models.LoginReadTierRefused && !anyDiffReadable(recLower) {
+			} else if tier == models.LoginReadTierRefused && !anyDiffReadable(m, recLower) {
 				refused, _ := idx.Evaluate(models.LoginWallQuery{
 					Host:                  host,
 					OpenTest:              openTest,
@@ -1176,7 +1182,7 @@ func (h *HTTP) filterLoginWallFits(
 					MatchedKeys:              matchedKeys,
 					IsNoise:                  isNoise,
 					IsMaskedOrSameUser:       isMaskedForMock,
-					HasDifferentReadableUser: hasDiffReadable,
+					HasDifferentReadableUser: hasDiffReadableForMock,
 					LiveInOpenTestInbound:    liveInInbound,
 				}) {
 					tier = models.LoginReadTierOwnRenewal
@@ -1192,7 +1198,7 @@ func (h *HTTP) filterLoginWallFits(
 		case models.LoginReadTierOwnRepeatSame:
 			tier3 = append(tier3, m)
 		case models.LoginReadTierFallbackWall:
-			if m.TestModeInfo.Concurrent && !models.SameLoginHeaders(liveH, recLower, isNoise, isMaskedOrSameWithCookie) {
+			if m.TestModeInfo.Concurrent && !models.SameLoginHeaders(liveH, recLower, isNoise, isMaskedOrSameWithCookieForMock) {
 				for _, lk := range matchedKeys {
 					if _, dup := seenRef[lk]; !dup {
 						seenRef[lk] = struct{}{}
@@ -1271,7 +1277,7 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 	isRead bool,
 	isNoise func(string) bool,
 	isMaskedOrSame func(lk, recRaw, liveRaw string) bool,
-	anyDiffReadable func(recLower map[string]string) bool,
+	anyDiffReadable func(m *models.Mock, recLower map[string]string) bool,
 	liveInInbound func(rawVal, normVal string) bool,
 	servedTracker *servedInReplayTracker,
 	cs integrations.MockCursor,
@@ -1340,9 +1346,9 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 			for hk, rv := range m.Spec.HTTPReq.Header {
 				recLower[strings.ToLower(hk)] = rv
 			}
-			if !anyDiffReadable(recLower) {
+			if !anyDiffReadable(m, recLower) {
 				isMaskedForMock := func(lk, recRaw, liveRaw string) bool {
-					return isRecordedHeaderMasked(m, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
+					return httpLoginHeaderRedactedForMock(m, lk, recRaw) || isMaskedOrSame(lk, recRaw, liveRaw)
 				}
 				if idx.OpenTestOverlapsLiveLogin(models.LoginWallQuery{
 					Host:                  host,
@@ -1374,6 +1380,222 @@ func (h *HTTP) filterOwnUnusedUnseenLoginCI(
 	return out
 }
 
+var httpNoiseHeaderPrefixes = [...]string{
+	"header.",
+	"request.header.",
+	"req.header.",
+}
+
+var httpPIIHeaderPrefixes = [...]string{
+	"header.", "headers.",
+	"request.header.", "request.headers.",
+	"req.header.", "req.headers.",
+	"httpreq.header.", "httpreq.headers.",
+	"http_req.header.", "http_req.headers.",
+	"http2req.header.", "http2req.headers.",
+	"http2_req.header.", "http2_req.headers.",
+}
+
+func httpHasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+func httpASCIIContainsFold(s, needleLower string) bool {
+	nl := len(needleLower)
+	if nl == 0 {
+		return true
+	}
+	if nl > len(s) {
+		return false
+	}
+	first := needleLower[0]
+	limit := len(s) - nl
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < nl; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func httpHeaderValueLooksMasked(val string) bool {
+	if val == "" {
+		return false
+	}
+	if strings.Contains(val, "[REDACTED]") || authid.IsMasked(val) {
+		return true
+	}
+	return httpASCIIContainsFold(val, "redacted") ||
+		httpASCIIContainsFold(val, "<masked>") ||
+		httpASCIIContainsFold(val, "[masked]")
+}
+
+func httpNoiseEntryNamesHeader(pat, lowerKey string) bool {
+	for _, pfx := range httpNoiseHeaderPrefixes {
+		if len(pat) == len(pfx)+len(lowerKey) &&
+			strings.EqualFold(pat[:len(pfx)], pfx) &&
+			strings.EqualFold(pat[len(pfx):], lowerKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func httpPIIFieldsNamesHeader(raw, lowerKey string) bool {
+	rest := strings.TrimSpace(raw)
+	if rest == "" || lowerKey == "" {
+		return false
+	}
+	for rest != "" {
+		var part string
+		if idx := strings.IndexByte(rest, ','); idx >= 0 {
+			part = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			part = rest
+			rest = ""
+		}
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if idx := strings.IndexByte(p, ':'); idx >= 0 {
+			p = strings.TrimSpace(p[idx+1:])
+		}
+		for _, pfx := range httpPIIHeaderPrefixes {
+			if len(p) == len(pfx)+len(lowerKey) &&
+				strings.EqualFold(p[:len(pfx)], pfx) &&
+				strings.EqualFold(p[len(pfx):], lowerKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func httpIsQuoteMetaByte(c byte) bool {
+	switch c {
+	case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+		return true
+	}
+	return false
+}
+
+// httpAnchoredLiteralInValue checks whether pat is an exact anchored literal
+// regex (^<QuoteMeta(lit)>$) and, if so, whether lit appears in val without
+// compiling a regexp.
+func httpAnchoredLiteralInValue(pat, val string) (matched, isLiteral bool) {
+	if len(pat) < 3 || pat[0] != '^' || pat[len(pat)-1] != '$' {
+		return false, false
+	}
+	bs := 0
+	for i := len(pat) - 2; i >= 1 && pat[i] == '\\'; i-- {
+		bs++
+	}
+	if bs%2 == 1 {
+		return false, false
+	}
+	inner := pat[1 : len(pat)-1]
+	hasEscape := false
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' {
+			if i+1 >= len(inner) || !httpIsQuoteMetaByte(inner[i+1]) {
+				return false, false
+			}
+			hasEscape = true
+			i++
+			continue
+		}
+		if httpIsQuoteMetaByte(c) {
+			return false, false
+		}
+	}
+	if !hasEscape {
+		return val != "" && strings.Contains(val, inner), true
+	}
+	var stackBuf [256]byte
+	var buf []byte
+	if len(inner) <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, len(inner))
+	}
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' {
+			i++
+		}
+		buf = append(buf, inner[i])
+	}
+	if len(buf) == 0 {
+		return false, false
+	}
+	return val != "" && strings.Contains(val, string(buf)), true
+}
+
+// httpLoginHeaderRedactedForMock reports whether recorded header value val for
+// lowercased login/credential header lowerKey on m was masked or redacted via
+// literal placeholder, Mock.Noise pattern/header rule, or legacy PII-fields
+// metadata when Mock.Noise is empty.
+func httpLoginHeaderRedactedForMock(m *models.Mock, lowerKey, val string) bool {
+	if httpHeaderValueLooksMasked(val) {
+		return true
+	}
+	if m == nil {
+		return false
+	}
+	if len(m.Noise) == 0 {
+		if len(m.Spec.Metadata) == 0 || lowerKey == "" {
+			return false
+		}
+		return httpPIIFieldsNamesHeader(m.Spec.Metadata[piiFieldsMetadataKey], lowerKey)
+	}
+	hasRegex := false
+	for _, raw := range m.Noise {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		if lowerKey != "" && httpNoiseEntryNamesHeader(pat, lowerKey) {
+			return true
+		}
+		if httpHasPrefixFold(pat, "header.") || httpHasPrefixFold(pat, "response.") || httpHasPrefixFold(pat, "resp.") {
+			continue
+		}
+		if pat == raw {
+			if matched, isLit := httpAnchoredLiteralInValue(raw, val); isLit {
+				if matched {
+					return true
+				}
+				continue
+			}
+		}
+		hasRegex = true
+	}
+	if hasRegex {
+		return isRecordedHeaderMasked(m, val)
+	}
+	return false
+}
+
 // mockHasDifferingLoginHeader reports whether m carries a login header whose
 // normalized value differs from input so renewed-token reads are consumed on
 // serve rather than kept for infinite repeats.
@@ -1385,6 +1607,9 @@ func mockHasDifferingLoginHeader(input *req, m *models.Mock, n strictNoise) bool
 	for hk, rv := range m.Spec.HTTPReq.Header {
 		lk := strings.ToLower(hk)
 		if !models.IsLoginWallHeader(lk) || n.header[lk] || len(n.headerPats[lk]) > 0 {
+			continue
+		}
+		if httpLoginHeaderRedactedForMock(m, lk, rv) {
 			continue
 		}
 		lv, ok := liveH[lk]

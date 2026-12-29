@@ -1811,7 +1811,7 @@ func collectFormEqualLeaves(lc *leafCollector, body []byte, nl matcher.NoiseLook
 
 func collectJSONOrNDJSONEqualLeaves(lc *leafCollector, body []byte, nl matcher.NoiseLookup, embedDepth int, prefix []byte) bool {
 	dec := jsontext.NewDecoder(
-		bytes.NewReader(body),
+		bytes.NewBuffer(body),
 		jsontext.AllowInvalidUTF8(true),
 		jsontext.AllowDuplicateNames(true),
 	)

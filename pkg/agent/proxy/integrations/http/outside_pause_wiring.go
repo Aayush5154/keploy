@@ -491,7 +491,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, false
 	}
 	maskedDiffs := strictDiff(ctx, input, live, m, n)
-	hasMarks := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || hasGlobalNoiseMarkings(n)
+	hasMarks := httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || hasGlobalNoiseMarkings(n)
 	if hasMarks {
 		unmaskedDiffs := strictDiff(ctx, input, live, m, unmaskedStrictNoise(n))
 		if len(unmaskedDiffs) == 0 {
@@ -642,7 +642,8 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			if !inGap && len(cands) > 1 && requestHasClockDateOrTime(input) && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 				return nil, 0, false
 			}
-			if len(cands) > 1 && (responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs)) {
+			if len(cands) > 1 && (responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) || anyDiffIsPlainEntityIDField(maskedDiffs) ||
+				(anyDiffIsStructuredID(maskedDiffs) && !allNonClockDiffsAreSeqCounterOrHostPodOrLockOwner(maskedDiffs))) {
 				return nil, 0, false
 			}
 			return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
@@ -1335,10 +1336,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			}
 			return dec.Mock, false, true
 		case integrations.OutsidePauseRefuse:
-			if !inGap && !isReadOnlyHTTPInput(input) && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
+			if !inGap && !isReadOnlyOrLookupHTTPInput(input) && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
 				return nil, false, false
 			}
-			if isReadOnlyHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
 				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
 					if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, fittingOrdered, servedTracker, oneLoginTr, claims, dryCheck); fb != nil {
 						return fb, false, true
@@ -1862,6 +1863,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 			if !inGap && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
 				return nil, false
 			}
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
+					if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, fittingOrdered, servedTracker, oneLoginTr, claims, false); fb != nil {
+						return []*models.Mock{fb}, false
+					}
+				}
+			}
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return nil, true
 
@@ -1951,7 +1959,7 @@ func (h *HTTP) shouldEnforceHTTPOutsidePauseInStrict(
 			if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
 				for _, pm := range pool {
 					if pm != nil && (own == nil || !own(pm)) && !integrations.OwnedByOpenTest(mockDb, pm) &&
-						(len(pm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(pm.Noise)) {
+						(len(pm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(pm)) {
 						return true
 					}
 				}
@@ -2161,7 +2169,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	if !isNarrowOutsideHTTPWrite(input) && len(fits) == 0 {
 		hasMarkedRouteCand := false
 		for _, rc := range routeCands {
-			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(rc.Noise)) {
+			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(rc)) {
 				hasMarkedRouteCand = true
 				break
 			}
@@ -2235,7 +2243,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 			}
 		}
-		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m))
 		if isAllMarked {
 			for _, wd := range wDiffs {
 				if !wd.MarkedOrMasked {
@@ -2460,7 +2468,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
 							continue
 						}
-						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpMockHasRequestNoise(sm) {
 							continue
 						}
 						if !hasSched {
@@ -2517,7 +2525,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
 							continue
 						}
-						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpMockHasRequestNoise(sm) {
 							continue
 						}
 						if !hasSched {
@@ -3085,6 +3093,11 @@ func (h *HTTP) matchGiantOutsidePause(
 				}
 				return act, sv, nc, nil
 			}
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) && lastFitMock != nil {
+				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
+					return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, lastFitMock), false, nil
+				}
+			}
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return integrations.OutsidePauseRefuse, nil, false, nil
 
@@ -3390,11 +3403,8 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	if len(diffs) == 0 || allDiffsAreNonEntityEphemeral(diffs) {
 		return true
 	}
-	if mockMayHaveMaskedURL(m) || (provenswitch.On() && mockHasRedactedURLSlot(m)) {
-		if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
-			return true
-		}
-		return !provenswitch.On()
+	if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
+		return true
 	}
 	for _, d := range diffs {
 		if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {
@@ -3452,6 +3462,22 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	}
 	if ok && cand.allMaskedURLUnclear && !provenswitch.On() {
 		return true
+	}
+	if provenswitch.On() && len(m.Noise) > 0 {
+		for _, d := range diffs {
+			p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+			if qName, isQ := strings.CutPrefix(p, "query."); isQ {
+				if noiseHasURLLiteral(m.Noise, d.diff.Expected) &&
+					!redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionQueryParam, Name: qName}, d.diff.Expected, d.diff.Actual) {
+					return false
+				}
+			} else if p == "path" || strings.HasPrefix(p, "path.") || strings.HasPrefix(p, "url.path") {
+				if noiseHasURLLiteral(m.Noise, d.diff.Expected) &&
+					!redactedURLValueMatches(m.Noise, URLRedactionSite{Kind: URLRedactionPathSegment}, d.diff.Expected, d.diff.Actual) {
+					return false
+				}
+			}
+		}
 	}
 	if !ok || (!cand.allTimeDiffs && !cand.exactTZTimeDiffs) {
 		for _, d := range diffs {
@@ -4336,6 +4362,53 @@ func allNonClockDiffsAreSeqCounter(diffs []strictField) bool {
 	return hasCounter
 }
 
+func anyDiffIsStructuredID(diffs []strictField) bool {
+	for _, d := range diffs {
+		rv := unquoteStrictDiffVal(d.diff.Expected)
+		lv := unquoteStrictDiffVal(d.diff.Actual)
+		if (dynamicval.IsUUID(rv) && dynamicval.IsUUID(lv)) ||
+			(dynamicval.IsUUIDNoDash(rv) && dynamicval.IsUUIDNoDash(lv)) ||
+			(dynamicval.IsULID(rv) && dynamicval.IsULID(lv)) ||
+			(dynamicval.IsObjectID(rv) && dynamicval.IsObjectID(lv)) ||
+			(dynamicval.IsKSUID(rv) && dynamicval.IsKSUID(lv)) {
+			return true
+		}
+	}
+	return false
+}
+
+func allNonClockDiffsAreSeqCounterOrHostPodOrLockOwner(diffs []strictField) bool {
+	hasAllowed := false
+	for _, d := range diffs {
+		if d.clock || isDateOrTimestampLikePair(unquoteStrictDiffVal(d.diff.Expected), unquoteStrictDiffVal(d.diff.Actual)) {
+			continue
+		}
+		if isOutsideCounterFieldPath(d.diff.Path) || allDiffsAreNonEntityEphemeral([]strictField{d}) {
+			hasAllowed = true
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(d.diff.Path), "header.") {
+			continue
+		}
+		rv := unquoteStrictDiffVal(d.diff.Expected)
+		lv := unquoteStrictDiffVal(d.diff.Actual)
+		if (dynamicval.IsUUID(rv) && dynamicval.IsUUID(lv)) ||
+			(dynamicval.IsUUIDNoDash(rv) && dynamicval.IsUUIDNoDash(lv)) ||
+			(dynamicval.IsULID(rv) && dynamicval.IsULID(lv)) ||
+			(dynamicval.IsObjectID(rv) && dynamicval.IsObjectID(lv)) ||
+			(dynamicval.IsKSUID(rv) && dynamicval.IsKSUID(lv)) {
+			continue
+		}
+		if isHTTPBucketHostOrPodFieldName(d.diff.Path) || isHTTPBucketLockOwnerFieldName(d.diff.Path) ||
+			(httpBucketValueLooksLikePodName(rv) && httpBucketValueLooksLikePodName(lv)) {
+			hasAllowed = true
+			continue
+		}
+		return false
+	}
+	return hasAllowed
+}
+
 func allHTTPMocksOutsideEveryTest(mockDb integrations.MockMemDb, own func(*models.Mock) bool, cands []*models.Mock) bool {
 	if len(cands) == 0 {
 		return false
@@ -4650,7 +4723,7 @@ func (h *HTTP) pickHTTPOutsideChangedReadFallback(
 		}
 		if picked == nil {
 			for i := len(eligible) - 1; i >= 0; i-- {
-				if httpOutsideMockRepeatableInStore(mockDb, eligible[i], nil) {
+				if isReadOnlyOrLookupHTTPInput(input) || httpOutsideMockRepeatableInStore(mockDb, eligible[i], nil) {
 					picked = eligible[i]
 					break
 				}

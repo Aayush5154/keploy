@@ -83,10 +83,9 @@ func httpInputContainsDeliveredFake(input *req, df *mocknoise.DeliveredFakes) bo
 // disk recordings or re-unmarshal JSON per call.
 type httpMaskedClearValSlot struct{}
 
-const (
-	maxHTTPMaskedClearValEntries = 250000
-	maxHTTPMaskedJSONArrayItems  = 64
-)
+var maxHTTPMaskedClearValEntries = 250000
+
+const maxHTTPMaskedJSONArrayItems = 64
 
 type httpMaskedClearValState struct {
 	mu        sync.Mutex
@@ -151,7 +150,8 @@ func getOrBuildHTTPMaskedClearValLookup(
 	}
 
 	var setHashes map[[16]byte]struct{}
-	if st != nil {
+	failClosed := ctx != nil && ctx.Err() != nil
+	if !failClosed && st != nil {
 		for {
 			curKey, curOK = httpKnownSetKey(mockDb)
 			if !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
@@ -164,6 +164,7 @@ func getOrBuildHTTPMaskedClearValLookup(
 				break
 			}
 			if st.failedKey == curKey {
+				failClosed = true
 				st.mu.Unlock()
 				break
 			}
@@ -173,12 +174,14 @@ func getOrBuildHTTPMaskedClearValLookup(
 					select {
 					case <-waitCh:
 					case <-ctx.Done():
+						failClosed = true
 						break
 					}
 				} else {
 					<-waitCh
 				}
 				if ctx != nil && ctx.Err() != nil {
+					failClosed = true
 					break
 				}
 				continue
@@ -301,15 +304,23 @@ func getOrBuildHTTPMaskedClearValLookup(
 					armRestage = true
 				}
 				st.mu.Unlock()
-				if cleanBuild && !ctxCanceled {
+				if cleanBuild && whole && err == nil && !ctxCanceled {
 					return hashes, true
 				}
 				return nil, false
 			}()
 			if okBuilt {
 				setHashes = builtHashes
+			} else {
+				failClosed = true
 			}
 			break
+		}
+	}
+
+	if failClosed {
+		return func(field, val string) bool {
+			return field != "" && val != ""
 		}
 	}
 
@@ -829,8 +840,10 @@ func addJSONClearValues(out []integrations.ClearIDEntry, raw []byte) []integrati
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return out
 	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
 	var doc any
-	if err := json.Unmarshal([]byte(trimmed), &doc); err != nil {
+	if err := dec.Decode(&doc); err != nil {
 		return out
 	}
 	return collectJSONClearValues(out, "body", doc, 0)
@@ -856,6 +869,10 @@ func collectJSONClearValues(out []integrations.ClearIDEntry, prefix string, v an
 	case string:
 		if x != "" {
 			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: x})
+		}
+	case json.Number:
+		if s := x.String(); s != "" {
+			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: s})
 		}
 	case float64:
 		out = append(out, integrations.ClearIDEntry{Field: prefix, Value: fmt.Sprintf("%g", x)})

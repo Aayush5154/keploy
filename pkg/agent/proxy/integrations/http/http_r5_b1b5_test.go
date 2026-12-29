@@ -184,6 +184,10 @@ func buildR5MultiPauseEnv(t *testing.T, base time.Time, liveNow time.Time, numPa
 	mm.SetMocksWithWindow(nil, nil, models.BaseTime, base.Add(time.Duration(numPauses*60+120)*time.Second))
 	mm.ServeExactWorker(poolNames)
 
+	if targetGap == 0 {
+		mm.ServeExactPool("startup", poolNames)
+		return mm
+	}
 	for p := 1; p <= targetGap; p++ {
 		mm.ServeExactTest(fmt.Sprintf("tc-%d", p), tcMocks[p-1])
 		if openTest && p == targetGap {
@@ -296,5 +300,74 @@ func TestHTTP_R5_B5_EqualGETWithUUID_OtherPauseVisible(t *testing.T) {
 		"http://127.0.0.1:8097/v1/dated-quota?tenant="+pause7UID+"&date=2026-12-28", bearer, "")
 	if codeMoved == http.StatusOK {
 		t.Fatalf("moved-date GET with pause-7 UUID in pause 5 should still be refused, got 200")
+	}
+}
+
+// TestHTTP_SingleBootUUIDHeartbeat_Confirmed_StartGapOpen verifies that a
+// bare-receipt heartbeat recorded 20 times with ONE single boot UUID and a
+// changing timestamp is confirmed when replayed with a NEW boot UUID at app
+// start, between tests (gap), and during an open test, while a data-carrying
+// answer stays refused.
+func TestHTTP_SingleBootUUIDHeartbeat_Confirmed_StartGapOpen(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const recBootID = "550e8400-e29b-41d4-a716-446655440099"
+	const liveBootID = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+
+	mkOutside := func(respBody string) []*models.Mock {
+		out := make([]*models.Mock, 0, 20)
+		for i := 0; i < 20; i++ {
+			ts := base.Add(time.Duration(i*5+1) * time.Second)
+			if i >= 5 {
+				// Place later recordings across pauses 1..5.
+				p := (i-5)/3 + 1
+				ts = base.Add(time.Duration((p-1)*60+45+(i%3)) * time.Second)
+			}
+			body := fmt.Sprintf(`{"instanceId":%q,"ts":%q}`, recBootID, ts.Format(time.RFC3339))
+			m := makeR5ProdMock(
+				fmt.Sprintf("hbeat-%02d", i),
+				"POST", "http://127.0.0.1:8097/v1/heartbeat", "",
+				body, respBody, ts, false,
+			)
+			// Bare-receipt heartbeat carries identical response headers across all recordings.
+			delete(m.Spec.HTTPResp.Header, "X-Keploy-Mock-Name")
+			out = append(out, m)
+		}
+		return out
+	}
+
+	replayAt := base.Add(24 * time.Hour)
+	for _, tc := range []struct {
+		name        string
+		beforeFirst bool
+		inTest      bool
+		pauseIdx    int
+	}{
+		{name: "start", beforeFirst: true, pauseIdx: 0},
+		{name: "gap", pauseIdx: 1},
+		{name: "open", inTest: true, pauseIdx: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := mkOutside(`{"ok":true}`)
+			mm := buildR5MultiPauseEnv(t, base, replayAt, 5, outside, nil, tc.pauseIdx, tc.inTest)
+			if tc.inTest {
+				flt, _ := mm.GetFilteredMocks()
+				mm.SetMocksWithWindow(flt, outside, models.BaseTime, base.Add(10*time.Minute))
+				poolNames := make([]string, len(outside))
+				for i, m := range outside {
+					poolNames[i] = m.Name
+				}
+				mm.ServeExactWorker(poolNames)
+				mm.ServeExactTest("tc-1", flt)
+			}
+			h := httpparser.New(zap.NewNop())
+			liveBody := fmt.Sprintf(`{"instanceId":%q,"ts":%q}`, liveBootID, replayAt.Format(time.RFC3339))
+			code, _, respBody := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/v1/heartbeat", "", liveBody)
+			if code != http.StatusOK || respBody != `{"ok":true}` {
+				t.Fatalf("%s: single boot UUID heartbeat with new boot UUID refused/wrong: status=%d body=%q", tc.name, code, respBody)
+			}
+		})
 	}
 }

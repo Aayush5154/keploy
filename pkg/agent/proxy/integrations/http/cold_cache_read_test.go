@@ -142,10 +142,22 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 	if !coldCacheCandidateAllowed(mPlain) {
 		t.Fatalf("clean unmasked mock must be eligible for cold-cache read")
 	}
-	mPII := makeMock("m-pii", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
-	mPII.Spec.Metadata = map[string]string{piiFieldsMetadataKey: "resp.body.email"}
-	if coldCacheCandidateAllowed(mPII) {
-		t.Fatalf("PII-masked mock must not be eligible for cold-cache read")
+	mPIIResp := makeMock("m-pii-resp", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	// v3.13.23 HTTP/1.1 response-only masking writes literal "response.*"
+	// (enterprise/pkg/secret/pii.go:1214); abbreviated "resp." fails closed.
+	mPIIResp.Spec.Metadata = map[string]string{piiFieldsMetadataKey: "email: response.body"}
+	if !coldCacheCandidateAllowed(mPIIResp) {
+		t.Fatalf("response-only PII-masked mock must stay eligible for cold-cache read")
+	}
+	mPIIRespAbbrev := makeMock("m-pii-resp-abbrev", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	mPIIRespAbbrev.Spec.Metadata = map[string]string{piiFieldsMetadataKey: "resp.body.email"}
+	if coldCacheCandidateAllowed(mPIIRespAbbrev) {
+		t.Fatalf("abbreviated resp. PII metadata must fail closed for cold-cache read")
+	}
+	mPIIReq := makeMock("m-pii-req", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
+	mPIIReq.Spec.Metadata = map[string]string{piiFieldsMetadataKey: "email: request.url"}
+	if coldCacheCandidateAllowed(mPIIReq) {
+		t.Fatalf("request-side PII-masked mock must not be eligible for cold-cache read")
 	}
 	mNoisy := makeMock("m-noisy", http.MethodGet, "svc-a.local", "/v1/config", "Bearer alice-token", `{"ok":1}`)
 	mNoisy.Noise = []string{"header.authorization"}
@@ -207,6 +219,7 @@ func TestColdCacheReadHelper_TwoUsersTwoHostsAndWriteGuard(t *testing.T) {
 			map[string]string{"Host": "svc-a.local", "User-Agent": "Go-http-client/1.1"}, "", models.LifetimePerTest, t0)
 		mPIICand.Spec.HTTPResp.Body = `{"user":"alice"}`
 		mPIICand.Spec.Metadata["keployPII"] = "v1:hash"
+		mPIICand.Spec.Metadata["keployPIIFields"] = "email: request.url"
 		dbMasked := &stubColdCacheMemDb{
 			poolOK: true,
 			pool: integrations.ColdCacheSet{

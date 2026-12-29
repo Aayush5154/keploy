@@ -1980,7 +1980,8 @@ func TestHTTP_RealDoor_1234_LockRenewalOpen_PlainNumStep5_AndWeekdayWrite(t *tes
 			}
 
 			// 2. Never-recorded plain-number read between tests stays refused
-			//    identically in both small (<=256) and big (>256) cohorts.
+			//    identically in both small (<=256) and big (>256) cohorts
+			//    (v3.13.23 M0 answered wrong customer recording own-1900001 for /own/9900001; M1 refused).
 			for _, nRecs := range []int{40, 320} {
 				t.Run(fmt.Sprintf("plain_num_gap_sameday_refused_%d", nRecs), func(t *testing.T) {
 					mocks := make([]*models.Mock, 0, nRecs)

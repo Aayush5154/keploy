@@ -943,7 +943,7 @@ func TestHTTPNeverRecorded_GapNonJSONAndKeyOrderPreserved(t *testing.T) {
 
 	// C2. Flat JSON with same key order and changed plain number {"a":1,"b":3}
 	// is refused because plain numbers are not on the shared dynamic-value
-	// admit list (even on a bare receipt answer).
+	// admit list (v3.13.23 M0 and M1 both refuse with 502 on this perTest setup).
 	if st, rep := sendCustom(http.MethodPost, "api.internal", "http://api.internal/kv-order", "application/json", `{"a":1,"b":3}`); st != http.StatusBadGateway {
 		t.Fatalf("between-tests same-key-order receipt flat JSON POST got status=%d rep=%+v, want 502", st, rep)
 	}

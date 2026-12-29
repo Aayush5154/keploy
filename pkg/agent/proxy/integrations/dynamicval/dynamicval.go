@@ -8715,25 +8715,35 @@ func isRecentEpoch10Or13Pair(recVal, liveVal string, opts Options) bool {
 }
 
 func isDottedEventPair(recVal, liveVal string) bool {
-	if !strings.ContainsRune(recVal, '.') || !strings.ContainsRune(liveVal, '.') {
+	if strings.IndexByte(recVal, '.') < 0 || strings.IndexByte(liveVal, '.') < 0 {
 		return false
 	}
-	rParts := strings.Split(recVal, ".")
-	lParts := strings.Split(liveVal, ".")
-	if len(rParts) < 2 || len(rParts) != len(lParts) {
-		return false
-	}
-	if rParts[0] != lParts[0] {
-		return false
-	}
-	for i := range rParts {
-		rp, lp := rParts[i], lParts[i]
+	rRest, lRest := recVal, liveVal
+	for i := 0; ; i++ {
+		rDot := strings.IndexByte(rRest, '.')
+		lDot := strings.IndexByte(lRest, '.')
+		if (rDot < 0) != (lDot < 0) {
+			return false
+		}
+		var rp, lp string
+		if rDot < 0 {
+			rp, lp = rRest, lRest
+		} else {
+			rp, lp = rRest[:rDot], lRest[:lDot]
+		}
+		if i == 0 && rp != lp {
+			return false
+		}
 		if (!isPlainAlphaWord(rp) && !isStrictDelimitedAlphaPhrase(rp)) ||
 			(!isPlainAlphaWord(lp) && !isStrictDelimitedAlphaPhrase(lp)) {
 			return false
 		}
+		if rDot < 0 {
+			return i >= 1
+		}
+		rRest = rRest[rDot+1:]
+		lRest = lRest[lDot+1:]
 	}
-	return true
 }
 
 func hasJSONContainerPrefix(s string) bool {
@@ -9122,7 +9132,108 @@ func appendFreeTextWordHashes(s string, dst []uint64) (hashes []uint64, kvCount 
 	return hashes, kvCount
 }
 
+func countFreeTextWords(s string) (words, kvCount int) {
+	n := len(s)
+	pos := 0
+	for pos < n {
+		for pos < n && s[pos] <= ' ' && isFreeTextSpace(s[pos]) {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		start := pos
+		hasEq := false
+		for pos < n {
+			c := s[pos]
+			if c <= ' ' && isFreeTextSpace(c) {
+				break
+			}
+			if c == '=' {
+				hasEq = true
+			}
+			pos++
+		}
+		end := pos
+		if isFreeTextTrimPunct(s[start]) || isFreeTextTrimPunct(s[end-1]) {
+			for start < end && isFreeTextTrimPunct(s[start]) {
+				start++
+			}
+			for end > start && isFreeTextTrimPunct(s[end-1]) {
+				end--
+			}
+			if start >= end {
+				continue
+			}
+		}
+		words++
+		if hasEq {
+			kvCount++
+		}
+	}
+	return words, kvCount
+}
+
 func orderedCommonWordCountCore(recVal, liveVal string, stopEarlyHalf bool) (common int, maxWords int, differing bool, ok bool) {
+	if stopEarlyHalf && len(recVal) > 4096 && len(liveVal) > 4096 {
+		minLen := len(recVal)
+		if len(liveVal) < minLen {
+			minLen = len(liveVal)
+		}
+		commonPfx := 0
+		for commonPfx < minLen && recVal[commonPfx] == liveVal[commonPfx] {
+			commonPfx++
+		}
+		if commonPfx == len(recVal) && commonPfx == len(liveVal) {
+			pw, pkv := countFreeTextWords(recVal)
+			if pw < 5 || pkv*2 >= pw {
+				return 0, 0, false, false
+			}
+			return pw, pw, false, true
+		}
+		for commonPfx > 0 && !isFreeTextSpace(recVal[commonPfx-1]) {
+			commonPfx--
+		}
+		maxSfx := len(recVal) - commonPfx
+		if lRem := len(liveVal) - commonPfx; lRem < maxSfx {
+			maxSfx = lRem
+		}
+		commonSfx := 0
+		for commonSfx < maxSfx && recVal[len(recVal)-1-commonSfx] == liveVal[len(liveVal)-1-commonSfx] {
+			commonSfx++
+		}
+		for commonSfx > 0 && !isFreeTextSpace(recVal[len(recVal)-commonSfx]) {
+			commonSfx--
+		}
+		if commonPfx > 0 || commonSfx > 0 {
+			pw, pkv := countFreeTextWords(recVal[:commonPfx])
+			sw, skv := countFreeTextWords(recVal[len(recVal)-commonSfx:])
+			mrw, mrkv := countFreeTextWords(recVal[commonPfx : len(recVal)-commonSfx])
+			mlw, mlkv := countFreeTextWords(liveVal[commonPfx : len(liveVal)-commonSfx])
+			recWords := pw + mrw + sw
+			liveWords := pw + mlw + sw
+			recKV := pkv + mrkv + skv
+			liveKV := pkv + mlkv + skv
+			if recWords < 5 || liveWords < 5 || recKV*2 >= recWords || liveKV*2 >= liveWords {
+				return 0, 0, false, false
+			}
+			maxWords = recWords
+			if liveWords > maxWords {
+				maxWords = liveWords
+			}
+			baseMatched := pw + sw
+			if baseMatched*2 >= maxWords {
+				return baseMatched, maxWords, false, true
+			}
+			minRem := mrw
+			if mlw < minRem {
+				minRem = mlw
+			}
+			if (baseMatched+minRem)*2 < maxWords {
+				return baseMatched, maxWords, true, true
+			}
+		}
+	}
 	const (
 		stackWords     = 2048
 		exactLCSMax    = 1024
@@ -10333,15 +10444,20 @@ func isK8sSafeEncodeHash(s string) bool {
 }
 
 func parseEphemeralContainerHostPort(s string, inURL bool) (kind ephemeralAddrKind, group string, hasPort bool, ok bool) {
+	if s == "" || len(s) > 260 {
+		return ephemeralAddrNone, "", false, false
+	}
 	host, hp, valid := splitOptionalHostPort(s)
 	if !valid {
 		return ephemeralAddrNone, "", false, false
 	}
-	if addr, err := netip.ParseAddr(host); err == nil {
-		if isPrivateContainerAddr(addr) {
-			return ephemeralAddrIP, "", hp, true
+	if len(host) <= 64 {
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if isPrivateContainerAddr(addr) {
+				return ephemeralAddrIP, "", hp, true
+			}
+			return ephemeralAddrNone, "", false, false
 		}
-		return ephemeralAddrNone, "", false, false
 	}
 	h := strings.ToLower(host)
 	// Form A: *.pod.cluster.local (e.g. 10-244-1-15.default.pod.cluster.local).

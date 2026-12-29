@@ -697,6 +697,10 @@ func TestStrictHTTP_RealMockManager_PIIMaskedPathUniqueFit(t *testing.T) {
 
 		m1 := makeExactHTTPMock("pii-seg", http.MethodGet, "storage.local", "/keploy-k8s-mocks/masked-company-aaa/ts-1", "", "", `{"item":"seg"}`, t0)
 		m1.Spec.Metadata["keployPII"] = "v1:abcd1234"
+		// Bare keployPII stamp alone (no request URL masking field) must not
+		// relax unmasked path segments; mark the masked URL path field as real
+		// PII masking does in v3.13.23.
+		m1.Spec.Metadata["keployPIIFields"] = "company: request.url"
 		m2 := makeExactHTTPMock("pii-q", http.MethodGet, "storage.local", "/keploy-k8s-mocks/list", "", "", `{"item":"q"}`, t0.Add(time.Second))
 		m2.Spec.HTTPReq.URL = "http://storage.local/keploy-k8s-mocks/list?prefix=masked-company-aaa&limit=10"
 		m2.Spec.Metadata["keployPIIFields"] = "url.query.prefix"
@@ -738,8 +742,10 @@ func TestStrictHTTP_RealMockManager_PIIMaskedPathUniqueFit(t *testing.T) {
 		hLogged := httpint.New(zap.New(core))
 		mA := makeExactHTTPMock("pii-a", http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-a/ts-1", "", "", `{"a":1}`, t0)
 		mA.Spec.Metadata["keployPII"] = "v1:1111"
+		mA.Spec.Metadata["keployPIIFields"] = "org: request.url"
 		mB := makeExactHTTPMock("pii-b", http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-b/ts-1", "", "", `{"b":2}`, t0.Add(time.Second))
 		mB.Spec.Metadata["keployPII"] = "v1:1111"
+		mB.Spec.Metadata["keployPIIFields"] = "org: request.url"
 		mmAmb := stageExactTestMM(t, "t-pii-amb", []*models.Mock{mA, mB}, t0)
 		if s, b := sendRawHTTPWithBody(t, hLogged, mmAmb, makeRawHTTPRequest(http.MethodGet, "storage.local", "/keploy-k8s-mocks/org-c/ts-1", "", "")); s != http.StatusOK || b != `{"a":1}` {
 			t.Fatalf("first PII-masked look-alike must serve first recording, got (%d, %q)", s, b)

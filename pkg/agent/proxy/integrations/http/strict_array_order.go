@@ -74,7 +74,7 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 			continue
 		}
 		field, matched := strictArrayOrderMatchesMock(ctx, input, live, liveDoc, m, n)
-		if !matched {
+		if !matched || field == "" {
 			continue
 		}
 		if own != nil && own(m) {
@@ -107,9 +107,6 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 		sort.SliceStable(active, func(i, j int) bool {
 			return recordedBefore(active[i], active[j])
 		})
-	}
-	if activeField == "" {
-		activeField = "body"
 	}
 	return active, activeField, true, nil
 }

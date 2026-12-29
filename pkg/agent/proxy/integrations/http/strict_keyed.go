@@ -348,12 +348,12 @@ func isUniformPlainSlice(bucket []*models.Mock) bool {
 		(first.TestModeInfo.Lifetime == models.LifetimePerTest && !first.StatesLifetime() && !first.TestModeInfo.IsFiltered)
 	if !sessionTierOK ||
 		(first.TestModeInfo.Consume != models.ConsumeReuse && first.TestModeInfo.Consume != models.ConsumeCursorSaturate) || models.IsMessageDelivery(first) ||
-		len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+		httpMockHasRequestNoise(first) || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
 		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
 		return false
 	}
 	for _, m := range bucket[1:] {
-		if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+		if m == nil || m.Spec.HTTPReq == nil || httpMockHasRequestNoise(m) || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
 			(m.TestModeInfo.Consume != models.ConsumeReuse && m.TestModeInfo.Consume != models.ConsumeCursorSaturate) || models.IsMessageDelivery(m) ||
 			isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
 			m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
@@ -576,7 +576,7 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 							if mockSpent(mk.Name) || spent(mk) || isOpenAtStop(mk) || isExpectContinueRefused(mk) || integrations.InBackground(mockDb, mk.Name) {
 								return true
 							}
-							if len(mk.Noise) > 0 || len(mk.Spec.ReqBodyNoise) > 0 || len(mk.Spec.Clocks) > 0 ||
+							if httpMockHasRequestNoise(mk) || len(mk.Spec.ReqBodyNoise) > 0 || len(mk.Spec.Clocks) > 0 ||
 								hasVariables(mk) || mockHasOutsideLoginHeader(mk) || mockHasRedactedURLSlot(mk) ||
 								pathHasRedactedSegment(mk) || mockMayHaveMaskedURL(mk) ||
 								integrations.AbsentVerdictFor(mockDb, mk) != nil ||
@@ -966,7 +966,7 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 			if len(ownMarkedFits) > 0 {
 				fits = ownMarkedFits
 			} else if len(trueExact) == 0 {
-				if len(fits) != 1 || fits[0] == nil || fits[0].TestModeInfo.Concurrent || len(fits[0].Spec.ReqBodyNoise) > 0 || len(fits[0].Noise) > 0 {
+				if len(fits) != 1 || fits[0] == nil || fits[0].TestModeInfo.Concurrent || len(fits[0].Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(fits[0]) {
 					return outCtx, nil, false, nil
 				}
 			} else {

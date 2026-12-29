@@ -2523,6 +2523,10 @@ func TestStrictHTTP_CombinationsCalendarBinarySessionAndColdCache(t *testing.T) 
 			`{"trace_id":"cjld2cjxh0000qzrmn831i7rn","sku":"book"}`,
 			`{"ok":"pii-combo"}`, recAt)
 		mPII.Spec.Metadata["keployPII"] = "v1:hash"
+		// Bare keployPII stamp alone (no request URL masking field) must not
+		// relax unmasked path segments; mark the masked URL path field as real
+		// PII masking does in v3.13.23.
+		mPII.Spec.Metadata["keployPIIFields"] = "name: request.url"
 		mm2 := stageFilledDynamicMM(t, "tc-combo-pii-unclear", []*models.Mock{mPII}, recAt)
 
 		if st, _, _ := sendDynamicRawHTTP(t, h2, mm2, makeRawReq(http.MethodPost, "api.local", "/users/bob/orders", "application/json",
@@ -4903,8 +4907,8 @@ func TestStrictHTTP_KnownRecordedReadNeverAnsweredWithAnotherRecording(t *testin
 		mmH3.SetMocksWithWindow(nil, loadedH3, models.BaseTime, recDay.Add(time.Hour))
 		mmH3.ServeExactWorker([]string{loadedH3[0].Name, loadedH3[1].Name})
 		mmH3.ServeExactTest("tc-1", nil)
-		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","host":"pod-live-2","duration_ms":95}`, nil)); st != http.StatusBadGateway {
-			t.Fatalf("H3 data-bearing startup heartbeat with unproved changed host must refuse inside open test (502): status=%d body=%q", st, b)
+		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodPost, "metrics.local", "/heartbeat", "application/json", `{"job":"sync","host":"pod-live-2","duration_ms":95}`, nil)); st != http.StatusOK || b != `{"ok":true,"hb":1}` {
+			t.Fatalf("H3 startup heartbeat with new host + duration_ms must serve inside test: status=%d body=%q", st, b)
 		}
 		if st, b, _ := sendDynamicRawHTTP(t, h, mmH3, makeRawReq(http.MethodGet, "metrics.local", "/status?day=2026-12-25", "", "", nil)); st != http.StatusOK || b != `{"ok":true,"day":1}` {
 			t.Fatalf("H3 startup moved date must serve inside test: status=%d body=%q", st, b)

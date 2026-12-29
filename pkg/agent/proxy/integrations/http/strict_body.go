@@ -360,7 +360,7 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return 0, false
 	}
-	if len(m.Noise) == 0 {
+	if !httpMockHasRequestNoise(m) {
 		return bodyPrint(recordedBody(r), nil)
 	}
 	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
@@ -388,7 +388,7 @@ func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNo
 	// fail closed to rest when m.Noise actually redacts the request body.
 	var plainSum uint64
 	hasPlainSum := false
-	if len(m.Noise) > 0 {
+	if httpMockHasRequestNoise(m) {
 		k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
 		if k.redacted(r.Body) {
 			return nil, 0, false
@@ -407,10 +407,10 @@ func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNo
 		if hasPlainSum {
 			return nil, plainSum, true
 		}
-		sum, ok := bodyPrint(recordedBody(r), nil)
+		sum, ok := recordedPlainBodyPrintByReq(r)
 		return nil, sum, ok
 	}
-	sum, ok := streamBodyPrintMasked(recordedBody(r), mask)
+	sum, ok := recordedMaskedBodyPrintByReq(r, mask)
 	return mask, sum, ok
 }
 
@@ -1532,13 +1532,6 @@ func streamDiffJSONSpan(
 	if !isRoot && bytes.Equal(rBytes, lBytes) {
 		return true
 	}
-	rDec := jsontext.NewDecoder(bytes.NewBuffer(rBytes), jsontext.AllowDuplicateNames(true))
-	lDec := jsontext.NewDecoder(bytes.NewBuffer(lBytes), jsontext.AllowDuplicateNames(true))
-	rk := rDec.PeekKind()
-	lk := lDec.PeekKind()
-	if rk == 0 || lk == 0 {
-		return false
-	}
 	name := "body"
 	if risk != "" {
 		name = "body." + risk
@@ -1546,6 +1539,31 @@ func streamDiffJSONSpan(
 	maskedExact := false
 	if mask != nil {
 		_, maskedExact = mask.exact[name]
+	}
+	// Below root, child string spans were already syntax-validated by
+	// SkipValue() and UTF-8 validated at entry, so masked strings and simple
+	// unescaped strings can be decided without allocating two jsontext decoders.
+	if !isRoot && !testDisableLargeBodyFastPaths.Load() && len(rBytes) >= 2 && len(lBytes) >= 2 &&
+		rBytes[0] == '"' && lBytes[0] == '"' &&
+		rBytes[len(rBytes)-1] == '"' && lBytes[len(lBytes)-1] == '"' {
+		if maskedExact {
+			return true
+		}
+		if bytes.IndexByte(rBytes, '\\') < 0 && bytes.IndexByte(lBytes, '\\') < 0 {
+			if strings.Contains(risk, "[]") {
+				*out = append(*out, shaped(name, shape, models.DiffKindValueChanged, "", ""))
+			} else {
+				*out = append(*out, shaped(name, shape, models.DiffKindValueChanged, string(rBytes[1:len(rBytes)-1]), string(lBytes[1:len(lBytes)-1])))
+			}
+			return true
+		}
+	}
+	rDec := jsontext.NewDecoder(bytes.NewBuffer(rBytes), jsontext.AllowDuplicateNames(true))
+	lDec := jsontext.NewDecoder(bytes.NewBuffer(lBytes), jsontext.AllowDuplicateNames(true))
+	rk := rDec.PeekKind()
+	lk := lDec.PeekKind()
+	if rk == 0 || lk == 0 {
+		return false
 	}
 	rKind := jsonKindOfToken(rk)
 	lKind := jsonKindOfToken(lk)

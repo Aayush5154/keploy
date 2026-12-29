@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -757,7 +758,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if len(m.Spec.Clocks) > 0 || pathHasClockOrDateHint(path) || strings.Contains(rawQuery, ":") || strings.Contains(rawQuery, "-") {
 		flags |= httpCohortHasClock
 	}
-	if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) || m.Spec.HTTPReq.BodyUndecoded {
+	if httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) || m.Spec.HTTPReq.BodyUndecoded {
 		flags |= httpCohortHasNoiseOrRedacted
 	}
 	if isHTTPDataFreeResp(m) || isHTTPExtraTrivialAckForMeta(m) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
@@ -775,9 +776,22 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 		flags |= httpCohortHasExplicitTestOwner
 	}
 	var loginHashes []uint64
+	var loginNC *util.NoiseChecker
+	loginNCBuilt := false
 	for hk, rv := range m.Spec.HTTPReq.Header {
-		lk := strings.ToLower(hk)
+		lk := strings.ToLower(strings.TrimSpace(hk))
 		if !models.IsLoginWallHeader(lk) {
+			continue
+		}
+		tv := strings.TrimSpace(rv)
+		if tv == "" {
+			continue
+		}
+		if !loginNCBuilt && len(m.Noise) > 0 {
+			loginNCBuilt = true
+			loginNC = util.NewNoiseChecker(m.Noise)
+		}
+		if httpLoginHeaderIsMasked(lk, tv, m.Noise, loginNC, nil, m.Spec.Metadata) {
 			continue
 		}
 		if rn := models.NormalizeLoginWallValue(lk, rv); rn != "" {
@@ -813,7 +827,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if !m.Spec.ReqTimestampMock.IsZero() {
 		reqTSNano = m.Spec.ReqTimestampMock.UnixNano()
 	}
-	reqBodyBytes := []byte(m.Spec.HTTPReq.Body)
+	reqBodyBytes := recordedBody(m.Spec.HTTPReq)
 	respEchoes := false
 	var respHash uint64
 	if trackBody {
@@ -870,12 +884,18 @@ func mockMayContributeToLoginWall(m *models.Mock) bool {
 		return false
 	}
 	for k, v := range m.Spec.HTTPReq.Header {
-		if strings.TrimSpace(v) == "" {
+		tv := strings.TrimSpace(v)
+		if tv == "" {
 			continue
 		}
-		if models.IsLoginWallHeader(strings.ToLower(strings.TrimSpace(k))) {
-			return true
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !models.IsLoginWallHeader(lk) {
+			continue
 		}
+		if httpLoginHeaderRedactedForMock(m, lk, tv) {
+			continue
+		}
+		return true
 	}
 	if m.HasSpilledResponse() {
 		return true
@@ -914,11 +934,15 @@ func mockHasOutsideLoginHeader(m *models.Mock) bool {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
-	for k := range m.Spec.HTTPReq.Header {
+	for k, v := range m.Spec.HTTPReq.Header {
 		lk := strings.ToLower(k)
-		if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
-			return true
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
 		}
+		if httpLoginHeaderRedactedForMock(m, lk, strings.TrimSpace(v)) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -933,54 +957,125 @@ func liveHasOutsideLoginHeader(h http.Header) bool {
 	return false
 }
 
-func asciiContainsFold(s, needleLower string) bool {
+func asciiHasPrefixFold(s string, pos int, needleLower string) bool {
 	nl := len(needleLower)
-	if nl == 0 || len(s) < nl {
+	if pos+nl > len(s) {
 		return false
 	}
-	first := needleLower[0]
-	firstUpper := first
-	if first >= 'a' && first <= 'z' {
-		firstUpper = first - ('a' - 'A')
-	}
-	limit := len(s) - nl
-	for i := 0; i <= limit; i++ {
-		c := s[i]
-		if c != first && c != firstUpper {
-			continue
+	for j := 0; j < nl; j++ {
+		b := s[pos+j]
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
 		}
-		match := true
-		for j := 1; j < nl; j++ {
-			b := s[i+j]
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if b != needleLower[j] {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
+		if b != needleLower[j] {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-// bodyHasLoginOrSTSContextFast performs a zero-allocation ASCII case-insensitive
-// check for login/OAuth/STS body keywords during DiskMocks.Add.
+// bodyHasLoginOrSTSContextFast performs a single-pass, zero-allocation ASCII
+// case-insensitive check for login/OAuth/STS body keywords during DiskMocks.Add.
 func bodyHasLoginOrSTSContextFast(body string) bool {
-	if len(body) < 5 {
+	n := len(body)
+	if n < 5 {
 		return false
 	}
-	for _, kw := range []string{
-		"grant_type", "client_secret", "refresh_token", "access_token",
-		"id_token", "password", "assertion", "webidentitytoken",
-		"assumerole", "sessiontoken", "token", "secret", "credential",
-		"nonce", "csrf", "request_id", "requestid", "trace_id", "traceid",
-	} {
-		if asciiContainsFold(body, kw) {
-			return true
+	limit := n - 4
+	for i := 0; i <= limit; i++ {
+		c0 := body[i]
+		if c0 >= 'A' && c0 <= 'Z' {
+			c0 += 'a' - 'A'
+		}
+		switch c0 {
+		case 'a':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'c' && asciiHasPrefixFold(body, i, "access_token") {
+				return true
+			}
+			if c1 == 's' && (asciiHasPrefixFold(body, i, "assertion") || asciiHasPrefixFold(body, i, "assumerole")) {
+				return true
+			}
+		case 'c':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if (c1 == 'l' && asciiHasPrefixFold(body, i, "client_secret")) ||
+				(c1 == 'r' && asciiHasPrefixFold(body, i, "credential")) ||
+				(c1 == 's' && asciiHasPrefixFold(body, i, "csrf")) {
+				return true
+			}
+		case 'g':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'r' && asciiHasPrefixFold(body, i, "grant_type") {
+				return true
+			}
+		case 'i':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'd' && asciiHasPrefixFold(body, i, "id_token") {
+				return true
+			}
+		case 'n':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'o' && asciiHasPrefixFold(body, i, "nonce") {
+				return true
+			}
+		case 'p':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'a' && asciiHasPrefixFold(body, i, "password") {
+				return true
+			}
+		case 'r':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'e' && (asciiHasPrefixFold(body, i, "refresh_token") ||
+				asciiHasPrefixFold(body, i, "request_id") ||
+				asciiHasPrefixFold(body, i, "requestid")) {
+				return true
+			}
+		case 's':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'e' && (asciiHasPrefixFold(body, i, "secret") || asciiHasPrefixFold(body, i, "sessiontoken")) {
+				return true
+			}
+		case 't':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if (c1 == 'o' && asciiHasPrefixFold(body, i, "token")) ||
+				(c1 == 'r' && (asciiHasPrefixFold(body, i, "trace_id") || asciiHasPrefixFold(body, i, "traceid"))) {
+				return true
+			}
+		case 'w':
+			c1 := body[i+1]
+			if c1 >= 'A' && c1 <= 'Z' {
+				c1 += 'a' - 'A'
+			}
+			if c1 == 'e' && asciiHasPrefixFold(body, i, "webidentitytoken") {
+				return true
+			}
 		}
 	}
 	return false
@@ -1722,7 +1817,7 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 	if m.Spec.Metadata["type"] == "config" {
 		return nil, true, 0
 	}
-	if hasVariables(m) || learnsURL(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || pathHasRedactedSegment(m) {
+	if hasVariables(m) || learnsURLPath(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || pathHasRedactedSegment(m) {
 		return nil, true, 0
 	}
 	method, path, ok := indexedRequest(m)

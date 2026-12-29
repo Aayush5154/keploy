@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go.keploy.io/server/v3/pkg/models"
 )
 
 // FilterOutsideFieldOwners implements the shared Fits owner rule for
@@ -127,6 +129,136 @@ func FilterOutsideFieldOwners[T any](
 			weakFits, weakKept, weakDecided := evalOutsideOwnerTierSubset(candidates, servableIdxs, valueAt, weak)
 			// Only apply weak narrowing when at least one servable candidate
 			// survives and at least one servable candidate is excluded.
+			if weakDecided && weakKept > 0 {
+				for pos, idx := range servableIdxs {
+					if !weakFits[pos] {
+						fits[idx] = false
+					}
+				}
+				return fits, true
+			}
+		}
+	}
+
+	if strongNarrowed {
+		return fits, true
+	}
+	return fits, false
+}
+
+// FilterOutsideFieldOwnersForDB applies FilterOutsideFieldOwners with pause
+// awareness from db. Strictly before the first test (app start, pause 0), a
+// recording that exists only in a later pause (pause > 0) never excludes a
+// start-phase recording (pause 0).
+func FilterOutsideFieldOwnersForDB[T any](
+	db MockMemDb,
+	candidates []T,
+	mockOf func(cand T) *models.Mock,
+	valueAt func(cand T, path string) (string, bool),
+	servable func(cand T) bool,
+	liveFields map[string]string,
+	exempt func(path string) bool,
+) ([]bool, bool) {
+	atAppStart := false
+	var sched *models.WindowSchedule
+	hasSched := false
+	if db != nil && !inOpenTestForOutsideGuard(db) {
+		var curPause int
+		curPause, sched, hasSched = CurrentPauseIndex(db)
+		if hasSched {
+			atAppStart = curPause == 0
+		} else {
+			atAppStart = beforeFirstTestForOutside(db)
+		}
+	}
+	if !atAppStart {
+		return FilterOutsideFieldOwners(candidates, valueAt, servable, liveFields, exempt)
+	}
+	n := len(candidates)
+	if n == 0 {
+		return nil, false
+	}
+	if n == 1 || valueAt == nil || len(liveFields) == 0 {
+		return allTrueSlice(n), false
+	}
+
+	var strong []outsideActiveField
+	var weak []outsideActiveField
+	for p, v := range liveFields {
+		if exempt != nil && exempt(p) {
+			continue
+		}
+		if isStrongOutsideFieldValue(v) {
+			strong = append(strong, outsideActiveField{path: p, val: v})
+		} else {
+			weak = append(weak, outsideActiveField{path: p, val: v})
+		}
+	}
+	if len(strong) == 0 && len(weak) == 0 {
+		return allTrueSlice(n), false
+	}
+
+	fits := allTrueSlice(n)
+	strongNarrowed := false
+	if len(strong) > 0 {
+		strongFits, kept, decided := evalOutsideOwnerTierAll(candidates, valueAt, strong)
+		if kept == 0 {
+			return allTrueSlice(n), false
+		}
+		if decided {
+			hasStart := false
+			keptStart := false
+			if hasSched && mockOf != nil {
+				for i := 0; i < n; i++ {
+					mk := mockOf(candidates[i])
+					if mk == nil {
+						continue
+					}
+					if recPause, ok := RecordingPauseIndex(sched, mk); ok && recPause == 0 {
+						hasStart = true
+						if strongFits[i] {
+							keptStart = true
+							break
+						}
+					}
+				}
+			} else if servable != nil {
+				for i := 0; i < n; i++ {
+					if servable(candidates[i]) {
+						hasStart = true
+						if strongFits[i] {
+							keptStart = true
+							break
+						}
+					}
+				}
+			}
+			if !hasStart || keptStart {
+				fits = strongFits
+				strongNarrowed = true
+			}
+		}
+	}
+
+	if len(weak) > 0 {
+		servableIdxs := make([]int, 0, n)
+		for i := 0; i < n; i++ {
+			if !fits[i] {
+				continue
+			}
+			if servable == nil || servable(candidates[i]) {
+				servableIdxs = append(servableIdxs, i)
+			}
+		}
+		if len(servableIdxs) == n && !strongNarrowed {
+			weakFits, weakKept, weakDecided := evalOutsideOwnerTierAll(candidates, valueAt, weak)
+			if weakDecided && weakKept > 0 {
+				return weakFits, true
+			}
+			return fits, false
+		}
+		if len(servableIdxs) >= 2 {
+			weakFits, weakKept, weakDecided := evalOutsideOwnerTierSubset(candidates, servableIdxs, valueAt, weak)
 			if weakDecided && weakKept > 0 {
 				for pos, idx := range servableIdxs {
 					if !weakFits[pos] {

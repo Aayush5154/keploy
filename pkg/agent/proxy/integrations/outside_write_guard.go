@@ -1339,6 +1339,9 @@ type OutsidePauseCollector[T any] struct {
 	oldestAnyUnusedFitEqRank uint8
 
 	hasAnyFitInShape bool
+	hasStart         bool
+	hasStartFit      bool
+	hasLaterFit      bool
 }
 
 // NewOutsidePauseCollector creates a streaming single-pass collector for
@@ -1499,8 +1502,24 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 		return
 	}
 	if (c.req.IsUsed != nil && c.req.IsUsed(cand)) || IsRecordingUsed(c.db, mk) {
-		if !c.inOpenTest && !c.hasAnyFitInShape && !c.state.wasServedNonFitting(mk.Name) && c.req.Fits(cand) {
+		if c.hasSchedule && c.curPause == 0 && !c.hasStart {
+			if rp, ok := RecordingPauseIndex(c.sched, mk); ok && rp == 0 {
+				c.hasStart = true
+			}
+		}
+		needFit := !c.hasAnyFitInShape || (c.hasSchedule && c.curPause == 0 && (!c.hasStartFit || !c.hasLaterFit))
+		if !c.inOpenTest && needFit && !c.state.wasServedNonFitting(mk.Name) && c.req.Fits(cand) {
 			c.hasAnyFitInShape = true
+			if c.hasSchedule {
+				if rp, ok := RecordingPauseIndex(c.sched, mk); ok {
+					if rp == 0 {
+						c.hasStart = true
+						c.hasStartFit = true
+					} else if rp > 0 {
+						c.hasLaterFit = true
+					}
+				}
+			}
 		}
 		return
 	}
@@ -1522,6 +1541,16 @@ func (c *OutsidePauseCollector[T]) Add(cand T) {
 	placed := false
 	if c.hasSchedule {
 		recPause, placed = RecordingPauseIndex(c.sched, mk)
+		if placed && recPause == 0 {
+			c.hasStart = true
+		}
+		if fits && placed {
+			if recPause == 0 {
+				c.hasStartFit = true
+			} else if recPause > 0 {
+				c.hasLaterFit = true
+			}
+		}
 	}
 
 	// For equal-like calls (marked/masked or list-order-only) and open-test
@@ -1699,6 +1728,37 @@ func earlierRecording(atA time.Time, nameA string, atB time.Time, nameB string) 
 func (c *OutsidePauseCollector[T]) Decide() OutsidePauseDecision[T] {
 	dec, _ := c.decideInternal()
 	return dec
+}
+
+// atAppStart reports whether this collector is evaluating an outside-of-test
+// call strictly before the first test (pause 0). Before the first test, the
+// shared pause guard never issues a refusal of its own and instead returns
+// OutsidePauseAsToday so the released v3.13.23 path decides.
+func (c *OutsidePauseCollector[T]) atAppStart() bool {
+	if c.inOpenTest || inOpenTestForOutsideGuard(c.db) {
+		return false
+	}
+	if c.hasSchedule {
+		return c.curPause == 0
+	}
+	return beforeFirstTestForOutside(c.db)
+}
+
+// laterOnlyFitAtAppStart reports whether this call is strictly before the
+// first test (pause 0), carries at least one non-timestamp diff (such as a
+// job/instance ID recorded only in a later pause), and every fitting recording
+// of the shape belongs to a later pause (pause > 0) with zero fitting
+// recordings at pause 0.
+func (c *OutsidePauseCollector[T]) laterOnlyFitAtAppStart() bool {
+	if !c.atAppStart() || !c.hasSchedule || !c.hasStart || c.hasStartFit || !c.hasLaterFit {
+		return false
+	}
+	for _, d := range c.req.Diffs {
+		if d.Kind != dynamicval.KindTimestamp {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bool) {
@@ -1910,6 +1970,13 @@ func (c *OutsidePauseCollector[T]) decideInternal() (OutsidePauseDecision[T], bo
 	// OutsidePauseFallbackReleased so nothing is claimed and released v3.13.23
 	// chooses.
 	if c.hasAnyFitInShape {
+		if c.laterOnlyFitAtAppStart() {
+			return OutsidePauseDecision[T]{
+				Action:         OutsidePauseAsToday,
+				AnswersHasData: true,
+				CurrentPause:   c.curPause,
+			}, false
+		}
 		if c.equalLikeOnly {
 			if (!c.hasSchedule && c.hasAnyUnusedEq) || (c.hasSchedule && c.hasPresentEq) {
 				return OutsidePauseDecision[T]{
@@ -2338,6 +2405,10 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 			bestPresentFittingReleased T
 			hasBestPresentFitting      bool
 			bestPresentFittingUnused   bool
+			bestStartReleased          T
+			hasBestStartReleased       bool
+			bestStartReleasedUnused    bool
+			bestStartReleasedFits      bool
 			anyFittingSeen             bool
 			unusedReleased             []unusedReleasedCand
 			unusedReleasedBytes        int64
@@ -2415,6 +2486,26 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 						bestLostUsedReleased = cand
 						hasBestLostUsedReleased = true
 						bestLostUsedFits = candFits
+					}
+				}
+				if col != nil && col.atAppStart() && hasSchedule && sched != nil && (!isLost || candUsed) {
+					if recPause, placed := RecordingPauseIndex(sched, mk); placed && recPause == 0 {
+						if !hasBestStartReleased {
+							bestStartReleased = cand
+							hasBestStartReleased = true
+							bestStartReleasedUnused = !candUsed
+							bestStartReleasedFits = candFits
+						} else if (!candUsed && !bestStartReleasedUnused) || (candUsed == !bestStartReleasedUnused && fb.Better(cand, bestStartReleased)) {
+							prevMk := req.MockOf(bestStartReleased)
+							sameAsBest := mk.Name != "" && prevMk != nil && prevMk.Name == mk.Name
+							bestStartReleased = cand
+							bestStartReleasedFits = candFits
+							if !sameAsBest {
+								bestStartReleasedUnused = !candUsed
+							} else if !candUsed {
+								bestStartReleasedUnused = true
+							}
+						}
 					}
 				}
 				if candFits {
@@ -2565,7 +2656,14 @@ func DecideOutsideChangedCallStreamWithFallback[T any](
 		case OutsidePauseRefuse:
 			return dec, nil
 		case OutsidePauseAsToday:
-			pickReleased()
+			if col != nil && col.laterOnlyFitAtAppStart() && hasBestStartReleased {
+				dec.Candidate = bestStartReleased
+				dec.Mock = req.MockOf(bestStartReleased)
+				pickedWasUnused = bestStartReleasedUnused
+				pickedFits = bestStartReleasedFits
+			} else {
+				pickReleased()
+			}
 		case OutsidePauseFallbackReleased:
 			if anyFittingSeen {
 				// Fits-only choice: when any eligible recording in the shape

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -27,6 +28,8 @@ type httpLearnedMarkContext struct {
 	allOpen         []*models.Mock
 	openByMock      map[*models.Mock]map[string][]string
 	ncByMock        map[*models.Mock]*util.NoiseChecker
+	nowClock        time.Time
+	mockReplay      bool
 	diskChecked     bool
 	diskSameRoute   []*models.Mock
 	diskFieldsByPtr map[*models.Mock]map[string][]string
@@ -57,6 +60,8 @@ func (h *HTTP) newHTTPLearnedMarkContext(
 		fakes:       fakes,
 		rule5:       rule5,
 		allOpen:     allOpen,
+		nowClock:    integrations.AppClockNow(db, time.Now()),
+		mockReplay:  integrations.MockReplaySession(db),
 	}
 }
 
@@ -188,6 +193,55 @@ func httpURLRedactionCoversField(field string, liveVals []string, candidates []*
 	return matchedAny
 }
 
+// httpCandidateDiffsAllRule5Exempt reports whether every differing learned-
+// marked field across candidates is Rule-5-exempt (for example, <=4-digit
+// integer counters, booleans, moved timestamps, or masked values). Only then
+// may Rule 2 skip unstarted future-test recordings on BegunOwnerReader stores;
+// non-exempt customer/entity diffs are ALWAYS checked against unstarted tests
+// too so Test 1 marked cust-b can never steal unstarted Test 2's unmarked cust-a.
+func httpCandidateDiffsAllRule5Exempt(
+	db integrations.MockMemDb,
+	candidates []*models.Mock,
+	liveByField map[string][]string,
+	fakes *mocknoise.DeliveredFakes,
+	isUserExcused func(field string) bool,
+) bool {
+	if len(candidates) == 0 {
+		return false
+	}
+	nowClock := integrations.AppClockNow(db, time.Now())
+	mockReplay := integrations.MockReplaySession(db)
+	sawDiff := false
+	for _, m := range candidates {
+		if m == nil || len(m.Spec.ReqBodyNoise) == 0 {
+			continue
+		}
+		recByField := clearEntriesByField(extractHTTPClearValuesFromMock(m))
+		recAt := recordedTimestampOf(m)
+		for key := range m.Spec.ReqBodyNoise {
+			field := canonicalClearFieldNameForNoiseKey(key)
+			liveVals := liveByField[field]
+			recVals := recByField[field]
+			if equalStringBag(liveVals, recVals) {
+				continue
+			}
+			sawDiff = true
+			recSample := ""
+			if len(recVals) > 0 {
+				recSample = recVals[0]
+			}
+			liveSample := ""
+			if len(liveVals) > 0 {
+				liveSample = liveVals[0]
+			}
+			if !integrations.IsLearnedMarkRule5Exempt(field, recSample, liveSample, fakes, isUserExcused, recAt, nowClock, mockReplay, nil) {
+				return false
+			}
+		}
+	}
+	return sawDiff
+}
+
 // loadDiskSameRouteLazily loads same-route HTTP recordings from the recorded
 // set at most once per live call when Rule 2 needs to check whether another
 // test on disk already recorded an unmarked match.
@@ -220,9 +274,6 @@ func (c *httpLearnedMarkContext) loadDiskSameRouteLazily() []*models.Mock {
 		}
 		m, err := load()
 		if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
-			return true
-		}
-		if !httpDiskMockEligibleForRule2(c.db, m) {
 			return true
 		}
 		if string(m.Spec.HTTPReq.Method) != c.input.method {
@@ -522,7 +573,8 @@ func (h *HTTP) filterLearnedGroupByRules1To5(
 			httpURLRedactionCoversField(field, liveByField[field], group)
 	}
 	hasUnmarkedElsewhere := func() bool {
-		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen)
+		skipUnstarted := httpCandidateDiffsAllRule5Exempt(db, group, liveByField, fakes, isUserExcused)
+		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen, skipUnstarted)
 	}
 	return integrations.FilterByLearnedMarkPrecedenceWithRule5(
 		db,
@@ -549,6 +601,7 @@ func httpHasUnmarkedMatchInRecordedSet(
 	fakes *mocknoise.DeliveredFakes,
 	isUserExcused func(field string) bool,
 	alreadyChecked []*models.Mock,
+	skipUnstarted bool,
 ) bool {
 	if db == nil || input == nil {
 		return false
@@ -577,7 +630,7 @@ func httpHasUnmarkedMatchInRecordedSet(
 		if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
 			return true
 		}
-		if !httpDiskMockEligibleForRule2(db, m) {
+		if skipUnstarted && !httpDiskMockEligibleForRule2(db, m) {
 			return true
 		}
 		if string(m.Spec.HTTPReq.Method) != input.method {
@@ -743,8 +796,16 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 				}
 			}
 			if !blocked {
+				skipUnstarted := integrations.IsLearnedMarkRule5Exempt(
+					field, recSample, liveSample,
+					lctx.fakes, nil,
+					recordedTimestampOf(m), lctx.nowClock, lctx.mockReplay, nil,
+				)
 				for _, other := range lctx.loadDiskSameRouteLazily() {
 					if other == nil || other == m {
+						continue
+					}
+					if skipUnstarted && !httpDiskMockEligibleForRule2(lctx.db, other) {
 						continue
 					}
 					otherFields := lctx.diskFieldsOf(other)
@@ -827,7 +888,8 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 	fakes := integrations.DeliveredPIIMaskedFakes(db)
 	allOpen := httpAllOpenTestRecordingsSameRoute(db, input, live, pool)
 	hasUnmarkedElsewhere := func() bool {
-		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen)
+		skipUnstarted := httpCandidateDiffsAllRule5Exempt(db, fits, liveByField, fakes, isUserExcused)
+		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen, skipUnstarted)
 	}
 
 	return integrations.FilterByLearnedMarkPrecedenceWithRule5(

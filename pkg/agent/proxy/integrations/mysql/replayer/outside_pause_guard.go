@@ -1928,14 +1928,15 @@ func decideMySQLOutsidePauseMock(
 						nfGroup := authElig
 						presentOwnerDecided := false
 						if len(nfLiveFields) > 0 {
-							ownerFits, ownerDecided := integrations.FilterOutsideFieldOwners(authElig, nfValueAt, presentAny, nfLiveFields, nfExemptPath)
+							candMock := func(c mysqlOutsidePauseCand) *models.Mock { return c.mock }
+							ownerFits, ownerDecided := integrations.FilterOutsideFieldOwnersForDB(mockDb, authElig, candMock, nfValueAt, presentAny, nfLiveFields, nfExemptPath)
 							if ownerDecided {
 								presentOwnerDecided = true
 								nfGroup = narrowGroup(authElig, ownerFits, true)
 								if len(nfGroup) == 0 {
 									return nil, refusedOutcome
 								}
-							} else if ownerFitsAll, ownerDecidedAll := integrations.FilterOutsideFieldOwners(authElig, nfValueAt, func(mysqlOutsidePauseCand) bool { return true }, nfLiveFields, nfExemptPath); ownerDecidedAll {
+							} else if ownerFitsAll, ownerDecidedAll := integrations.FilterOutsideFieldOwnersForDB(mockDb, authElig, candMock, nfValueAt, func(mysqlOutsidePauseCand) bool { return true }, nfLiveFields, nfExemptPath); ownerDecidedAll {
 								nfGroup = narrowGroup(authElig, ownerFitsAll, false)
 							}
 						}
@@ -2240,7 +2241,7 @@ func decideMySQLOutsidePauseMock(
 			recPause, okPause := integrations.RecordingPauseIndex(sched, c.mock)
 			return okPause && recPause == curPause
 		}
-		ownerFits, ownerDecided := integrations.FilterOutsideFieldOwners(authGroup, valueAt, servable, liveFields, exemptPath)
+		ownerFits, ownerDecided := integrations.FilterOutsideFieldOwnersForDB(mockDb, authGroup, func(c mysqlOutsidePauseCand) *models.Mock { return c.mock }, valueAt, servable, liveFields, exemptPath)
 
 		fittingGroup := make([]mysqlOutsidePauseCand, 0, len(authGroup))
 		group := make([]mysqlOutsidePauseCand, 0, len(authGroup)+len(baseNonFit))
@@ -2396,11 +2397,20 @@ func decideMySQLOutsidePauseMock(
 				}
 			}
 			if !inOpenTest && isWrite && len(fittingGroup) > 0 {
+				enforcePause := hasSched && len(group) >= 2 && !strictBypassed && dec.AnswersHasData
 				fittingOnly := make([]*models.Mock, 0, len(fittingGroup))
 				for i := range fittingGroup {
-					if fittingGroup[i].mock != nil {
-						fittingOnly = append(fittingOnly, fittingGroup[i].mock)
+					fm := fittingGroup[i].mock
+					if fm == nil {
+						continue
 					}
+					if enforcePause {
+						recPause, okPause := integrations.RecordingPauseIndex(sched, fm)
+						if !okPause || recPause != curPause {
+							continue
+						}
+					}
+					fittingOnly = append(fittingOnly, fm)
 				}
 				if pm := pickMySQLOutsideChangedWriteMockWithEval(ctx, mockDb, gate, fittingOnly, liveSQL, req, liveStatementParams, decodeCtx, sharedEval); pm != nil {
 					return pm, mysqlOutsidePauseServed

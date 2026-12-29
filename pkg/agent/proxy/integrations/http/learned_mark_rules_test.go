@@ -495,3 +495,76 @@ func TestHTTPLearnedMarkRules_RAMResidentSetFallback(t *testing.T) {
 		}
 	})
 }
+
+// begunOwnerLearnedMarkRulesMockDb extends learnedMarkRulesMockDb with
+// BegunOwnerReader and PoolMembership (matching live MockManager) so tests can
+// verify unstarted future tests still block non-exempt customer steals.
+type begunOwnerLearnedMarkRulesMockDb struct {
+	*learnedMarkRulesMockDb
+	begunNames map[string]bool
+	poolNames  map[string]bool
+}
+
+func (db *begunOwnerLearnedMarkRulesMockDb) StagedOwnerBegun(name string) bool {
+	return db.begunNames[name]
+}
+
+func (db *begunOwnerLearnedMarkRulesMockDb) InPool(m *models.Mock) (bool, bool) {
+	if m == nil || db.poolNames == nil {
+		return false, false
+	}
+	return db.poolNames[m.Name], true
+}
+
+func TestHTTPLearnedMarkRules_UnstartedFutureTestUnmarkedStillBlocksCustomerSteal(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+
+	// Test 1 owns only cust-b with a learned mark on body.customer.
+	// Unstarted Test 2 (not begun, not in pool) recorded cust-a UNMARKED once
+	// (no repeats -> Rule 5 alone does not fire).
+	// Calling with cust-a during Test 1 MUST STILL be blocked by Rule 2:
+	// BegunOwnerReader unstarted-test skipping applies ONLY to Rule-5-exempt
+	// diffs (such as <=4-digit counters), NEVER to non-exempt customer diffs.
+	mOpenTest1B := makeLearnedMarkHTTPMock("mock-t1-b", `{"customer":"cust-b","last4":"8812"}`, "8001", t0, map[string][]string{
+		"body.customer": nil,
+		"body.last4":    nil,
+	})
+	mFutureTest2A := makeLearnedMarkHTTPMock("mock-t2-a", `{"customer":"cust-a","last4":"4539"}`, "8002", t0.Add(time.Second), nil)
+
+	base := &learnedMarkRulesMockDb{
+		concurrentMaskedMockDb: concurrentMaskedMockDb{
+			filtered: []*models.Mock{mOpenTest1B},
+			allMocks: []*models.Mock{mOpenTest1B, mFutureTest2A},
+			ownNames: map[string]bool{"mock-t1-b": true},
+			fakes:    newDeliveredPhoneFake(t),
+			setGen:   1,
+		},
+	}
+	db := &begunOwnerLearnedMarkRulesMockDb{
+		learnedMarkRulesMockDb: base,
+		begunNames:             map[string]bool{"mock-t1-b": true},
+		poolNames:              map[string]bool{},
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+	ctx := withLiveDestination(context.Background(), destination{host: "127.0.0.1:8097"})
+	opts := models.OutgoingOptions{Learn: true}
+
+	// Learned path + strict path must both refuse cust-a stealing marked cust-b.
+	inA := makeLearnedMarkHTTPReq(t, `{"customer":"cust-a","last4":"0202"}`)
+	learnN := h.newLearnNoise(opts, nil, nil).withSources(db)
+	if stub, err := h.learnedMatchOf(ctx, inA, db, db, learnN, opts); err != nil || stub != nil {
+		t.Fatalf("learnedMatchOf cust-a vs unstarted Test 2 unmarked cust-a: got (%v, %v), want (nil, nil)", mockNameOrNil(stub), err)
+	}
+	var how servedAs
+	if ok, stub, _, err := h.matchServing(ctx, &how, inA, db, db, nil, nil, nil, true, false, false, true, true); err != nil || ok || stub != nil {
+		t.Fatalf("matchServing cust-a vs unstarted Test 2 unmarked cust-a: got ok=%v stub=%v err=%v, want refused", ok, mockNameOrNil(stub), err)
+	}
+
+	// Own cust-b is still served cleanly.
+	inB := makeLearnedMarkHTTPReq(t, `{"customer":"cust-b","last4":"0202"}`)
+	stubB, err := h.learnedMatchOf(ctx, inB, db, db, learnN, opts)
+	if err != nil || stubB == nil || stubB.Name != "mock-t1-b" {
+		t.Fatalf("Test 1 own cust-b after refused cust-a: got (%v, %v), want mock-t1-b", mockNameOrNil(stubB), err)
+	}
+}

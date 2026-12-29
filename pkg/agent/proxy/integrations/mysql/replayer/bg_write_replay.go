@@ -1547,15 +1547,19 @@ func pickMySQLInTestBackgroundWrite(
 			wMeta = lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, "open|ram")
 		}
 		scope := mysqlShapeBucketScope{inOpenTest: true}
-		if wMeta == nil {
+		if wMeta != nil {
+			if wMeta.hasAnyGuard() {
+				if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
+					mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+					return nil, false
+				}
+			}
+		} else {
 			combined := make([]*models.Mock, 0, len(outside)+len(ownSameShape))
 			combined = append(combined, outside...)
 			combined = append(combined, ownSameShape...)
-			wMeta = getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, combined)
-		}
-		if wMeta != nil && wMeta.hasAnyGuard() {
 			if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
-				mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+				mysqlWriteUUIDRepeatLocalAndWholeRefuse(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, combined, liveSlots) {
 				return nil, false
 			}
 		}

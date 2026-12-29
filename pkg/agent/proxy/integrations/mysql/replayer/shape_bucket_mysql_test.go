@@ -2,6 +2,7 @@ package replayer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -169,7 +170,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: true,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // id=42 SAFE
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // day=Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // day=Date
 			},
 		},
 		{
@@ -179,7 +180,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // id=42 SAFE (RULE 09:04 #2)
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // day=Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // day=Date
 			},
 		},
 		{
@@ -238,7 +239,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotUUID, wantUnsafe: true},   // UUID
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // made = Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // made = Date
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // amount = Plain SAFE (never heartbeat counter!)
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false}, // mail = Plain SAFE
 			},
@@ -268,7 +269,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantData: false,
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // sess:<uuid> with ':' is Unsafe even on cache_key
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},
 			},
 		},
 		{
@@ -296,7 +297,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			scope:    mysqlShapeBucketScope{inOpenTest: false},
 			wantData: false,
 			wantSlots: []wantSlot{
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},   // heartbeat_at = Date
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},  // heartbeat_at = Date
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // seq = heartbeat counter UNSAFE
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: true},  // w-1 is posUnclearRefusable under Push #3 D1 positive list
 			},
@@ -314,7 +315,7 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			wantSlots: []wantSlot{
 				{class: integrations.ShapeBucketSlotPlain, wantUnsafe: false},
 				{class: integrations.ShapeBucketSlotPlain, isNull: true, wantUnsafe: false},
-				{class: integrations.ShapeBucketSlotDate, wantUnsafe: true},
+				{class: integrations.ShapeBucketSlotDate, wantUnsafe: false},
 			},
 		},
 		{
@@ -326,6 +327,9 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // latency_ms measured
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // [REDACTED] unsafe
 				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // JSON compound
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual key-sig
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual uuid0
+				{class: integrations.ShapeBucketSlotUnsafe, wantUnsafe: true}, // compound virtual uuid1
 			},
 		},
 	}
@@ -355,9 +359,10 @@ func TestMySQL_ShapeBucketExtractor_Table(t *testing.T) {
 			// Verify end-to-end inside integrations.ShapeBucketIndex so built-in
 			// safety downgrades (redaction, UUID/data) match expectations.
 			idx, _, err := integrations.GetOrBuildShapeBucketIndex(context.Background(), newShapeBucketKeepDbWithOpen(tc.scope.inOpenTest), integrations.ShapeBucketConfig{
-				Kind:    models.MySQL,
-				IsWrite: models.ClassifyOutsideCall(tc.mock) == models.OutsideCallWrite,
-				Shape:   "test:" + tc.name,
+				Kind:           models.MySQL,
+				IsWrite:        models.ClassifyOutsideCall(tc.mock) == models.OutsideCallWrite,
+				UUIDSafeInView: true,
+				Shape:          "test:" + tc.name,
 				Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
 					visit(tc.mock)
 					return nil
@@ -686,11 +691,11 @@ func TestMySQL_ShapeBucketIndex_EndToEndSemantics(t *testing.T) {
 	}
 }
 
-// TestMySQL_ShapeBucketIndex_R2BlockerRegressions verifies the R2 blocker
+// TestMySQL_ShapeBucketIndex_AdapterRegressions verifies the adapter regressions
 // closures: commented SQL normalization, narrow vs coarse winKeys viewTag
 // isolation, redacted/proven-mask Undecided handling, and dated UUID+amount
 // Plain refusal in 0 candidate loads.
-func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
+func TestMySQL_ShapeBucketIndex_AdapterRegressions(t *testing.T) {
 	ts := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
@@ -830,5 +835,107 @@ func TestMySQL_ShapeBucketIndex_R2BlockerRegressions(t *testing.T) {
 		if !hRes.NeverRecorded || len(hRes.Candidates) != 0 {
 			t.Fatalf("same-day 12-hex (write=%v) must be NeverRecorded in 0 candidates, got %+v", isWrite, hRes)
 		}
+	}
+}
+
+type shapeBucketExactKeepDb struct {
+	*shapeBucketKeepDb
+}
+
+func (d *shapeBucketExactKeepDb) ExactMatchingArmed() bool { return true }
+func (d *shapeBucketExactKeepDb) BeforeFirstTest() bool    { return false }
+
+func TestMySQLShapeBucketHydrateErrorAndByteEqualUnwindowed(t *testing.T) {
+	ctx := context.Background()
+	ts := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	const total = 300
+	recs := make([]*models.Mock, 0, total)
+	for i := 0; i < total; i++ {
+		uid := fmt.Sprintf("11111111-2222-4333-8444-%012d", i+1)
+		q := fmt.Sprintf("SELECT val FROM own WHERE id = '%s' AND made = '2026-12-27'", uid)
+		recs = append(recs, mkShapeBucketQueryMock(fmt.Sprintf("he-%03d", i), q, "shop", "app", 0, fmt.Sprintf("v-%d", i), ts.Add(time.Duration(i)*time.Millisecond)))
+	}
+	db := &shapeBucketExactKeepDb{shapeBucketKeepDb: newShapeBucketKeepDb()}
+	dc := &wire.DecodeContext{Database: "shop", Username: "app"}
+	streamFn := func(_ context.Context, _ string, _ bool, visit func(m *models.Mock) bool) error {
+		for _, m := range recs {
+			if !visit(m) {
+				break
+			}
+		}
+		return nil
+	}
+
+	// 1) Transient hydration error (Class j / Q8) must ALWAYS fall back to
+	//    SlowPath, never hard-refuse.
+	liveMovedQ := "SELECT val FROM own WHERE id = '11111111-2222-4333-8444-000000000001' AND made = '2026-12-28'"
+	reqMoved := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: comQuery},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveMovedQ},
+		},
+	}
+	errHydrate := errors.New("transient disk read error")
+	hydrateCalls := 0
+	resErr := mysqlRunShapeBucketQuery(
+		ctx, nil, db, nil, reqMoved, liveMovedQ, -1, dc, false, true, "", false, nil, 0, "out|disk",
+		streamFn, nil,
+		func(_ string) (*models.Mock, error) {
+			hydrateCalls++
+			return nil, errHydrate
+		},
+	)
+	if hydrateCalls == 0 {
+		t.Fatalf("expected hydrateOne to be invoked under bigShapeNoWalk, got 0 calls (outcome=%v)", resErr.outcome)
+	}
+	if resErr.outcome != mysqlShapeBucketSlowPath {
+		t.Fatalf("hydration error must fall back to SlowPath (never refuse), got outcome=%v", resErr.outcome)
+	}
+
+	// 2) Unwindowed (nil, nil) on a BYTE-EQUAL read (2026-12-27) must fall
+	//    back to SlowPath so cross-pause byte-equal reads stay visible (18:17 #2).
+	liveEqQ := "SELECT val FROM own WHERE id = '11111111-2222-4333-8444-000000000001' AND made = '2026-12-27'"
+	reqEq := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Type: comQuery},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: liveEqQ},
+		},
+	}
+	resEq := mysqlRunShapeBucketQuery(
+		ctx, nil, db, nil, reqEq, liveEqQ, -1, dc, false, true, "", false, nil, 0, "out|disk",
+		streamFn, nil,
+		func(_ string) (*models.Mock, error) { return nil, nil },
+	)
+	if resEq.outcome != mysqlShapeBucketSlowPath {
+		t.Fatalf("byte-equal unwindowed read must stay visible via SlowPath, got outcome=%v", resEq.outcome)
+	}
+
+	// 3) Unwindowed (nil, nil) on a MOVED-DATE read (2026-12-28) refuses in O(1).
+	resMoved := mysqlRunShapeBucketQuery(
+		ctx, nil, db, nil, reqMoved, liveMovedQ, -1, dc, false, true, "", false, nil, 0, "out|disk",
+		streamFn, nil,
+		func(_ string) (*models.Mock, error) { return nil, nil },
+	)
+	if resMoved.outcome != mysqlShapeBucketRefused {
+		t.Fatalf("moved-date unwindowed read must refuse in O(1), got outcome=%v", resMoved.outcome)
+	}
+
+	// 4) canonicalizeMySQLInGroupSlots marks every slot in an unsorted (!valid)
+	//    IN group Unsafe so reordered lists never hit positional NeverRecorded.
+	dateSlots := []integrations.ShapeBucketSlot{
+		{Value: "2026-12-27", Class: integrations.ShapeBucketSlotDate},
+		{Value: "2026-12-20", Class: integrations.ShapeBucketSlotDate},
+	}
+	canonicalizeMySQLInGroupSlots(dateSlots, [][]int{{0, 1}}, 0, false)
+	if dateSlots[0].Class != integrations.ShapeBucketSlotUnsafe || dateSlots[1].Class != integrations.ShapeBucketSlotUnsafe {
+		t.Fatalf("unsortable date IN group must mark all slots Unsafe, got %+v", dateSlots)
+	}
+	writeUUIDSlots := []integrations.ShapeBucketSlot{
+		{Value: "11111111-2222-4333-8444-000000000001", Class: integrations.ShapeBucketSlotUUID},
+		{Value: "laptop", Class: integrations.ShapeBucketSlotPlain},
+	}
+	canonicalizeMySQLInGroupSlots(writeUUIDSlots, [][]int{{0, 1}}, 0, true)
+	if writeUUIDSlots[0].Class != integrations.ShapeBucketSlotUnsafe || writeUUIDSlots[1].Class != integrations.ShapeBucketSlotUnsafe {
+		t.Fatalf("unsortable write-UUID IN group must mark all slots Unsafe, got %+v", writeUUIDSlots)
 	}
 }

@@ -29,6 +29,12 @@ const (
 	// so its reusable history buffer is ~1 MiB instead of 16 MiB (8 MiB window)
 	// while remaining well within the agent's models.MockStreamZstdWindow limit.
 	storeMocksBatchZstdWindow = 512 << 10
+	// storeMocksDecodeWindowBytes caps how many on-disk payload bytes are
+	// hydrated into Go structs at one time while streaming an unsealed batch
+	// into gob+zstd. Oversized recordings (e.g. 5 MiB or 16 MiB) still decode
+	// alone in a 1-mock window, and pure in-memory prefixes pass through with
+	// zero hydration overhead.
+	storeMocksDecodeWindowBytes = 256 << 10
 	// storeMocksPrefetchMaxBatchBytes caps 1-batch-ahead pipelined preparation
 	// to small batches (<= 2 MiB uncompressed). Batches over 2 MiB are never
 	// prepared ahead while a prior batch is uploading and wait for their own
@@ -217,6 +223,56 @@ func estimateBatchBytes(chunk []*models.Mock) int {
 	return total
 }
 
+func payloadDecodeWindowBytes(m *models.Mock) int {
+	if m == nil || !m.PayloadOnDisk() {
+		return 0
+	}
+	if n := m.PayloadDiskBytes(); n > 0 {
+		return n
+	}
+	return 1024
+}
+
+func hasOnDiskPayloads(mocks []*models.Mock) bool {
+	for _, m := range mocks {
+		if m != nil && m.PayloadOnDisk() {
+			return true
+		}
+	}
+	return false
+}
+
+// nextDecodePayloadWindow returns the longest non-empty prefix of remaining
+// whose on-disk payload bytes stay within maxBytes. Pure in-memory prefixes
+// pass through in one slice; an oversized on-disk recording decodes alone in a
+// 1-mock window.
+func nextDecodePayloadWindow(remaining []*models.Mock, maxBytes int) []*models.Mock {
+	if len(remaining) == 0 {
+		return nil
+	}
+	if !remaining[0].PayloadOnDisk() {
+		n := 1
+		for n < len(remaining) && !remaining[n].PayloadOnDisk() {
+			n++
+		}
+		return remaining[:n]
+	}
+	if maxBytes <= 0 {
+		return remaining
+	}
+	totalBytes := 0
+	n := 0
+	for n < len(remaining) && remaining[n].PayloadOnDisk() {
+		sz := payloadDecodeWindowBytes(remaining[n])
+		if n > 0 && totalBytes+sz > maxBytes {
+			break
+		}
+		totalBytes += sz
+		n++
+	}
+	return remaining[:n]
+}
+
 // newStoreMocksBatchZstdWriter allocates one reusable zstd encoder for a
 // batched /storemocks upload so consecutive batches reuse its bounded history
 // buffer via Reset instead of allocating a fresh encoder per batch.
@@ -228,11 +284,14 @@ func newStoreMocksBatchZstdWriter() (*zstd.Encoder, error) {
 }
 
 // encodeStoreMocksBatch encodes MockBatchHeader followed by mocks as a gob
-// stream, optionally zstd-compressed. When zw is non-nil it is reset and
-// reused across batches to avoid allocating a fresh zstd encoder per batch,
-// while each batch gets its own fresh send buffer so an early HTTP reply,
-// retry, or timeout can never race a later batch's encoding.
-func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, error) {
+// stream, optionally zstd-compressed. Unsealed on-disk batches hydrate in
+// bounded storeMocksDecodeWindowBytes sub-windows (clearing each slice right
+// after encoding) after a single batch-level prefetch check, while sealed
+// batches hydrate once per batch so KMS decryption stays at one prefetch per
+// batch. When zw is non-nil it is reset and reused across batches, while each
+// batch gets its own fresh send buffer so an early HTTP reply, retry, or
+// timeout can never race a later batch's encoding.
+func encodeStoreMocksBatch(ctx context.Context, seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, int64, error) {
 	var wireBuf bytes.Buffer
 	var rawBytes atomic.Int64
 	var out io.Writer = &wireBuf
@@ -248,42 +307,93 @@ func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *z
 				zstd.WithWindowSize(storeMocksBatchZstdWindow),
 				zstd.WithEncoderConcurrency(1))
 			if err != nil {
-				return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
+				return nil, 0, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
 			}
 		}
 		out = activeZW
 	}
-	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
-	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(mocks)}); err != nil {
+	closeEncoder := func() {
 		if activeZW != nil {
 			_ = activeZW.Close()
 			if zw != nil {
 				zw.Reset(nil)
 			}
 		}
-		return nil, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
 	}
-	for i, m := range mocks {
-		if err := enc.Encode(m); err != nil {
-			if activeZW != nil {
-				_ = activeZW.Close()
-				if zw != nil {
-					zw.Reset(nil)
+
+	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
+	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(mocks)}); err != nil {
+		closeEncoder()
+		return nil, 0, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
+	}
+
+	windowed, err := models.PrepareBatchForWindowedHydration(ctx, mocks)
+	if err != nil {
+		closeEncoder()
+		return nil, 0, 0, err
+	}
+
+	var totalReadBack int64
+	if !windowed {
+		hydrated, rb, herr := models.WithPayloads(ctx, mocks)
+		totalReadBack += rb
+		if herr != nil {
+			closeEncoder()
+			return nil, 0, totalReadBack, herr
+		}
+		for i, m := range hydrated {
+			if err := enc.Encode(m); err != nil {
+				clear(hydrated)
+				closeEncoder()
+				return nil, 0, totalReadBack, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, i+1, len(mocks), err)
+			}
+		}
+		clear(hydrated)
+	} else {
+		for pos := 0; pos < len(mocks); {
+			if err := ctx.Err(); err != nil {
+				closeEncoder()
+				return nil, 0, totalReadBack, err
+			}
+			sub := nextDecodePayloadWindow(mocks[pos:], storeMocksDecodeWindowBytes)
+			if !hasOnDiskPayloads(sub) {
+				for i, m := range sub {
+					if err := enc.Encode(m); err != nil {
+						closeEncoder()
+						return nil, 0, totalReadBack, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, pos+i+1, len(mocks), err)
+					}
+				}
+				pos += len(sub)
+				continue
+			}
+			hydrated, rb, herr := models.WithPayloadsPerMockMutate(ctx, sub)
+			totalReadBack += rb
+			if herr != nil {
+				closeEncoder()
+				return nil, 0, totalReadBack, herr
+			}
+			for i, m := range hydrated {
+				if err := enc.Encode(m); err != nil {
+					clear(hydrated)
+					closeEncoder()
+					return nil, 0, totalReadBack, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, pos+i+1, len(mocks), err)
 				}
 			}
-			return nil, 0, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, i+1, len(mocks), err)
+			clear(hydrated)
+			pos += len(sub)
 		}
 	}
+
 	if activeZW != nil {
 		err := activeZW.Close()
 		if zw != nil {
 			zw.Reset(nil)
 		}
 		if err != nil {
-			return nil, 0, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
+			return nil, 0, totalReadBack, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
 		}
 	}
-	return wireBuf.Bytes(), rawBytes.Load(), nil
+	return wireBuf.Bytes(), rawBytes.Load(), totalReadBack, nil
 }
 
 // isTransientStoreMocksErr reports whether err is a transport drop/reset or
@@ -376,10 +486,6 @@ func prepareStoreMocksBatch(
 	if largeBatch {
 		releaseBatchZW()
 	}
-	hydrated, rb, err := models.WithPayloads(ctx, chunk)
-	if err != nil {
-		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
-	}
 
 	var useZW *zstd.Encoder
 	if encoding == models.MockStreamEncodingZstd && !largeBatch {
@@ -388,7 +494,6 @@ func prepareStoreMocksBatch(
 			if zerr != nil {
 				return preparedStoreMocksBatch{
 					seq:        seq,
-					readBack:   rb,
 					largeBatch: largeBatch,
 					noPrefetch: noPrefetch,
 					err:        fmt.Errorf("start zstd encoder: %w", zerr),
@@ -399,8 +504,7 @@ func prepareStoreMocksBatch(
 		useZW = *batchZW
 	}
 
-	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
-	clear(hydrated)
+	wireBytes, rawBytes, rb, err := encodeStoreMocksBatch(ctx, seq, chunk, encoding, useZW)
 	if err != nil {
 		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}

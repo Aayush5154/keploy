@@ -2310,24 +2310,66 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 					return err
 				}
 				chunk := nextStoreMocksBatch(mocks[pos:])
-				hydrated, rb, err := models.WithPayloads(ctx, chunk)
-				if rb > 0 {
-					sent.readBack.Add(rb)
+				windowed, werr := models.PrepareBatchForWindowedHydration(ctx, chunk)
+				if werr != nil {
+					werr = fmt.Errorf("failed to send the mocks to the agent: %w", werr)
+					sent.err.Store(&werr)
+					return werr
 				}
-				if err != nil {
-					// Kept for the caller: the agent sees only a stream that
-					// ended early.
-					err = fmt.Errorf("failed to send the mocks to the agent: %w", err)
-					sent.err.Store(&err)
-					return err
-				}
-				for _, whole := range hydrated {
-					if err := enc.Encode(whole); err != nil {
-						clear(hydrated)
+				if !windowed {
+					hydrated, rb, err := models.WithPayloads(ctx, chunk)
+					if rb > 0 {
+						sent.readBack.Add(rb)
+					}
+					if err != nil {
+						err = fmt.Errorf("failed to send the mocks to the agent: %w", err)
+						sent.err.Store(&err)
 						return err
 					}
+					for _, whole := range hydrated {
+						if err := enc.Encode(whole); err != nil {
+							clear(hydrated)
+							return err
+						}
+					}
+					clear(hydrated)
+					pos += len(chunk)
+					continue
 				}
-				clear(hydrated)
+				for subPos := 0; subPos < len(chunk); {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					sub := nextDecodePayloadWindow(chunk[subPos:], storeMocksDecodeWindowBytes)
+					if !hasOnDiskPayloads(sub) {
+						for _, whole := range sub {
+							if err := enc.Encode(whole); err != nil {
+								return err
+							}
+						}
+						subPos += len(sub)
+						continue
+					}
+					hydrated, rb, err := models.WithPayloadsPerMockMutate(ctx, sub)
+					if rb > 0 {
+						sent.readBack.Add(rb)
+					}
+					if err != nil {
+						// Kept for the caller: the agent sees only a stream that
+						// ended early.
+						err = fmt.Errorf("failed to send the mocks to the agent: %w", err)
+						sent.err.Store(&err)
+						return err
+					}
+					for _, whole := range hydrated {
+						if err := enc.Encode(whole); err != nil {
+							clear(hydrated)
+							return err
+						}
+					}
+					clear(hydrated)
+					subPos += len(sub)
+				}
 				pos += len(chunk)
 			}
 			return nil

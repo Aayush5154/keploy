@@ -1,6 +1,7 @@
 package mockdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,17 +33,20 @@ type payloadSource struct {
 	format yaml.Format
 	// info is the file the mocks were read from, told apart from a file put
 	// in its place since by os.SameFile.
-	info        os.FileInfo
-	mutate      atomic.Pointer[models.PayloadMutator]
-	batchMutate atomic.Pointer[models.BatchPayloadMutator]
-	opens       atomic.Int64 // number of os.Open calls performed (diagnostics/tests)
+	info          os.FileInfo
+	mutate        atomic.Pointer[models.PayloadMutator]
+	batchMutate   atomic.Pointer[models.BatchPayloadMutator]
+	batchPrefetch atomic.Pointer[models.BatchPayloadMutator]
+	opens         atomic.Int64 // number of os.Open calls performed (diagnostics/tests)
 }
 
 var (
-	_ models.PayloadSource             = (*payloadSource)(nil)
-	_ models.DocumentSource            = (*payloadSource)(nil)
-	_ models.BatchPayloadSource        = (*payloadSource)(nil)
-	_ models.BatchPayloadMutatorSource = (*payloadSource)(nil)
+	_ models.PayloadSource                = (*payloadSource)(nil)
+	_ models.DocumentSource               = (*payloadSource)(nil)
+	_ models.BatchPayloadSource           = (*payloadSource)(nil)
+	_ models.BatchPayloadMutatorSource    = (*payloadSource)(nil)
+	_ models.BatchPayloadPrefetcherSource = (*payloadSource)(nil)
+	_ models.BatchDocumentScanner         = (*payloadSource)(nil)
 )
 
 func newPayloadSource(reader *yaml.MockReader) (*payloadSource, error) {
@@ -70,6 +74,17 @@ func (s *payloadSource) SetBatchPayloadMutator(mutate models.BatchPayloadMutator
 
 func (s *payloadSource) BatchPayloadMutator() models.BatchPayloadMutator {
 	if p := s.batchMutate.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (s *payloadSource) SetBatchPayloadPrefetcher(prefetch models.BatchPayloadMutator) {
+	s.batchPrefetch.Store(&prefetch)
+}
+
+func (s *payloadSource) BatchPayloadPrefetcher() models.BatchPayloadMutator {
+	if p := s.batchPrefetch.Load(); p != nil {
 		return *p
 	}
 	return nil
@@ -239,4 +254,49 @@ func (s *payloadSource) LoadPayloadBatch(ctx context.Context, ats []models.Paylo
 		out[i] = m
 	}
 	return out, nil
+}
+
+// BatchDocumentsContainAny scans the raw on-disk bytes of ats using a single
+// verified file open and one reusable scratch buffer, returning true as soon as
+// any document contains any byte sequence in needles.
+func (s *payloadSource) BatchDocumentsContainAny(ctx context.Context, ats []models.PayloadAt, needles [][]byte) (bool, error) {
+	if len(ats) == 0 || len(needles) == 0 {
+		return false, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	f, err := s.openVerified(ats[0].Name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var scratch []byte
+	for i, at := range ats {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		if at.Length < 0 {
+			return false, fmt.Errorf("failed to scan mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
+		}
+		if cap(scratch) < at.Length {
+			scratch = make([]byte, at.Length)
+		}
+		data := scratch[:at.Length]
+		if n, rerr := f.ReadAt(data, at.Offset); n != at.Length {
+			if rerr == nil || errors.Is(rerr, io.EOF) {
+				rerr = io.ErrUnexpectedEOF
+			}
+			return false, fmt.Errorf("failed to scan mock %q from the mock file %s: %w", at.Name, s.path, rerr)
+		}
+		for _, needle := range needles {
+			if len(needle) > 0 && bytes.Contains(data, needle) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }

@@ -77,6 +77,34 @@ type BatchPayloadMutatorSource interface {
 	BatchPayloadMutator() BatchPayloadMutator
 }
 
+// BatchPayloadPrefetcherSource is an optional PayloadSource capability for
+// registering the batch-level prefetch step (for example, KMS decrypt
+// prefetch) separately from per-mock mutation so upload callers can stream
+// unsealed batches in bounded sub-windows without multiplying KMS round trips.
+type BatchPayloadPrefetcherSource interface {
+	SetBatchPayloadPrefetcher(prefetch BatchPayloadMutator)
+	BatchPayloadPrefetcher() BatchPayloadMutator
+}
+
+// BatchDocumentScanner is an optional PayloadSource capability that checks
+// whether any on-disk document in ats contains any of needles without decoding
+// the documents into Go structs.
+type BatchDocumentScanner interface {
+	BatchDocumentsContainAny(ctx context.Context, ats []PayloadAt, needles [][]byte) (bool, error)
+}
+
+// sealedTokenScanNeedles matches every wire representation of a sealed ENC:
+// token in YAML, JSON, URL/form-encoded strings, and base64-encoded binary
+// payloads (all three base64 byte alignments of "ENC:").
+var sealedTokenScanNeedles = [][]byte{
+	[]byte("ENC:"),
+	[]byte("ENC%3A"),
+	[]byte("ENC%3a"),
+	[]byte("RU5DO"),
+	[]byte("VOQz"),
+	[]byte("FTkM6"),
+}
+
 // PayloadAt is where a mock's document is in its file: the Length bytes from
 // Offset, which decode to the mock named Name.
 type PayloadAt struct {
@@ -928,6 +956,87 @@ func (m *Mock) WithPayload(ctx context.Context) (*Mock, error) {
 	return c, nil
 }
 
+// PrepareBatchForWindowedHydration determines whether mocks can be hydrated in
+// bounded sub-windows via WithPayloadsPerMockMutate without multiplying
+// batch-level KMS prefetch calls.
+//
+// When a source has no BatchPayloadMutator, sub-window hydration is always
+// safe. When a source registers both a BatchPayloadPrefetcher and a
+// BatchDocumentScanner and none of the batch's raw on-disk documents contain a
+// sealed ENC: token, the prefetcher is invoked once with nil (0 KMS requests,
+// propagating any prior abort error) and sub-window hydration proceeds.
+// Otherwise (masked batch with sealed tokens, or an opaque BatchPayloadMutator
+// without a separate prefetcher), PrepareBatchForWindowedHydration returns
+// windowed=false so the caller hydrates the full batch once via WithPayloads
+// with a single batch prefetch.
+func PrepareBatchForWindowedHydration(ctx context.Context, mocks []*Mock) (bool, error) {
+	type srcGroup struct {
+		src PayloadSource
+		ats []PayloadAt
+	}
+	var groups []srcGroup
+	for _, m := range mocks {
+		if !m.PayloadOnDisk() {
+			continue
+		}
+		d := m.onDisk
+		gi := -1
+		for k := range groups {
+			if groups[k].src == d.src {
+				gi = k
+				break
+			}
+		}
+		if gi < 0 {
+			groups = append(groups, srcGroup{src: d.src})
+			gi = len(groups) - 1
+		}
+		groups[gi].ats = append(groups[gi].ats, d.at)
+	}
+	if len(groups) == 0 {
+		return true, nil
+	}
+
+	var prefetches []BatchPayloadMutator
+	for _, g := range groups {
+		bmSrc, hasBM := g.src.(BatchPayloadMutatorSource)
+		if !hasBM || bmSrc.BatchPayloadMutator() == nil {
+			continue
+		}
+		pfSrc, hasPF := g.src.(BatchPayloadPrefetcherSource)
+		if !hasPF {
+			return false, nil
+		}
+		pf := pfSrc.BatchPayloadPrefetcher()
+		if pf == nil {
+			return false, nil
+		}
+		scanner, hasScan := g.src.(BatchDocumentScanner)
+		if !hasScan {
+			return false, nil
+		}
+		hasSealed, err := scanner.BatchDocumentsContainAny(ctx, g.ats, sealedTokenScanNeedles)
+		if err != nil {
+			return false, err
+		}
+		if hasSealed {
+			return false, nil
+		}
+		prefetches = append(prefetches, pf)
+	}
+
+	for _, pf := range prefetches {
+		if err := pf(ctx, nil); err != nil {
+			var refusal *MockPayloadRefusal
+			if errors.As(err, &refusal) {
+				return false, err
+			}
+			return false, &MockPayloadRefusal{Err: err}
+		}
+	}
+	return true, nil
+}
+
 // WithPayloads resolves a batch of mocks for sending, preserving order without
 // mutating caller slices. Mocks whose payloads were left on disk are grouped by
 // their PayloadSource: sources implementing BatchPayloadSource read all mocks
@@ -936,6 +1045,18 @@ func (m *Mock) WithPayload(ctx context.Context) (*Mock, error) {
 // LoadPayload / PayloadMutator otherwise). Returns the resolved mocks and how
 // many were read back from disk.
 func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
+	return withPayloads(ctx, mocks, true)
+}
+
+// WithPayloadsPerMockMutate resolves a sub-window of mocks after
+// PrepareBatchForWindowedHydration has already handled batch-level prefetching,
+// running LoadPayloadBatch and per-mock PayloadMutator without re-invoking
+// BatchPayloadMutator.
+func WithPayloadsPerMockMutate(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
+	return withPayloads(ctx, mocks, false)
+}
+
+func withPayloads(ctx context.Context, mocks []*Mock, runBatchMutator bool) ([]*Mock, int64, error) {
 	out := make([]*Mock, len(mocks))
 	if len(mocks) == 0 {
 		return out, 0, nil
@@ -1003,29 +1124,31 @@ func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
 			out[idx] = c
 		}
 
-		if bmSrc, ok := g.src.(BatchPayloadMutatorSource); ok {
-			if bm := bmSrc.BatchPayloadMutator(); bm != nil {
-				before := make([]poolKey, len(groupCopies))
-				for j, c := range groupCopies {
-					before[j] = poolKeyOf(c)
-				}
-				if err := bm(ctx, groupCopies); err != nil {
-					var refusal *MockPayloadRefusal
-					if errors.As(err, &refusal) {
-						return nil, readBack, err
+		if runBatchMutator {
+			if bmSrc, ok := g.src.(BatchPayloadMutatorSource); ok {
+				if bm := bmSrc.BatchPayloadMutator(); bm != nil {
+					before := make([]poolKey, len(groupCopies))
+					for j, c := range groupCopies {
+						before[j] = poolKeyOf(c)
 					}
-					name := ""
-					if len(before) > 0 {
-						name = before[0].name
+					if err := bm(ctx, groupCopies); err != nil {
+						var refusal *MockPayloadRefusal
+						if errors.As(err, &refusal) {
+							return nil, readBack, err
+						}
+						name := ""
+						if len(before) > 0 {
+							name = before[0].name
+						}
+						return nil, readBack, &MockPayloadRefusal{Mock: name, Err: err}
 					}
-					return nil, readBack, &MockPayloadRefusal{Mock: name, Err: err}
-				}
-				for j, c := range groupCopies {
-					if after := poolKeyOf(c); after != before[j] {
-						return nil, readBack, fmt.Errorf("%w: mock %q, before %+v, after %+v", ErrPayloadMutatorChangedMock, before[j].name, before[j], after)
+					for j, c := range groupCopies {
+						if after := poolKeyOf(c); after != before[j] {
+							return nil, readBack, fmt.Errorf("%w: mock %q, before %+v, after %+v", ErrPayloadMutatorChangedMock, before[j].name, before[j], after)
+						}
 					}
+					continue
 				}
-				continue
 			}
 		}
 

@@ -720,7 +720,7 @@ func TestStoreMocksBatched_Repeated1MBResponseWireCost(t *testing.T) {
 	}
 	defer func() { _ = zw512.Close() }()
 
-	wire512, raw512, err := encodeStoreMocksBatch(0, batch, models.MockStreamEncodingZstd, zw512)
+	wire512, raw512, _, err := encodeStoreMocksBatch(context.Background(), 0, batch, models.MockStreamEncodingZstd, zw512)
 	if err != nil {
 		t.Fatalf("encodeStoreMocksBatch(512KiB): %v", err)
 	}
@@ -734,7 +734,7 @@ func TestStoreMocksBatched_Repeated1MBResponseWireCost(t *testing.T) {
 	}
 	defer func() { _ = zw8M.Close() }()
 
-	wire8M, raw8M, err := encodeStoreMocksBatch(0, batch, models.MockStreamEncodingZstd, zw8M)
+	wire8M, raw8M, _, err := encodeStoreMocksBatch(context.Background(), 0, batch, models.MockStreamEncodingZstd, zw8M)
 	if err != nil {
 		t.Fatalf("encodeStoreMocksBatch(8MiB): %v", err)
 	}

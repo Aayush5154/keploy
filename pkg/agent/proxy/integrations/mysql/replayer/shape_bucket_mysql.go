@@ -2350,7 +2350,7 @@ func loadMySQLShapeBucketIndex(ctx context.Context, db integrations.MockMemDb, c
 		return nil, false
 	}
 	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, db, cfg)
-	if err != nil || idx == nil || !idx.Complete || idx.Truncated || idx.NumRecs <= 256 {
+	if err != nil || idx == nil || !idx.Complete || idx.Truncated || idx.NumRecs <= 64 {
 		return nil, false
 	}
 	return idx, true

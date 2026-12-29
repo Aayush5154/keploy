@@ -537,6 +537,17 @@ type matchOptions struct {
 	// recording on disk.
 	coarseWindowTried bool
 	coarseWindowKey   string
+	// missLog records miss debug metadata from matchCommandWithCore so
+	// matchCommandWith emits the two registered "mock miss" debug lines only
+	// when the final return is an actual miss.
+	missLog *mysqlMissDebugLog
+}
+
+type mysqlMissDebugLog struct {
+	set          bool
+	actualQuery  string
+	closestMock  string
+	closestQuery string
 }
 
 // matchCommand matches one live command-phase request against the mock pool.
@@ -1274,15 +1285,42 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	if opts.served == nil {
 		opts.served = &localServed
 	}
+	var localMissLog mysqlMissDebugLog
+	opts.missLog = &localMissLog
+	emitMissDebug := func(ok bool, err error) {
+		if ok || err != nil || !localMissLog.set || logger == nil || !logger.Core().Enabled(zap.DebugLevel) {
+			return
+		}
+		reqType := ""
+		if req.Header != nil {
+			reqType = req.Header.Type
+		}
+		switch {
+		case localMissLog.closestMock != "":
+			logger.Debug("mock miss",
+				zap.String("protocol", "MySQL"),
+				zap.String("type", reqType),
+				zap.String("actual_query", sqlLogShape(localMissLog.actualQuery)),
+				zap.String("closest_mock", localMissLog.closestMock),
+				zap.String("closest_query", sqlLogShape(localMissLog.closestQuery)))
+		case localMissLog.actualQuery != "":
+			logger.Debug("mock miss",
+				zap.String("protocol", "MySQL"),
+				zap.String("type", reqType),
+				zap.String("actual_query", sqlLogShape(localMissLog.actualQuery)))
+		}
+	}
 	resp, ok, miss, err := matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, opts)
 	matchedRecording := ok && opts.served.mock != nil
 	shapeFinal := (opts.shapeIndexNeverRecorded != nil && *opts.shapeIndexNeverRecorded) ||
 		(opts.outsidePauseRefused != nil && *opts.outsidePauseRefused)
 	if matchedRecording || shapeFinal || err != nil || opts.coarseWindowTried || opts.exactOnly || !integrations.WindowKindActive(mockDb, models.MySQL) {
+		emitMissDebug(ok, err)
 		return resp, ok, miss, err
 	}
 	coarseKey := liveMySQLCoarseWindowKey(req, decodeCtx)
 	if coarseKey == "" {
+		emitMissDebug(ok, err)
 		return resp, ok, miss, err
 	}
 	// Hold the open-call window guard across the coarse fallback cohort load
@@ -1296,6 +1334,7 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	revAfter := mysqlWindowRevision(mockDb)
 	coarseGiant := integrations.HasDeferredGiantCohort(mockDb, models.MySQL, coarseKey)
 	if revAfter == revBefore && !coarseGiant {
+		emitMissDebug(ok, err)
 		return resp, ok, miss, err
 	}
 	retryOpts := opts
@@ -1304,7 +1343,11 @@ func matchCommandWith(ctx context.Context, logger *zap.Logger, req mysql.Request
 	retryOpts.hasInitOutsideSnap = false
 	retryOpts.outsideSnap = nil
 	retryOpts.outsideCache = nil
-	return matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, retryOpts)
+	localMissLog = mysqlMissDebugLog{}
+	retryOpts.missLog = &localMissLog
+	resp, ok, miss, err = matchCommandWithCore(ctx, logger, req, mockDb, decodeCtx, noiseEngine, userBodyNoise, retryOpts)
+	emitMissDebug(ok, err)
+	return resp, ok, miss, err
 }
 
 func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Request, mockDb integrations.MockMemDb, decodeCtx *wire.DecodeContext, noiseEngine *mocknoise.Engine, userBodyNoise map[string][]string, opts matchOptions) (*mysql.Response, bool, *mockMiss, error) {
@@ -5130,7 +5173,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					if !giantMySQL || ev.ok || testsOwn(mock) || fallbacks.nonOwnCount < 256 {
 						gate.recordedQuery(mock, expectedQuery)
 					}
-					if expectedQuery == "" && windowActive && mockInCurrentWindow(mock) &&
+					if expectedQuery == "" && ((windowActive && mockInCurrentWindow(mock)) || (exactServing && testsOwn(mock))) &&
 						sameParameterShape(expMsg, actMsg, liveStatementParams) && !slices.Contains(unknownStatements, mock) {
 						unknownStatements = append(unknownStatements, mock)
 					}
@@ -7502,10 +7545,19 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			if matchedMock == nil && !openTestOutsidePauseRefused && (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly {
 				// Door (a) unused exact-parameter own recording whose PREPARE
 				// was lost during recording always beats Door (b) repeat and
-				// Door (d) look-alikes.
+				// Door (d) look-alikes, EXCEPT when prepEvidenceIndex proves
+				// the connection lost its PREPAREs (e.g. old-prune #4810
+				// damage), in which case we must miss with "gone from the test
+				// set".
 				if lostExactOwnCount >= 1 && lostExactOwnMock != nil {
-					matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
-					noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
+					lostCheck, lErr := lostStatements(unknownStatements)
+					if lErr != nil {
+						return nil, false, nil, lErr
+					}
+					if len(lostCheck) == 0 {
+						matchedResp, matchedMock = lostExactOwnResp, lostExactOwnMock
+						noticeLostStatementOnce(logger, mockDb, lostExactOwnMock.Name, liveStmtQuery)
+					}
 				} else {
 					var execDriftCands []*models.Mock
 					for i := range fallbacks.list {
@@ -8439,20 +8491,21 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		} else if sp, spOk := req.Message.(*mysql.StmtPreparePacket); spOk {
 			actualQuery = sp.Query
 		}
-		switch {
-		case !debugOn:
-		case bestPartialMock != nil:
-			logger.Debug("mock miss",
-				zap.String("protocol", "MySQL"),
-				zap.String("type", req.Header.Type),
-				zap.String("actual_query", sqlLogShape(actualQuery)),
-				zap.String("closest_mock", bestPartialMock.Name),
-				zap.String("closest_query", sqlLogShape(bestPartialQuery)))
-		case actualQuery != "":
-			logger.Debug("mock miss",
-				zap.String("protocol", "MySQL"),
-				zap.String("type", req.Header.Type),
-				zap.String("actual_query", sqlLogShape(actualQuery)))
+		if debugOn && opts.missLog != nil {
+			switch {
+			case bestPartialMock != nil:
+				*opts.missLog = mysqlMissDebugLog{
+					set:          true,
+					actualQuery:  actualQuery,
+					closestMock:  bestPartialMock.Name,
+					closestQuery: bestPartialQuery,
+				}
+			case actualQuery != "":
+				*opts.missLog = mysqlMissDebugLog{
+					set:         true,
+					actualQuery: actualQuery,
+				}
+			}
 		}
 
 		if usedOutsideShapePass && outsideSnap != nil {

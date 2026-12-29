@@ -3,7 +3,6 @@ package http
 import (
 	"context"
 	"math"
-	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -346,7 +345,12 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 	method := input.method
 	path := input.url.Path
 	reqQuery := input.url.Query()
-	isReadOnly := method == http.MethodGet || method == http.MethodHead
+	isReadOnly := isReadOnlyOrLookupHTTPInput(input)
+	if isReadOnly && !integrations.MockReplaySession(mockDb) && !isHTTPBeforeFirstTest(mockDb) {
+		if curP, schedP, hasP := integrations.CurrentPauseIndex(mockDb); hasP && schedP != nil && curP >= 2 {
+			return false, nil, false, nil
+		}
+	}
 
 	hostKey := ""
 	if sameHostOnly {

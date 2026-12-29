@@ -221,6 +221,11 @@ func httpWriteDiffDisallowedCore(
 			(strings.EqualFold(f.diff.Path, "body.id") && bytes.Contains(input.body, []byte(`"jsonrpc"`))) {
 			continue
 		}
+		if strong, _ := isAPIKeyQueryParamName(f.diff.Path); strong &&
+			looksLikeAPIKeyCredentialValue(unquoteStrictDiffVal(f.diff.Expected)) &&
+			looksLikeAPIKeyCredentialValue(unquoteStrictDiffVal(f.diff.Actual)) {
+			continue
+		}
 		fieldName := httpWriteAdmitFieldName(input, f.diff.Path)
 		fieldOpts := opts
 		fieldOpts.FieldName = fieldName
@@ -302,6 +307,9 @@ func httpWriteDiffDisallowedCore(
 			(dynamicval.MatchTimestamp(rec, live, fieldOpts) || isClockDateOrTimePair(rec, fieldOpts.RecordedAt, live, fieldOpts.Now)) {
 			hasMovedClock = true
 			continue
+		}
+		if bareReceipt && isOutsideCallInGap(mockDb) && !httpIsLockRenewalWrite(input, m) && isUUID36(rec) && isUUID36(live) {
+			fieldOpts.IsKnownRecordedValue = nil
 		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rec, live, fieldOpts) ||
 			isEmbeddedDatedTextSameNonDatePair(rec, recAt, live, opts.Now) ||

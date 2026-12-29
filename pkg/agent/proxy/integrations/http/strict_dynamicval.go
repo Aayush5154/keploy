@@ -104,7 +104,7 @@ type dynamicEchoPair struct {
 	noBind   bool
 }
 
-type dynamicValBindingSlot struct{}
+type dynamicValBindingSlot struct{ scopeRev uint64 }
 
 // dynamicValTestBindings remembers bijective (recorded -> live) dynamic value
 // pairs for the currently open test so a follow-up call in the same test carrying
@@ -158,7 +158,7 @@ type dynamicValTestBindings struct {
 	hooked         bool
 }
 
-type servedInReplaySlot struct{}
+type servedInReplaySlot struct{ scopeRev uint64 }
 
 type servedInReplayTracker struct {
 	mu                sync.RWMutex
@@ -180,7 +180,8 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 	if !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
 		return nil
 	}
-	v, kept := integrations.Keep(mockDb, servedInReplaySlot{}, func() any {
+	slot := servedInReplaySlot{scopeRev: httpScopedKeepRev(mockDb)}
+	v, kept := integrations.Keep(mockDb, slot, func() any {
 		return &servedInReplayTracker{}
 	})
 	if !kept {
@@ -210,7 +211,7 @@ func servedInReplayFor(mockDb integrations.MockMemDb) *servedInReplayTracker {
 	}
 	tr.mu.Unlock()
 	if needHook {
-		integrations.WhenRestaged(mockDb, servedInReplaySlot{}, func() {
+		integrations.WhenRestaged(mockDb, slot, func() {
 			tr.mu.Lock()
 			tr.lastEpoch = 0
 			tr.served = nil
@@ -904,7 +905,8 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 		return nil, 0, false
 	}
 	sv, hasSV := integrations.SequenceViewOf(mockDb)
-	v, kept := integrations.Keep(mockDb, dynamicValBindingSlot{}, func() any {
+	slot := dynamicValBindingSlot{scopeRev: httpScopedKeepRev(mockDb)}
+	v, kept := integrations.Keep(mockDb, slot, func() any {
 		return &dynamicValTestBindings{}
 	})
 	if !kept {
@@ -1000,7 +1002,7 @@ func dynamicValBindingsFor(mockDb integrations.MockMemDb) (*dynamicValTestBindin
 	}
 	st.mu.Unlock()
 	if needHook {
-		integrations.WhenRestaged(mockDb, dynamicValBindingSlot{}, func() {
+		integrations.WhenRestaged(mockDb, slot, func() {
 			st.mu.Lock()
 			st.testStamp = 0
 			st.lastEpoch = 0
@@ -2274,7 +2276,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if isExcluded != nil && isExcluded(cm) {
 					continue
 				}
-				if dynIx != nil && dynIx.isConsumed(cm) {
+				if !isBucketRepeatableRead(ctx) && dynIx != nil && dynIx.isConsumed(cm) {
 					continue
 				}
 				if !isBucketRepeatableRead(ctx) && (mockSpent(cm.Name) || spent(cm)) {
@@ -3108,7 +3110,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if isExcluded != nil && isExcluded(m) {
 					continue
 				}
-				if dynIx != nil && dynIx.isConsumed(m) {
+				if !isBucketRepeatableRead(ctx) && dynIx != nil && dynIx.isConsumed(m) {
 					continue
 				}
 				if !isBucketRepeatableRead(ctx) && (mockSpent(m.Name) || spent(m)) {
@@ -3689,7 +3691,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 						servedTracker.recordServedByLookalikeWithDateSig(pPicked.Name, liveDateSig)
 						servedTracker.recordWordClaim(ctx, mockDb, input, pPicked)
 					}
-					if bindingStore != nil && testStamp != 0 && sv != nil {
+					if bindingStore != nil && testStamp != 0 && sv != nil && (isReadOnlyHTTPInput(input) || !isOutsideCallInGap(mockDb) || isHTTPDataFreeWrite(input, pPicked)) {
 						lk, hasLK := liveCallRepeatKey(input, live)
 						bindingStore.recordLookalikeAnswer(testStamp, pPicked.Name, lk, hasLK, pPicked, sv, nil)
 					}
@@ -3752,6 +3754,26 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		if !c.allUnclearMeasured {
 			allMeasured = false
 			break
+		}
+	}
+	if allMarkedExcuse && !baseOpts.MockReplay && !isBucketNarrowed(ctx) {
+		anyOwnMarked := false
+		excl := make(map[string]struct{}, len(chosen))
+		for _, c := range chosen {
+			if c.mock != nil {
+				if own != nil && own(c.mock) {
+					anyOwnMarked = true
+				}
+				if c.mock.Name != "" {
+					excl[c.mock.Name] = struct{}{}
+				}
+			}
+		}
+		if !anyOwnMarked && h.hasOtherUnmarkedSameShapeFitInSet(ctx, input, live, mockDb, n, excl) {
+			if outcome != nil {
+				outcome.exactElsewhere = true
+			}
+			return nil, nil, false, nil
 		}
 	}
 	if isRead {
@@ -3967,7 +3989,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		commit func()
 	)
 	outsidePausePicked := false
-	if !appMadeOwnOnly && h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, fits, pool) {
+	if !appMadeOwnOnly && !isBucketRepeatableRead(ctx) && h.shouldEnforceHTTPOutsidePauseInStrict(mockDb, input, own, fits, pool) {
 		if pAct, pPicked, handled := h.decideHTTPOutsidePauseForStrict(ctx, input, live, pool, own, mockDb, n, fits); handled {
 			if pAct == integrations.OutsidePauseRefuse {
 				// Never refuse when the open test has its own unused recording
@@ -4313,7 +4335,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			claimedELB.noteClaimed(cursorStamp, picked)
 		}
 	}
-	if dynIx != nil && !integrations.ExactServing(mockDb) && hasGenBefore {
+	if !isBucketRepeatableRead(ctx) && dynIx != nil && !integrations.ExactServing(mockDb) && hasGenBefore {
 		if genAfter, hasGenAfter := integrations.StagingGenerationOf(mockDb, models.HTTP); hasGenAfter && genAfter != genBefore {
 			h.dynPoolIx.noteConsumed(mockDb, dynIx, picked, len(pool))
 		}
@@ -4321,7 +4343,8 @@ func (h *HTTP) strictDynamicValServeModeCore(
 
 	skipBareWriteClockBind := !isRead && isHTTPDataFreeWrite(input, picked) &&
 		(httpIsLockRenewalWrite(input, picked) || cand.allTimeDiffs)
-	if bindingStore != nil && len(cand.pairs) > 0 && !isBucketRepeatableRead(ctx) && !skipBareWriteClockBind {
+	skipEphemeralReadBind := isRead && allDiffsAreNonEntityEphemeral(strictDiff(ctx, input, live, picked, n))
+	if bindingStore != nil && len(cand.pairs) > 0 && !isBucketRepeatableRead(ctx) && !skipBareWriteClockBind && !skipEphemeralReadBind {
 		bindingStore.record(testStamp, cand.pairs)
 	}
 	echoed := 0
@@ -5371,6 +5394,7 @@ type dynamicEvalState struct {
 	ctx                     context.Context
 	allowUnclear            bool
 	isWrite                 bool
+	isReadLookup            bool
 	inPairProbe             bool
 	piiMaskSlotsLeft        int
 	inNestedText            bool
@@ -5781,10 +5805,11 @@ func hasQueryParamValueInRecordedSet(ctx context.Context, mockDb integrations.Mo
 
 const maxHTTPOutsideQueryIndexEntries = 200000
 
-type httpSetOutsideQuerySlot struct{}
+type httpSetOutsideQuerySlot struct{ scopeRev uint64 }
 
 type httpSetOutsideQueryState struct {
 	mu        sync.Mutex
+	slotKey   httpSetOutsideQuerySlot
 	built     bool
 	builtKey  uint64
 	failedKey uint64
@@ -5816,7 +5841,7 @@ func (s *httpSetOutsideQueryState) armWhenRestaged(db integrations.MockMemDb) {
 	target := unwrapHTTPRootMockDb(db)
 	var inArm atomic.Bool
 	inArm.Store(true)
-	integrations.WhenRestaged(target, httpSetOutsideQuerySlot{}, func() {
+	integrations.WhenRestaged(target, s.slotKey, func() {
 		if !s.invalidateIfStale(target) && !inArm.Load() {
 			s.armWhenRestaged(target)
 		}
@@ -5874,8 +5899,9 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 	}
 	normLive := normalizeExactPath(livePath)
 	var st *httpSetOutsideQueryState
-	if v, kept := integrations.Keep(mockDb, httpSetOutsideQuerySlot{}, func() any {
-		return &httpSetOutsideQueryState{}
+	slot := httpSetOutsideQuerySlot{scopeRev: httpScopedKeepRev(mockDb)}
+	if v, kept := integrations.Keep(mockDb, slot, func() any {
+		return &httpSetOutsideQueryState{slotKey: slot}
 	}); kept {
 		st, _ = v.(*httpSetOutsideQueryState)
 	}
@@ -6879,7 +6905,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		s.addField(fieldPath, recVal)
 		return true
 	}
-	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) {
+	if (!s.isWrite || s.isReadLookup) && isHTTPBucketWeekdayField(fieldPath) {
 		if s.hasLiveMovedDate && httpBucketWeekdayMatchesTime(liveVal, s.liveMovedDate, nil) {
 			s.addTimeField(fieldPath, recVal, liveVal, true)
 			return true
@@ -7349,6 +7375,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		ctx:              ctx,
 		allowUnclear:     !opts.MockReplay,
 		isWrite:          input != nil && isStrictHTTPWriteMethod(input.method),
+		isReadLookup:     input != nil && isReadOnlyOrLookupHTTPInput(input),
 		piiMaskSlotsLeft: piiSlots,
 		liveMovedDate:    movedDate,
 		hasLiveMovedDate: hasMovedDate,
@@ -7463,7 +7490,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, marks: st.marks, colMatch: st.colMatch}
+			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, isReadLookup: st.isReadLookup, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
 		var jsonRPCChecked, jsonRPCBoth bool
@@ -8977,7 +9004,7 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 	if isKeyEqualsPlainNumberPair(recVal, liveVal) {
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	}
-	if !s.isWrite && isHTTPBucketWeekdayField(fieldPath) {
+	if (!s.isWrite || s.isReadLookup) && isHTTPBucketWeekdayField(fieldPath) {
 		if s.hasLiveMovedDate && httpBucketWeekdayMatchesTime(liveVal, s.liveMovedDate, nil) {
 			s.addTimeField(fieldPath, recVal, liveVal, true)
 			return true
@@ -9617,6 +9644,7 @@ func (s *dynamicEvalState) newBulkProbeState() *dynamicEvalState {
 		ctx:              s.ctx,
 		allowUnclear:     s.allowUnclear,
 		isWrite:          s.isWrite,
+		isReadLookup:     s.isReadLookup,
 		inPairProbe:      true,
 		piiMaskSlotsLeft: s.piiMaskSlotsLeft,
 		inNestedText:     s.inNestedText,

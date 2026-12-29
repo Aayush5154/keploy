@@ -1229,17 +1229,20 @@ func decideMySQLOutsidePauseMock(
 			if inOpenTest {
 				vTag = "open|ram"
 			}
-			wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, vTag)
 			scope := mysqlShapeBucketScope{
 				inOpenTest: inOpenTest,
 				atAppStart: false,
 			}
-			if wMeta == nil && len(cands) <= 64 {
-				wMeta = getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, cands)
-			}
-			if wMeta != nil && wMeta.hasAnyGuard() {
+			if wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, vTag); wMeta != nil {
+				if wMeta.hasAnyGuard() {
+					if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
+						mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+						return nil, refusedOutcome
+					}
+				}
+			} else if len(cands) <= 64 {
 				if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
-					mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+					mysqlWriteUUIDRepeatLocalAndWholeRefuse(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, cands, liveSlots) {
 					return nil, refusedOutcome
 				}
 			}
@@ -3639,6 +3642,7 @@ func buildMySQLReadEqualAnswerEntry(
 	var (
 		recCount      int
 		incomplete    bool
+		aborted       bool
 		answersDiffer bool
 		firstRespKey  string
 		firstVal      = make([]string, numSlots)
@@ -3659,6 +3663,7 @@ func buildMySQLReadEqualAnswerEntry(
 	observe := func(m *models.Mock) bool {
 		if ctx != nil && ctx.Err() != nil {
 			incomplete = true
+			aborted = true
 			return false
 		}
 		if m == nil || m.Kind != models.MySQL {
@@ -3743,16 +3748,20 @@ func buildMySQLReadEqualAnswerEntry(
 				m, lErr := load()
 				if lErr != nil {
 					incomplete = true
+					aborted = true
 					return false
 				}
 				return observe(m)
 			})
-			if rErr != nil {
+			if rErr != nil || (ctx != nil && ctx.Err() != nil) {
 				incomplete = true
+				aborted = true
 			}
 			if uIdx {
 				usedIndexed = true
-				cacheable = true
+				if !aborted {
+					cacheable = true
+				}
 			}
 		}
 	}

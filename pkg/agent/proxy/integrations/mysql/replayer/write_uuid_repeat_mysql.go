@@ -9,21 +9,8 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-import (
-	"context"
-	"encoding/json"
-	"hash/fnv"
-	"strconv"
-	"strings"
-	"sync"
-
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
-	"go.keploy.io/server/v3/pkg/models"
-	"go.keploy.io/server/v3/pkg/models/mysql"
-)
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -817,13 +804,35 @@ func lookupMySQLWriteUUIDRepeatMeta(mockDb integrations.MockMemDb, shapeKey, vie
 	return out
 }
 
+func buildMySQLWriteUUIDRepeatMetaLocal(
+	cands []*models.Mock,
+	scope mysqlShapeBucketScope,
+) *mysqlWriteUUIDRepeatMeta {
+	wrb := newMySQLWriteUUIDRepeatBuilder()
+	for _, cm := range cands {
+		if cm == nil {
+			continue
+		}
+		ex := extractMySQLShapeBucketRec(cm, scope)
+		if ex.Undecided || len(ex.Slots) == 0 {
+			wrb.MarkIncomplete()
+		} else {
+			wrb.Observe(cm, ex.Slots)
+		}
+	}
+	if wrb.recCount < 1 {
+		return nil
+	}
+	return wrb.Finalize()
+}
+
 // getOrBuildMySQLWriteUUIDRepeatMetaAll returns the recording-driven UUID
-// repeat summary computed across ALL recordings of the write shape in the set
-// (never only the current pause's partial candidate slice, which can create
-// false singletons such as two-pod hbeattwo at p1 when only {A, B, A} are
-// visible). Cached once per (set generation, shapeKey) via
-// storeMySQLWriteUUIDRepeatMeta; falls back to fallbackCands only when
-// RangeAllRecordedSetByKeys is unavailable.
+// repeat summary computed across all non-test-owned recordings of the write
+// shape in the set (leaving out per-test recordings, matching the shape-bucket
+// outside stream). Used only to loosen false singletons from partial pause
+// windows (such as two-pod heartbeats when only {A, B, A} are visible in the
+// current pause). Cached once per (set generation, shapeKey) via
+// storeMySQLWriteUUIDRepeatMeta; never caches aborted/cancelled/errored scans.
 func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -832,7 +841,6 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	decodeCtx *wire.DecodeContext,
 	sbShapeKey string,
 	scope mysqlShapeBucketScope,
-	fallbackCands []*models.Mock,
 ) *mysqlWriteUUIDRepeatMeta {
 	if mockDb == nil || sbShapeKey == "" {
 		return nil
@@ -847,11 +855,12 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	}
 	wrb := newMySQLWriteUUIDRepeatBuilder()
 	usedIdx := false
+	aborted := false
 	if shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx); len(shapeKeys) > 0 {
 		seen := make(map[string]struct{}, 32)
 		uIdx, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, shapeKeys, func(name string, load func() (*models.Mock, error)) bool {
 			if ctx != nil && ctx.Err() != nil {
-				wrb.MarkIncomplete()
+				aborted = true
 				return false
 			}
 			if name != "" {
@@ -862,10 +871,16 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 			}
 			m, lErr := load()
 			if lErr != nil {
-				wrb.MarkIncomplete()
+				aborted = true
 				return false
 			}
 			if m == nil || m.Kind != models.MySQL {
+				return true
+			}
+			if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
+				!integrations.InBackground(rootDb, m.Name) &&
+				!integrations.IsWorkerScopeMock(rootDb, m.Name) &&
+				!integrations.IsOutsideEveryTestRecording(rootDb, m) {
 				return true
 			}
 			if mkShape, okShape := mysqlShapeBucketKeyForRec(m, false); !okShape || mkShape != sbShapeKey {
@@ -879,32 +894,43 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 			}
 			return true
 		})
-		if rErr != nil {
-			wrb.MarkIncomplete()
+		if rErr != nil || (ctx != nil && ctx.Err() != nil) {
+			aborted = true
 		}
 		usedIdx = uIdx
 	}
-	if !usedIdx {
-		for _, cm := range fallbackCands {
-			if cm == nil {
-				continue
-			}
-			ex := extractMySQLShapeBucketRec(cm, scope)
-			if ex.Undecided || len(ex.Slots) == 0 {
-				wrb.MarkIncomplete()
-			} else {
-				wrb.Observe(cm, ex.Slots)
-			}
-		}
-	}
-	if wrb.recCount < 1 {
+	if !usedIdx || aborted || wrb.recCount < 1 {
 		return nil
 	}
 	meta := wrb.Finalize()
-	if usedIdx {
-		storeMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag, meta)
-	}
+	storeMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag, meta)
 	return meta
+}
+
+// mysqlWriteUUIDRepeatLocalAndWholeRefuse checks the local candidate repeat
+// guard first and lets the whole-shape summary ONLY loosen false singletons:
+// it refuses if and only if BOTH the local summary and the whole-shape summary
+// refuse. Recordings owned by tests never cause a pause write to refuse.
+func mysqlWriteUUIDRepeatLocalAndWholeRefuse(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	decodeCtx *wire.DecodeContext,
+	sbShapeKey string,
+	scope mysqlShapeBucketScope,
+	localCands []*models.Mock,
+	liveSlots []integrations.ShapeBucketSlot,
+) bool {
+	localMeta := buildMySQLWriteUUIDRepeatMetaLocal(localCands, scope)
+	if !mysqlWriteUUIDRepeatRefusesSlots(localMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+		return false
+	}
+	wholeMeta := getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope)
+	if wholeMeta == nil {
+		return true
+	}
+	return mysqlWriteUUIDRepeatRefusesSlots(wholeMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{})
 }
 
 func mysqlWriteUUIDRepeatRefusesSlots(

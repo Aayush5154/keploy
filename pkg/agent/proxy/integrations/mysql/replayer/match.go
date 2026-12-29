@@ -4133,7 +4133,6 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if err := initKeyedPass(); err != nil {
 			return nil, false, nil, err
 		}
-		initKeyedPass = nil
 	}
 	var giantExactPicked bool
 	var giantExactCommitted bool

@@ -935,15 +935,15 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// redaction, or envrewrite).
 		if !envActive && (len(input.body) >= largeStreamPruneBytes || len(cands) > 16) && len(input.body) > 0 && m.Spec.HTTPReq != nil && !bytes.Equal(recordedBody(m.Spec.HTTPReq), input.body) {
 			if bSum, ok := livePrintFn(); ok {
-				if rSum, rOK := plainPrint(m); rOK && rSum != bSum {
+				if rSum, rOK := recordedPlainPrint(m); rOK && rSum != bSum {
 					continue
 				}
-				if mask, rSum, rOK := strictMaskedPrint(m, nil); rOK {
+				if mask, rSum, rOK := recordedStrictMaskedPrint(m); rOK {
 					if mask == nil {
 						if rSum != bSum {
 							continue
 						}
-					} else if mSum, mOK := streamBodyPrintMasked(input.body, mask); mOK && mSum != rSum {
+					} else if mSum, mOK := input.cachedMaskedBodyPrint(mask); mOK && mSum != rSum {
 						continue
 					}
 				}

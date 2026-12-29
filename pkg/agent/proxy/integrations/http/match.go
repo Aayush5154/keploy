@@ -115,6 +115,12 @@ type req struct {
 	noisePrintKey string
 	noisePrintOK  bool
 	noisePrintSum uint64
+
+	maskedPrintSet  bool
+	maskedPrintKey  string
+	maskedPrintOK   bool
+	maskedPrintSum  uint64
+	maskedPrintMore map[string]cachedMaskedPrint
 }
 
 type cachedExactFP struct {
@@ -176,6 +182,38 @@ func (r *req) cachedNoiseBodyPrint(bKey string, nl matcher.NoiseLookup) (uint64,
 	r.noisePrintKey = bKey
 	r.noisePrintSum = sum
 	r.noisePrintOK = ok
+	return sum, ok
+}
+
+// cachedMaskedBodyPrint returns streamBodyPrintMasked(r.body, mask), cached on
+// *req by mask.key so a large live body is hashed at most once per request per
+// distinct mask across indexed admission, exactPrintCandidates, and boolOnly
+// strict comparison.
+func (r *req) cachedMaskedBodyPrint(mask *bodyNoiseMask) (uint64, bool) {
+	if r == nil || mask == nil {
+		return 0, false
+	}
+	key := mask.key
+	if r.maskedPrintSet && r.maskedPrintKey == key {
+		return r.maskedPrintSum, r.maskedPrintOK
+	}
+	if r.maskedPrintMore != nil {
+		if e, ok := r.maskedPrintMore[key]; ok {
+			return e.sum, e.ok
+		}
+	}
+	sum, ok := streamBodyPrintMasked(r.body, mask)
+	if !r.maskedPrintSet {
+		r.maskedPrintSet = true
+		r.maskedPrintKey = key
+		r.maskedPrintSum = sum
+		r.maskedPrintOK = ok
+	} else {
+		if r.maskedPrintMore == nil {
+			r.maskedPrintMore = make(map[string]cachedMaskedPrint, 2)
+		}
+		r.maskedPrintMore[key] = cachedMaskedPrint{sum: sum, ok: ok}
+	}
 	return sum, ok
 }
 

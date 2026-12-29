@@ -250,7 +250,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 		uniformPlain bool
 	)
 	if !knownNoFits || h.verifying() {
-		if !h.verifying() && allowDynamic && len(pool) > 16 {
+		if !h.verifying() && allowDynamic && (len(pool) > 16 || (!testDisableLargeBodyFastPaths.Load() && len(input.body) >= 32<<10)) {
 			if !isDryMatch(ctx) {
 				dynIx = h.dynPoolIx.get(mockDb, pool, n)
 			}
@@ -2044,7 +2044,7 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 	sieve := newStrictSieve(input, n)
 	hasEnv := envrewrite.Active(ctx)
 	if !hasEnv && dynIx != nil && input != nil && input.url != nil {
-		if cands, ok := dynIx.exactPrintCandidates(input.method, input.url.Path, input.body, n, db); ok {
+		if cands, ok := dynIx.exactPrintCandidates(input, input.method, input.url.Path, input.body, n, db); ok {
 			strictVisits.Add(int64(len(cands)))
 			var fits []*models.Mock
 			for _, m := range cands {
@@ -2074,9 +2074,9 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 	)
 	if !hasEnv && len(input.body) > 0 && !integrations.DeclaresSources(db) {
 		if n.body.Empty() {
-			liveSum, livePrinted = bodyPrint(input.body, nil)
+			liveSum, livePrinted = input.cachedPlainBodyPrint()
 		} else if m, mk, bks, ok := buildUserBodyNoiseMask(n); ok && m != nil && jsonBodyFlatExactKeys(input.body, bks) {
-			if sum, ok := streamBodyPrintMasked(input.body, m); ok {
+			if sum, ok := input.cachedMaskedBodyPrint(m); ok {
 				liveSum, livePrinted = sum, true
 				userMask, maskKey, bareKeys = m, mk, bks
 			}
@@ -2100,6 +2100,15 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 			var rOK bool
 			if userMask == nil {
 				rSum, rOK = recordedPlainPrint(m)
+				if !rOK {
+					if mMask, mSum, mOK := recordedStrictMaskedPrint(m); mOK {
+						if mMask == nil {
+							rSum, rOK = mSum, true
+						} else if lMSum, lMOK := input.cachedMaskedBodyPrint(mMask); lMOK && mSum != lMSum {
+							continue
+						}
+					}
+				}
 			} else {
 				rSum, rOK = recordedMaskedPrint(m, userMask, maskKey, bareKeys)
 			}

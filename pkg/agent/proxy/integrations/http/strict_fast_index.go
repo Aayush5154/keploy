@@ -100,14 +100,15 @@ func recordedJSONDoc(r *models.HTTPReq) (interface{}, bool) {
 }
 
 type cachedRecordedPrint struct {
-	req      weak.Pointer[models.HTTPReq]
-	ptr      uintptr
-	length   int
-	sample   [64]byte
-	plainSum uint64
-	plainOK  bool
-	maskedMu sync.Mutex
-	masked   map[string]cachedMaskedPrint
+	req       weak.Pointer[models.HTTPReq]
+	ptr       uintptr
+	length    int
+	sample    [64]byte
+	mu        sync.Mutex
+	plainDone bool
+	plainSum  uint64
+	plainOK   bool
+	masked    map[string]cachedMaskedPrint
 }
 
 type cachedMaskedPrint struct {
@@ -123,6 +124,9 @@ type recordedPrintCleanupKey struct {
 var (
 	recordedBodyPrints  sync.Map // uintptr(*models.HTTPReq) -> *cachedRecordedPrint
 	strictDynamicJudged atomic.Int64
+	// testDisableLargeBodyFastPaths lets differential Q17 tests toggle the
+	// large-body quick paths ON vs OFF to assert byte-for-byte identical choices.
+	testDisableLargeBodyFastPaths atomic.Bool
 )
 
 // StrictDynamicJudgedCount returns the cumulative number of dynamic-value
@@ -140,8 +144,14 @@ func forgetRecordedPrint(key recordedPrintCleanupKey) {
 	}
 }
 
+// getOrBuildRecordedPrint returns the weak per-*models.HTTPReq print cache
+// entry. Unlike recordedJSONDoc (which caches decoded DOM trees and caps at
+// 64 KiB), cachedRecordedPrint stores only 64-bit prints and a 64-byte sample
+// without retaining body bytes, so caching is safe for arbitrarily large
+// bodies (e.g. 300 KiB - 2 MiB JSON payloads) and prevents repeated re-hashing
+// across window/pool rebuilds.
 func getOrBuildRecordedPrint(r *models.HTTPReq) *cachedRecordedPrint {
-	if r == nil || r.BodyUndecoded || len(r.Body) == 0 || len(r.Body) > maxCachedRecordedJSONBytes {
+	if r == nil || r.BodyUndecoded || len(r.Body) == 0 {
 		return nil
 	}
 	body := r.Body
@@ -154,20 +164,45 @@ func getOrBuildRecordedPrint(r *models.HTTPReq) *cachedRecordedPrint {
 			return c
 		}
 	}
-	sum, ok := bodyPrint(recordedBody(r), nil)
 	wp := weak.Make(r)
 	entry := &cachedRecordedPrint{
-		req:      wp,
-		ptr:      ptr,
-		length:   len(body),
-		sample:   sample,
-		plainSum: sum,
-		plainOK:  ok,
+		req:    wp,
+		ptr:    ptr,
+		length: len(body),
+		sample: sample,
 	}
 	if old, _ := recordedBodyPrints.Swap(addr, entry); old == nil || old.(*cachedRecordedPrint).req != wp {
 		runtime.AddCleanup(r, forgetRecordedPrint, recordedPrintCleanupKey{addr: addr, req: wp})
 	}
 	return entry
+}
+
+// recordedPlainBodyPrintByReq caches bodyPrint(recordedBody(r), nil) weakly on
+// *models.HTTPReq so large recorded bodies are hashed at most once across
+// replay.
+func recordedPlainBodyPrintByReq(r *models.HTTPReq) (uint64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if !r.BodyUndecoded {
+		if c := getOrBuildRecordedPrint(r); c != nil {
+			c.mu.Lock()
+			if c.plainDone {
+				sum, ok := c.plainSum, c.plainOK
+				c.mu.Unlock()
+				return sum, ok
+			}
+			c.mu.Unlock()
+			sum, ok := bodyPrint(recordedBody(r), nil)
+			c.mu.Lock()
+			c.plainSum = sum
+			c.plainOK = ok
+			c.plainDone = true
+			c.mu.Unlock()
+			return sum, ok
+		}
+	}
+	return bodyPrint(recordedBody(r), nil)
 }
 
 // recordedPlainPrint returns plainPrint(m), caching the canonical body print
@@ -184,10 +219,10 @@ func recordedPlainPrint(m *models.Mock) (uint64, bool) {
 	if mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return 0, false
 	}
-	if c := getOrBuildRecordedPrint(r); c != nil {
-		return c.plainSum, c.plainOK
+	if len(r.Body) == 0 {
+		return plainPrint(m)
 	}
-	return plainPrint(m)
+	return recordedPlainBodyPrintByReq(r)
 }
 
 // recordedMaskedPrint returns the flat-key user-body-noise masked print of m,
@@ -205,23 +240,23 @@ func recordedMaskedPrint(m *models.Mock, userMask *bodyNoiseMask, maskKey string
 		return 0, false
 	}
 	if c := getOrBuildRecordedPrint(r); c != nil {
-		c.maskedMu.Lock()
+		c.mu.Lock()
 		if v, ok := c.masked[maskKey]; ok {
-			c.maskedMu.Unlock()
+			c.mu.Unlock()
 			return v.sum, v.ok
 		}
-		c.maskedMu.Unlock()
+		c.mu.Unlock()
 		recBytes := recordedBody(r)
 		var res cachedMaskedPrint
 		if jsonBodyFlatExactKeys(recBytes, bareKeys) {
 			res.sum, res.ok = streamBodyPrintMasked(recBytes, userMask)
 		}
-		c.maskedMu.Lock()
+		c.mu.Lock()
 		if c.masked == nil {
 			c.masked = make(map[string]cachedMaskedPrint, 2)
 		}
 		c.masked[maskKey] = res
-		c.maskedMu.Unlock()
+		c.mu.Unlock()
 		return res.sum, res.ok
 	}
 	recBytes := recordedBody(r)
@@ -229,6 +264,63 @@ func recordedMaskedPrint(m *models.Mock, userMask *bodyNoiseMask, maskKey string
 		return 0, false
 	}
 	return streamBodyPrintMasked(recBytes, userMask)
+}
+
+// recordedMaskedBodyPrintByReq caches streamBodyPrintMasked(recordedBody(r),
+// mask) weakly on *models.HTTPReq under a strict-mask key so large recorded
+// bodies are hashed at most once across the entire replay.
+func recordedMaskedBodyPrintByReq(r *models.HTTPReq, mask *bodyNoiseMask) (uint64, bool) {
+	if r == nil || mask == nil {
+		return 0, false
+	}
+	if !r.BodyUndecoded {
+		if c := getOrBuildRecordedPrint(r); c != nil {
+			cacheKey := "sm\x00" + mask.key
+			c.mu.Lock()
+			if v, ok := c.masked[cacheKey]; ok {
+				c.mu.Unlock()
+				return v.sum, v.ok
+			}
+			c.mu.Unlock()
+			sum, ok := streamBodyPrintMasked(recordedBody(r), mask)
+			c.mu.Lock()
+			if c.masked == nil {
+				c.masked = make(map[string]cachedMaskedPrint, 2)
+			}
+			c.masked[cacheKey] = cachedMaskedPrint{sum: sum, ok: ok}
+			c.mu.Unlock()
+			return sum, ok
+		}
+	}
+	return streamBodyPrintMasked(recordedBody(r), mask)
+}
+
+// recordedStrictMaskedPrint returns strictMaskedPrint(m, nil) with weak
+// per-*models.HTTPReq caching of the masked body print.
+func recordedStrictMaskedPrint(m *models.Mock) (*bodyNoiseMask, uint64, bool) {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return nil, 0, false
+	}
+	r := m.Spec.HTTPReq
+	if r.BodyUndecoded || len(m.Spec.ReqBodyNoise) == 0 || bodyClock(m.Spec.Clocks) {
+		return nil, 0, false
+	}
+	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
+		return nil, 0, false
+	}
+	if len(m.Noise) > 0 {
+		return strictMaskedPrint(m, nil)
+	}
+	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, false, nil)
+	if !ok {
+		return nil, 0, false
+	}
+	if mask == nil {
+		sum, ok := recordedPlainPrint(m)
+		return nil, sum, ok
+	}
+	sum, ok := recordedMaskedBodyPrintByReq(r, mask)
+	return mask, sum, ok
 }
 
 func uniformBucketSameOwner(bucket []*models.Mock, own func(*models.Mock) bool) bool {
@@ -345,8 +437,14 @@ type indexedPrintEntry struct {
 	mock  *models.Mock
 }
 
+type mockReqNoisePrintGroup struct {
+	mask  *bodyNoiseMask
+	bySum map[uint64][]indexedPrintEntry
+}
+
 type exactPrintBucket struct {
 	bySum     map[uint64][]indexedPrintEntry
+	mockMasks []*mockReqNoisePrintGroup
 	unprinted []indexedPrintEntry
 }
 
@@ -1159,8 +1257,8 @@ func jsonBodyFlatExactKeys(body []byte, bareKeys []string) bool {
 // exactPrintCandidates returns the O(1) candidate slice for exact-fit matching
 // on (method, livePath, liveBody), lazily building the bucket's body-print
 // index once per staging generation while preserving original bucket order.
-func (ix *dynamicPoolBucketIndex) exactPrintCandidates(method, livePath string, liveBody []byte, n strictNoise, db integrations.MockMemDb) ([]*models.Mock, bool) {
-	if ix == nil || len(liveBody) == 0 || integrations.DeclaresSources(db) {
+func (ix *dynamicPoolBucketIndex) exactPrintCandidates(input *req, method, livePath string, liveBody []byte, n strictNoise, db integrations.MockMemDb) ([]*models.Mock, bool) {
+	if ix == nil || len(liveBody) == 0 || integrations.DeclaresSources(db) || testDisableLargeBodyFastPaths.Load() {
 		return nil, false
 	}
 	userMask, maskKey, bareKeys, maskOK := buildUserBodyNoiseMask(n)
@@ -1175,9 +1273,17 @@ func (ix *dynamicPoolBucketIndex) exactPrintCandidates(method, livePath string, 
 		liveOK  bool
 	)
 	if userMask == nil {
-		liveSum, liveOK = bodyPrint(liveBody, nil)
+		if input != nil {
+			liveSum, liveOK = input.cachedPlainBodyPrint()
+		} else {
+			liveSum, liveOK = bodyPrint(liveBody, nil)
+		}
 	} else {
-		liveSum, liveOK = streamBodyPrintMasked(liveBody, userMask)
+		if input != nil {
+			liveSum, liveOK = input.cachedMaskedBodyPrint(userMask)
+		} else {
+			liveSum, liveOK = streamBodyPrintMasked(liveBody, userMask)
+		}
 	}
 	if !liveOK {
 		return nil, false
@@ -1200,25 +1306,41 @@ func (ix *dynamicPoolBucketIndex) exactPrintCandidates(method, livePath string, 
 		epb = &exactPrintBucket{
 			bySum: make(map[uint64][]indexedPrintEntry, len(bucket)),
 		}
+		const maxMockMaskGroups = 8
 		for order, m := range bucket {
 			if userMask == nil {
-				if sum, ok := plainPrint(m); ok {
+				if sum, ok := recordedPlainPrint(m); ok {
 					epb.bySum[sum] = append(epb.bySum[sum], indexedPrintEntry{order: order, mock: m})
 					continue
 				}
-			} else {
-				r := m.Spec.HTTPReq
-				if r != nil && !r.BodyUndecoded && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
-					mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
-					if mt != "application/x-www-form-urlencoded" && !strings.HasPrefix(mt, "multipart/") {
-						recBytes := recordedBody(r)
-						if jsonBodyFlatExactKeys(recBytes, bareKeys) {
-							if sum, ok := streamBodyPrintMasked(recBytes, userMask); ok {
-								epb.bySum[sum] = append(epb.bySum[sum], indexedPrintEntry{order: order, mock: m})
-								continue
-							}
+				if mMask, mSum, mOK := recordedStrictMaskedPrint(m); mOK {
+					if mMask == nil {
+						epb.bySum[mSum] = append(epb.bySum[mSum], indexedPrintEntry{order: order, mock: m})
+						continue
+					}
+					var grp *mockReqNoisePrintGroup
+					for _, g := range epb.mockMasks {
+						if g.mask.key == mMask.key {
+							grp = g
+							break
 						}
 					}
+					if grp == nil && len(epb.mockMasks) < maxMockMaskGroups {
+						grp = &mockReqNoisePrintGroup{
+							mask:  mMask,
+							bySum: make(map[uint64][]indexedPrintEntry, 16),
+						}
+						epb.mockMasks = append(epb.mockMasks, grp)
+					}
+					if grp != nil {
+						grp.bySum[mSum] = append(grp.bySum[mSum], indexedPrintEntry{order: order, mock: m})
+						continue
+					}
+				}
+			} else {
+				if sum, ok := recordedMaskedPrint(m, userMask, maskKey, bareKeys); ok {
+					epb.bySum[sum] = append(epb.bySum[sum], indexedPrintEntry{order: order, mock: m})
+					continue
 				}
 			}
 			epb.unprinted = append(epb.unprinted, indexedPrintEntry{order: order, mock: m})
@@ -1237,6 +1359,51 @@ func (ix *dynamicPoolBucketIndex) exactPrintCandidates(method, livePath string, 
 	}
 
 	hits := epb.bySum[liveSum]
+	if len(epb.mockMasks) > 0 {
+		var combined []indexedPrintEntry
+		if len(hits) > 0 {
+			combined = append(combined, hits...)
+		}
+		for _, g := range epb.mockMasks {
+			var (
+				mSum uint64
+				mOK  bool
+			)
+			if input != nil {
+				mSum, mOK = input.cachedMaskedBodyPrint(g.mask)
+			} else {
+				mSum, mOK = streamBodyPrintMasked(liveBody, g.mask)
+			}
+			if !mOK {
+				return nil, false
+			}
+			if gh := g.bySum[mSum]; len(gh) > 0 {
+				if len(combined) == 0 && len(epb.mockMasks) == 1 && len(epb.unprinted) == 0 {
+					out := make([]*models.Mock, 0, len(gh))
+					for _, e := range gh {
+						if keepCand(e.mock) {
+							out = append(out, e.mock)
+						}
+					}
+					return out, true
+				}
+				combined = append(combined, gh...)
+			}
+		}
+		if len(epb.unprinted) > 0 {
+			combined = append(combined, epb.unprinted...)
+		}
+		if len(combined) > 1 {
+			sort.Slice(combined, func(a, b int) bool { return combined[a].order < combined[b].order })
+		}
+		out := make([]*models.Mock, 0, len(combined))
+		for _, e := range combined {
+			if keepCand(e.mock) {
+				out = append(out, e.mock)
+			}
+		}
+		return out, true
+	}
 	if len(epb.unprinted) == 0 {
 		out := make([]*models.Mock, 0, len(hits))
 		for _, e := range hits {

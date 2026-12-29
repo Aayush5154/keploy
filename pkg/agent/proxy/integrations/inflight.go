@@ -2,7 +2,13 @@ package integrations
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"sync"
+	"time"
 
+	pUtil "go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 )
 
@@ -148,6 +154,148 @@ func HoldPastFIN(ctx context.Context, cancel func()) (release func()) {
 		return h.HoldPastFIN(cancel)
 	}
 	return func() {}
+}
+
+// IdleJumpWaiter is a connection whose idle dependency-time wait (long poll,
+// blocking read, fault delay) can be woken synchronously right before a
+// monotonic clock jump whose advance reaches the wait's deadline, so the
+// parser writes its recorded empty/delayed answer before the app's clock jumps.
+type IdleJumpWaiter interface {
+	RegisterIdleWait(deadline time.Time, wake func()) (unregister func())
+}
+
+// RegisterIdleWait registers an idle wait expiring at deadline on ctx's
+// request holder or clientConn's unwrap chain (NetConn/Unwrap, up to 8 deep).
+// Returns a no-op unregister when neither implements IdleJumpWaiter.
+func RegisterIdleWait(ctx context.Context, clientConn net.Conn, deadline time.Time, wake func()) (unregister func()) {
+	if wake == nil {
+		return func() {}
+	}
+	if w, ok := ctx.Value(requestHolderKey{}).(IdleJumpWaiter); ok && w != nil {
+		return w.RegisterIdleWait(deadline, wake)
+	}
+	cur := clientConn
+	for i := 0; i < 8 && cur != nil; i++ {
+		if w, ok := cur.(IdleJumpWaiter); ok {
+			return w.RegisterIdleWait(deadline, wake)
+		}
+		switch u := cur.(type) {
+		case interface{ NetConn() net.Conn }:
+			cur = u.NetConn()
+		case interface{ Unwrap() net.Conn }:
+			cur = u.Unwrap()
+		default:
+			cur = nil
+		}
+	}
+	return func() {}
+}
+
+func hasTLSLayer(c net.Conn) bool {
+	cur := c
+	for i := 0; i < 8 && cur != nil; i++ {
+		if _, ok := cur.(*tls.Conn); ok {
+			return true
+		}
+		switch u := cur.(type) {
+		case interface{ NetConn() net.Conn }:
+			cur = u.NetConn()
+		case interface{ Unwrap() net.Conn }:
+			cur = u.Unwrap()
+		default:
+			cur = nil
+		}
+	}
+	return false
+}
+
+// WaitIdle waits d for an idle dependency-side delay (SQS ReceiveMessage
+// WaitTimeSeconds, Redis XREAD BLOCK, HTTP FaultDelay, etc.) while marking the
+// connection idle (MarkIdle), honoring teardown drain (HoldPastFIN), watching
+// for client peer close (TLS 1.3 close_notify / TCP FIN / RST), and waking
+// immediately with endedEarly=false when a monotonic clock jump advances
+// virtual time past deadline (RegisterIdleWait) so the caller writes its
+// recorded empty/delayed response right before the jump.
+//
+// Returns endedEarly=true only when ctx ended, teardown drained the hold, or
+// the peer closed the connection (caller should stop without writing).
+func WaitIdle(ctx context.Context, clientConn net.Conn, d time.Duration) (endedEarly bool) {
+	return WaitIdleWithTimer(ctx, clientConn, d, nil)
+}
+
+// WaitIdleWithTimer is WaitIdle with an optional custom timer factory for
+// deterministic tests; nil uses time.NewTimer.
+func WaitIdleWithTimer(ctx context.Context, clientConn net.Conn, d time.Duration, startTimer func(time.Duration) (<-chan time.Time, func() bool)) (endedEarly bool) {
+	if d <= 0 {
+		return false
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	releaseDrain := HoldPastFIN(ctx, cancelWait)
+	defer releaseDrain()
+	releaseIdle := MarkIdle(ctx)
+	defer releaseIdle()
+
+	jumpWake := make(chan struct{})
+	var jumpOnce sync.Once
+	unregJump := RegisterIdleWait(ctx, clientConn, time.Now().Add(d), func() {
+		jumpOnce.Do(func() { close(jumpWake) })
+	})
+	defer unregJump()
+
+	var stopPeerWatch func() bool
+	var tlsWatchDone chan struct{}
+	if clientConn != nil {
+		if hasTLSLayer(clientConn) {
+			tlsWatchDone = make(chan struct{})
+			go func() {
+				defer close(tlsWatchDone)
+				var one [1]byte
+				_, rerr := clientConn.Read(one[:])
+				if rerr != nil {
+					var ne net.Error
+					if errors.As(rerr, &ne) && ne.Timeout() {
+						return
+					}
+					cancelWait()
+				}
+			}()
+		} else if stop, watched := pUtil.WatchPeerEnd(clientConn, func(bool) { cancelWait() }); watched {
+			stopPeerWatch = stop
+		}
+	}
+
+	var fired <-chan time.Time
+	var stopTimer func() bool
+	if startTimer != nil {
+		fired, stopTimer = startTimer(d)
+	} else {
+		tm := time.NewTimer(d)
+		fired, stopTimer = tm.C, tm.Stop
+	}
+	defer stopTimer()
+
+	var early bool
+	select {
+	case <-fired:
+		early = false
+	case <-jumpWake:
+		early = false
+	case <-waitCtx.Done():
+		early = true
+	}
+
+	if stopPeerWatch != nil {
+		_ = stopPeerWatch()
+	}
+	if tlsWatchDone != nil {
+		_ = clientConn.SetReadDeadline(time.Unix(1, 0))
+		<-tlsWatchDone
+		if !early {
+			_ = clientConn.SetReadDeadline(time.Time{})
+		}
+	}
+	return early
 }
 
 // RequestHolding is the optional capability of a parser that marks every

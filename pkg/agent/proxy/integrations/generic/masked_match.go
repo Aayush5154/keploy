@@ -404,7 +404,7 @@ func isExactOrMaskedMatch(matched *models.Mock, reqBuff [][]byte) bool {
 	if sentAsRecorded(matched, reqBuff) {
 		return true
 	}
-	if matched == nil || len(matched.Noise) == 0 {
+	if matched == nil || !genericMockHasRequestMask(matched) || len(matched.Noise) == 0 {
 		return false
 	}
 	return newSentRequest(reqBuff).isRecordedMasked(matched.Spec.GenericRequests, util.NewNoiseChecker(matched.Noise))

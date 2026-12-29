@@ -1520,8 +1520,8 @@ func matchOutsideChangedWritePool(
 					continue
 				}
 				var candNoise *util.NoiseChecker
-				if len(m.Noise) > 0 {
-					candNoise = util.NewNoiseChecker(m.Noise)
+				if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
+					candNoise = echo.getNoiseChecker(m.Noise)
 					if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
 						if liveShapeKey != "" {
 							allShape = append(allShape, m)
@@ -2026,10 +2026,20 @@ func matchOutsideChangedWritePool(
 				return true
 			}
 		}
-		var noiseCheckers []*util.NoiseChecker
+		type candNoiseEntry struct {
+			m  *models.Mock
+			nc *util.NoiseChecker
+		}
+		var candNoises []candNoiseEntry
 		for _, m := range shapeCands {
-			if m != nil && len(m.Noise) > 0 {
-				noiseCheckers = append(noiseCheckers, util.NewNoiseChecker(m.Noise))
+			if m != nil && genericMockHasRequestMask(m) && len(m.Noise) > 0 {
+				var nc *util.NoiseChecker
+				if echo != nil {
+					nc = echo.getNoiseChecker(m.Noise)
+				} else {
+					nc = util.NewNoiseChecker(m.Noise)
+				}
+				candNoises = append(candNoises, candNoiseEntry{m: m, nc: nc})
 			}
 		}
 		liveClockRef := baseOpts.Now
@@ -2041,11 +2051,9 @@ func matchOutsideChangedWritePool(
 			if isGenericOutsideOwnerFieldExempt(path, fieldNames[path], val, liveClockRef) {
 				return true
 			}
-			if val != "" {
-				for _, nc := range noiseCheckers {
-					if nc.IsNoisy(val) {
-						return true
-					}
+			for _, cn := range candNoises {
+				if recVal, okV := valueAt(cn.m, path); okV && recVal != "" && (cn.nc.IsNoisy(recVal) || cn.nc.IsNoisyWithin(recVal)) {
+					return true
 				}
 			}
 			return false
@@ -3243,8 +3251,9 @@ func openTestTDSOutsideReadAllowed(
 	if !okRec || len(recRaw) == 0 {
 		return false, nil
 	}
+	reqMasked := genericMockHasRequestMask(cand)
 	var nc *util.NoiseChecker
-	if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
+	if reqMasked && len(cand.Noise) > 0 {
 		if genericMarkedRowBlockedByRecordedElsewhere(context.Background(), mockDb, cand, nil, liveRaw, baseOpts) {
 			return false, nil
 		}
@@ -3341,7 +3350,7 @@ func openTestTDSOutsideReadAllowed(
 			continue
 		}
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
-			if nc != nil {
+			if reqMasked {
 				return false, nil
 			}
 			if baseOpts.IsKnownRecordedValue != nil && baseOpts.IsKnownRecordedValue(liveSlots[i].val) {
@@ -3368,7 +3377,7 @@ func openTestTDSOutsideReadAllowed(
 			}
 			// INBOX 21:57 #2: a mark on another field (e.g. date) frees ONLY
 			// its own field; an unmarked differing UUID must be refused.
-			if nc != nil {
+			if reqMasked {
 				return false, nil
 			}
 			// When the open test already owns spent recordings of this SQL

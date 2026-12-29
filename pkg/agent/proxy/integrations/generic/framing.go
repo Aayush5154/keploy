@@ -47,7 +47,7 @@ func buildRecordedSpec(mock *models.Mock, exact bool) (recordedSpec, bool) {
 		return recordedSpec{}, false
 	}
 	var nc *util.NoiseChecker
-	if len(mock.Noise) > 0 {
+	if genericMockHasRequestMask(mock) && len(mock.Noise) > 0 {
 		nc = util.NewNoiseChecker(mock.Noise)
 	}
 	total := 0

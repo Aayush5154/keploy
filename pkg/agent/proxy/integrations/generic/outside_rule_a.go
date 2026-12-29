@@ -977,7 +977,10 @@ func outsideRuleAStreamRecordedSetFallback(
 		if !isRead && (integrations.IsOutsidePoolUsed(mockDb, m.Name) || isOutsideServedOnDB(mockDb, m) || integrations.OutsideUsedBetween(mockDb, m.Name)) {
 			return true
 		}
-		nc := util.NewNoiseChecker(m.Noise)
+		var nc *util.NoiseChecker
+		if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
+			nc = util.NewNoiseChecker(m.Noise)
+		}
 		candOpts := baseOpts
 		candOpts.RecordedAt = m.Spec.ReqTimestampMock
 		checkAllowed := func() bool {
@@ -988,7 +991,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			return outsideRuleACandidateAllowed(mockDb, m, req, liveRaw, cands, poolCache, candOpts, isRead)
 		}
 		if m.TestModeInfo.IsFiltered {
-			if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
+			if req.isRecorded(m.Spec.GenericRequests, nc, false) || (nc != nil && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 				if checkAllowed() {
 					bestFiltMock = m
 					return false
@@ -1020,7 +1023,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			}
 			return true
 		}
-		if req.isRecorded(m.Spec.GenericRequests, nc, false) || (len(m.Noise) > 0 && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
+		if req.isRecorded(m.Spec.GenericRequests, nc, false) || (nc != nil && req.isRecordedMasked(m.Spec.GenericRequests, nc)) {
 			if bestUnfExact == nil && checkAllowed() {
 				bestUnfExact = m
 			}
@@ -1123,8 +1126,11 @@ func findExactMatchOutcomeFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]
 				}
 			}
 		}
-		nc := util.NewNoiseChecker(mock.Noise)
-		if req.isRecorded(mock.Spec.GenericRequests, nc, false) || (len(mock.Noise) > 0 && req.isRecordedMasked(mock.Spec.GenericRequests, nc)) {
+		var nc *util.NoiseChecker
+		if genericMockHasRequestMask(mock) && len(mock.Noise) > 0 {
+			nc = util.NewNoiseChecker(mock.Noise)
+		}
+		if req.isRecorded(mock.Spec.GenericRequests, nc, false) || (nc != nil && req.isRecordedMasked(mock.Spec.GenericRequests, nc)) {
 			if anyHit != nil {
 				*anyHit = true
 			}

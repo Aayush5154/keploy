@@ -15,6 +15,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -131,8 +132,9 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	answerHasData := len(canonResp) > 0 && !integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, canonResp)
 	answerHash := genericShapeBucketAnswerHash(canonResp)
 
-	if genericMockHasRequestMask(m) || len(m.Spec.GenericRequests) != 1 {
-		if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
+	reqMasked := genericMockHasRequestMask(m)
+	if len(m.Spec.GenericRequests) != 1 || (reqMasked && len(m.Noise) == 0) {
+		if answerHasData && reqMasked && genericMarkedMockEchoesID(m, canonResp) {
 			flags |= integrations.ShapeBucketRecEchoesID
 		}
 		return "", integrations.ShapeBucketExtracted{
@@ -185,6 +187,41 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 			Flags:         flags,
 			Undecided:     true,
 		}, false
+	}
+
+	if reqMasked {
+		nc := util.NewNoiseChecker(m.Noise)
+		if nc.IsNoisy(string(raw)) || nc.IsNoisyWithin(shape) {
+			if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
+				flags |= integrations.ShapeBucketRecEchoesID
+			}
+			return "", integrations.ShapeBucketExtracted{
+				AnswerHasData: answerHasData,
+				AnswerHash:    answerHash,
+				LoginHash:     loginHash,
+				Flags:         flags,
+				Undecided:     true,
+			}, false
+		}
+		maskedSlots := 0
+		for i := range slots {
+			if nc.IsNoisy(slots[i].Value) || nc.IsNoisyWithin(slots[i].Value) {
+				slots[i].Class = integrations.ShapeBucketSlotUnsafe
+				maskedSlots++
+			}
+		}
+		if maskedSlots == 0 {
+			if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
+				flags |= integrations.ShapeBucketRecEchoesID
+			}
+			return "", integrations.ShapeBucketExtracted{
+				AnswerHasData: answerHasData,
+				AnswerHash:    answerHash,
+				LoginHash:     loginHash,
+				Flags:         flags,
+				Undecided:     true,
+			}, false
+		}
 	}
 
 	if answerHasData && genericAnswerEchoesRequestID(canonResp, slots) {

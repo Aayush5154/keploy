@@ -5827,7 +5827,7 @@ func preferEarliestSameRecordedPayload(
 		return winner
 	}
 	var winnerNoise []string
-	if winner.mock != nil {
+	if winner.mock != nil && genericMockHasRequestMask(winner.mock) {
 		winnerNoise = winner.mock.Noise
 	}
 	minIdx := 0
@@ -5849,7 +5849,7 @@ func preferEarliestSameRecordedPayload(
 					continue
 				}
 				var cNoise []string
-				if c.mock != nil {
+				if c.mock != nil && genericMockHasRequestMask(c.mock) {
 					cNoise = c.mock.Noise
 				}
 				if !slices.Equal(cNoise, winnerNoise) {
@@ -6195,7 +6195,7 @@ func findDynamicValMatchOutcomeInternalMode(ctx context.Context, tcsMocks []*mod
 		wholeBinMasked := false
 		var mockNC *util.NoiseChecker
 		hasRedactedNoise := false
-		if len(mock.Noise) > 0 {
+		if genericMockHasRequestMask(mock) && len(mock.Noise) > 0 {
 			mockNC = echo.getNoiseChecker(mock.Noise)
 			hasRedactedNoise = hasRedactedRequestNoiseWithNC(mock, mockNC)
 		}
@@ -6462,7 +6462,9 @@ func findDynamicValMatchOutcomeInternalMode(ctx context.Context, tcsMocks []*mod
 		markedOnly := false
 		r4Verdict := dynamicval.VerdictAppMinted
 		r4Kind := dynamicval.KindTimestamp
-		if !res.exactLiteral && anyUnclear {
+		hasUnmarkedAppMade := res.nonTimestampAppMadeInt || len(res.nonDateAppMadeStrHashes) > 0 ||
+			res.nonDateAppMadeOverflow || res.usedDynamicKeyRename
+		if !res.exactLiteral && anyUnclear && !hasUnmarkedAppMade {
 			markedOnly = ((strippedWholePiece || wholeBinMasked || wholeMaskedFallback) && !res.anyUnclear) ||
 				(res.unclearCount > 0 && res.maskedInlineCount == res.unclearCount)
 		}
@@ -7494,7 +7496,7 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 	opts.RecordedAt = mock.Spec.ReqTimestampMock
 	total := totalBytes(reqBuff)
 	var nc *util.NoiseChecker
-	if len(mock.Noise) > 0 {
+	if genericMockHasRequestMask(mock) && len(mock.Noise) > 0 {
 		nc = util.NewNoiseChecker(mock.Noise)
 		if hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc) {
 			return false

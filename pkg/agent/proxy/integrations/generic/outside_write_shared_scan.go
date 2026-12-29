@@ -333,6 +333,16 @@ func runSharedOutsideWriteShapeScan(
 		if genericMockHasRequestMask(m) {
 			approx := int64(256)
 			if raw, okR := mockRecordedRawBounded(m); okR {
+				if liveShapeKey != "" && len(m.Noise) > 0 {
+					nc := util.NewNoiseChecker(m.Noise)
+					if !nc.IsNoisy(string(raw)) {
+						if rp := prepareGenericPayload(raw, false); rp != nil {
+							if sh := rp.outsidePauseShapeKey(); sh != "" && sh != liveShapeKey && !nc.IsNoisyWithin(sh) {
+								return outsideWriteScanItem{}, 0, false
+							}
+						}
+					}
+				}
 				approx += int64(len(raw)) * 2
 			}
 			return outsideWriteScanItem{mock: m, isNoisy: true}, approx, true
@@ -831,8 +841,12 @@ func pointerTag(m *models.Mock) string {
 // or RESP call differs from the candidate on an unnamed numeric ID or command
 // verb (such as "READ own 8900150\n" vs "READ own 1500001\n").
 func m0OpenTestBinaryFallbackBlocked(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, reqBuff [][]byte) bool {
-	if cand == nil || len(liveRaw) == 0 || genericMockHasRequestMask(cand) {
+	if cand == nil || len(liveRaw) == 0 {
 		return false
+	}
+	var nc *util.NoiseChecker
+	if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
+		nc = util.NewNoiseChecker(cand.Noise)
 	}
 	if isGenericOutsideWriteRequest(mockDb, reqBuff) || isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
@@ -861,6 +875,9 @@ func m0OpenTestBinaryFallbackBlocked(mockDb integrations.MockMemDb, cand *models
 		}
 		for ti := range rToks {
 			if rToks[ti] == lToks[ti] {
+				continue
+			}
+			if nc != nil && (nc.IsNoisy(rToks[ti]) || nc.IsNoisyWithin(rToks[ti])) {
 				continue
 			}
 			if li == 0 && ti == 0 && isPlainCommandVerb(rToks[ti]) && isPlainCommandVerb(lToks[ti]) {

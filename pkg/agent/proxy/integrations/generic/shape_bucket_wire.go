@@ -341,16 +341,16 @@ func getOrBuildGenericShapeBucketIndexMode(
 			if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
-			if genericMockHasRequestMask(m) {
-				return true
-			}
 			if genericMockIsFixedTestWindowRow(m, sched) {
 				return true
 			}
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
 				return true
 			}
-			sh, _, parsed := evalMemo(m)
+			sh, ext, parsed := evalMemo(m)
+			if genericMockHasRequestMask(m) && (!parsed || ext.Undecided) {
+				return true
+			}
 			// Skip recordings that cleanly parsed to a provably different shape.
 			// Noisy, opaque, or unparsed mocks stay visible as Undecided=true.
 			return parsed && sh != live.ShapeKey
@@ -810,7 +810,7 @@ func tryGenericShapeBucketOutsideWrite(
 	markedWrites := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, pool)
 	hasSpentMarked := false
 	if len(spentBg) > 0 {
-		if sm := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, spentBg); len(sm) > 0 {
+		if sm := collectGenericMarkedEntriesForShape(spentBg, live.ShapeKey); len(sm) > 0 {
 			hasSpentMarked = true
 			markedWrites = append(markedWrites, sm...)
 		}
@@ -1044,7 +1044,14 @@ func tryGenericShapeBucketOutsideWrite(
 				}
 				var candNoise *util.NoiseChecker
 				if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
-					candNoise = util.NewNoiseChecker(cand.Noise)
+					if !atAppStart && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+						continue
+					}
+					if echo != nil {
+						candNoise = echo.getNoiseChecker(cand.Noise)
+					} else {
+						candNoise = util.NewNoiseChecker(cand.Noise)
+					}
 					if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 						if ctx != nil && ctx.Err() != nil {
 							return nil, nil, false
@@ -1180,7 +1187,14 @@ func tryGenericShapeBucketOutsideWrite(
 					}
 					var candNoise *util.NoiseChecker
 					if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
-						candNoise = util.NewNoiseChecker(cand.Noise)
+						if !atAppStart && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+							continue
+						}
+						if echo != nil {
+							candNoise = echo.getNoiseChecker(cand.Noise)
+						} else {
+							candNoise = util.NewNoiseChecker(cand.Noise)
+						}
 						if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 							sc := genericShapeBucketStoreClaimOf(ctx)
 							if sc != nil && sc.claim != nil {
@@ -1372,7 +1386,14 @@ func tryGenericShapeBucketOutsideWrite(
 			}
 			var candNoise *util.NoiseChecker
 			if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
-				candNoise = util.NewNoiseChecker(cand.Noise)
+				if !atAppStart && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
+				if echo != nil {
+					candNoise = echo.getNoiseChecker(cand.Noise)
+				} else {
+					candNoise = util.NewNoiseChecker(cand.Noise)
+				}
 				if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 					if ctx != nil && ctx.Err() != nil {
 						return integrations.ShapeBucketClaimStop, ctx.Err()
@@ -1562,6 +1583,37 @@ func matchGenericMarkedWrites(
 			genericMarkedMockEchoesID(cand, genericCanonicalAnswerBytesForPause(cand)) &&
 			(!inOpenTest || genericOpenTestAnsweredOwnShape(mockDb, live.ShapeKey)) {
 			return nil, nil
+		}
+		if !atAppStart && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+			return nil, nil
+		}
+		if !atAppStart && len(e.slots) > 0 && len(e.slots) == len(live.Slots) {
+			for si, lsl := range live.Slots {
+				rsl := e.slots[si]
+				if lsl.IsNullOrAbsent && rsl.IsNullOrAbsent {
+					continue
+				}
+				rv := strings.TrimSpace(rsl.Value)
+				lv := strings.TrimSpace(lsl.Value)
+				if rv == lv {
+					continue
+				}
+				if e.nc != nil && (e.nc.IsNoisy(rv) || e.nc.IsNoisyWithin(rv)) {
+					continue
+				}
+				if lsl.Class == integrations.ShapeBucketSlotDate && rsl.Class == integrations.ShapeBucketSlotDate {
+					continue
+				}
+				if lsl.Class == integrations.ShapeBucketSlotUUID && rsl.Class == integrations.ShapeBucketSlotUUID && e.nc != nil {
+					continue
+				}
+				if isTDSWeekdayFieldName(lsl.FieldName) || (isSingleDigitWeekdayVal(rv) && isSingleDigitWeekdayVal(lv)) {
+					continue
+				}
+				if e.nc == nil || (!candIsBare && rsl.Class != integrations.ShapeBucketSlotUnsafe) {
+					return nil, nil
+				}
+			}
 		}
 		claimOrReuse := func() bool {
 			if ctx != nil && ctx.Err() != nil {
@@ -2811,14 +2863,25 @@ func genericLiveHasDateSlot(slots []integrations.ShapeBucketSlot) bool {
 // a 64-bit hash collision or an Undecided recording can never be served without
 // matching the safe slots.
 func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand *models.Mock, live GenericShapeBucketLive, requireExactUUID bool, provenWeekday []bool) bool {
-	if cand == nil || genericMockHasRequestMask(cand) {
+	if cand == nil {
 		return false
+	}
+	var candNC *util.NoiseChecker
+	if genericMockHasRequestMask(cand) {
+		if len(cand.Noise) == 0 {
+			return false
+		}
+		candNC = util.NewNoiseChecker(cand.Noise)
 	}
 	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
 	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
 		return false
 	}
 	for p, lsl := range live.Slots {
+		if candNC != nil && ext.Slots[p].Class == integrations.ShapeBucketSlotUnsafe &&
+			(candNC.IsNoisy(ext.Slots[p].Value) || candNC.IsNoisyWithin(ext.Slots[p].Value)) {
+			continue
+		}
 		if lsl.Class == integrations.ShapeBucketSlotDate {
 			continue
 		}
@@ -3181,6 +3244,10 @@ func tryGenericShapeBucketClaimTDSRead(
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
+		if genericMockHasRequestMask(cand) && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+			sawOtherSkip = true
+			return integrations.ShapeBucketClaimSkipCaller, nil
+		}
 		if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
 			sawRuleAFail = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
@@ -3356,6 +3423,9 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 		if !genericMockHasRequestMask(m) {
 			continue
 		}
+		if _, ext, parsed := extractGenericShapeBucketMockWithShape(m); parsed && !ext.Undecided {
+			continue
+		}
 		marked = append(marked, m)
 	}
 	if len(marked) == 0 {
@@ -3496,6 +3566,26 @@ func (s *genericDynamicEchoState) getOrBuildSharedMarkedReads(
 	return pool
 }
 
+func collectGenericMarkedEntriesForShape(mocks []*models.Mock, shapeKey string) []sharedMarkedReadEntry {
+	if len(mocks) == 0 || shapeKey == "" {
+		return nil
+	}
+	var marked []*models.Mock
+	for _, m := range mocks {
+		if m == nil || len(m.Spec.GenericResponses) == 0 || !genericMockHasRequestMask(m) {
+			continue
+		}
+		if _, ext, parsed := extractGenericShapeBucketMockWithShape(m); parsed && !ext.Undecided {
+			continue
+		}
+		marked = append(marked, m)
+	}
+	if len(marked) == 0 {
+		return nil
+	}
+	return buildSharedMarkedReadPool(marked).forShape(shapeKey)
+}
+
 func getOrBuildGenericMarkedReadList(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3634,6 +3724,23 @@ func matchOneGenericMarkedRead(
 	if markedEntryFastRejectsLive(entry, live) {
 		return false
 	}
+	candOpts := baseOpts
+	candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+	if candOpts.AppZone == nil {
+		candOpts.AppZone = qOpts.AppZone
+	}
+	nc := entry.nc
+	if nc == nil && len(cand.Noise) > 0 {
+		if echo != nil {
+			nc = echo.getNoiseChecker(cand.Noise)
+		} else {
+			nc = util.NewNoiseChecker(cand.Noise)
+		}
+	}
+	if (!live.IsTDS || !strings.Contains(live.ShapeKey, ":in:")) &&
+		!genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
+		return false
+	}
 	recRaw, okRec := mockRecordedRawBounded(cand)
 	if !okRec || len(recRaw) == 0 {
 		return false
@@ -3644,25 +3751,9 @@ func matchOneGenericMarkedRead(
 	if genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, nil, liveRaw, baseOpts) {
 		return false
 	}
-	candOpts := baseOpts
-	candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-	if candOpts.AppZone == nil {
-		candOpts.AppZone = qOpts.AppZone
-	}
 	if live.IsTDS {
 		okTDS, _ := openTestTDSOutsideReadAllowed(mockDb, cand, sentReq, liveRaw, liveFilterSlots, allMocks, poolCache, candOpts)
 		return okTDS
-	}
-	nc := entry.nc
-	if nc == nil && len(cand.Noise) > 0 {
-		if echo != nil {
-			nc = echo.getNoiseChecker(cand.Noise)
-		} else {
-			nc = util.NewNoiseChecker(cand.Noise)
-		}
-	}
-	if !genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
-		return false
 	}
 	if nc != nil && sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
 		return true
@@ -4150,6 +4241,10 @@ func tryGenericShapeBucketGapRead(
 								sawOtherSkip = true
 								continue
 							}
+							if genericMockHasRequestMask(cand) && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
+								sawOtherSkip = true
+								continue
+							}
 							if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
 								sawRuleAFail = true
 								continue
@@ -4463,6 +4558,10 @@ func tryGenericShapeBucketOpenRead(
 				}
 				noteGenericCandidateVisitForTest()
 				if !genericReadCandidateSafeSlotsMatch(idxUse, cand, live, requireExactUUID, provenWD) {
+					sawOtherSkip = true
+					continue
+				}
+				if genericMockHasRequestMask(cand) && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRaw, baseOpts) {
 					sawOtherSkip = true
 					continue
 				}

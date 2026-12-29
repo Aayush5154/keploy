@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -226,10 +227,10 @@ func TestGenericAndTDS_StampParity_ReadsAndWrites(t *testing.T) {
 			m.Spec.Metadata[mocknoise.PIIMetadataKey] = "v1:deadbeef"
 			m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: generic.email"
 			m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
-			m.Noise = []string{"^" + fakeEmail + "$"}
+			m.Noise = []string{"^" + regexp.QuoteMeta(fakeEmail) + "$"}
 		case modeSecretRedacted:
 			m.Spec.Metadata[mocknoise.RedactionMetadataKey] = "v1"
-			m.Noise = []string{"^" + fakeEmail + "$"}
+			m.Noise = []string{"^" + regexp.QuoteMeta(fakeEmail) + "$"}
 		}
 	}
 
@@ -996,15 +997,280 @@ func TestGeneric_StampParity_UUIDCustomer_Modes1To4AndLegacyNoNoise(t *testing.T
 						}
 					}
 					// Legacy keployPIIFields-without-Noise (nc==nil) MUST NEVER hand
-					// out own-1500001 for a never-recorded customer UUID.
-					if !isTDS {
-						_, legFor, _ := runOne(mLegacyNoNoise)
-						if legFor != 0 {
-							t.Fatalf("%s legacy_no_noise (nc==nil) leaked %d foreign own-1500001 rows", subName, legFor)
-						}
+					// out own-1500001 for a never-recorded customer UUID (both Generic and TDS).
+					_, legFor, _ := runOne(mLegacyNoNoise)
+					if legFor != 0 {
+						t.Fatalf("%s legacy_no_noise (nc==nil) leaked %d foreign own-1500001 rows", subName, legFor)
 					}
 				})
 			}
 		}
+	}
+}
+
+// TestGenericAndTDS_Audit25_PerSlotMasking_One3kMailAndOneWHash verifies
+// INBOX 05:24 #2 (AUDIT 25): a mask on one field (email or password_hash)
+// excuses ONLY that slot while keeping unmasked sibling IDs (customer_id /
+// ref_id) indexed and strictly enforced in both gap and open states across
+// 1 caller and 200 concurrent callers.
+func TestGenericAndTDS_Audit25_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	recDay := recTS.Format("2006-01-02")
+	liveDay := liveNow.Format("2006-01-02")
+	winStart := recTS.Add(40 * time.Second)
+	winEnd := recTS.Add(50 * time.Second)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: winStart, End: winEnd},
+		{TestCase: "test-3", Start: recTS.Add(70 * time.Second), End: recTS.Add(80 * time.Second)},
+	})
+
+	mkMasked := func(m *models.Mock, fieldMeta, maskedVal string) {
+		if m.Spec.Metadata == nil {
+			m.Spec.Metadata = map[string]string{}
+		}
+		m.Spec.Metadata[mocknoise.PIIMetadataKey] = "v1:deadbeef"
+		m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = fieldMeta
+		m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
+		m.Noise = []string{"^" + regexp.QuoteMeta(maskedVal) + "$"}
+	}
+
+	buildMock := func(isTDS bool, name string, req []byte, ans string, ts time.Time, isFilt bool) *models.Mock {
+		if isTDS {
+			return makeTDSBodyKeyMock(name, req, buildTDSRowResp(ans), ts, isFilt)
+		}
+		return makePlainLineGenericMock(name, string(req), ans+"\n", ts, isFilt)
+	}
+
+	buildMailReadReq := func(isTDS bool, custID, email, day string) []byte {
+		if isTDS {
+			return mk0937TDSBatch(fmt.Sprintf(
+				`SELECT row_val FROM customers WHERE customer_id='%s' AND email='%s' AND day='%s'`,
+				custID, email, day,
+			))
+		}
+		return []byte(fmt.Sprintf(
+			`READ mail {"customer_id":"%s","email":"%s","day":"%s"}`+"\n",
+			custID, email, day,
+		))
+	}
+
+	buildHashWriteReq := func(isTDS bool, refID, pwHash, day string) []byte {
+		if isTDS {
+			return mk0937TDSBatch(fmt.Sprintf(
+				`INSERT INTO user_audit(ref_id, password_hash, day) OUTPUT INSERTED.tag VALUES ('%s', '%s', '%s')`,
+				refID, pwHash, day,
+			))
+		}
+		return []byte(fmt.Sprintf(
+			`WRITE hash {"ref_id":"%s","password_hash":"%s","day":"%s"}`+"\n",
+			refID, pwHash, day,
+		))
+	}
+
+	buildNewWHashReq := func(uid, pwHash, day string) []byte {
+		return []byte(fmt.Sprintf(
+			`WRITE signup {"id":"%s","password_hash":"%s","day":"%s"}`+"\n",
+			uid, pwHash, day,
+		))
+	}
+
+	// (1) one3kmail-: masked email + unmasked customer_id (Generic & TDS, gap & open, 1c & 200c).
+	for _, isTDS := range []bool{false, true} {
+		proto := "generic"
+		if isTDS {
+			proto = "tds"
+		}
+		for _, openTest := range []bool{false, true} {
+			state := "gap"
+			if openTest {
+				state = "open"
+			}
+			for _, concurrent := range []bool{false, true} {
+				conc := "1c"
+				if concurrent {
+					conc = "200c"
+				}
+				t.Run("one3kmail_"+proto+"_"+state+"_"+conc, func(t *testing.T) {
+					const nRec = 300
+					p1Time := recTS.Add(21 * time.Second)
+					bg := make([]*models.Mock, 0, nRec)
+					bgNames := make(map[string]bool, nRec)
+					for i := 0; i < nRec; i++ {
+						custID := fmt.Sprintf("150%04d", i+1)
+						recEmail := fmt.Sprintf("rec-%d@example.test", i+1)
+						req := buildMailReadReq(isTDS, custID, recEmail, recDay)
+						nm := fmt.Sprintf("mail-%d", i)
+						m := buildMock(isTDS, nm, req, fmt.Sprintf("mail-row-%s", custID), p1Time.Add(time.Duration(i)*time.Millisecond), false)
+						mkMasked(m, "email: generic.email", recEmail)
+						bg = append(bg, m)
+						bgNames[nm] = true
+					}
+					db := newStampParityLiveMockDB(nil, bg, bgNames, sched, 1, !openTest, liveNow, winStart, winEnd)
+
+					type probe struct {
+						req      []byte
+						wantCust string
+						wantOK   bool
+					}
+					var probes []probe
+					if !concurrent {
+						probes = []probe{
+							{buildMailReadReq(isTDS, "1500001", "live-new-a@other.test", liveDay), "mail-row-1500001", true},
+							{buildMailReadReq(isTDS, "1500150", "live-new-b@other.test", liveDay), "mail-row-1500150", true},
+							{buildMailReadReq(isTDS, "3000001", "live-new-c@other.test", liveDay), "", false},
+							{buildMailReadReq(isTDS, "3000099", "live-new-d@other.test", liveDay), "", false},
+						}
+					} else {
+						for i := 0; i < 200; i++ {
+							liveEmail := fmt.Sprintf("live-%d@other.test", i)
+							if i%5 == 0 {
+								cid := fmt.Sprintf("150%04d", (i%nRec)+1)
+								probes = append(probes, probe{
+									req:      buildMailReadReq(isTDS, cid, liveEmail, liveDay),
+									wantCust: "mail-row-" + cid,
+									wantOK:   true,
+								})
+							} else {
+								cid := fmt.Sprintf("300%04d", i+1)
+								probes = append(probes, probe{
+									req:    buildMailReadReq(isTDS, cid, liveEmail, liveDay),
+									wantOK: false,
+								})
+							}
+						}
+					}
+					runProbe := func(p probe) (bool, string, error) {
+						ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{p.req}, db)
+						if err != nil || !ok {
+							return ok, "", err
+						}
+						return true, string(decodeStampParityPayload(isTDS, resp)), nil
+					}
+					if !concurrent {
+						for i, p := range probes {
+							ok, got, err := runProbe(p)
+							if err != nil {
+								t.Fatalf("probe %d err: %v", i, err)
+							}
+							if ok != p.wantOK {
+								t.Fatalf("probe %d ok=%v want %v (got=%q)", i, ok, p.wantOK, got)
+							}
+							if p.wantOK && !strings.Contains(got, p.wantCust) {
+								t.Fatalf("probe %d got %q want %q", i, got, p.wantCust)
+							}
+						}
+						return
+					}
+					var wg sync.WaitGroup
+					var mu sync.Mutex
+					start := make(chan struct{})
+					for i, p := range probes {
+						wg.Add(1)
+						go func(idx int, pr probe) {
+							defer wg.Done()
+							<-start
+							ok, got, err := runProbe(pr)
+							mu.Lock()
+							defer mu.Unlock()
+							if err != nil {
+								t.Errorf("caller %d err: %v", idx, err)
+								return
+							}
+							if ok != pr.wantOK {
+								t.Errorf("caller %d ok=%v want %v (got=%q)", idx, ok, pr.wantOK, got)
+								return
+							}
+							if pr.wantOK && !strings.Contains(got, pr.wantCust) {
+								t.Errorf("caller %d got %q want %q", idx, got, pr.wantCust)
+							}
+						}(i, p)
+					}
+					close(start)
+					wg.Wait()
+				})
+			}
+		}
+	}
+
+	// (2) onewhash-: masked password_hash + single unmasked ref_id (Generic & TDS, gap & open).
+	for _, isTDS := range []bool{false, true} {
+		proto := "generic"
+		if isTDS {
+			proto = "tds"
+		}
+		for _, openTest := range []bool{false, true} {
+			state := "gap"
+			if openTest {
+				state = "open"
+			}
+			t.Run("onewhash_"+proto+"_"+state, func(t *testing.T) {
+				const nRec = 300
+				p1Time := recTS.Add(21 * time.Second)
+				bg := make([]*models.Mock, 0, nRec)
+				bgNames := make(map[string]bool, nRec)
+				for i := 0; i < nRec; i++ {
+					pw := fmt.Sprintf("$2a$10$recHashValue%04dabcdef", i)
+					req := buildHashWriteReq(isTDS, "ref-1500001", pw, recDay)
+					nm := fmt.Sprintf("onewh-%d", i)
+					m := buildMock(isTDS, nm, req, fmt.Sprintf("wrote-ref-1500001-%d", i), p1Time.Add(time.Duration(i)*time.Millisecond), false)
+					mkMasked(m, "password_hash: generic.secret", pw)
+					bg = append(bg, m)
+					bgNames[nm] = true
+				}
+				db := newStampParityLiveMockDB(nil, bg, bgNames, sched, 1, !openTest, liveNow, winStart, winEnd)
+
+				// Never-recorded ref_id with a new password_hash MUST be refused.
+				for i := 0; i < 10; i++ {
+					badReq := buildHashWriteReq(isTDS, fmt.Sprintf("ref-300%04d", i+1), fmt.Sprintf("$2a$10$liveHashBad%04d", i), liveDay)
+					ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{badReq}, db)
+					if err != nil {
+						t.Fatalf("bad ref %d err: %v", i, err)
+					}
+					if ok {
+						t.Fatalf("onewhash %s %s confirmed never-recorded ref_id %d: %q", proto, state, i, decodeStampParityPayload(isTDS, resp))
+					}
+				}
+				// Recorded ref_id with a new password_hash MUST be confirmed.
+				okReq := buildHashWriteReq(isTDS, "ref-1500001", "$2a$10$liveHashValid9999", liveDay)
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{okReq}, db)
+				if err != nil || !ok || !strings.Contains(string(decodeStampParityPayload(isTDS, resp)), "wrote-ref-1500001") {
+					t.Fatalf("onewhash %s %s recorded ref_id want confirmed, got ok=%v resp=%q err=%v", proto, state, ok, decodeStampParityPayload(isTDS, resp), err)
+				}
+			})
+		}
+	}
+
+	// (3) newwhash-: masked password_hash + distinct app-made UUIDs on bare-receipt write.
+	for _, openTest := range []bool{false, true} {
+		state := "gap"
+		if openTest {
+			state = "open"
+		}
+		t.Run("newwhash_generic_"+state, func(t *testing.T) {
+			const nRec = 300
+			p1Time := recTS.Add(21 * time.Second)
+			bg := make([]*models.Mock, 0, nRec)
+			bgNames := make(map[string]bool, nRec)
+			for i := 0; i < nRec; i++ {
+				pw := fmt.Sprintf("$2a$10$recSignHash%04dabcdef", i)
+				req := buildNewWHashReq(makeV4UUID(0x7001, i), pw, recDay)
+				nm := fmt.Sprintf("newwh-%d", i)
+				m := buildMock(false, nm, req, "OK", p1Time.Add(time.Duration(i)*time.Millisecond), false)
+				mkMasked(m, "password_hash: generic.secret", pw)
+				bg = append(bg, m)
+				bgNames[nm] = true
+			}
+			db := newStampParityLiveMockDB(nil, bg, bgNames, sched, 1, !openTest, liveNow, winStart, winEnd)
+
+			liveReq := buildNewWHashReq(makeV4UUID(0x8002, 1), "$2a$10$liveSignHashNew999", liveDay)
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveReq}, db)
+			if err != nil || !ok || !strings.Contains(string(decodeStampParityPayload(false, resp)), "OK") {
+				t.Fatalf("newwhash generic %s want confirmed OK, got ok=%v resp=%q err=%v", state, ok, decodeStampParityPayload(false, resp), err)
+			}
+		})
 	}
 }

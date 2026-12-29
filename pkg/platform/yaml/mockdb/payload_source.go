@@ -280,7 +280,7 @@ func (s *payloadSource) BatchDocumentsContainAny(ctx context.Context, ats []mode
 			}
 		}
 		if at.Length < 0 {
-			return false, fmt.Errorf("failed to scan mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
+			return false, fmt.Errorf("failed to read back mock %q from the mock file %s: negative length %d", at.Name, s.path, at.Length)
 		}
 		if cap(scratch) < at.Length {
 			scratch = make([]byte, at.Length)
@@ -290,7 +290,7 @@ func (s *payloadSource) BatchDocumentsContainAny(ctx context.Context, ats []mode
 			if rerr == nil || errors.Is(rerr, io.EOF) {
 				rerr = io.ErrUnexpectedEOF
 			}
-			return false, fmt.Errorf("failed to scan mock %q from the mock file %s: %w", at.Name, s.path, rerr)
+			return false, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, rerr)
 		}
 		for _, needle := range needles {
 			if len(needle) > 0 && bytes.Contains(data, needle) {

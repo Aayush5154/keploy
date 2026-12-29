@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/platform/yaml/mockdb"
 	"go.uber.org/zap"
 )
@@ -65,6 +67,24 @@ func (k *mockKMSDecryptState) prefetch(ctx context.Context, batch []*models.Mock
 				if _, dup := seen[tok]; !dup {
 					seen[tok] = struct{}{}
 					tokens = append(tokens, tok)
+				}
+			}
+		}
+		for i := range m.Spec.MySQLRequests {
+			switch msg := m.Spec.MySQLRequests[i].Message.(type) {
+			case *mysql.HandshakeResponse41Packet:
+				if tok := string(msg.AuthResponse); strings.HasPrefix(tok, "ENC:") {
+					if _, dup := seen[tok]; !dup {
+						seen[tok] = struct{}{}
+						tokens = append(tokens, tok)
+					}
+				}
+			case *mysql.StmtSendLongDataPacket:
+				if tok := string(msg.Data); strings.HasPrefix(tok, "ENC:") {
+					if _, dup := seen[tok]; !dup {
+						seen[tok] = struct{}{}
+						tokens = append(tokens, tok)
+					}
 				}
 			}
 		}
@@ -141,6 +161,36 @@ func (k *mockKMSDecryptState) mutateMock(_ context.Context, m *models.Mock) erro
 			}
 			replaced := s[:idx] + plain
 			m.Spec.GenericRequests[i].Message[0].Data = base64.StdEncoding.EncodeToString([]byte(replaced))
+		}
+	}
+	for i := range m.Spec.MySQLRequests {
+		switch msg := m.Spec.MySQLRequests[i].Message.(type) {
+		case *mysql.HandshakeResponse41Packet:
+			if tok := string(msg.AuthResponse); strings.HasPrefix(tok, "ENC:") {
+				k.mu.Lock()
+				plain, ok := k.batchPlain[tok]
+				k.mu.Unlock()
+				if !ok {
+					k.kmsHTTPReqs.Add(1)
+					k.mu.Lock()
+					plain = k.plainByToken[tok]
+					k.mu.Unlock()
+				}
+				msg.AuthResponse = []byte(plain)
+			}
+		case *mysql.StmtSendLongDataPacket:
+			if tok := string(msg.Data); strings.HasPrefix(tok, "ENC:") {
+				k.mu.Lock()
+				plain, ok := k.batchPlain[tok]
+				k.mu.Unlock()
+				if !ok {
+					k.kmsHTTPReqs.Add(1)
+					k.mu.Lock()
+					plain = k.plainByToken[tok]
+					k.mu.Unlock()
+				}
+				msg.Data = []byte(plain)
+			}
 		}
 	}
 	return nil
@@ -741,4 +791,424 @@ func TestEncodeStoreMocksBatch_SubWindowHydrationBoundsAndErrors(t *testing.T) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 	})
+}
+
+func buildSealedMySQLLoginCorpus(t *testing.T, count int) (string, map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	ys := mockdb.New(zap.NewNop(), dir, "mocks")
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	plainByToken := make(map[string]string, count)
+	for i := 0; i < count; i++ {
+		tok := fmt.Sprintf("ENC:string:k1:mysql_login_nonce_%06d", i)
+		plain := fmt.Sprintf("mysql-auth-plain-%06d", i)
+		plainByToken[tok] = plain
+		reqTS := base.Add(time.Duration(i) * time.Millisecond)
+		resTS := reqTS.Add(500 * time.Microsecond)
+		mk := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    fmt.Sprintf("mysql-login-%04d", i),
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "config"},
+				MySQLRequests: []mysql.Request{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{
+								Header: &mysql.Header{PayloadLength: 64, SequenceID: 1},
+								Type:   mysql.HandshakeResponse41,
+							},
+							Message: &mysql.HandshakeResponse41Packet{
+								CapabilityFlags: 0x000fa685,
+								MaxPacketSize:   16777216,
+								CharacterSet:    45,
+								Username:        "appuser",
+								AuthResponse:    []byte(tok),
+								Database:        "appdb",
+								AuthPluginName:  "caching_sha2_password",
+							},
+						},
+					},
+				},
+				MySQLResponses: []mysql.Response{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{
+								Header: &mysql.Header{PayloadLength: 7, SequenceID: 2},
+								Type:   "OKPacket",
+							},
+							Message: &mysql.OKPacket{Header: 0x00},
+						},
+					},
+				},
+				Created:          reqTS.Unix(),
+				ReqTimestampMock: reqTS,
+				ResTimestampMock: resTS,
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime: models.LifetimeConnection,
+			},
+		}
+		if err := ys.InsertMock(context.Background(), mk, "test-set-0"); err != nil {
+			t.Fatalf("InsertMock(mysql login %d): %v", i, err)
+		}
+	}
+	return dir, plainByToken
+}
+
+func buildSealedMySQLLongDataCorpus(t *testing.T, count int) (string, map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	ys := mockdb.New(zap.NewNop(), dir, "mocks")
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	plainByToken := make(map[string]string, count)
+	for i := 0; i < count; i++ {
+		tok := fmt.Sprintf("ENC:string:k1:mysql_longdata_nonce_%06d", i)
+		plain := fmt.Sprintf("mysql-longdata-plain-%06d", i)
+		plainByToken[tok] = plain
+		reqTS := base.Add(time.Duration(i) * time.Millisecond)
+		resTS := reqTS.Add(500 * time.Microsecond)
+		mk := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    fmt.Sprintf("mysql-longdata-%04d", i),
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "mocks"},
+				MySQLRequests: []mysql.Request{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{
+								Header: &mysql.Header{PayloadLength: 64, SequenceID: 0},
+								Type:   mysql.CommandStatusToString(mysql.COM_STMT_SEND_LONG_DATA),
+							},
+							Message: &mysql.StmtSendLongDataPacket{
+								Status:      mysql.COM_STMT_SEND_LONG_DATA,
+								StatementID: uint32(i + 1),
+								ParameterID: 0,
+								Data:        []byte(tok),
+							},
+						},
+					},
+				},
+				Created:          reqTS.Unix(),
+				ReqTimestampMock: reqTS,
+				ResTimestampMock: resTS,
+			},
+		}
+		if err := ys.InsertMock(context.Background(), mk, "test-set-0"); err != nil {
+			t.Fatalf("InsertMock(mysql longdata %d): %v", i, err)
+		}
+	}
+	return dir, plainByToken
+}
+
+// TestStoreMocksBatched_500MaskedMySQLLoginsAndLongDataSingleKMSPrefetch
+// verifies that MySQL YAML integer-list []byte fields (flow AuthResponse in
+// HandshakeResponse41 and block Data in COM_STMT_SEND_LONG_DATA) produced by
+// the real mockdb YAML encoder take the whole-batch KMS prefetch path on both
+// batched and legacy stream transports, matching v3.13.23's exact KMS count.
+func TestStoreMocksBatched_500MaskedMySQLLoginsAndLongDataSingleKMSPrefetch(t *testing.T) {
+	const numMocks = 500
+	dir, plainByToken := buildSealedMySQLLoginCorpus(t, numMocks)
+
+	// Confirm the real YAML encoder wrote AuthResponse as a YAML integer flow list.
+	rawYAML, err := os.ReadFile(filepath.Join(dir, "test-set-0", "mocks.yaml"))
+	if err != nil {
+		t.Fatalf("read mocks.yaml: %v", err)
+	}
+	if !bytes.Contains(rawYAML, []byte("HandshakeResponse41")) || !bytes.Contains(rawYAML, []byte("69, 78, 67, 58")) {
+		t.Fatalf("expected real YAML encoder to write HandshakeResponse41 flow integer sequence [69, 78, 67, 58, ...]")
+	}
+	if bytes.Contains(rawYAML, []byte("ENC:")) {
+		t.Fatalf("unexpected literal ENC: in MySQL login YAML; test requires integer-encoded AuthResponse")
+	}
+
+	t.Run("batched_500_mysql_logins_exact_kms_count", func(t *testing.T) {
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		if len(idx.Filtered)+len(idx.Unfiltered) != numMocks {
+			t.Fatalf("indexed %d mocks, want %d", len(idx.Filtered)+len(idx.Unfiltered), numMocks)
+		}
+		kms := &mockKMSDecryptState{plainByToken: plainByToken}
+		wireReplayStylePrefetchAndMutate(t, idx.Payloads, kms)
+
+		srv, getGot := startReceivingAgentServer(t, true, true)
+		client := newInternalTestClient(t, srv.URL+"/agent")
+		if err := client.StoreMocks(context.Background(), idx.Filtered, idx.Unfiltered); err != nil {
+			t.Fatalf("StoreMocks(mysql logins): %v", err)
+		}
+		if gotPF := kms.prefetchCnt.Load(); gotPF != 1 {
+			t.Fatalf("mysql logins prefetchCalls = %d, want 1", gotPF)
+		}
+		if gotKMS := kms.kmsHTTPReqs.Load(); gotKMS != 2 {
+			t.Fatalf("mysql logins kmsHTTPReqs = %d, want 2 (exact v3.13.23 count, 500 tokens / 256)", gotKMS)
+		}
+		got := getGot()
+		if len(got) != numMocks {
+			t.Fatalf("received %d mysql mocks, want %d", len(got), numMocks)
+		}
+		for i, m := range got {
+			pkt, ok := m.Spec.MySQLRequests[0].Message.(*mysql.HandshakeResponse41Packet)
+			if !ok {
+				t.Fatalf("mock %d: unexpected message type %T", i, m.Spec.MySQLRequests[0].Message)
+			}
+			want := fmt.Sprintf("mysql-auth-plain-%06d", i)
+			if string(pkt.AuthResponse) != want {
+				t.Fatalf("mock %d AuthResponse = %q, want %q", i, string(pkt.AuthResponse), want)
+			}
+		}
+	})
+
+	t.Run("legacy_stream_500_mysql_logins_exact_kms_count", func(t *testing.T) {
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		kms := &mockKMSDecryptState{plainByToken: plainByToken}
+		wireReplayStylePrefetchAndMutate(t, idx.Payloads, kms)
+
+		srv, getGot := startReceivingAgentServer(t, false, true)
+		client := newInternalTestClient(t, srv.URL+"/agent")
+		if err := client.StoreMocks(context.Background(), idx.Filtered, idx.Unfiltered); err != nil {
+			t.Fatalf("StoreMocks(legacy mysql logins): %v", err)
+		}
+		if gotPF := kms.prefetchCnt.Load(); gotPF != 1 {
+			t.Fatalf("legacy mysql logins prefetchCalls = %d, want 1", gotPF)
+		}
+		if gotKMS := kms.kmsHTTPReqs.Load(); gotKMS != 2 {
+			t.Fatalf("legacy mysql logins kmsHTTPReqs = %d, want 2", gotKMS)
+		}
+		if len(getGot()) != numMocks {
+			t.Fatalf("legacy received %d mocks, want %d", len(getGot()), numMocks)
+		}
+	})
+
+	t.Run("mysql_stmt_send_long_data_block_list_both_transports", func(t *testing.T) {
+		const nLong = 40
+		lDir, lPlain := buildSealedMySQLLongDataCorpus(t, nLong)
+		lRaw, err := os.ReadFile(filepath.Join(lDir, "test-set-0", "mocks.yaml"))
+		if err != nil {
+			t.Fatalf("read longdata mocks.yaml: %v", err)
+		}
+		if !bytes.Contains(lRaw, []byte("COM_STMT_SEND_LONG_DATA")) || bytes.Contains(lRaw, []byte("ENC:")) {
+			t.Fatalf("expected COM_STMT_SEND_LONG_DATA block integer list without literal ENC:")
+		}
+		for _, batched := range []bool{true, false} {
+			name := "legacy"
+			if batched {
+				name = "batched"
+			}
+			t.Run(name, func(t *testing.T) {
+				ys := mockdb.New(zap.NewNop(), lDir, "mocks")
+				idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+				if err != nil {
+					t.Fatalf("IndexTestSetMocks: %v", err)
+				}
+				kms := &mockKMSDecryptState{plainByToken: lPlain}
+				wireReplayStylePrefetchAndMutate(t, idx.Payloads, kms)
+
+				srv, getGot := startReceivingAgentServer(t, batched, true)
+				client := newInternalTestClient(t, srv.URL+"/agent")
+				if err := client.StoreMocks(context.Background(), idx.Filtered, idx.Unfiltered); err != nil {
+					t.Fatalf("StoreMocks(longdata %s): %v", name, err)
+				}
+				if gotPF := kms.prefetchCnt.Load(); gotPF != 1 {
+					t.Fatalf("longdata (%s) prefetchCalls = %d, want 1", name, gotPF)
+				}
+				if gotKMS := kms.kmsHTTPReqs.Load(); gotKMS != 1 {
+					t.Fatalf("longdata (%s) kmsHTTPReqs = %d, want 1 (all 40 batched)", name, gotKMS)
+				}
+				got := getGot()
+				if len(got) != nLong {
+					t.Fatalf("longdata (%s) received %d mocks, want %d", name, len(got), nLong)
+				}
+				for i, m := range got {
+					pkt, ok := m.Spec.MySQLRequests[0].Message.(*mysql.StmtSendLongDataPacket)
+					if !ok {
+						t.Fatalf("mock %d: unexpected type %T", i, m.Spec.MySQLRequests[0].Message)
+					}
+					want := fmt.Sprintf("mysql-longdata-plain-%06d", i)
+					if string(pkt.Data) != want {
+						t.Fatalf("mock %d Data = %q, want %q", i, string(pkt.Data), want)
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestStoreMocksBatched_PrefetchFailureNamesFirstMockAndCutFileWording verifies
+// that an unsealed batch whose nil prefetch fails (e.g. KMS already down) names
+// the first on-disk mock in MockPayloadRefusal, and a cut mock file preserves
+// the "failed to read back mock" error wording.
+func TestStoreMocksBatched_PrefetchFailureNamesFirstMockAndCutFileWording(t *testing.T) {
+	dir, _ := buildMongoYAMLCorpus(t, 12)
+
+	t.Run("unsealed_prefetch_error_names_first_mock", func(t *testing.T) {
+		ys := mockdb.New(zap.NewNop(), dir, "mocks")
+		idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		all := append(append([]*models.Mock(nil), idx.Filtered...), idx.Unfiltered...)
+		if len(all) == 0 {
+			t.Fatalf("expected non-empty indexed mocks")
+		}
+		wantFirst := all[0].Name
+		bmSrc := idx.Payloads.(models.BatchPayloadMutatorSource)
+		bmSrc.SetBatchPayloadMutator(func(_ context.Context, _ []*models.Mock) error {
+			return errors.New("kms down")
+		})
+		pfSrc := idx.Payloads.(models.BatchPayloadPrefetcherSource)
+		pfSrc.SetBatchPayloadPrefetcher(func(_ context.Context, _ []*models.Mock) error {
+			return errors.New("kms down")
+		})
+
+		_, err = models.PrepareBatchForWindowedHydration(context.Background(), all)
+		var ref *models.MockPayloadRefusal
+		if !errors.As(err, &ref) {
+			t.Fatalf("expected MockPayloadRefusal, got %v", err)
+		}
+		if ref.Mock != wantFirst {
+			t.Fatalf("MockPayloadRefusal.Mock = %q, want first mock %q", ref.Mock, wantFirst)
+		}
+	})
+
+	t.Run("cut_file_preserves_read_back_wording", func(t *testing.T) {
+		cutDir, _ := buildMongoYAMLCorpus(t, 4)
+		ys := mockdb.New(zap.NewNop(), cutDir, "mocks")
+		idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+		if err != nil {
+			t.Fatalf("IndexTestSetMocks: %v", err)
+		}
+		all := append(append([]*models.Mock(nil), idx.Filtered...), idx.Unfiltered...)
+		// Truncate mocks.yaml in place (same inode) so ReadAt hits UnexpectedEOF.
+		mocksPath := filepath.Join(cutDir, "test-set-0", "mocks.yaml")
+		if err := os.Truncate(mocksPath, 32); err != nil {
+			t.Fatalf("truncate mocks.yaml: %v", err)
+		}
+		scanner := idx.Payloads.(models.BatchDocumentScanner)
+		bmSrc := idx.Payloads.(models.BatchPayloadMutatorSource)
+		bmSrc.SetBatchPayloadMutator(func(_ context.Context, _ []*models.Mock) error { return nil })
+		pfSrc := idx.Payloads.(models.BatchPayloadPrefetcherSource)
+		pfSrc.SetBatchPayloadPrefetcher(func(_ context.Context, _ []*models.Mock) error { return nil })
+		_ = scanner
+		_, err = models.PrepareBatchForWindowedHydration(context.Background(), all)
+		if err == nil {
+			t.Fatalf("expected error on truncated mock file, got nil")
+		}
+		if !strings.Contains(err.Error(), "failed to read back mock") {
+			t.Fatalf("cut-file error = %q, want substring %q", err.Error(), "failed to read back mock")
+		}
+	})
+}
+
+// TestStoreMocksBatched_30K_WithPrefetcherWired exercises the full 30,000-mock
+// batched upload with a replay-style BatchPayloadPrefetcher wired so
+// PrepareBatchForWindowedHydration scans raw bytes and streams 256 KiB windows.
+func TestStoreMocksBatched_30K_WithPrefetcherWired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping 30K prefetcher-wired upload in short mode")
+	}
+	const numMocks = 30000
+	dir, _ := buildMongoYAMLCorpus(t, numMocks)
+	ys := mockdb.New(zap.NewNop(), dir, "mocks")
+	idx, err := ys.IndexTestSetMocks(context.Background(), "test-set-0", time.Time{}, time.Time{}, nil, nil)
+	if err != nil {
+		t.Fatalf("IndexTestSetMocks(30k): %v", err)
+	}
+	kms := &mockKMSDecryptState{plainByToken: map[string]string{}}
+	wireReplayStylePrefetchAndMutate(t, idx.Payloads, kms)
+
+	var wireBytes atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/agent/health":
+			w.Header().Set("Accept-Encoding", models.MockStreamEncodingZstd)
+			w.Header().Set(models.StoreMocksProtocolHeader, models.StoreMocksProtocolBatchedV1)
+			w.Header().Set(models.AgentInstanceHeader, "inst-30k-pf")
+			w.WriteHeader(http.StatusOK)
+		case "/agent/storemocks/begin":
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-30k-pf")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBeginResp{IsSuccess: true, StagingID: "stg-30k-pf"})
+		case "/agent/storemocks/batch":
+			n, _ := io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			wireBytes.Add(n)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-30k-pf")
+			_ = json.NewEncoder(w).Encode(models.StoreMocksBatchResp{IsSuccess: true})
+		case "/agent/storemocks/commit":
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = r.Body.Close()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(models.AgentInstanceHeader, "inst-30k-pf")
+			_ = json.NewEncoder(w).Encode(models.AgentResp{IsSuccess: true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := newInternalTestClient(t, srv.URL+"/agent")
+	runtime.GC()
+	var baseMS runtime.MemStats
+	runtime.ReadMemStats(&baseMS)
+
+	var peakInuse, peakSys atomic.Uint64
+	peakInuse.Store(baseMS.HeapInuse)
+	peakSys.Store(baseMS.Sys)
+	stopSample := make(chan struct{})
+	doneSample := make(chan struct{})
+	go func() {
+		defer close(doneSample)
+		tk := time.NewTicker(2 * time.Millisecond)
+		defer tk.Stop()
+		var ms runtime.MemStats
+		for {
+			select {
+			case <-stopSample:
+				return
+			case <-tk.C:
+				runtime.ReadMemStats(&ms)
+				for cur := peakInuse.Load(); ms.HeapInuse > cur && !peakInuse.CompareAndSwap(cur, ms.HeapInuse); cur = peakInuse.Load() {
+				}
+				for cur := peakSys.Load(); ms.Sys > cur && !peakSys.CompareAndSwap(cur, ms.Sys); cur = peakSys.Load() {
+				}
+			}
+		}
+	}()
+
+	start := time.Now()
+	err = client.StoreMocks(context.Background(), idx.Filtered, idx.Unfiltered)
+	elapsed := time.Since(start)
+	close(stopSample)
+	<-doneSample
+	if err != nil {
+		t.Fatalf("StoreMocks(30k prefetcher-wired): %v", err)
+	}
+	if gotKMS := kms.kmsHTTPReqs.Load(); gotKMS != 0 {
+		t.Fatalf("unsealed 30k kmsHTTPReqs = %d, want 0", gotKMS)
+	}
+	if gotPF := kms.prefetchCnt.Load(); gotPF == 0 {
+		t.Fatalf("expected >=1 batch prefetch calls, got 0")
+	}
+	inuseJumpMB := float64(peakInuse.Load()-baseMS.HeapInuse) / (1024 * 1024)
+	sysJumpMB := float64(peakSys.Load()-baseMS.Sys) / (1024 * 1024)
+	t.Logf("30K_PARTB_PREFETCH_WIRED elapsed=%s wireMB=%.2f prefetchCalls=%d baseInuseMB=%.1f peakInuseJumpMB=%.1f baseSysMB=%.1f peakSysJumpMB=%.1f",
+		elapsed.Round(time.Millisecond),
+		float64(wireBytes.Load())/(1024*1024),
+		kms.prefetchCnt.Load(),
+		float64(baseMS.HeapInuse)/(1024*1024),
+		inuseJumpMB,
+		float64(baseMS.Sys)/(1024*1024),
+		sysJumpMB,
+	)
 }

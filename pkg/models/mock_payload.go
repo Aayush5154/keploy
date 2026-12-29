@@ -93,9 +93,11 @@ type BatchDocumentScanner interface {
 	BatchDocumentsContainAny(ctx context.Context, ats []PayloadAt, needles [][]byte) (bool, error)
 }
 
-// sealedTokenScanNeedles matches every wire representation of a sealed ENC:
-// token in YAML, JSON, URL/form-encoded strings, and base64-encoded binary
-// payloads (all three base64 byte alignments of "ENC:").
+// sealedTokenScanNeedles matches literal, URL-encoded, base64-encoded (all
+// three alignments of "ENC:"), hex-encoded, and YAML integer-list []byte
+// representations of sealed ENC: tokens, plus MySQL packet types whose YAML
+// encoder writes []byte fields as integer lists (HandshakeResponse41 flow
+// AuthResponse and COM_STMT_SEND_LONG_DATA block Data).
 var sealedTokenScanNeedles = [][]byte{
 	[]byte("ENC:"),
 	[]byte("ENC%3A"),
@@ -103,6 +105,11 @@ var sealedTokenScanNeedles = [][]byte{
 	[]byte("RU5DO"),
 	[]byte("VOQz"),
 	[]byte("FTkM6"),
+	[]byte("69, 78, 67, 58"),
+	[]byte("454e433a"),
+	[]byte("454E433A"),
+	[]byte("HandshakeResponse41"),
+	[]byte("COM_STMT_SEND_LONG_DATA"),
 }
 
 // PayloadAt is where a mock's document is in its file: the Length bytes from
@@ -997,7 +1004,11 @@ func PrepareBatchForWindowedHydration(ctx context.Context, mocks []*Mock) (bool,
 		return true, nil
 	}
 
-	var prefetches []BatchPayloadMutator
+	type namedPrefetch struct {
+		pf        BatchPayloadMutator
+		firstName string
+	}
+	var prefetches []namedPrefetch
 	for _, g := range groups {
 		bmSrc, hasBM := g.src.(BatchPayloadMutatorSource)
 		if !hasBM || bmSrc.BatchPayloadMutator() == nil {
@@ -1022,16 +1033,16 @@ func PrepareBatchForWindowedHydration(ctx context.Context, mocks []*Mock) (bool,
 		if hasSealed {
 			return false, nil
 		}
-		prefetches = append(prefetches, pf)
+		prefetches = append(prefetches, namedPrefetch{pf: pf, firstName: g.ats[0].Name})
 	}
 
-	for _, pf := range prefetches {
-		if err := pf(ctx, nil); err != nil {
+	for _, p := range prefetches {
+		if err := p.pf(ctx, nil); err != nil {
 			var refusal *MockPayloadRefusal
 			if errors.As(err, &refusal) {
 				return false, err
 			}
-			return false, &MockPayloadRefusal{Err: err}
+			return false, &MockPayloadRefusal{Mock: p.firstName, Err: err}
 		}
 	}
 	return true, nil

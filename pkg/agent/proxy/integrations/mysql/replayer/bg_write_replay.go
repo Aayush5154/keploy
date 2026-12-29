@@ -73,23 +73,40 @@ type mysqlBgWriteBuildFlight struct {
 	done chan struct{}
 }
 
+type mysqlBareOKReceiptKey struct {
+	affectedRows uint64
+	info         string
+}
+
 type mysqlBgWriteShapeMeta struct {
-	allEqualOK  bool
-	allSameAuth bool
-	ref         *models.Mock
-	names       map[string]struct{}
-	firstVals   []string
-	firstParams []mysql.Parameter
-	varies      []bool
-	haveFirst   bool
+	count          int
+	allEqualOK     bool
+	allSameAuth    bool
+	ref            *models.Mock
+	refDB          string
+	refUser        string
+	refConn        string
+	names          map[string]struct{}
+	bareOKReceipts map[mysqlBareOKReceiptKey]struct{}
+	firstVals      []string
+	firstParams    []mysql.Parameter
+	varies         []bool
+	slotNoised     []bool
+	haveFirst      bool
+}
+
+type mysqlBgWriteShapeFlightKey struct {
+	setKey uint64
+	shape  mysqlBgWriteShapeKey
 }
 
 type mysqlBgWriteIndex struct {
 	mu          sync.Mutex
 	setKey      uint64
-	built       bool
+	builtAll    bool
+	builtShapes map[mysqlBgWriteShapeKey]bool
 	inFlight    map[uint64]*mysqlBgWriteBuildFlight
-	byShape     map[mysqlBgWriteShapeKey][]*models.Mock
+	shapeFlight map[mysqlBgWriteShapeFlightKey]*mysqlBgWriteBuildFlight
 	shapeMeta   map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta
 	bgWordSkels map[mysqlBgWriteShapeKey]map[string]struct{}
 	usedSeq     map[string]uint64
@@ -97,8 +114,8 @@ type mysqlBgWriteIndex struct {
 }
 
 func (idx *mysqlBgWriteIndex) resetLocked() {
-	idx.built = false
-	idx.byShape = nil
+	idx.builtAll = false
+	idx.builtShapes = nil
 	idx.shapeMeta = nil
 	idx.bgWordSkels = nil
 	idx.usedSeq = nil
@@ -109,7 +126,7 @@ func (idx *mysqlBgWriteIndex) resetLocked() {
 func (idx *mysqlBgWriteIndex) invalidateIfStale(target integrations.MockMemDb) bool {
 	curKey := mysqlNoticeSetKey(target)
 	idx.mu.Lock()
-	if !idx.built {
+	if !idx.builtAll && len(idx.builtShapes) == 0 {
 		idx.mu.Unlock()
 		return true
 	}
@@ -302,7 +319,328 @@ func noticeMySQLBgWriteShapeOnce(logger *zap.Logger, mockDb integrations.MockMem
 	}
 }
 
-func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integrations.MockMemDb, gate *strictGate) map[mysqlBgWriteShapeKey][]*models.Mock {
+func mysqlBgShapeColdKeys(reqType, liveSQL string) []string {
+	if liveSQL == "" {
+		return nil
+	}
+	id := sqlStatementIdentity(liveSQL)
+	if id == "" {
+		return nil
+	}
+	var keys []string
+	switch reqType {
+	case comQuery:
+		if masked := maskSQLLiterals(id); masked != "" {
+			keys = append(keys, mysqlShapeQueryKeyPrefix+masked)
+		}
+	case comStmtExecute:
+		if masked := maskSQLLiterals(id); masked != "" {
+			keys = append(keys, mysqlShapeExecKeyPrefix+foldKey(masked))
+		}
+		stmtFold := foldKey(id)
+		if stmtFold != "" {
+			keys = append(keys, keyExecute+stmtFold)
+		}
+	}
+	return keys
+}
+
+func updateMySQLBgWriteShapeMeta(meta *mysqlBgWriteShapeMeta, k mysqlBgWriteShapeKey, m *models.Mock) *mysqlBgWriteShapeMeta {
+	if m == nil {
+		return meta
+	}
+	if meta == nil {
+		meta = &mysqlBgWriteShapeMeta{
+			allSameAuth: true,
+			names:       make(map[string]struct{}, 4),
+		}
+	}
+	meta.count++
+	if m.Name != "" {
+		meta.names[m.Name] = struct{}{}
+	}
+	if okPkt, isOK := mysqlPureOKReceipt(m); isOK && okPkt != nil && okPkt.LastInsertID == 0 {
+		if meta.bareOKReceipts == nil {
+			meta.bareOKReceipts = make(map[mysqlBareOKReceiptKey]struct{}, 2)
+		}
+		meta.bareOKReceipts[mysqlBareOKReceiptKey{
+			affectedRows: okPkt.AffectedRows,
+			info:         okPkt.Info,
+		}] = struct{}{}
+	}
+	if meta.ref == nil {
+		meta.ref = m
+		meta.refDB = m.Spec.Metadata["database"]
+		meta.refUser = m.Spec.Metadata["user"]
+		meta.refConn = m.Spec.Metadata["connID"]
+		_, okRef := mysqlPureOKReceipt(m)
+		meta.allEqualOK = okRef
+	} else {
+		prevRef := meta.ref
+		if mysqlOutsideOrderLess(m, meta.ref) {
+			meta.ref = m
+		}
+		if meta.allEqualOK && !mysqlWriteAnswersEqualIgnoringReceipt(prevRef, m) {
+			meta.allEqualOK = false
+		}
+		sameConn := (meta.refDB != "" || meta.refUser != "") || m.Spec.Metadata["connID"] == meta.refConn
+		if meta.allSameAuth && (m.Spec.Metadata["database"] != meta.refDB || m.Spec.Metadata["user"] != meta.refUser || !sameConn) {
+			meta.allSameAuth = false
+		}
+	}
+	switch k.reqType {
+	case comQuery:
+		rs := extractQueryShape(queryMockSQL(m))
+		if rs != nil && rs.ok {
+			if !meta.haveFirst {
+				meta.firstVals = append([]string(nil), rs.literals...)
+				meta.varies = make([]bool, len(rs.literals))
+				meta.slotNoised = make([]bool, len(rs.literals))
+				meta.haveFirst = true
+			} else if len(rs.literals) == len(meta.firstVals) {
+				for j := range meta.firstVals {
+					if rs.literals[j] != meta.firstVals[j] {
+						meta.varies[j] = true
+					}
+				}
+			}
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for j := range meta.slotNoised {
+					if !meta.slotNoised[j] && mysqlMockSlotMarkedNoise(m, true, j) {
+						meta.slotNoised[j] = true
+					}
+				}
+			}
+		}
+	case comStmtExecute:
+		var expExec *mysql.StmtExecutePacket
+		for j := range m.Spec.MySQLRequests {
+			if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+				expExec = ep
+				break
+			}
+		}
+		if expExec != nil && len(expExec.Parameters) >= k.paramLen {
+			rp := expExec.Parameters[:k.paramLen]
+			if !meta.haveFirst {
+				meta.firstParams = append([]mysql.Parameter(nil), rp...)
+				meta.varies = make([]bool, len(rp))
+				meta.slotNoised = make([]bool, len(rp))
+				meta.haveFirst = true
+			} else {
+				for j := range meta.firstParams {
+					if !sameMySQLParamExact(rp[j], meta.firstParams[j], false) {
+						meta.varies[j] = true
+					}
+				}
+			}
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for j := range meta.slotNoised {
+					if !meta.slotNoised[j] && mysqlMockSlotMarkedNoise(m, false, j) {
+						meta.slotNoised[j] = true
+					}
+				}
+			}
+		}
+	}
+	return meta
+}
+
+func mysqlBgMockIsOutside(rootDb integrations.MockMemDb, tw integrations.TestWindows, hasTW bool, m *models.Mock, explicitlyUnowned bool) bool {
+	if m == nil || m.Kind != models.MySQL {
+		return false
+	}
+	if mysqlOutsideWriteBelongsToAnyTestSetWide(rootDb, m) {
+		return false
+	}
+	if !explicitlyUnowned {
+		inScope := m.Spec.Metadata["scope"] == "startup" || m.Spec.Metadata["scope"] == "worker" ||
+			integrations.IsWorkerScopeMock(rootDb, m.Name) || integrations.InBackground(rootDb, m.Name)
+		if !inScope {
+			if !hasTW || m.Spec.ReqTimestampMock.IsZero() {
+				return false
+			}
+			inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock)
+			if !known || inside {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ensureShapeBuilt populates compact metadata and word skeletons for targetKey
+// without retaining any []*models.Mock slices on idx. When the store supports
+// RangeRecordedSetByKeys it streams ONLY the recordings matching targetKey's
+// shape keys (skipping unrelated reads/shapes), falling back to a single
+// streaming full-set pass when key lookup is unavailable.
+func (idx *mysqlBgWriteIndex) ensureShapeBuilt(ctx context.Context, mockDb integrations.MockMemDb, gate *strictGate, targetKey mysqlBgWriteShapeKey, liveSQL string) (*mysqlBgWriteShapeMeta, map[string]struct{}) {
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	setKey := mysqlNoticeSetKey(rootDb)
+	cacheable := setKey != 0 && integrations.KeptGeneration(setKey)
+	coldKeys := mysqlBgShapeColdKeys(targetKey.reqType, liveSQL)
+
+	if len(coldKeys) > 0 {
+		sfKey := mysqlBgWriteShapeFlightKey{setKey: setKey, shape: targetKey}
+		var myFlight *mysqlBgWriteBuildFlight
+		for {
+			idx.mu.Lock()
+			sameSet := (setKey == 0 && idx.setKey == 0) || (cacheable && idx.setKey == setKey)
+			if sameSet && (idx.builtAll || idx.builtShapes[targetKey]) {
+				meta := idx.shapeMeta[targetKey]
+				skels := idx.bgWordSkels[targetKey]
+				idx.mu.Unlock()
+				return meta, skels
+			}
+			if cacheable {
+				if f, waiting := idx.shapeFlight[sfKey]; waiting {
+					idx.mu.Unlock()
+					if ctx == nil {
+						<-f.done
+					} else {
+						select {
+						case <-f.done:
+						case <-ctx.Done():
+							return nil, nil
+						}
+					}
+					continue
+				}
+				if idx.shapeFlight == nil {
+					idx.shapeFlight = make(map[mysqlBgWriteShapeFlightKey]*mysqlBgWriteBuildFlight, 4)
+				}
+				myFlight = &mysqlBgWriteBuildFlight{done: make(chan struct{})}
+				idx.shapeFlight[sfKey] = myFlight
+				idx.mu.Unlock()
+				break
+			}
+			idx.mu.Unlock()
+			break
+		}
+		if myFlight != nil {
+			defer func(fk mysqlBgWriteShapeFlightKey, fl *mysqlBgWriteBuildFlight) {
+				idx.mu.Lock()
+				if cur, ok := idx.shapeFlight[fk]; ok && cur == fl {
+					delete(idx.shapeFlight, fk)
+				}
+				close(fl.done)
+				idx.mu.Unlock()
+			}(sfKey, myFlight)
+		}
+
+		seenName := make(map[string]struct{}, 32)
+		seenPtr := make(map[*models.Mock]struct{}, 32)
+		tw, hasTW := rootDb.(integrations.TestWindows)
+		var meta *mysqlBgWriteShapeMeta
+		var skels map[string]struct{}
+		expectedLen := -1
+		if targetKey.reqType == comStmtExecute {
+			expectedLen = targetKey.paramLen
+		}
+		addOne := func(m *models.Mock, explicitlyUnowned bool) {
+			if m == nil || m.Kind != models.MySQL {
+				return
+			}
+			if _, dup := seenPtr[m]; dup {
+				return
+			}
+			seenPtr[m] = struct{}{}
+			if m.Name != "" {
+				if _, dup := seenName[m.Name]; dup {
+					return
+				}
+				seenName[m.Name] = struct{}{}
+			}
+			if !mysqlBgMockIsOutside(rootDb, tw, hasTW, m, explicitlyUnowned) {
+				return
+			}
+			k, ok := mysqlWriteShapeOfMock(m, gate)
+			if !ok || k != targetKey {
+				return
+			}
+			meta = updateMySQLBgWriteShapeMeta(meta, k, m)
+			if sk := mysqlWriteWordSkeletonMock(m, k.reqType, expectedLen); sk != "" {
+				if skels == nil {
+					skels = make(map[string]struct{}, 2)
+				}
+				skels[sk] = struct{}{}
+			}
+		}
+		for _, rec := range integrations.BackgroundRecordingsOf(rootDb, models.MySQL) {
+			addOne(rec.Mock, true)
+		}
+		for _, m := range integrations.Background(rootDb, models.MySQL) {
+			addOne(m, true)
+		}
+		for _, m := range integrations.SpentBackground(rootDb, models.MySQL) {
+			addOne(m, true)
+		}
+		usedIdx, keyErr := integrations.RangeRecordedSetByKeys(rootDb, models.MySQL, coldKeys, func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			if name != "" {
+				if _, dup := seenName[name]; dup {
+					return true
+				}
+				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+					return true
+				}
+			}
+			if m, err := load(); err == nil && m != nil {
+				addOne(m, false)
+			}
+			return true
+		})
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil
+		}
+		if usedIdx && keyErr == nil {
+			idx.mu.Lock()
+			if idx.setKey != setKey {
+				idx.resetLocked()
+			}
+			idx.setKey = setKey
+			if idx.builtShapes == nil {
+				idx.builtShapes = make(map[mysqlBgWriteShapeKey]bool, 4)
+			}
+			if idx.shapeMeta == nil {
+				idx.shapeMeta = make(map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta, 4)
+			}
+			if idx.bgWordSkels == nil {
+				idx.bgWordSkels = make(map[mysqlBgWriteShapeKey]map[string]struct{}, 4)
+			}
+			idx.builtShapes[targetKey] = true
+			if meta != nil {
+				idx.shapeMeta[targetKey] = meta
+			}
+			if len(skels) > 0 {
+				idx.bgWordSkels[targetKey] = skels
+			}
+			if idx.usedSeq == nil {
+				idx.usedSeq = make(map[string]uint64, 16)
+			}
+			idx.mu.Unlock()
+			if setKey != 0 {
+				idx.armWhenRestaged(mockDb, setKey)
+			}
+			return meta, skels
+		}
+	}
+
+	idx.ensureBuiltAll(ctx, mockDb, gate)
+	idx.mu.Lock()
+	meta := idx.shapeMeta[targetKey]
+	skels := idx.bgWordSkels[targetKey]
+	idx.mu.Unlock()
+	return meta, skels
+}
+
+func (idx *mysqlBgWriteIndex) ensureBuiltAll(ctx context.Context, mockDb integrations.MockMemDb, gate *strictGate) {
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
@@ -311,10 +649,9 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	cacheable := setKey != 0 && integrations.KeptGeneration(setKey)
 	for {
 		idx.mu.Lock()
-		if idx.built && ((setKey == 0 && idx.setKey == 0) || (cacheable && idx.setKey == setKey)) {
-			byShape := idx.byShape
+		if idx.builtAll && ((setKey == 0 && idx.setKey == 0) || (cacheable && idx.setKey == setKey)) {
 			idx.mu.Unlock()
-			return byShape
+			return
 		}
 		if cacheable {
 			if f, waiting := idx.inFlight[setKey]; waiting {
@@ -325,7 +662,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 					select {
 					case <-f.done:
 					case <-ctx.Done():
-						return nil
+						return
 					}
 				}
 				continue
@@ -351,7 +688,8 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 	seenName := make(map[string]struct{}, 32)
 	seenPtr := make(map[*models.Mock]struct{}, 32)
-	byShape := make(map[mysqlBgWriteShapeKey][]*models.Mock)
+	shapeMeta := make(map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta)
+	bgWordSkels := make(map[mysqlBgWriteShapeKey]map[string]struct{})
 	tw, hasTW := rootDb.(integrations.TestWindows)
 
 	addOutside := func(m *models.Mock, explicitlyUnowned bool) {
@@ -368,30 +706,26 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 			}
 			seenName[m.Name] = struct{}{}
 		}
-		if mysqlOutsideWriteBelongsToAnyTestSetWide(rootDb, m) {
+		if !mysqlBgMockIsOutside(rootDb, tw, hasTW, m, explicitlyUnowned) {
 			return
-		}
-		if !explicitlyUnowned {
-			// Require seeded recorded windows confirming the recording lies
-			// strictly outside every recorded test window, OR an explicit
-			// startup/worker scope marker.
-			inScope := m.Spec.Metadata["scope"] == "startup" || m.Spec.Metadata["scope"] == "worker" ||
-				integrations.IsWorkerScopeMock(rootDb, m.Name) || integrations.InBackground(rootDb, m.Name)
-			if !inScope {
-				if !hasTW || m.Spec.ReqTimestampMock.IsZero() {
-					return
-				}
-				inside, known := tw.InRecordedTestWindow(m.Spec.ReqTimestampMock)
-				if !known || inside {
-					return
-				}
-			}
 		}
 		key, ok := mysqlWriteShapeOfMock(m, gate)
 		if !ok {
 			return
 		}
-		byShape[key] = append(byShape[key], m)
+		shapeMeta[key] = updateMySQLBgWriteShapeMeta(shapeMeta[key], key, m)
+		expectedLen := -1
+		if key.reqType == comStmtExecute {
+			expectedLen = key.paramLen
+		}
+		if sk := mysqlWriteWordSkeletonMock(m, key.reqType, expectedLen); sk != "" {
+			set := bgWordSkels[key]
+			if set == nil {
+				set = make(map[string]struct{}, 2)
+				bgWordSkels[key] = set
+			}
+			set[sk] = struct{}{}
+		}
 	}
 
 	// 1. Explicit store-owned background/startup/worker recordings.
@@ -459,34 +793,7 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	}
 
 	if ctx != nil && ctx.Err() != nil {
-		return nil
-	}
-
-	bgWordSkels := make(map[mysqlBgWriteShapeKey]map[string]struct{}, len(byShape))
-	shapeMeta := make(map[mysqlBgWriteShapeKey]*mysqlBgWriteShapeMeta, len(byShape))
-	for k := range byShape {
-		list := byShape[k]
-		sort.SliceStable(list, func(i, j int) bool {
-			return mysqlOutsideOrderLess(list[i], list[j])
-		})
-		byShape[k] = list
-		expectedLen := -1
-		if k.reqType == comStmtExecute {
-			expectedLen = k.paramLen
-		}
-		for _, m := range list {
-			sk := mysqlWriteWordSkeletonMock(m, k.reqType, expectedLen)
-			if sk == "" {
-				continue
-			}
-			set := bgWordSkels[k]
-			if set == nil {
-				set = make(map[string]struct{}, 2)
-				bgWordSkels[k] = set
-			}
-			set[sk] = struct{}{}
-		}
-		shapeMeta[k] = buildMySQLBgWriteShapeMeta(k, list)
+		return
 	}
 
 	idx.mu.Lock()
@@ -495,10 +802,9 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 		idx.nextSeq = 0
 	}
 	idx.setKey = setKey
-	idx.byShape = byShape
 	idx.shapeMeta = shapeMeta
 	idx.bgWordSkels = bgWordSkels
-	idx.built = true
+	idx.builtAll = true
 	if idx.usedSeq == nil {
 		idx.usedSeq = make(map[string]uint64, 16)
 	}
@@ -506,111 +812,141 @@ func (idx *mysqlBgWriteIndex) ensureBuilt(ctx context.Context, mockDb integratio
 	if setKey != 0 {
 		idx.armWhenRestaged(mockDb, setKey)
 	}
-	return byShape
 }
 
-func (idx *mysqlBgWriteIndex) metaFor(key mysqlBgWriteShapeKey) *mysqlBgWriteShapeMeta {
-	idx.mu.Lock()
-	m := idx.shapeMeta[key]
-	idx.mu.Unlock()
-	return m
-}
-
-func buildMySQLBgWriteShapeMeta(k mysqlBgWriteShapeKey, list []*models.Mock) *mysqlBgWriteShapeMeta {
-	if len(list) == 0 {
-		return nil
+// collectOutsideMocksForShape transiently loads outside recordings matching
+// targetKey without caching []*models.Mock on idx.
+func (idx *mysqlBgWriteIndex) collectOutsideMocksForShape(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	gate *strictGate,
+	targetKey mysqlBgWriteShapeKey,
+	liveSQL string,
+) []*models.Mock {
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
 	}
-	ref := list[0]
-	names := make(map[string]struct{}, len(list))
-	for _, m := range list {
-		if m != nil && m.Name != "" {
-			names[m.Name] = struct{}{}
+	seenName := make(map[string]struct{}, 32)
+	seenPtr := make(map[*models.Mock]struct{}, 32)
+	tw, hasTW := rootDb.(integrations.TestWindows)
+	var out []*models.Mock
+	addOne := func(m *models.Mock, explicitlyUnowned bool) {
+		if m == nil || m.Kind != models.MySQL {
+			return
 		}
+		if _, dup := seenPtr[m]; dup {
+			return
+		}
+		seenPtr[m] = struct{}{}
+		if m.Name != "" {
+			if _, dup := seenName[m.Name]; dup {
+				return
+			}
+			seenName[m.Name] = struct{}{}
+		}
+		if !mysqlBgMockIsOutside(rootDb, tw, hasTW, m, explicitlyUnowned) {
+			return
+		}
+		k, ok := mysqlWriteShapeOfMock(m, gate)
+		if !ok || k != targetKey {
+			return
+		}
+		out = append(out, m)
 	}
-	meta := &mysqlBgWriteShapeMeta{
-		ref:         ref,
-		names:       names,
-		allSameAuth: true,
+	for _, rec := range integrations.BackgroundRecordingsOf(rootDb, models.MySQL) {
+		addOne(rec.Mock, true)
 	}
-	refDB := ref.Spec.Metadata["database"]
-	refUser := ref.Spec.Metadata["user"]
-	refConn := ref.Spec.Metadata["connID"]
-	_, okRef := mysqlPureOKReceipt(ref)
-	meta.allEqualOK = okRef
-	for i := 1; i < len(list); i++ {
-		if meta.allEqualOK && !mysqlWriteAnswersEqualIgnoringReceipt(ref, list[i]) {
-			meta.allEqualOK = false
-		}
-		if meta.allSameAuth && (list[i].Spec.Metadata["database"] != refDB || list[i].Spec.Metadata["user"] != refUser || list[i].Spec.Metadata["connID"] != refConn) {
-			meta.allSameAuth = false
-		}
-		if !meta.allEqualOK && !meta.allSameAuth {
-			break
-		}
+	for _, m := range integrations.Background(rootDb, models.MySQL) {
+		addOne(m, true)
 	}
-	allVary := func(varies []bool) bool {
-		for _, v := range varies {
-			if !v {
+	for _, m := range integrations.SpentBackground(rootDb, models.MySQL) {
+		addOne(m, true)
+	}
+	coldKeys := mysqlBgShapeColdKeys(targetKey.reqType, liveSQL)
+	usedIdx := false
+	if len(coldKeys) > 0 {
+		var keyErr error
+		usedIdx, keyErr = integrations.RangeRecordedSetByKeys(rootDb, models.MySQL, coldKeys, func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
 				return false
 			}
-		}
-		return len(varies) > 0
-	}
-	switch k.reqType {
-	case comQuery:
-		for _, m := range list {
-			rs := extractQueryShape(queryMockSQL(m))
-			if rs == nil || !rs.ok {
-				continue
-			}
-			if !meta.haveFirst {
-				meta.firstVals = append([]string(nil), rs.literals...)
-				meta.varies = make([]bool, len(rs.literals))
-				meta.haveFirst = true
-				continue
-			}
-			if len(rs.literals) != len(meta.firstVals) {
-				continue
-			}
-			for j := range meta.firstVals {
-				if rs.literals[j] != meta.firstVals[j] {
-					meta.varies[j] = true
+			if name != "" {
+				if _, dup := seenName[name]; dup {
+					return true
+				}
+				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+					return true
 				}
 			}
-			if allVary(meta.varies) {
-				break
+			if m, err := load(); err == nil && m != nil {
+				addOne(m, false)
 			}
-		}
-	case comStmtExecute:
-		for _, m := range list {
-			var expExec *mysql.StmtExecutePacket
-			for j := range m.Spec.MySQLRequests {
-				if ep, ok := m.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
-					expExec = ep
-					break
-				}
-			}
-			if expExec == nil || len(expExec.Parameters) < k.paramLen {
-				continue
-			}
-			rp := expExec.Parameters[:k.paramLen]
-			if !meta.haveFirst {
-				meta.firstParams = append([]mysql.Parameter(nil), rp...)
-				meta.varies = make([]bool, len(rp))
-				meta.haveFirst = true
-				continue
-			}
-			for j := range meta.firstParams {
-				if !sameMySQLParamExact(rp[j], meta.firstParams[j], false) {
-					meta.varies[j] = true
-				}
-			}
-			if allVary(meta.varies) {
-				break
-			}
+			return true
+		})
+		if keyErr != nil {
+			usedIdx = false
 		}
 	}
-	return meta
+	if !usedIdx {
+		visitedSet := false
+		var seenRangeNames map[string]struct{}
+		whole, rangeErr := integrations.RangeRecordedSetRequestsOnly(rootDb, models.MySQL, func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			visitedSet = true
+			if name != "" {
+				if _, dup := seenName[name]; dup {
+					return true
+				}
+				if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+					!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+					return true
+				}
+			}
+			if m, err := load(); err == nil && m != nil {
+				if name != "" {
+					if seenRangeNames == nil {
+						seenRangeNames = make(map[string]struct{}, 16)
+					}
+					seenRangeNames[name] = struct{}{}
+				}
+				addOne(m, false)
+			}
+			return true
+		})
+		if !visitedSet || (rangeErr == nil && !whole) {
+			_, _ = integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(name string, load func() (*models.Mock, error)) bool {
+				if ctx != nil && ctx.Err() != nil {
+					return false
+				}
+				if name != "" {
+					if _, dup := seenName[name]; dup {
+						return true
+					}
+					if seenRangeNames != nil {
+						if _, already := seenRangeNames[name]; already {
+							return true
+						}
+					}
+					if inPool, known := integrations.InPool(rootDb, &models.Mock{Name: name}); known && !inPool &&
+						!integrations.InBackground(rootDb, name) && !integrations.IsWorkerScopeMock(rootDb, name) {
+						return true
+					}
+				}
+				if m, err := load(); err == nil && m != nil && m.Kind == models.MySQL {
+					addOne(m, false)
+				}
+				return true
+			})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return mysqlOutsideOrderLess(out[i], out[j])
+	})
+	return out
 }
 
 func (idx *mysqlBgWriteIndex) wordSkeletonsFor(
@@ -618,11 +954,9 @@ func (idx *mysqlBgWriteIndex) wordSkeletonsFor(
 	mockDb integrations.MockMemDb,
 	gate *strictGate,
 	key mysqlBgWriteShapeKey,
+	liveSQL string,
 ) map[string]struct{} {
-	idx.ensureBuilt(ctx, mockDb, gate)
-	idx.mu.Lock()
-	skels := idx.bgWordSkels[key]
-	idx.mu.Unlock()
+	_, skels := idx.ensureShapeBuilt(ctx, mockDb, gate, key, liveSQL)
 	return skels
 }
 
@@ -631,9 +965,26 @@ func (idx *mysqlBgWriteIndex) hasShape(
 	mockDb integrations.MockMemDb,
 	gate *strictGate,
 	key mysqlBgWriteShapeKey,
+	liveSQL string,
 ) bool {
-	byShape := idx.ensureBuilt(ctx, mockDb, gate)
-	return len(byShape[key]) > 0
+	meta, _ := idx.ensureShapeBuilt(ctx, mockDb, gate, key, liveSQL)
+	return meta != nil && meta.count > 0
+}
+
+func (idx *mysqlBgWriteIndex) hasBareOKReceipt(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	key mysqlBgWriteShapeKey,
+	liveSQL string,
+	affectedRows uint64,
+	info string,
+) bool {
+	meta, _ := idx.ensureShapeBuilt(ctx, mockDb, nil, key, liveSQL)
+	if meta == nil || len(meta.bareOKReceipts) == 0 {
+		return false
+	}
+	_, ok := meta.bareOKReceipts[mysqlBareOKReceiptKey{affectedRows: affectedRows, info: info}]
+	return ok
 }
 
 // mysqlBgWriteSlotDiffAllowed reports whether a differing literal or parameter
@@ -651,6 +1002,7 @@ func mysqlBgWriteSlotDiffAllowed(
 	role mysqlOutsideSlotRole,
 	hasEqualFixedAnchor bool,
 	varies bool,
+	slotNoised bool,
 	recVal string,
 	liveVal string,
 ) bool {
@@ -659,6 +1011,9 @@ func mysqlBgWriteSlotDiffAllowed(
 	}
 	if mysqlLiveValueKnownFromInbound(mockDb, baseOpts, liveVal) {
 		return false
+	}
+	if slotNoised {
+		return true
 	}
 	cOpts := baseOpts
 	if ref != nil {
@@ -674,12 +1029,25 @@ func mysqlBgWriteSlotDiffAllowed(
 	validClockPair := bothClockForm && ((!recPlainDigits && !livePlainDigits) ||
 		(integrations.IsOutsideOwnerClockValue(recVal, cOpts.RecordedAt) && integrations.IsOutsideOwnerClockValue(liveVal, cOpts.Now)))
 	if validClockPair && !cOpts.Now.IsZero() && !cOpts.RecordedAt.IsZero() &&
-		!mysqlFrozenClockWriteTick(recVal, liveVal, cOpts.RecordedAt) &&
+		!mysqlAdmitLockTableClockTick(ref, "", colName, recVal, liveVal, cOpts) &&
 		dynamicval.OutsideToInsideClockMismatchWithOptions(recVal, cOpts.RecordedAt, liveVal, cOpts.Now, cOpts) {
 		return false
 	}
 	if !varies {
-		return validClockPair
+		if validClockPair {
+			return true
+		}
+		if looksLikeMySQLUUID36(recVal) != looksLikeMySQLUUID36(liveVal) {
+			return false
+		}
+		qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(ref)), colName)
+		admitOpts := cOpts
+		admitOpts.FieldName = qField
+		if !integrations.IsLockNameField(colName) &&
+			dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, recVal, liveVal, admitOpts) {
+			return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.OutsideRecordingWriteRefuse)
+		}
+		return false
 	}
 	if validClockPair {
 		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindTimestamp, false, true, integrations.OutsideRecordingWriteRefuse)
@@ -687,6 +1055,12 @@ func mysqlBgWriteSlotDiffAllowed(
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(colName, recVal, liveVal, cOpts)
 	if verdict == dynamicval.VerdictAppMinted {
 		return mysqlOutsideChangedAllowed(mockDb, ref, verdict, kind, false, true, integrations.OutsideRecordingWriteRefuse)
+	}
+	qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(ref)), colName)
+	admitOpts := cOpts
+	admitOpts.FieldName = qField
+	if dynamicval.AdmitBareReceiptWriteDiffWithOptions(qField, recVal, liveVal, admitOpts) {
+		return mysqlOutsideChangedAllowed(mockDb, ref, dynamicval.VerdictAppMinted, dynamicval.KindID, false, true, integrations.OutsideRecordingWriteRefuse)
 	}
 	if role == mysqlSlotRolePayload && hasEqualFixedAnchor && !isMySQLRowKeyColumnName(colName) &&
 		((isMySQLPlainNumber(recVal) && isMySQLPlainNumber(liveVal)) ||
@@ -708,10 +1082,58 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 	firstVals []string,
 	firstParams []mysql.Parameter,
 	varies []bool,
+	slotNoised []bool,
+	cands []*models.Mock,
 	haveFirst bool,
 ) bool {
 	if req.Header == nil || !haveFirst {
 		return true
+	}
+	var shapeNoise map[string][]string
+	switch req.Header.Type {
+	case comQuery:
+		if id := sqlStatementIdentity(liveSQL); id != "" {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comQuery, maskSQLLiterals(id), cands)
+		}
+	case comStmtExecute:
+		if liveSQL != "" {
+			shapeNoise = lookupMySQLShapeReqBodyNoise(mockDb, comStmtExecute, foldKey(liveSQL), cands)
+		}
+	}
+	isSlotNoised := func(isQuery bool, k int) bool {
+		if k < len(slotNoised) && slotNoised[k] {
+			return true
+		}
+		if len(shapeNoise) > 0 {
+			idx := strconv.Itoa(k)
+			if isQuery {
+				if _, ok := shapeNoise["body.query.literals."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["query.literals."+idx]; ok {
+					return true
+				}
+			} else {
+				if _, ok := shapeNoise["body.params."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["params."+idx]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["body.parameters."+idx+".value"]; ok {
+					return true
+				}
+				if _, ok := shapeNoise["parameters."+idx+".value"]; ok {
+					return true
+				}
+			}
+		}
+		for _, cm := range cands {
+			if cm != nil && len(cm.Spec.ReqBodyNoise) > 0 && mysqlMockSlotMarkedNoise(cm, isQuery, k) {
+				return true
+			}
+		}
+		return false
 	}
 	var baseOpts dynamicval.Options
 	baseOptsReady := false
@@ -778,7 +1200,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(true, k), urv, ulv) {
 				return false
 			}
 		}
@@ -822,7 +1244,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(false, k), rs, ls) {
 				return false
 			}
 		}
@@ -848,19 +1270,12 @@ func mysqlBgWriteFixedSlotsFit(
 	liveSQL string,
 	liveStatementParams int,
 	outside []*models.Mock,
+	cands []*models.Mock,
 ) bool {
 	if len(outside) < 2 || req.Header == nil {
 		return false
 	}
 	ref := outside[0]
-	allVary := func(varies []bool) bool {
-		for _, v := range varies {
-			if !v {
-				return false
-			}
-		}
-		return len(varies) > 0
-	}
 	switch req.Header.Type {
 	case comQuery:
 		liveShape := extractQueryShape(liveSQL)
@@ -873,6 +1288,7 @@ func mysqlBgWriteFixedSlotsFit(
 		}
 		firstVals := make([]string, n)
 		varies := make([]bool, n)
+		slotNoised := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			rs := extractQueryShape(queryMockSQL(m))
@@ -882,18 +1298,22 @@ func mysqlBgWriteFixedSlotsFit(
 			if !haveFirst {
 				copy(firstVals, rs.literals)
 				haveFirst = true
-				continue
-			}
-			for k := 0; k < n; k++ {
-				if rs.literals[k] != firstVals[k] {
-					varies[k] = true
+			} else {
+				for k := 0; k < n; k++ {
+					if rs.literals[k] != firstVals[k] {
+						varies[k] = true
+					}
 				}
 			}
-			if allVary(varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for k := 0; k < n; k++ {
+					if !slotNoised[k] && mysqlMockSlotMarkedNoise(m, true, k) {
+						slotNoised[k] = true
+					}
+				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, haveFirst)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, slotNoised, cands, haveFirst)
 
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
@@ -907,6 +1327,7 @@ func mysqlBgWriteFixedSlotsFit(
 		}
 		firstParams := make([]mysql.Parameter, n)
 		varies := make([]bool, n)
+		slotNoised := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			var expExec *mysql.StmtExecutePacket
@@ -926,18 +1347,22 @@ func mysqlBgWriteFixedSlotsFit(
 			if !haveFirst {
 				copy(firstParams, rp)
 				haveFirst = true
-				continue
-			}
-			for k := 0; k < n; k++ {
-				if !sameMySQLParamExact(rp[k], firstParams[k], false) {
-					varies[k] = true
+			} else {
+				for k := 0; k < n; k++ {
+					if !sameMySQLParamExact(rp[k], firstParams[k], false) {
+						varies[k] = true
+					}
 				}
 			}
-			if allVary(varies) {
-				break
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				for k := 0; k < n; k++ {
+					if !slotNoised[k] && mysqlMockSlotMarkedNoise(m, false, k) {
+						slotNoised[k] = true
+					}
+				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, haveFirst)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, slotNoised, cands, haveFirst)
 	}
 	return true
 }
@@ -969,15 +1394,13 @@ func pickMySQLInTestBackgroundWrite(
 	if idx == nil {
 		return nil, false
 	}
-	byShape := idx.ensureBuilt(ctx, mockDb, gate)
-	rawOutside := byShape[shapeKey]
-	shapeMeta := idx.metaFor(shapeKey)
+	shapeMeta, _ := idx.ensureShapeBuilt(ctx, mockDb, gate, shapeKey, liveSQL)
 
 	// Fast O(1) rejection on large homogeneous outside shapes: when every
 	// recording of this shape shares one DB/user and precomputed metadata
 	// already proves either non-equal answers or disallowed slot diffs (e.g.
 	// never-recorded numeric INSERTs), avoid walking thousands of mocks.
-	if len(rawOutside) >= 2 && shapeMeta != nil && shapeMeta.allSameAuth && (decodeCtx == nil || !decodeCtx.InTx) {
+	if shapeMeta != nil && shapeMeta.count >= 2 && shapeMeta.allSameAuth && (decodeCtx == nil || !decodeCtx.InTx) {
 		extraOutside := false
 		for _, m := range cands {
 			if m == nil || (testsOwn != nil && testsOwn(m)) {
@@ -997,10 +1420,17 @@ func pickMySQLInTestBackgroundWrite(
 			if !mysqlMockMatchesLiveWHO(mockDb, shapeMeta.ref, decodeCtx) || !shapeMeta.allEqualOK {
 				return nil, false
 			}
-			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.haveFirst) {
+			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, cands, shapeMeta.haveFirst) {
 				return nil, false
 			}
 		}
+	}
+
+	// Only load outside recordings for this single shape transiently when
+	// fast-reject did not decline (never pinned on idx).
+	var rawOutside []*models.Mock
+	if shapeMeta != nil && shapeMeta.count > 0 {
+		rawOutside = idx.collectOutsideMocksForShape(ctx, mockDb, gate, shapeKey, liveSQL)
 	}
 
 	// Also merge any explicitly outside recordings present in cands (defensive for
@@ -1026,6 +1456,7 @@ func pickMySQLInTestBackgroundWrite(
 		outside = append(outside, m)
 	}
 	var ownUnused []*models.Mock
+	var ownSameShape []*models.Mock
 	for _, m := range cands {
 		if m == nil || (len(m.Spec.MySQLResponses) != 1 && !m.HasSpilledResponse()) {
 			continue
@@ -1041,6 +1472,7 @@ func pickMySQLInTestBackgroundWrite(
 			continue
 		}
 		if testsOwn != nil && testsOwn(m) {
+			ownSameShape = append(ownSameShape, m)
 			if !isMySQLMockServedInReplay(mockDb, m.Name) {
 				ownUnused = append(ownUnused, m)
 			}
@@ -1075,7 +1507,7 @@ func pickMySQLInTestBackgroundWrite(
 			return nil, false
 		}
 	}
-	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside) {
+	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside, cands) {
 		return nil, false
 	}
 
@@ -1088,7 +1520,8 @@ func pickMySQLInTestBackgroundWrite(
 	}
 
 	// Order 1: Open test's own unused recording of this shape (must also carry
-	// the same receipt-equal answer).
+	// the same receipt-equal answer). Always try own-test recordings before the
+	// outside UUID repetition/in-list guard.
 	if len(ownUnused) > 0 {
 		sort.SliceStable(ownUnused, func(i, j int) bool {
 			return mysqlOutsideOrderLess(ownUnused[i], ownUnused[j])
@@ -1101,6 +1534,44 @@ func pickMySQLInTestBackgroundWrite(
 				}
 				emitNotice(hm)
 				return hm, true
+			}
+		}
+	}
+
+	// Defense-in-depth for small RAM shapes that reach pickMySQLInTestBackgroundWrite
+	// without ShapeBucketIndex: refuse never-recorded UUIDs in repeating columns or
+	// JSON lists on outside recordings.
+	if sbShapeKey, okSB := mysqlShapeBucketKeyForLive(req, liveSQL, liveStatementParams, false, false); okSB && sbShapeKey != "" {
+		wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, "open|disk")
+		if wMeta == nil {
+			wMeta = lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, "open|ram")
+		}
+		scope := mysqlShapeBucketScope{inOpenTest: true}
+		if wMeta == nil {
+			wrb := newMySQLWriteUUIDRepeatBuilder()
+			observeList := func(list []*models.Mock) {
+				for _, om := range list {
+					if om == nil {
+						continue
+					}
+					ex := extractMySQLShapeBucketRec(om, scope)
+					if ex.Undecided || len(ex.Slots) == 0 {
+						wrb.MarkIncomplete()
+					} else {
+						wrb.Observe(om, ex.Slots)
+					}
+				}
+			}
+			observeList(outside)
+			observeList(ownSameShape)
+			if wrb.recCount >= 1 {
+				wMeta = wrb.Finalize()
+			}
+		}
+		if wMeta != nil && wMeta.hasAnyGuard() {
+			if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
+				mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+				return nil, false
 			}
 		}
 	}
@@ -1231,8 +1702,11 @@ func tryMySQLInTestExactGapWrite(
 	if idx == nil {
 		return nil, false
 	}
-	byShape := idx.ensureBuilt(ctx, mockDb, nil)
-	cands := orderMySQLCandsByOwnAuth(mockDb, byShape[shapeKey], decodeCtx)
+	shapeMeta, _ := idx.ensureShapeBuilt(ctx, mockDb, nil, shapeKey, liveSQL)
+	if shapeMeta == nil || shapeMeta.count == 0 {
+		return nil, false
+	}
+	cands := orderMySQLCandsByOwnAuth(mockDb, idx.collectOutsideMocksForShape(ctx, mockDb, nil, shapeKey, liveSQL), decodeCtx)
 	for _, m := range cands {
 		if m == nil || (len(m.Spec.MySQLResponses) == 0 && !m.HasSpilledResponse()) || m.Name == "" {
 			continue
@@ -1240,13 +1714,14 @@ func tryMySQLInTestExactGapWrite(
 		if !isConsumablePerTestMock(m) {
 			continue
 		}
-		if !isMySQLOutsideChangedUsed(mockDb, m.Name) && !ownConsumedByOtherConn {
+		changedUsed := isMySQLOutsideChangedUsed(mockDb, m.Name)
+		if !changedUsed && !ownConsumedByOtherConn {
 			continue
 		}
 		if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 			continue
 		}
-		if isMySQLOutsideMockUsed(mockDb, m.Name) {
+		if isMySQLOutsideMockUsedOpt(mockDb, m.Name, changedUsed) {
 			continue
 		}
 		if !mysqlMockMatchesLiveWHO(mockDb, m, decodeCtx) {
@@ -1263,8 +1738,13 @@ func tryMySQLInTestExactGapWrite(
 		if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
 			continue
 		}
-		if !claimMySQLOutsideMock(mockDb, m.Name) {
+		if !claimMySQLOutsideMockOpt(mockDb, m.Name, changedUsed) {
 			continue
+		}
+		if hm.Name != "" {
+			if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+				_ = dbUsed.MarkMockAsUsed(*hm)
+			}
 		}
 		return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &hm.Spec.MySQLResponses[0], decodeCtx), true
 	}

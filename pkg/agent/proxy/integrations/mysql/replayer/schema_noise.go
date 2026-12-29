@@ -629,7 +629,7 @@ func (g *strictGate) recordedReading(mock *models.Mock) (bundle *mysql.PacketBun
 // and noise-index evaluation across hundreds of non-matching candidates.
 func (g *strictGate) mysqlZeroNoiseQuickExecParamMismatch(mock *models.Mock) bool {
 	if g.closestMock == "" || mock == nil ||
-		len(mock.Noise) > 0 || len(mock.Spec.ReqBodyNoise) > 0 ||
+		mysqlMockHasRequestMaskOrNoise(mock) ||
 		len(g.userBodyNoise) > 0 || len(g.shapeNoise()) > 0 || len(mock.Spec.Clocks) > 0 || len(mock.Spec.Variables) > 0 ||
 		g.comparesLegacy(mock) || g.live == nil || len(mock.Spec.MySQLRequests) != 1 {
 		return false
@@ -805,7 +805,7 @@ func (g *strictGate) allowsLiterals(mock *models.Mock) bool {
 	// already recorded (so miss diagnostics stay intact), and recSQL vs liveSQL
 	// differ directly inside an inline SQL literal.
 	if g.closestMock != "" && mock != nil &&
-		len(mock.Noise) == 0 && len(mock.Spec.ReqBodyNoise) == 0 &&
+		!mysqlMockHasRequestMaskOrNoise(mock) &&
 		len(g.userBodyNoise) == 0 && len(g.shapeNoise()) == 0 && len(mock.Spec.Clocks) == 0 && len(mock.Spec.Variables) == 0 &&
 		!g.comparesLegacy(mock) && g.live != nil && len(mock.Spec.MySQLRequests) == 1 {
 		if recQP, rOK := mock.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); rOK && recQP != nil {

@@ -895,6 +895,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
+	if !isDryMatch(ctx) && len(fits) > 1 && (own == nil || !own(fits[0])) {
+		isReadLookup := isReadOnlyOrLookupHTTPInput(input)
+		if isReadLookup || fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			fits = preferHTTPPresentPauseExactReads(mockDb, fits, !isReadLookup)
+		}
+	}
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
 	if uniformPlain && len(fits) > 1 {

@@ -1686,6 +1686,9 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// misses (for per-test @startup / worker: recordings not in the open
 		// test's narrowed view).
 		tryExactBackground := func(bctx context.Context, ownDiag *matchDiag, primaryPool []*models.Mock) (matched bool, served *models.Mock, diag *matchDiag, retry bool, err error) {
+			if ownDiag != nil && (ownDiag.outsidePauseRefused || ownDiag.shapeBucketRefused) {
+				return false, nil, ownDiag, false, nil
+			}
 			var bgAll []*models.Mock
 			var bgMocks []*models.Mock
 			if !integrations.ExactServing(mockDb) && !integrations.MockReplaySession(mockDb) && integrations.S12Background(mockDb) {
@@ -2326,11 +2329,24 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			combined = append(combined, perTestMocks...)
 			combined = append(combined, sessionMocks...)
 		}
-		// Less what a test kept for its repeats and is over with (skip when
-		// the shape-bucket index explicitly returned a repeatable outside
-		// lookup/read that already passed RefusesAnswer).
+		// Less what a test kept for its repeats and is over with (when the
+		// shape-bucket index explicitly returned a repeatable outside lookup/read,
+		// keep repeatable outside mocks while still dropping spent open-test own
+		// mocks so open tests consume their own rows once and fall cleanly onto
+		// matching repeatable outside mocks).
 		if !preBucketRepeatableRead {
 			combined = integrations.WithoutSpent(mockDb, combined)
+		} else {
+			filtered := make([]*models.Mock, 0, len(combined))
+			for _, m := range combined {
+				if m != nil && integrations.OwnedByOpenTest(mockDb, m) {
+					if len(integrations.WithoutSpent(mockDb, []*models.Mock{m})) == 0 {
+						continue
+					}
+				}
+				filtered = append(filtered, m)
+			}
+			combined = filtered
 		}
 		if !openOnly && !refusedOnly && shouldHoldOpenAtStopRearmFor(input, combined, headerNoise, exactMatch) {
 			return false, nil, nil, nil
@@ -2677,7 +2693,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 						diagBg.strictSchemaCandidate = true
 					}
 				}
-				if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+				if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || (diagBg.answered == nil && !diagBg.outsidePauseRefused && !diagBg.shapeBucketRefused)) {
 					if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
 						return true, wrapped, nil, nil
 					}
@@ -2761,7 +2777,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 			if retryBg {
 				continue
 			}
-			if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+			if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || (diagBg.answered == nil && !diagBg.outsidePauseRefused && !diagBg.shapeBucketRefused)) {
 				if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
 					return true, wrapped, nil, nil
 				}
@@ -2899,7 +2915,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		if retryBg {
 			continue
 		}
-		if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || diagBg.answered == nil) {
+		if !okBg && errBg == nil && !openOnly && !refusedOnly && !fallbackOnly && (diagBg == nil || (diagBg.answered == nil && !diagBg.outsidePauseRefused && !diagBg.shapeBucketRefused)) {
 			if wrapped, okWrap := h.tryHTTPOutsideLockRenewalWrap(matchCtx, input, mockDb, exactMatch, strict, headerNoise, userBodyNoise, urlNoise); okWrap {
 				return true, wrapped, nil, nil
 			}
@@ -5405,7 +5421,8 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			}
 		}
 	}
-	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact && !isBucketRepeatableRead(ctx) {
+	if outsideCall && isNarrowOutsideHTTPWrite(input) && idVaried && !laxExact && !isBucketRepeatableRead(ctx) &&
+		(!isReadOnlyOrLookupHTTPInput(input) || len(h.byteEqualBodyMatches(input.body, schemaMatched)) == 0) {
 		strictN := h.newStrictNoiseFor(ctx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 		liveDest := liveDestination(ctx, input)
 		rawOutsideCands := schemaMatched
@@ -5648,6 +5665,15 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 		}
 	}
 	if ok {
+		isReadLookup := isReadOnlyOrLookupHTTPInput(input)
+		if exactByteGroup && !headerTolerated &&
+			(isReadLookup || (bestMatch != nil && bestMatch.TestModeInfo.Consume == models.ConsumeCursorSaturate)) &&
+			len(schemaMatched) > 1 && (own == nil || !own(schemaMatched[0])) {
+			if cur := preferHTTPPresentPauseExactReads(mockDb, schemaMatched, !isReadLookup); len(cur) < len(schemaMatched) {
+				schemaMatched = cur
+				bestMatch = cur[0]
+			}
+		}
 		var commitCursor func()
 		isReadOnlyExact := input.method == http.MethodGet || input.method == http.MethodHead || (bestMatch != nil && isReadOnlyHTTPMock(bestMatch))
 		if maskedExactBodySignIn {

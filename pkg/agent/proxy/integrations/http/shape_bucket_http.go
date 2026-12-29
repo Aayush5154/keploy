@@ -1823,20 +1823,34 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 
 	buildStreamFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
 		resetBuiltUndecided()
-		if err := streamFn(sctx, visit); err != nil {
+		stoppedEarly := false
+		if err := streamFn(sctx, func(m *models.Mock) bool {
+			if !visit(m) {
+				stoppedEarly = true
+				return false
+			}
+			return true
+		}); err != nil {
 			return err
 		}
-		if sctx.Err() == nil {
+		if sctx.Err() == nil && !stoppedEarly {
 			publishBuiltUndecided()
 		}
 		return nil
 	}
 	buildStreamResidentFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
 		resetBuiltUndecided()
-		if err := streamResidentFn(sctx, visit); err != nil {
+		stoppedEarly := false
+		if err := streamResidentFn(sctx, func(m *models.Mock) bool {
+			if !visit(m) {
+				stoppedEarly = true
+				return false
+			}
+			return true
+		}); err != nil {
 			return err
 		}
-		if sctx.Err() == nil {
+		if sctx.Err() == nil && !stoppedEarly {
 			publishBuiltUndecided()
 		}
 		return nil
@@ -2904,7 +2918,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				}
 				return nil, last
 			}
-			if !idx.AllAnswersEqual && outsideTest && hasPause && curPause > 0 {
+			if !idx.AllAnswersEqual && !beforeFirst && !integrations.MockReplaySession(mockDb) && hasPause && curPause > 0 {
 				if mCur, lastCur := pickDecidedRead(true); mCur != nil {
 					if !integrations.IsRecordingUsed(mockDb, mCur) {
 						return httpBucketNarrowed, []*models.Mock{mCur}, ""
@@ -3016,10 +3030,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				)
 				return picked, lastUsedSaturate, cRes, cErr
 			}
-			// Audit 7: when differing answers span multiple pauses, try the
-			// present pause first (skipping used recordings) before falling
-			// back to all visible pauses in recorded order.
-			if !spec.isWrite && !idx.AllAnswersEqual && outsideTest && hasPause && curPause > 0 {
+			// Prefer the present pause first (both between tests and with a
+			// test open, skipping used recordings and saturating within the
+			// pause) before falling back to all visible pauses in recorded order.
+			if !spec.isWrite && !idx.AllAnswersEqual && !beforeFirst && !integrations.MockReplaySession(mockDb) && hasPause && curPause > 0 {
 				pickedCur, lastCur, cResCur, cErrCur := runReadWindow(true)
 				if cErrCur == nil && cResCur.Won && pickedCur != nil {
 					if !integrations.IsRecordingUsed(mockDb, pickedCur) {
@@ -3293,6 +3307,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return httpBucketFallback, nil, ""
 	}
 	if !spec.isWrite && len(narrowed) > 1 {
+		narrowed = preferHTTPPresentPauseExactReads(mockDb, narrowed, false)
 		var unusedSat []*models.Mock
 		var lastUsedSat *models.Mock
 		stepByUsed := !idx.AllAnswersEqual
@@ -3476,7 +3491,40 @@ type httpArrayRouteIndex struct {
 	specialOverflow          bool
 	specialMocksMu           sync.Mutex
 	specialMocksLoaded       bool
+	specialMocksLoading      bool
+	specialMocksDone         chan struct{}
 	specialMocks             []*models.Mock
+}
+
+// preferHTTPPresentPauseExactReads narrows an exact-read candidate slice to
+// recordings from the present pause when one exists, preserving recorded order
+// and within-pause saturation; returns cands unchanged when beforeFirst,
+// curPause <= 0, MockReplaySession is active, or the present pause has zero
+// recordings (never "present pause only").
+func preferHTTPPresentPauseExactReads(mockDb integrations.MockMemDb, cands []*models.Mock, unusedOnly bool) []*models.Mock {
+	if len(cands) <= 1 || integrations.MockReplaySession(mockDb) || isHTTPBeforeFirstTest(mockDb) {
+		return cands
+	}
+	curP, schedP, hasP := integrations.CurrentPauseIndex(mockDb)
+	if !hasP || schedP == nil || curP <= 0 {
+		return cands
+	}
+	var cur []*models.Mock
+	for _, m := range cands {
+		if m == nil {
+			continue
+		}
+		if unusedOnly && integrations.IsRecordingUsed(mockDb, m) {
+			continue
+		}
+		if rp, placed := integrations.RecordingPauseIndex(schedP, m); !placed || rp == curP {
+			cur = append(cur, m)
+		}
+	}
+	if len(cur) > 0 {
+		return cur
+	}
+	return cands
 }
 
 // httpArrayMockIsReusable reports whether a disk-hydrated or resident mock is
@@ -4673,63 +4721,109 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		_, routeCached = idxCache.entries[routeKey]
 		idxCache.mu.Unlock()
 	}
-	if !routeCached && (outsideTest || len(fallbackOwn) == 0) {
-		if bodyWinKey := httpWindowExactBodyKeyBytes(input.method, livePath, input.body); bodyWinKey != "" &&
-			!integrations.HasDeferredGiantCohort(rootDb, models.HTTP, bodyWinKey) {
-			var exactHit *models.Mock
-			var exactPreRes string
-			var exactRepeatable bool
-			var spentExact *models.Mock
-			probed, pErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.HTTP, []string{bodyWinKey}, func(_ string, load func() (*models.Mock, error)) bool {
-				m, lErr := load()
-				if lErr != nil || m == nil || m.Spec.HTTPReq == nil || m.Name == "" {
+	probeExactBodyDisk := func() (httpShapeBucketOutcome, []*models.Mock, string, bool) {
+		bodyWinKey := httpWindowExactBodyKeyBytes(input.method, livePath, input.body)
+		if bodyWinKey == "" || integrations.HasDeferredGiantCohort(rootDb, models.HTTP, bodyWinKey) {
+			return httpBucketFallback, nil, "", false
+		}
+		preferCurPause := !beforeFirst && !integrations.MockReplaySession(mockDb) && arrHasPause && arrSched != nil && arrCurPause > 0
+		var exactHit, fallbackHit *models.Mock
+		var exactPreRes, fallbackPreRes string
+		var exactRepeatable, fallbackRepeatable bool
+		var spentCur, spentAny *models.Mock
+		probed, pErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.HTTP, []string{bodyWinKey}, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lErr := load()
+			if lErr != nil || m == nil || m.Spec.HTTPReq == nil || m.Name == "" {
+				return true
+			}
+			if !httpMockIsOutsideForBucket(rootDb, m) || !routeSameEndpoint(m) {
+				return true
+			}
+			if strings.TrimSpace(m.Spec.HTTPReq.Body) != liveTrimmedStr {
+				return true
+			}
+			if !arrMetaFits(m) || !arrPauseVisible(m, true) {
+				return true
+			}
+			inCurPause := false
+			if preferCurPause {
+				if rp, placed := integrations.RecordingPauseIndex(arrSched, m); !placed || rp == arrCurPause {
+					inCurPause = true
+				}
+			}
+			reusableExact := !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse
+			if !reusableExact {
+				usedOrRes := integrations.IsRecordingUsed(mockDb, m) ||
+					(isWrite && ((wClaims != nil && wClaims.isReserved(m.Name)) || (outClaims != nil && outClaims.isReserved(m.Name))))
+				if usedOrRes {
+					if !integrations.OwnedByOpenTest(mockDb, m) && (m.TestModeInfo.Lifetime == models.LifetimeSession || m.TestModeInfo.Consume == models.ConsumeCursorSaturate) {
+						if inCurPause {
+							spentCur = m
+						}
+						spentAny = m
+					}
 					return true
 				}
-				if !httpMockIsOutsideForBucket(rootDb, m) || !routeSameEndpoint(m) {
-					return true
-				}
-				if strings.TrimSpace(m.Spec.HTTPReq.Body) != liveTrimmedStr {
-					return true
-				}
-				if !arrMetaFits(m) || !arrPauseVisible(m, true) {
-					return true
-				}
-				reusableExact := !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse
-				if !reusableExact {
-					usedOrRes := integrations.IsRecordingUsed(mockDb, m) ||
-						(isWrite && ((wClaims != nil && wClaims.isReserved(m.Name)) || (outClaims != nil && outClaims.isReserved(m.Name))))
-					if usedOrRes {
+				if isWrite && wClaims != nil {
+					if !wClaims.tryReserve(m.Name) {
 						if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Lifetime == models.LifetimeSession {
-							spentExact = m
+							spentAny = m
 						}
 						return true
 					}
-					if isWrite && wClaims != nil {
-						if !wClaims.tryReserve(m.Name) {
-							if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Lifetime == models.LifetimeSession {
-								spentExact = m
-							}
-							return true
-						}
-						exactPreRes = m.Name
-					}
-				} else {
+					exactPreRes = m.Name
+				}
+			} else if preferCurPause {
+				if inCurPause {
+					exactHit = m
 					exactRepeatable = true
+					return false
 				}
-				exactHit = m
-				return false
-			})
-			if pErr == nil && probed {
-				if exactHit != nil {
-					if exactRepeatable {
-						return httpBucketNarrowedRepeatableRead, []*models.Mock{exactHit}, ""
-					}
-					return httpBucketNarrowed, []*models.Mock{exactHit}, exactPreRes
+				if fallbackHit == nil {
+					fallbackHit = m
+					fallbackRepeatable = true
 				}
-				if spentExact != nil {
-					return httpBucketNarrowedRepeatableRead, []*models.Mock{spentExact}, ""
-				}
+				return true
+			} else {
+				exactRepeatable = true
 			}
+			if preferCurPause && !inCurPause {
+				if fallbackHit == nil {
+					fallbackHit = m
+					fallbackPreRes = exactPreRes
+					fallbackRepeatable = exactRepeatable
+				}
+				return true
+			}
+			exactHit = m
+			return false
+		})
+		if pErr != nil || !probed {
+			return httpBucketFallback, nil, "", false
+		}
+		if exactHit != nil {
+			if exactRepeatable {
+				return httpBucketNarrowedRepeatableRead, []*models.Mock{exactHit}, "", true
+			}
+			return httpBucketNarrowed, []*models.Mock{exactHit}, exactPreRes, true
+		}
+		if preferCurPause && spentCur != nil {
+			return httpBucketNarrowedRepeatableRead, []*models.Mock{spentCur}, "", true
+		}
+		if fallbackHit != nil {
+			if fallbackRepeatable {
+				return httpBucketNarrowedRepeatableRead, []*models.Mock{fallbackHit}, "", true
+			}
+			return httpBucketNarrowed, []*models.Mock{fallbackHit}, fallbackPreRes, true
+		}
+		if spentAny != nil {
+			return httpBucketNarrowedRepeatableRead, []*models.Mock{spentAny}, "", true
+		}
+		return httpBucketFallback, nil, "", false
+	}
+	if !routeCached && (outsideTest || len(fallbackOwn) == 0) {
+		if out, narrowed, preRes, ok := probeExactBodyDisk(); ok {
+			return out, narrowed, preRes
 		}
 	}
 
@@ -4941,7 +5035,9 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	// session recording (B2 + B4 wrap past end), never refusing spent matches.
 	var liveUUIDHash uint64
 	var exactIdxs []uint32
+	hasByteExactIdx := false
 	if hits := routeIdx.exactIdx.find(liveExactHash); len(hits) > 0 {
+		hasByteExactIdx = true
 		exactIdxs = append(exactIdxs, hits...)
 	}
 	if len(liveSum.uuids) > 0 {
@@ -4997,57 +5093,98 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 
 	hiddenByPause := false
 	if len(exactIdxs) > 0 {
-		seenIdx := make(map[uint32]struct{}, len(exactIdxs))
-		var spentIdxs []uint32
-		// Pass A: pick the next unused visible matching recording across ALL
-		// exactIdxs without capping at 8 (skipping spent entries by name with
-		// zero disk hydrations).
-		for _, rIdx := range exactIdxs {
-			if _, dup := seenIdx[rIdx]; dup {
-				continue
-			}
-			seenIdx[rIdx] = struct{}{}
-			name := routeIdx.recName(rIdx)
-			if name == "" {
-				continue
-			}
-			isReusableRec := routeIdx.isReusable(rIdx)
-			if !isReusableRec {
-				usedOrReserved := integrations.IsRecordingUsed(mockDb, &models.Mock{Name: name}) ||
-					(isWrite && ((wClaims != nil && wClaims.isReserved(name)) || (outClaims != nil && outClaims.isReserved(name))))
-				if usedOrReserved {
-					spentIdxs = append(spentIdxs, rIdx)
+		preferCurPauseExact := !beforeFirst && !integrations.MockReplaySession(mockDb) && arrHasPause && arrSched != nil && arrCurPause > 0 && len(exactIdxs) > 1
+		tryExactPass := func(curPauseOnly bool) (httpShapeBucketOutcome, []*models.Mock, string, []uint32, bool) {
+			seenIdx := make(map[uint32]struct{}, len(exactIdxs))
+			var spentIdxs []uint32
+			for _, rIdx := range exactIdxs {
+				if _, dup := seenIdx[rIdx]; dup {
 					continue
 				}
-			}
-			m, hErr := hydrateOne(name)
-			if hErr != nil {
-				httpShapeBucketSlowPathCount.Add(1)
-				return httpBucketFallback, nil, ""
-			}
-			byteEqual, okCand := exactMatchesCandidate(m)
-			if !okCand {
-				continue
-			}
-			if !arrPauseVisible(m, byteEqual) {
-				hiddenByPause = true
-				continue
-			}
-			if isWrite {
-				reusableExact := !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse
-				if !reusableExact {
-					if wClaims != nil && !wClaims.tryReserve(name) {
+				seenIdx[rIdx] = struct{}{}
+				name := routeIdx.recName(rIdx)
+				if name == "" {
+					continue
+				}
+				isReusableRec := routeIdx.isReusable(rIdx)
+				if !isReusableRec {
+					usedOrReserved := integrations.IsRecordingUsed(mockDb, &models.Mock{Name: name}) ||
+						(isWrite && ((wClaims != nil && wClaims.isReserved(name)) || (outClaims != nil && outClaims.isReserved(name))))
+					if usedOrReserved {
 						spentIdxs = append(spentIdxs, rIdx)
 						continue
 					}
-					return httpBucketNarrowed, []*models.Mock{m}, name
 				}
-				return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
+				m, hErr := hydrateOne(name)
+				if hErr != nil {
+					httpShapeBucketSlowPathCount.Add(1)
+					return httpBucketFallback, nil, "", nil, true
+				}
+				byteEqual, okCand := exactMatchesCandidate(m)
+				if !okCand {
+					continue
+				}
+				if !arrPauseVisible(m, byteEqual) {
+					hiddenByPause = true
+					continue
+				}
+				if curPauseOnly {
+					if rp, placed := integrations.RecordingPauseIndex(arrSched, m); placed && rp != arrCurPause {
+						continue
+					}
+				}
+				if isWrite {
+					reusableExact := !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse
+					if !reusableExact {
+						if wClaims != nil && !wClaims.tryReserve(name) {
+							spentIdxs = append(spentIdxs, rIdx)
+							continue
+						}
+						return httpBucketNarrowed, []*models.Mock{m}, name, nil, true
+					}
+					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, "", nil, true
+				}
+				if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse {
+					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, "", nil, true
+				}
+				return httpBucketNarrowed, []*models.Mock{m}, "", nil, true
 			}
-			if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse {
-				return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
+			return httpBucketFallback, nil, "", spentIdxs, false
+		}
+		var spentIdxs []uint32
+		if preferCurPauseExact {
+			if out, narrowed, preRes, curSpent, decided := tryExactPass(true); decided {
+				return out, narrowed, preRes
+			} else if len(curSpent) > 0 && (!isWrite || !routeIdx.hasAnyBareWrite) {
+				// Within-pause saturation: if pause curPause already had spent
+				// recordings for this exact read, repeat the last pause-curPause
+				// recording before falling back to earlier pauses.
+				for i := len(curSpent) - 1; i >= 0 && i >= len(curSpent)-httpShapeBucketWindow64; i-- {
+					name := routeIdx.recName(curSpent[i])
+					if name == "" {
+						continue
+					}
+					m, hErr := hydrateOne(name)
+					if hErr != nil {
+						httpShapeBucketSlowPathCount.Add(1)
+						return httpBucketFallback, nil, ""
+					}
+					byteEqual, okCand := exactMatchesCandidate(m)
+					if !okCand || !arrPauseVisible(m, byteEqual) {
+						continue
+					}
+					if rp, placed := integrations.RecordingPauseIndex(arrSched, m); !placed || rp == arrCurPause {
+						if !integrations.OwnedByOpenTest(mockDb, m) && (m.TestModeInfo.Lifetime == models.LifetimeSession || m.TestModeInfo.Consume == models.ConsumeCursorSaturate) {
+							return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
+						}
+					}
+				}
 			}
-			return httpBucketNarrowed, []*models.Mock{m}, ""
+		}
+		if out, narrowed, preRes, allSpent, decided := tryExactPass(false); decided {
+			return out, narrowed, preRes
+		} else {
+			spentIdxs = allSpent
 		}
 		// Pass B (B2 + B4 wrap past end): all exact recordings were already
 		// used. Walk spentIdxs in reverse (last recorded first) so a session
@@ -5078,6 +5215,14 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			// Non-session spent exact match: let the shared pass / full matcher
 			// decide (no array-index refusal).
 			break
+		}
+		// Byte-equal read recorded in a later pause (outside the narrowed open-test
+		// window so hydrateOne(mockDb) returned nil): probe rootDb directly by
+		// exact body key so byte-equal reads are always served in O(1).
+		if hasByteExactIdx && !isWrite {
+			if out, narrowed, preRes, ok := probeExactBodyDisk(); ok {
+				return out, narrowed, preRes
+			}
 		}
 	}
 
@@ -5226,7 +5371,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			}
 		}
 	}
-	if hiddenByPause || closedOtherTestUUID || (liveUUIDRecordedElsewhere && !anyLiveUUIDNew && len(exactIdxs) > 0) {
+	if hiddenByPause || closedOtherTestUUID || (!hasByteExactIdx && liveUUIDRecordedElsewhere && !anyLiveUUIDNew && len(exactIdxs) > 0) {
 		return httpBucketRefuse, nil, ""
 	}
 
@@ -5307,11 +5452,11 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		return httpBucketFallback, nil, ""
 	}
 
-	// Keep excludeMarked=true whenever the open test has/had own rows on this
-	// route so marked outside recordings NEVER leak into an open test (17:48 #1),
-	// while still allowing matching outside recordings when the open test has no
-	// own rows on this route (M2 marked_40/300 open_true).
-	excludeMarked := hiddenByPause || closedOtherTestUUID || liveUUIDRecordedElsewhere || openOwnExhausted || (!outsideTest && ownIdx != nil && len(ownIdx.ownMocks) > 0)
+	// Allow matching outside Pause-1 marked recordings even when an open test
+	// has own rows on this route: loadSpecialMocks and Step 6 already verify
+	// ReqBodyNoise-only candidates via strictFitsMock and RefusesAnswer so
+	// closed-test and non-matching marked rows never leak into open tests.
+	excludeMarked := hiddenByPause || closedOtherTestUUID || liveUUIDRecordedElsewhere
 
 	prependFallbackOwn := func(cands []*models.Mock) []*models.Mock {
 		if outsideTest || len(fallbackOwn) == 0 || len(fallbackOwn) > httpShapeBucketWindow64 {
@@ -5459,28 +5604,54 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		if excludeMarked || routeIdx.specialOverflow || len(routeIdx.specialNames) == 0 {
 			return nil, nil, nil
 		}
-		routeIdx.specialMocksMu.Lock()
-		cached := routeIdx.specialMocks
-		loaded := routeIdx.specialMocksLoaded
-		routeIdx.specialMocksMu.Unlock()
-		if !loaded {
+		var cached []*models.Mock
+		for {
+			routeIdx.specialMocksMu.Lock()
+			if routeIdx.specialMocksLoaded {
+				cached = routeIdx.specialMocks
+				routeIdx.specialMocksMu.Unlock()
+				break
+			}
+			if routeIdx.specialMocksLoading {
+				done := routeIdx.specialMocksDone
+				routeIdx.specialMocksMu.Unlock()
+				select {
+				case <-done:
+					continue
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				}
+			}
+			done := make(chan struct{})
+			routeIdx.specialMocksLoading = true
+			routeIdx.specialMocksDone = done
+			routeIdx.specialMocksMu.Unlock()
+
 			hydrated := make([]*models.Mock, 0, len(routeIdx.specialNames))
+			var loadErr error
 			for _, name := range routeIdx.specialNames {
 				m, err := hydrateOne(name)
 				if err != nil {
-					return nil, nil, err
+					loadErr = err
+					break
 				}
 				if m != nil {
 					hydrated = append(hydrated, m)
 				}
 			}
 			routeIdx.specialMocksMu.Lock()
-			if !routeIdx.specialMocksLoaded {
+			if loadErr == nil {
 				routeIdx.specialMocks = hydrated
 				routeIdx.specialMocksLoaded = true
+				cached = hydrated
 			}
-			cached = routeIdx.specialMocks
+			routeIdx.specialMocksLoading = false
+			close(done)
 			routeIdx.specialMocksMu.Unlock()
+			if loadErr != nil {
+				return nil, nil, loadErr
+			}
+			break
 		}
 		var spentMocks []*models.Mock
 		specIn := *input
@@ -5627,7 +5798,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			return httpBucketFallback, nil, ""
 		}
 		if len(specialMocks) > 0 {
-			if len(liveSum.dates) > 0 && !(anyLiveUUIDNew && routeIdx.allRecordedDatesDiffer(liveSum.dates)) && httpArrayBodyHasWeekday(input.body) {
+			if len(liveSum.dates) > 0 && (!anyLiveUUIDNew || !routeIdx.allRecordedDatesDiffer(liveSum.dates)) && httpArrayBodyHasWeekday(input.body) {
 				nlHits := routeIdx.nonListIdx.find(liveSum.nonListHash)
 				if len(nlHits) > httpShapeBucketWindow64 {
 					// Fall through to Step 6 so >64 non-special weekday rows
@@ -5651,12 +5822,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 			}
 			if len(specialMocks) > 0 {
-				hasFallbackOwn := !outsideTest && len(fallbackOwn) > 0 && len(fallbackOwn) <= httpShapeBucketWindow64
-				if (!isWrite || !routeIdx.hasAnyBareWrite) && !hasFallbackOwn {
-					// release rule: marked read / lookup POST (including today's date, 200
+				if !isWrite || !routeIdx.hasAnyBareWrite {
+					// Marked read / lookup POST (including today's date, 200
 					// concurrent callers, gap or open) is served to all without
-					// consuming/claiming a single-use slot.
-					return httpBucketNarrowedRepeatableRead, specialMocks, ""
+					// consuming a single-use outside slot, while open-test own
+					// rows prepended ahead are still consumed once each.
+					return httpBucketNarrowedRepeatableRead, prependFallbackOwn(specialMocks), ""
 				}
 				return httpBucketNarrowed, prependFallbackOwn(specialMocks), ""
 			}

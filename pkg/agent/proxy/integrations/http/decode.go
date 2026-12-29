@@ -943,7 +943,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						how = servedAs{}
 						ok, stub, diag, err = h.matchServing(reqCtx, &how, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate) // calling match function to match mocks
 						reportServedAnother(reqCtx, input, stub, how, call, urlNoise)
-						if exactForCall && !ok && err == nil && integrations.OwnRepeat(db) {
+						if exactForCall && !ok && err == nil && (diag == nil || !diag.outsidePauseRefused) && integrations.OwnRepeat(db) {
 							ok, stub, diag, err = h.matchOf(reqCtx, input, db, mockDb, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
 						}
 						if !ok && err == nil && (diag == nil || (diag.answered == nil && diag.variable == nil && !diag.outsidePauseRefused)) &&

@@ -3,6 +3,8 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +103,10 @@ var list2357Table = []list2357Case{
 }
 
 func TestMySQL_List2357_UnifiedTable(t *testing.T) {
+	t.Cleanup(func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	})
 	const (
 		recDay  = "2026-12-28"
 		liveDay = "2026-12-29"
@@ -554,6 +560,10 @@ func TestMySQL_List2357_UnifiedTable(t *testing.T) {
 //     (b) same request_id + new ID inside list -> refused on reads;
 //     (c) both new -> refused on reads.
 func TestMySQL_0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
+	t.Cleanup(func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	})
 	ctx := context.Background()
 	const (
 		recDay   = "2026-12-28" // Monday
@@ -902,6 +912,10 @@ func TestMySQL_0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 // open test's own unused recording (not be refused by the 300 outside list
 // recordings), for 1 and 200 concurrent callers, reads and writes, disk and memory.
 func TestMySQL_OwnUnusedBeforeListGuard_Open(t *testing.T) {
+	t.Cleanup(func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	})
 	ctx := context.Background()
 	const (
 		recDay  = "2026-12-28"
@@ -928,6 +942,10 @@ func TestMySQL_OwnUnusedBeforeListGuard_Open(t *testing.T) {
 			}
 			for _, callers := range []int{1, 200} {
 				t.Run(fmt.Sprintf("%s/%s/%dc", storeLabel, opLabel, callers), func(t *testing.T) {
+					t.Cleanup(func() {
+						runtime.GC()
+						debug.FreeOSMemory()
+					})
 					var (
 						allMocks    []*models.Mock
 						ownMocks    []*models.Mock

@@ -905,7 +905,7 @@ func TestBodyKeyIndex_TableSizesShapesCollisionAndCap(t *testing.T) {
 			PrimaryKey: krExact.PrimaryKey,
 			HasRawHash: true,
 			RawHash:    binary.LittleEndian.Uint64(rawSum[:8]),
-		}, nil, &stats, loggerM)
+		}, store.isSpent, &stats, loggerM)
 		if resExact.Fallback || !resExact.HitPrimary || len(resExact.ExactCandidateNames) != 1 || resExact.ExactCandidateNames[0] != "sf-0250" {
 			t.Fatalf("expected exact candidate sf-0250, got %+v", resExact)
 		}
@@ -1242,7 +1242,7 @@ func TestBodyKeyIndex_R3_UsedPollStateNumbersFixAlongsAndParity(t *testing.T) {
 		if !okFA2 || idxFA2 == nil {
 			t.Fatalf("FA2 commit failed")
 		}
-		resFA2 := idxFA2.Lookup(BodyKeyQuery{PrimaryKey: forcedKey}, nil, nil, nil)
+		resFA2 := idxFA2.Lookup(BodyKeyQuery{PrimaryKey: forcedKey}, storeFA2.isSpent, nil, nil)
 		if !resFA2.Fallback {
 			t.Fatalf("FA2 >64 bucket containing untemplated recording must return Fallback=true, got %+v", resFA2)
 		}

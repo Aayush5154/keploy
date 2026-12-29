@@ -3227,6 +3227,29 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 		rJSON := isJSONContainerString(recVal)
 		lJSON := isJSONContainerString(liveVal)
 		if rJSON && lJSON {
+			if tracker != nil {
+				ordTr := *tracker
+				ordLeafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
+					return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, &ordTr, nil)
+				}
+				ordV, ordR := sameJSONStringValueVerdict(ctx, recVal, liveVal, false, ordLeafEval)
+				if ordV == dynamicval.VerdictAppMinted {
+					*tracker = ordTr
+					return ordV, ordR
+				}
+				if ordV == dynamicval.VerdictUnclear {
+					probeLeafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
+						return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, nil, nil)
+					}
+					if uv, _ := sameJSONStringValueVerdict(ctx, recVal, liveVal, true, probeLeafEval); uv != dynamicval.VerdictAppMinted {
+						*tracker = ordTr
+						if isMySQLStructuralUnclearReason(ordR) {
+							tracker.noteNonMeasured()
+						}
+						return ordV, ordR
+					}
+				}
+			}
 			leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
 				return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, tracker, nil)
 			}

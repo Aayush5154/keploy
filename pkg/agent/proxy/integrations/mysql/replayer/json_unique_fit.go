@@ -396,6 +396,14 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 		if orderedOK && orderedOverall == dynamicval.VerdictAppMinted {
 			return dynamicval.VerdictAppMinted, ""
 		}
+		if orderedOK && orderedOverall == dynamicval.VerdictUnclear && orderedUnclear == "measured runtime value" {
+			if allowUnorderedArrays && len(av) > 1 {
+				if uv, _ := sameJSONArrayUnordered(ctx, av, bv, key, depth+1, nil, orderedNodes); uv == dynamicval.VerdictAppMinted {
+					return dynamicval.VerdictAppMinted, ""
+				}
+			}
+			return orderedOverall, orderedUnclear
+		}
 		if checkAllPos && posDiffCount == 1 && orderedUnclear != "json_node_limit" && orderedUnclear != "json_depth_limit" {
 			return dynamicval.VerdictDifferent, "json_array_order_mismatch"
 		}
@@ -3244,17 +3252,22 @@ func pickExcusedMySQLMockWithOpts(
 			case dynamicval.VerdictUnclear:
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
+				measuredOnly := tracker.onlyMeasured()
 				effVerdict := v
+				effKind := tracker.outsideGuardKind()
 				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
+				if measuredOnly && unmarkedUnclear <= 0 && tracker.unclearLockField == "" && !tracker.sawNonClockAppMinted {
+					effVerdict = dynamicval.VerdictAppMinted
+					effKind = dynamicval.KindTimestamp
+				}
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, effKind, markedNoise, isWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {
 					continue
 				}
-				measuredOnly := tracker.onlyMeasured()
 				if (isWrite && isOutsideCand && tracker.sawShortUnrecognizedCode) || (appMadeOrOrderOnly && !measuredOnly) {
 					continue
 				}
@@ -3881,10 +3894,15 @@ func pickExcusedMySQLExecDynamicTableMock(
 				unmarkedUnclear := tracker.unclearLeaves - tracker.markedNoiseUnclear
 				markedNoise := unmarkedUnclear <= 0 && (uReason == "noise_mark" || tracker.markedNoiseUnclear > 0)
 				effVerdict := overall
+				effKind := tracker.outsideGuardKind()
 				if unmarkedUnclear <= 0 && tracker.unclearLockField == "" && (tracker.strictClockDates > 0 || tracker.sameMonthDates > 0) {
 					effVerdict = dynamicval.VerdictAppMinted
 				}
-				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, tracker.outsideGuardKind(), markedNoise, isDynWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
+				if measuredOnly && unmarkedUnclear <= 0 && tracker.unclearLockField == "" && !tracker.sawNonClockAppMinted {
+					effVerdict = dynamicval.VerdictAppMinted
+					effKind = dynamicval.KindTimestamp
+				}
+				if !mysqlOutsideChangedAllowed(mockDb, m, effVerdict, effKind, markedNoise, isDynWrite, integrations.LockNameRefusalPolicy(isLockCall, tracker.unclearLockField)) {
 					continue
 				}
 				if !markedNoise && integrations.BorrowedByChangedCall(mockDb, m.Name, effVerdict) {

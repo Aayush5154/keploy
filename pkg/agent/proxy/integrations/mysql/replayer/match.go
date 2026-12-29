@@ -6548,11 +6548,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					if len(excCands) > 0 {
-						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
+						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
 							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
 							if outside {
 								outsideChangedPicked = true
-								if pick.verdict != dynamicval.VerdictAppMinted {
+								if pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
 									noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 								}
 							}
@@ -7570,9 +7570,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									}
 								}
 								if len(excCands) > 0 {
-									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
+									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
 										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
-										if outside && pick.verdict != dynamicval.VerdictAppMinted {
+										if outside && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
 											noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 										}
 									}

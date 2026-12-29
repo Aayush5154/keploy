@@ -22,11 +22,19 @@ type fakeDeliveredStore struct {
 	outsideMock map[string]bool
 	ownMock     map[string]bool
 	usedMock    map[string]bool
+	inbound     *dynamicval.KnownSet
+	winStart    time.Time
 }
 
 func (f *fakeDeliveredStore) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes { return f.fakes }
 func (f *fakeDeliveredStore) IsOutsideTest() bool                                { return f.outside }
 func (f *fakeDeliveredStore) MappedToOtherTest(name string) bool                 { return f.mapped[name] }
+func (f *fakeDeliveredStore) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	return f.inbound, false
+}
+func (f *fakeDeliveredStore) CurrentTestWindow() (time.Time, time.Time) {
+	return f.winStart, time.Time{}
+}
 func (f *fakeDeliveredStore) IsOutsideEveryTestRecording(m *models.Mock) bool {
 	return m != nil && f.outsideMock[m.Name]
 }
@@ -429,11 +437,13 @@ type caseDOwnedStore struct {
 	outsideMock map[string]bool
 	mapped      map[string]bool
 	usedMock    map[string]bool
+	inbound     *dynamicval.KnownSet
 }
 
 func (s *caseDOwnedStore) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes { return s.fakes }
 func (s *caseDOwnedStore) IsOutsideTest() bool                                { return false }
 func (s *caseDOwnedStore) MappedToOtherTest(name string) bool                 { return s.mapped[name] }
+func (s *caseDOwnedStore) InboundOrigin() (*dynamicval.KnownSet, bool)        { return s.inbound, false }
 func (s *caseDOwnedStore) IsOutsideEveryTestRecording(m *models.Mock) bool {
 	return m != nil && s.outsideMock[m.Name]
 }
@@ -634,6 +644,11 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 			shapePool := []*models.Mock{mA1, mA2, mB1}
 			lookup := buildLookup(shapePool, extract)
 
+			inCust := dynamicval.NewKnownSet()
+			inCust.AddInbound("cust-a")
+			inCust.AddInbound("cust-b")
+			inCust.Freeze()
+
 			var mu sync.Mutex
 			used := map[string]bool{mRead.Name: true}
 			db := &caseDOwnedStore{
@@ -644,6 +659,7 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 					mRead.Name: true, mA1.Name: true, mA2.Name: true, mB1.Name: true,
 				},
 				usedMock: used,
+				inbound:  inCust,
 			}
 
 			for _, st := range tc.steps {
@@ -697,6 +713,10 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 			shapePool := []*models.Mock{mA1, mA2, mB1}
 			lookup := buildLookup(shapePool, extract)
 
+			inCust := dynamicval.NewKnownSet()
+			inCust.AddInbound("cust-a")
+			inCust.AddInbound("cust-b")
+			inCust.Freeze()
 			var mu sync.Mutex
 			used := map[string]bool{}
 			db := &caseDOwnedStore{
@@ -705,6 +725,7 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 				owned:    []*models.Mock{mA1, mA2, mB1},
 				ownMock:  map[string]bool{mA1.Name: true, mA2.Name: true, mB1.Name: true},
 				usedMock: used,
+				inbound:  inCust,
 			}
 
 			claimFor := func(live []ClearIDEntry) string {
@@ -828,23 +849,45 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 			t.Fatalf("single-value field must allow as today, got (%v, %v)", got, ok)
 		}
 
-		// 3c. Two repeating pods [pod-1, pod-1, pod-2, pod-2] -> REFUSED inside masked fallback.
-		m4 := makePOST("d4", "http://svc/ord")
-		poolPods := []*models.Mock{m1, m2, m3, m4}
+		// 3c. Two repeating pods [pod-1, pod-1, pod-2, pod-2] with earlier test -> REFUSED inside masked fallback.
+		t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		mPrevPod := makePOST("d0", "http://svc/ord")
+		mPrevPod.Spec.ReqTimestampMock = t0.Add(-time.Minute)
+		m1p := makePOST("d1", "http://svc/ord")
+		m1p.Spec.ReqTimestampMock = t0
+		m2p := makePOST("d2", "http://svc/ord")
+		m2p.Spec.ReqTimestampMock = t0.Add(time.Second)
+		m2p.Spec.HTTPReq.Header = map[string]string{"X-Call-Seq": "2"}
+		m3p := makePOST("d3", "http://svc/ord")
+		m3p.Spec.ReqTimestampMock = t0.Add(2 * time.Second)
+		m4p := makePOST("d4", "http://svc/ord")
+		m4p.Spec.ReqTimestampMock = t0.Add(3 * time.Second)
+		m4p.Spec.HTTPReq.Header = map[string]string{"X-Call-Seq": "4"}
+		poolPods := []*models.Mock{m1p, m2p, m3p, m4p}
+		allPods := []*models.Mock{mPrevPod, m1p, m2p, m3p, m4p}
 		byPods := map[*models.Mock][]ClearIDEntry{
-			m1: {{Field: "pod_id", Value: "pod-1"}},
-			m2: {{Field: "pod_id", Value: "pod-1"}},
-			m3: {{Field: "pod_id", Value: "pod-2"}},
-			m4: {{Field: "pod_id", Value: "pod-2"}},
+			mPrevPod: {{Field: "pod_id", Value: "pod-1"}},
+			m1p:      {{Field: "pod_id", Value: "pod-1"}},
+			m2p:      {{Field: "pod_id", Value: "pod-1"}},
+			m3p:      {{Field: "pod_id", Value: "pod-2"}},
+			m4p:      {{Field: "pod_id", Value: "pod-2"}},
 		}
 		exP := extractFromEntries(byPods)
-		dbP := &fakeDeliveredStore{fakes: df, ownMock: map[string]bool{"d1": true, "d2": true, "d3": true, "d4": true}}
+		dbP := &recordedSetTestStore{
+			fakes: df, setGen: 2101, allMocks: allPods, owned: poolPods,
+			ownMock: map[string]bool{"d1": true, "d2": true, "d3": true, "d4": true}, rangeWhole: true,
+		}
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbP, []ClearIDEntry{{Field: "pod_id", Value: "pod-3"}}, poolPods, buildLookup(poolPods, exP), exP); ok || got != nil {
 			t.Fatalf("two repeating pods inside masked fallback must refuse new pod-3, got (%v, %v)", got, ok)
 		}
 
 		// 3d. Cut/derived fake (last4="8841" from "+15550198841") on a repeating
 		// multi-value last4 field ([1234, 1234, 5678]): A allowed, C refused.
+		inCut := dynamicval.NewKnownSet()
+		inCut.AddInbound("cust-a")
+		inCut.AddInbound("cust-b")
+		inCut.Freeze()
+		dbCut := &fakeDeliveredStore{fakes: df, ownMock: map[string]bool{"d1": true, "d2": true, "d3": true}, inbound: inCut}
 		byCut := map[*models.Mock][]ClearIDEntry{
 			m1: {{Field: "customer", Value: "cust-a"}, {Field: "last4", Value: "1234"}},
 			m2: {{Field: "customer", Value: "cust-a"}, {Field: "last4", Value: "1234"}},
@@ -852,13 +895,13 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 		}
 		exCut := extractFromEntries(byCut)
 		lkCut := buildLookup(poolD, exCut)
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbCut, []ClearIDEntry{
 			{Field: "customer", Value: "cust-a"},
 			{Field: "last4", Value: "8841"},
 		}, poolD, lkCut, exCut); !ok || got != m1 {
 			t.Fatalf("Caller A with cut phone_last4 derived from delivered fake must be allowed, got (%v, %v)", got, ok)
 		}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbCut, []ClearIDEntry{
 			{Field: "customer", Value: "cust-c"},
 			{Field: "last4", Value: "8841"},
 		}, poolD, lkCut, exCut); ok || got != nil {
@@ -929,20 +972,34 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 		df := mocknoise.NewDeliveredFakes()
 		df.AddLiteral("+1-555-019-8841")
 
+		t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		mPrev := makePOST("rec-prev", "http://svc/sms")
+		mPrev.Spec.ReqTimestampMock = t0.Add(-time.Minute)
 		mA1 := makePOST("rec-a1", "http://svc/sms")
+		mA1.Spec.ReqTimestampMock = t0
 		mA2 := makePOST("rec-a2", "http://svc/sms")
+		mA2.Spec.ReqTimestampMock = t0.Add(time.Second)
+		mA2.Spec.HTTPReq.Header = map[string]string{"X-Call-Seq": "2"}
 		mB1 := makePOST("rec-b1", "http://svc/sms")
+		mB1.Spec.ReqTimestampMock = t0.Add(2 * time.Second)
 		kvByMock := map[*models.Mock]map[string]string{
-			mA1: {"customer": "cust-a", "last4": "6760"},
-			mA2: {"customer": "cust-a", "last4": "6760"},
-			mB1: {"customer": "cust-b", "last4": "6760"},
+			mPrev: {"customer": "cust-a", "last4": "6760"},
+			mA1:   {"customer": "cust-a", "last4": "6760"},
+			mA2:   {"customer": "cust-a", "last4": "6760"},
+			mB1:   {"customer": "cust-b", "last4": "6760"},
 		}
 		exMap := func(m *models.Mock) map[string]string { return kvByMock[m] }
-		all := []*models.Mock{mA1, mA2, mB1}
+		all := []*models.Mock{mPrev, mA1, mA2, mB1}
+		inConv := dynamicval.NewKnownSet()
+		inConv.AddInbound("cust-a")
+		inConv.AddInbound("cust-b")
+		inConv.Freeze()
 		db := &fakeDeliveredStore{
 			fakes:    df,
 			ownMock:  map[string]bool{mA1.Name: true, mA2.Name: true, mB1.Name: true},
 			usedMock: map[string]bool{},
+			inbound:  inConv,
+			winStart: t0,
 		}
 
 		// C first
@@ -996,10 +1053,22 @@ type recordedSetTestStore struct {
 	rangeCalls  atomic.Int64
 	totalLoads  atomic.Int64
 	loadsByName map[string]int64
+	windowStart time.Time
+	windowEnd   time.Time
+	outside     bool
+	inbound     *dynamicval.KnownSet
+}
+
+func (s *recordedSetTestStore) CurrentTestWindow() (time.Time, time.Time) {
+	return s.windowStart, s.windowEnd
+}
+
+func (s *recordedSetTestStore) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	return s.inbound, false
 }
 
 func (s *recordedSetTestStore) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes { return s.fakes }
-func (s *recordedSetTestStore) IsOutsideTest() bool                                { return false }
+func (s *recordedSetTestStore) IsOutsideTest() bool                                { return s.outside }
 func (s *recordedSetTestStore) MappedToOtherTest(name string) bool                 { return s.mapped[name] }
 func (s *recordedSetTestStore) IsOutsideEveryTestRecording(m *models.Mock) bool {
 	return m != nil && s.outsideMock[m.Name]
@@ -1185,6 +1254,9 @@ func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing
 			mapped[name] = true
 			all = append(all, makeSMS(name, fmt.Sprintf("cust-%04d", i), fmt.Sprintf("%04d", (i*73)%10000)))
 		}
+		inOwn := dynamicval.NewKnownSet()
+		inOwn.AddInbound("own-m")
+		inOwn.Freeze()
 		db := &recordedSetTestStore{
 			fakes:      df,
 			setGen:     1,
@@ -1194,6 +1266,7 @@ func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing
 			mapped:     mapped,
 			usedMock:   map[string]bool{mRead.Name: true},
 			rangeWhole: true,
+			inbound:    inOwn,
 		}
 		return db, ownMocks, buildLookup(all)
 	}
@@ -1407,6 +1480,7 @@ func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				db, ownMocks, lookup := buildOwnIDSet(20)
+				db.inbound = nil
 				tc.mut(db)
 				got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, ownMocks, lookup, extract)
 				if !ok || got == nil || got.Name != "own-m-1" {
@@ -1654,11 +1728,16 @@ func TestSelectOwnMaskedShapeFallback_ClockAndMeasured(t *testing.T) {
 		m2 := makeTimedPOST("ts-2", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "sent_at": "2026-12-29T10:00:41Z"})
 		m3 := makeTimedPOST("ts-3", recAt.Add(time.Second), map[string]string{"customer_id": "cust-b", "username": "realbob", "sent_at": "2026-12-29T10:00:42Z"})
 		all := []*models.Mock{m1, m2, m3}
+		inCust := dynamicval.NewKnownSet()
+		inCust.AddInbound("cust-a")
+		inCust.AddInbound("cust-b")
+		inCust.Freeze()
 		db := &clockMockStore{
 			fakeDeliveredStore: &fakeDeliveredStore{
 				fakes:    df,
 				ownMock:  map[string]bool{"ts-1": true, "ts-2": true, "ts-3": true},
 				usedMock: map[string]bool{},
+				inbound:  inCust,
 			},
 			now: liveNow,
 		}
@@ -1697,11 +1776,16 @@ func TestSelectOwnMaskedShapeFallback_ClockAndMeasured(t *testing.T) {
 		m2 := makeTimedPOST("lat-2", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "latency_ms": "1"})
 		m3 := makeTimedPOST("lat-3", recAt, map[string]string{"customer_id": "cust-b", "username": "realbob", "latency_ms": "2"})
 		all := []*models.Mock{m1, m2, m3}
+		inCust := dynamicval.NewKnownSet()
+		inCust.AddInbound("cust-a")
+		inCust.AddInbound("cust-b")
+		inCust.Freeze()
 		db := &clockMockStore{
 			fakeDeliveredStore: &fakeDeliveredStore{
 				fakes:    df,
 				ownMock:  map[string]bool{"lat-1": true, "lat-2": true, "lat-3": true},
 				usedMock: map[string]bool{},
+				inbound:  inCust,
 			},
 			now: liveNow,
 		}
@@ -1736,11 +1820,16 @@ func TestSelectOwnMaskedShapeFallback_ClockAndMeasured(t *testing.T) {
 		m2 := makeTimedPOST("u-2", recAt, map[string]string{"customer_id": uuidA, "username": "realalice"})
 		m3 := makeTimedPOST("u-3", recAt, map[string]string{"customer_id": uuidB, "username": "realbob"})
 		all := []*models.Mock{m1, m2, m3}
+		inUUID := dynamicval.NewKnownSet()
+		inUUID.AddInbound(uuidA)
+		inUUID.AddInbound(uuidB)
+		inUUID.Freeze()
 		db := &clockMockStore{
 			fakeDeliveredStore: &fakeDeliveredStore{
 				fakes:    df,
 				ownMock:  map[string]bool{"u-1": true, "u-2": true, "u-3": true},
 				usedMock: map[string]bool{},
+				inbound:  inUUID,
 			},
 			now: liveNow,
 		}
@@ -1992,10 +2081,18 @@ func TestSelectOwnMaskedShapeFallback_WantsAnswerSeparation(t *testing.T) {
 				},
 			}
 		}
+		t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		m0 := mkMC("mc-c-0", "cust-a", false)
+		m0.Spec.ReqTimestampMock = t0.Add(-time.Minute)
 		m1 := mkMC("mc-c-1", "cust-a", false)
+		m1.Spec.ReqTimestampMock = t0
 		m2 := mkMC("mc-c-2", "cust-a", false)
+		m2.Spec.ReqTimestampMock = t0.Add(time.Second)
+		m2.Spec.GenericRequests[0].Message[0].Data += "#2"
 		m3 := mkMC("mc-c-3", "cust-b", false)
-		all := []*models.Mock{m1, m2, m3}
+		m3.Spec.ReqTimestampMock = t0.Add(2 * time.Second)
+		open := []*models.Mock{m1, m2, m3}
+		all := []*models.Mock{m0, m1, m2, m3}
 		extract := func(m *models.Mock) []ClearIDEntry {
 			return []ClearIDEntry{{Field: "customer", Value: m.Spec.Metadata["customer"]}}
 		}
@@ -2004,12 +2101,12 @@ func TestSelectOwnMaskedShapeFallback_WantsAnswerSeparation(t *testing.T) {
 			fakes:      df,
 			setGen:     4,
 			allMocks:   all,
-			owned:      all,
+			owned:      open,
 			ownMock:    map[string]bool{m1.Name: true, m2.Name: true, m3.Name: true},
 			usedMock:   map[string]bool{},
 			rangeWhole: true,
 		}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "customer", Value: "cust-never"}}, all, lk, extract); ok || got != nil {
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "customer", Value: "cust-never"}}, open, lk, extract); ok || got != nil {
 			t.Fatalf("repeating customer on Memcached reply shape must still refuse, got (%v, %v)", got, ok)
 		}
 	})
@@ -2092,9 +2189,9 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 		}
 	})
 
-	// 2. A UUID that repeats ACROSS two different tests (tc-1 and tc-2 both use u1,
-	// while tc-3 uses u2) is a real cross-test repeating customer UUID -> STILL REFUSED.
-	t.Run("cross_test_repeating_uuid_still_refused", func(t *testing.T) {
+	// 2. A UUID coming from the test's inbound request (Step 1 origin) refuses a
+	// non-counterpart live UUID, while an app-made bare UUID (origin NO) serves.
+	t.Run("cross_test_repeating_uuid_origin_refused_app_made_served", func(t *testing.T) {
 		mT1 := mkEvent("t1-u1", u1, t0.Add(10*time.Second))
 		mT2 := mkEvent("t2-u1", u1, t0.Add(20*time.Second))
 		mT3 := mkEvent("t3-u2", u2, t0.Add(30*time.Second))
@@ -2102,6 +2199,9 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(15 * time.Second)}
 		w2 := models.TestWindow{TestCase: "tc-2", Start: t0.Add(19 * time.Second), End: t0.Add(25 * time.Second)}
 		w3 := models.TestWindow{TestCase: "tc-3", Start: t0.Add(29 * time.Second), End: t0.Add(35 * time.Second)}
+		inU2 := dynamicval.NewKnownSet()
+		inU2.AddInbound(u2)
+		inU2.Freeze()
 		base := &recordedSetTestStore{
 			fakes:      df,
 			setGen:     11,
@@ -2110,6 +2210,7 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 			ownMock:    map[string]bool{mT3.Name: true},
 			usedMock:   map[string]bool{},
 			rangeWhole: true,
+			inbound:    inU2,
 		}
 		db := &windowOwnedRecordedSetStore{
 			recordedSetTestStore: base,
@@ -2117,23 +2218,31 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 		}
 		lk := func(field, val string) bool { return field == "req_id" && (val == u1 || val == u2) }
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: uLive}}, []*models.Mock{mT3}, lk, extract); ok || got != nil {
-			t.Fatalf("UUID repeating across tc-1 and tc-2 alongside u2 in tc-3 must still refuse, got (%v, %v)", got, ok)
+			t.Fatalf("inbound-origin UUID u2 in tc-3 must refuse non-counterpart uLive, got (%v, %v)", got, ok)
+		}
+		// Without inbound origin, bare app-made UUID serves own unused recording.
+		base.inbound = nil
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: uLive}}, []*models.Mock{mT3}, lk, extract); !ok || got != mT3 {
+			t.Fatalf("app-made bare UUID (origin=NO) must serve mT3, got (%v, %v)", got, ok)
 		}
 	})
 
-	// 3. A single test containing [u1, u1, u2] (one UUID repeated alongside a
-	// different UUID inside the SAME test) MUST STILL REFUSE never-recorded uLive.
-	t.Run("same_test_multi_uuid_with_repeat_still_refused", func(t *testing.T) {
-		m1 := mkEvent("t1-1", u1, t0.Add(10*time.Second))
-		m2 := mkEvent("t1-2", u1, t0.Add(11*time.Second))
-		m3 := mkEvent("t1-3", u2, t0.Add(12*time.Second))
-		all := []*models.Mock{m1, m2, m3}
+	// 3. A test containing repeating non-UUID customer codes [cust-a, cust-a, cust-b]
+	// with an earlier test holding cust-a MUST STILL REFUSE never-recorded cust-c.
+	t.Run("same_test_multi_customer_with_repeat_and_earlier_test_still_refused", func(t *testing.T) {
+		m0 := mkEvent("t0-a", "cust-a", t0)
+		m1 := mkEvent("t1-1", "cust-a", t0.Add(10*time.Second))
+		m2 := mkEvent("t1-2", "cust-a", t0.Add(11*time.Second))
+		m2.Spec.HTTPReq.Header = map[string]string{"X-Call-Seq": "2"}
+		m3 := mkEvent("t1-3", "cust-b", t0.Add(12*time.Second))
+		open := []*models.Mock{m1, m2, m3}
+		all := []*models.Mock{m0, m1, m2, m3}
 		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(15 * time.Second)}
 		base := &recordedSetTestStore{
 			fakes:      df,
 			setGen:     12,
 			allMocks:   all,
-			owned:      all,
+			owned:      open,
 			ownMock:    map[string]bool{m1.Name: true, m2.Name: true, m3.Name: true},
 			usedMock:   map[string]bool{},
 			rangeWhole: true,
@@ -2142,9 +2251,9 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 			recordedSetTestStore: base,
 			ownerByMock:          map[string]models.TestWindow{m1.Name: w1, m2.Name: w1, m3.Name: w1},
 		}
-		lk := func(field, val string) bool { return field == "req_id" && (val == u1 || val == u2) }
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: uLive}}, all, lk, extract); ok || got != nil {
-			t.Fatalf("single test with [u1,u1,u2] must still refuse never-recorded UUID, got (%v, %v)", got, ok)
+		lk := func(field, val string) bool { return field == "req_id" && (val == "cust-a" || val == "cust-b") }
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: "cust-c"}}, open, lk, extract); ok || got != nil {
+			t.Fatalf("open test with [cust-a,cust-a,cust-b] and earlier cust-a must refuse cust-c, got (%v, %v)", got, ok)
 		}
 	})
 }

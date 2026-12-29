@@ -823,21 +823,26 @@ func TestFilterOutsideFieldOwners_Scale11000Recordings200ChangedWritesBudget(t *
 				calls[i] = mode.makeLive(i)
 			}
 
-			baseStart := time.Now()
-			baseKept := 0
-			for i := 0; i < nCalls; i++ {
-				for j := range cands {
-					if cands[j].partition != "" {
-						baseKept++
+			var (
+				valueReads      int
+				exemptReads     int
+				servableChecks  int
+				countingValueAt = func(c rec, path string) (string, bool) {
+					valueReads++
+					if path == "ts" {
+						exemptReads++
 					}
+					return valueAt(c, path)
 				}
-			}
-			baseDur := time.Since(baseStart)
+				countingServable = func(c rec) bool {
+					servableChecks++
+					return servableAll(c)
+				}
+			)
 
-			filtStart := time.Now()
 			filtKept := 0
 			for i := 0; i < nCalls; i++ {
-				fits, decided := FilterOutsideFieldOwners(cands, valueAt, servableAll, calls[i], exempt)
+				fits, decided := FilterOutsideFieldOwners(cands, countingValueAt, countingServable, calls[i], exempt)
 				if !decided {
 					t.Fatalf("call %d: expected decided=true", i)
 				}
@@ -851,20 +856,38 @@ func TestFilterOutsideFieldOwners_Scale11000Recordings200ChangedWritesBudget(t *
 					}
 				}
 			}
-			filtDur := time.Since(filtStart)
-			if baseKept == 0 || filtKept != nCalls*(nRecordings/2) {
-				t.Fatalf("unexpected kept counts: base=%d filt=%d", baseKept, filtKept)
+			if filtKept != nCalls*(nRecordings/2) {
+				t.Fatalf("unexpected kept count: filt=%d, want %d", filtKept, nCalls*(nRecordings/2))
 			}
 
-			basePerCall := baseDur / nCalls
-			filtPerCall := filtDur / nCalls
-			deltaPerCall := filtPerCall - basePerCall
-			t.Logf("%s (11000 recs x 200 writes): baseline=%v/call with_filter=%v/call delta=%v/call (race=%v)",
-				mode.name, basePerCall, filtPerCall, deltaPerCall, outsideFieldOwnersRaceDetectorOn())
+			// Deterministic linear work and allocation bounds (no wall-clock budget):
+			// - Exempt field ("ts") must never be read.
+			// - Field reads per call stay bounded by the 2 non-exempt fields * N
+			//   candidates (linear O(N), never quadratic or repeated scans).
+			// - Servable checks per call stay bounded by 2 * N candidates.
+			// - Allocations per call stay O(1) in N (never allocating per recording).
+			readsPerCall := valueReads / nCalls
+			servablePerCall := servableChecks / nCalls
+			allocsPerCall := testing.AllocsPerRun(5, func() {
+				fits, decided := FilterOutsideFieldOwners(cands, valueAt, servableAll, calls[0], exempt)
+				if !decided || len(fits) != nRecordings {
+					t.Fatalf("alloc probe: decided=%v len=%d", decided, len(fits))
+				}
+			})
+			t.Logf("%s (11000 recs x 200 writes): reads/call=%d exemptReads=%d servable/call=%d allocs/call=%.1f (race=%v)",
+				mode.name, readsPerCall, exemptReads, servablePerCall, allocsPerCall, outsideFieldOwnersRaceDetectorOn())
 
-			if !outsideFieldOwnersRaceDetectorOn() && deltaPerCall > 200*time.Microsecond {
-				t.Fatalf("%s overhead %v/call exceeds 200us budget (baseline=%v/call with_filter=%v/call)",
-					mode.name, deltaPerCall, basePerCall, filtPerCall)
+			if exemptReads != 0 {
+				t.Fatalf("%s read exempt field %d times, want 0", mode.name, exemptReads)
+			}
+			if maxReads := 3 * nRecordings; readsPerCall > maxReads {
+				t.Fatalf("%s reads/call=%d exceeds linear bound %d (3*N)", mode.name, readsPerCall, maxReads)
+			}
+			if maxServable := 2 * nRecordings; servablePerCall > maxServable {
+				t.Fatalf("%s servable/call=%d exceeds linear bound %d (2*N)", mode.name, servablePerCall, maxServable)
+			}
+			if allocsPerCall > 32 {
+				t.Fatalf("%s allocs/call=%.1f exceeds O(1) bound <= 32 (must not allocate per recording)", mode.name, allocsPerCall)
 			}
 		})
 	}

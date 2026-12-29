@@ -1061,7 +1061,7 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 		port = uint32(opts.DstCfg.Port)
 		if port == 0 && opts.DstCfg.Addr != "" {
 			if _, p, err := net.SplitHostPort(opts.DstCfg.Addr); err == nil {
-				if n, err := strconv.Atoi(p); err == nil && n > 0 {
+				if n, err := strconv.ParseUint(p, 10, 16); err == nil && n > 0 {
 					port = uint32(n)
 				}
 			}
@@ -1069,7 +1069,7 @@ func connIsUnconditionalPassThroughSkip(opts models.OutgoingOptions, dstConn net
 	}
 	if port == 0 && dstConn != nil && dstConn.RemoteAddr() != nil {
 		if _, p, err := net.SplitHostPort(dstConn.RemoteAddr().String()); err == nil {
-			if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			if n, err := strconv.ParseUint(p, 10, 16); err == nil && n > 0 {
 				port = uint32(n)
 			}
 		}

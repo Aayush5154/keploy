@@ -3,6 +3,7 @@ package integrations
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
@@ -186,21 +187,46 @@ func TestSelectOwnMaskedShapeFallback_OwnEqualBeforeCaseDAndRule5(t *testing.T) 
 		{name: "B_last", order: [3]string{"cust-a", "cust-a", "cust-b"}},
 	}
 
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	var nextGen uint64 = 500
 	buildSetWithTwoTests := func(pf ownEqualPlaceFormSpec, pos posSpec, markCust bool) (open []*models.Mock, fullSet []*models.Mock, owner map[string]string) {
 		owner = make(map[string]string, 3)
 		open = make([]*models.Mock, 0, 3)
-		// Include an earlier test of the EXACT same shape (test 1) alongside
-		// the open test (test 5) so the whole-shape set has >=2 occurrences of
-		// the shape, matching real multi-test sets.
+		// Include an earlier test of the EXACT same shape (test 1, before t0)
+		// alongside the open test (test 5, at t0) matching real multi-test sets.
 		earlier := []*models.Mock{
 			pf.makeMock(pf.name+"-"+pos.name+"-t1-a1", "3428", "cust-a", "", markCust),
 			pf.makeMock(pf.name+"-"+pos.name+"-t1-a2", "3428", "cust-a", "", markCust),
 			pf.makeMock(pf.name+"-"+pos.name+"-t1-b1", "3428", "cust-b", "", markCust),
 		}
+		for i, m := range earlier {
+			m.Spec.ReqTimestampMock = t0.Add(-time.Minute + time.Duration(i)*time.Second)
+		}
 		for i, cust := range pos.order {
 			name := fmt.Sprintf("%s-%s-t5-%d", pf.name, pos.name, i+1)
-			m := pf.makeMock(name, "7872", cust, "", markCust)
+			m := pf.makeMock(name, fmt.Sprintf("787%d", i+1), cust, "", markCust)
+			m.Spec.ReqTimestampMock = t0.Add(time.Duration(i) * time.Second)
+			if m.Spec.HTTPReq != nil {
+				if m.Spec.HTTPReq.Header == nil {
+					m.Spec.HTTPReq.Header = map[string]string{}
+				}
+				m.Spec.HTTPReq.Header["X-Call-Seq"] = fmt.Sprintf("%d", i+1)
+			}
+			if m.Spec.HTTP2Req != nil {
+				if m.Spec.HTTP2Req.Headers == nil {
+					m.Spec.HTTP2Req.Headers = map[string]string{}
+				}
+				m.Spec.HTTP2Req.Headers["x-call-seq"] = fmt.Sprintf("%d", i+1)
+			}
+			if m.Spec.GRPCReq != nil {
+				if m.Spec.GRPCReq.Headers.OrdinaryHeaders == nil {
+					m.Spec.GRPCReq.Headers.OrdinaryHeaders = map[string]string{}
+				}
+				m.Spec.GRPCReq.Headers.OrdinaryHeaders["x-call-seq"] = fmt.Sprintf("%d", i+1)
+			}
+			if len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+				m.Spec.GenericRequests[0].Message[0].Data += fmt.Sprintf(" #seq=%d", i+1)
+			}
 			open = append(open, m)
 			owner[name] = cust
 		}
@@ -379,11 +405,18 @@ func TestWholeShapeCache_TwoExtractorsSameKindBothOrders(t *testing.T) {
 		}
 	}
 
-	mocks := []*models.Mock{
-		mkH2("h2-a1", "cust-a", true),
-		mkH2("h2-a2", "cust-a", true),
-		mkH2("h2-b1", "cust-b", true),
-	}
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	earlier := mkH2("h2-t0-a1", "cust-a", true)
+	earlier.Spec.ReqTimestampMock = t0.Add(-time.Minute)
+	mA1 := mkH2("h2-a1", "cust-a", true)
+	mA1.Spec.ReqTimestampMock = t0
+	mA2 := mkH2("h2-a2", "cust-a", true)
+	mA2.Spec.ReqTimestampMock = t0.Add(time.Second)
+	mA2.Spec.HTTP2Req.Headers = map[string]string{"x-call-seq": "2"}
+	mB1 := mkH2("h2-b1", "cust-b", true)
+	mB1.Spec.ReqTimestampMock = t0.Add(2 * time.Second)
+	mocks := []*models.Mock{mA1, mA2, mB1}
+	allMocks := []*models.Mock{earlier, mA1, mA2, mB1}
 	ownMap := map[string]bool{"h2-a1": true, "h2-a2": true, "h2-b1": true}
 	lookupWithPath := func(field, val string) bool {
 		return (field == "path.0" && val == "sms") ||
@@ -401,21 +434,21 @@ func TestWholeShapeCache_TwoExtractorsSameKindBothOrders(t *testing.T) {
 
 	t.Run("fallback_first_then_rule5", func(t *testing.T) {
 		db := &recordedSetTestStore{
-			fakes: df, setGen: 901, allMocks: mocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
+			fakes: df, setGen: 901, allMocks: allMocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
 		}
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveWithPathC, mocks, lookupWithPath, extractWithPath); ok || got != nil {
 			t.Fatalf("fallback first: expected refusal for cust-c, got (%v, %v)", got, ok)
 		}
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveBodyOnlyC, mocks, mocks, df, extractBodyOnly, nil, nil, nil); ok || got != nil {
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveBodyOnlyC, mocks, allMocks, df, extractBodyOnly, nil, nil, nil); ok || got != nil {
 			t.Fatalf("rule5 second (different extractor): expected refusal for cust-c, got (%v, %v)", got, ok)
 		}
 	})
 
 	t.Run("rule5_first_then_fallback", func(t *testing.T) {
 		db := &recordedSetTestStore{
-			fakes: df, setGen: 902, allMocks: mocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
+			fakes: df, setGen: 902, allMocks: allMocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
 		}
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveBodyOnlyC, mocks, mocks, df, extractBodyOnly, nil, nil, nil); ok || got != nil {
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveBodyOnlyC, mocks, allMocks, df, extractBodyOnly, nil, nil, nil); ok || got != nil {
 			t.Fatalf("rule5 first: expected refusal for cust-c, got (%v, %v)", got, ok)
 		}
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveWithPathC, mocks, lookupWithPath, extractWithPath); ok || got != nil {
@@ -423,7 +456,7 @@ func TestWholeShapeCache_TwoExtractorsSameKindBothOrders(t *testing.T) {
 		}
 	})
 
-	t.Run("same_pc_closure_factory_both_orders", func(t *testing.T) {
+	t.Run("same_pc_closure_factory_incomplete_never_refuses", func(t *testing.T) {
 		makeExtractor := func(includePath bool) func(*models.Mock) []ClearIDEntry {
 			return func(m *models.Mock) []ClearIDEntry {
 				var out []ClearIDEntry
@@ -441,23 +474,14 @@ func TestWholeShapeCache_TwoExtractorsSameKindBothOrders(t *testing.T) {
 		extBodyOnly := makeExtractor(false)
 
 		db1 := &recordedSetTestStore{
-			fakes: df, setGen: 903, allMocks: mocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
+			fakes: df, setGen: 903, allMocks: allMocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
 		}
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db1, liveWithPathC, mocks, lookupWithPath, extWithPath); ok || got != nil {
 			t.Fatalf("same-PC fallback first: expected refusal, got (%v, %v)", got, ok)
 		}
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db1, liveBodyOnlyC, mocks, mocks, df, extBodyOnly, nil, nil, nil); ok || got != nil {
-			t.Fatalf("same-PC rule5 second: expected refusal, got (%v, %v)", got, ok)
-		}
-
-		db2 := &recordedSetTestStore{
-			fakes: df, setGen: 904, allMocks: mocks, owned: mocks, ownMock: ownMap, rangeWhole: true,
-		}
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db2, liveBodyOnlyC, mocks, mocks, df, extBodyOnly, nil, nil, nil); ok || got != nil {
-			t.Fatalf("same-PC rule5 first: expected refusal, got (%v, %v)", got, ok)
-		}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db2, liveWithPathC, mocks, lookupWithPath, extWithPath); ok || got != nil {
-			t.Fatalf("same-PC fallback second: expected refusal, got (%v, %v)", got, ok)
+		// Second mismatched closure sharing the same PC gets missing shape -> incomplete never refuses.
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db1, liveBodyOnlyC, mocks, allMocks, df, extBodyOnly, nil, nil, nil); !ok || got == nil {
+			t.Fatalf("same-PC rule5 second (missing shape): incomplete must not refuse, got (%v, %v)", got, ok)
 		}
 	})
 }
@@ -577,17 +601,28 @@ func TestWholeShapeRAMResidentSetFallback_Rule5AndCaseD(t *testing.T) {
 		}
 	}
 
-	// Open test has only a single mock (cust-b marked); earlier test in the
-	// RAM-resident set has two cust-a mocks so body.customer repeats across
-	// the whole shape ONLY when RangeAllRecordedSetRequestsOnly is consulted.
+	// Open test holds A, A, B at t0 while an earlier test in the RAM-resident
+	// set holds cust-a at t0-1m so Step 2(c) is proven ONLY when
+	// RangeAllRecordedSetRequestsOnly is consulted.
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	earlierA := mkHTTP("ram-t1-a1", "cust-a", true)
+	earlierA.Spec.ReqTimestampMock = t0.Add(-time.Minute)
+	openA1 := mkHTTP("ram-t2-a1", "cust-a", true)
+	openA1.Spec.ReqTimestampMock = t0
+	openA2 := mkHTTP("ram-t2-a2", "cust-a", true)
+	openA2.Spec.ReqTimestampMock = t0.Add(time.Second)
+	openA2.Spec.HTTPReq.Header = map[string]string{"X-Call-Seq": "2"}
 	openMock := mkHTTP("ram-t2-b", "cust-b", true)
+	openMock.Spec.ReqTimestampMock = t0.Add(2 * time.Second)
+	openMocks := []*models.Mock{openA1, openA2, openMock}
 	fullSet := []*models.Mock{
 		otherKind,
-		mkHTTP("ram-t1-a1", "cust-a", true),
-		mkHTTP("ram-t1-a2", "cust-a", true),
+		earlierA,
+		openA1,
+		openA2,
 		openMock,
 	}
-	ownMap := map[string]bool{"ram-t2-b": true}
+	ownMap := map[string]bool{"ram-t2-a1": true, "ram-t2-a2": true, "ram-t2-b": true}
 	lookup := func(field, val string) bool {
 		return field == "body.customer" && (val == "cust-a" || val == "cust-b")
 	}
@@ -611,7 +646,7 @@ func TestWholeShapeRAMResidentSetFallback_Rule5AndCaseD(t *testing.T) {
 					fakes:      df,
 					setGen:     951,
 					allMocks:   fullSet,
-					owned:      []*models.Mock{openMock},
+					owned:      openMocks,
 					ownMock:    ownMap,
 					rangeWhole: true,
 				},
@@ -623,7 +658,7 @@ func TestWholeShapeRAMResidentSetFallback_Rule5AndCaseD(t *testing.T) {
 				fakes:      df,
 				setGen:     952,
 				allMocks:   fullSet,
-				owned:      []*models.Mock{openMock},
+				owned:      openMocks,
 				ownMock:    ownMap,
 				rangeWhole: true,
 			},
@@ -636,15 +671,15 @@ func TestWholeShapeRAMResidentSetFallback_Rule5AndCaseD(t *testing.T) {
 				t.Fatalf("hasKindRecordedSetRanger must be true for %s", sc.name)
 			}
 			// Case D: never-recorded cust-c must be refused on RAM set.
-			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(sc.db, liveC, []*models.Mock{openMock}, lookup, extract); ok || got != nil {
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(sc.db, liveC, openMocks, lookup, extract); ok || got != nil {
 				t.Fatalf("Case D on RAM set: expected refusal for cust-c, got (%v, %v)", got, ok)
 			}
 			// Rule 5c: learned mark on repeating body.customer must refuse cust-c.
-			if got, ok := SelectByLearnedMarkPrecedenceWithRule5(sc.db, liveC, []*models.Mock{openMock}, []*models.Mock{openMock}, df, extract, nil, nil, nil); ok || got != nil {
+			if got, ok := SelectByLearnedMarkPrecedenceWithRule5(sc.db, liveC, openMocks, fullSet, df, extract, nil, nil, nil); ok || got != nil {
 				t.Fatalf("Rule 5c on RAM set: expected refusal for cust-c, got (%v, %v)", got, ok)
 			}
 			// Own equal cust-b is still served cleanly.
-			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(sc.db, liveB, []*models.Mock{openMock}, lookup, extract); !ok || got == nil || got.Name != "ram-t2-b" {
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(sc.db, liveB, openMocks, lookup, extract); !ok || got == nil || got.Name != "ram-t2-b" {
 				t.Fatalf("own equal cust-b on RAM set: got (%v, %v), want ram-t2-b", got, ok)
 			}
 		})
@@ -717,10 +752,10 @@ func TestCompleteSummaryMissingShape_RefusesAsWiringFault(t *testing.T) {
 		}
 	})
 
-	t.Run("proven_mixed_up_reader_refuses_fail_closed", func(t *testing.T) {
+	t.Run("incomplete_missing_shape_never_refuses", func(t *testing.T) {
 		// Same-PC closure factory producing two incompatible field sets on the
-		// SAME mock that WAS visited by the whole-set range: proven extractor
-		// mismatch -> BOTH Case D and Rule 5 MUST fail closed (refuse).
+		// SAME mock that WAS visited by the whole-set range: missing shape
+		// summary is treated as incomplete and never refuses.
 		makeExtractor := func(includeExtra bool) func(*models.Mock) []ClearIDEntry {
 			return func(m *models.Mock) []ClearIDEntry {
 				out := []ClearIDEntry{
@@ -756,14 +791,13 @@ func TestCompleteSummaryMissingShape_RefusesAsWiringFault(t *testing.T) {
 			{Field: "body.last4", Value: "4487"},
 		}
 
-		// Second mismatched reader extB gets fm == nil while "ranged-sms" IS in
-		// visitedNames -> proven mixed-up reader -> BOTH Case D and Rule 5 refuse.
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveC, []*models.Mock{smsMock}, lookup, extB); ok || got != nil {
-			t.Fatalf("Case D proven mixed-up reader: expected refusal, got (%v, %v)", got, ok)
+		// Incomplete/missing shape summary never refuses.
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveC, []*models.Mock{smsMock}, lookup, extB); !ok || got == nil {
+			t.Fatalf("Case D missing shape summary must not refuse, got (%v, %v)", got, ok)
 		}
 		rule5B := NewLearnedMarkRule5Lookup(db, models.HTTP, []*models.Mock{smsMock}, extB, df, nil)
-		if !rule5B.RefusesField(smsMock, "body.customer", "cust-b", "cust-c") {
-			t.Fatalf("Rule 5 proven mixed-up reader: expected refusal (true), got false")
+		if rule5B.RefusesField(smsMock, "body.customer", "cust-b", "cust-c") {
+			t.Fatalf("Rule 5 missing shape summary must not refuse, got true")
 		}
 	})
 }

@@ -1,5 +1,17 @@
 package dynamicval
 
+import (
+	"crypto/sha256"
+	"encoding/binary"
+)
+
+// RepeatRequestHash returns a 128-bit digest of raw request bytes for
+// deduplicating byte-identical requests in RepeatValueTracker.
+func RepeatRequestHash(data []byte) (hi, lo uint64) {
+	sum := sha256.Sum256(data)
+	return binary.BigEndian.Uint64(sum[0:8]), binary.BigEndian.Uint64(sum[8:16])
+}
+
 // DefaultRepeatValueMaxDistinct caps how many distinct keys RepeatValueTracker
 // retains in memory while scanning recordings of a single write shape.
 // 65,536 covers 30k-recording shapes without overflow while bounding worst-case
@@ -402,6 +414,9 @@ type RepeatValueTracker struct {
 	overflow         bool
 	sawNonAppFormat  bool
 	counts           map[repeatValueKey]uint8
+	hasFirstReqHash  bool
+	firstReqKey      repeatValueKey
+	seenReqKeys      map[repeatValueKey]struct{}
 }
 
 // NewRepeatValueTracker returns a tracker with distinct-key tracking capped at
@@ -427,6 +442,87 @@ func (t *RepeatValueTracker) limit() int {
 	return t.maxDistinct
 }
 
+func (t *RepeatValueTracker) markRequestSeen(hi, lo uint64) bool {
+	k := repeatValueKey{hi: hi, lo: lo}
+	if !t.hasFirstReqHash {
+		t.hasFirstReqHash = true
+		t.firstReqKey = k
+		return false
+	}
+	if t.seenReqKeys == nil {
+		if k == t.firstReqKey {
+			return true
+		}
+		if t.limit() < 2 {
+			t.overflow = true
+			return false
+		}
+		t.seenReqKeys = make(map[repeatValueKey]struct{}, 4)
+		t.seenReqKeys[t.firstReqKey] = struct{}{}
+		t.seenReqKeys[k] = struct{}{}
+		return false
+	}
+	if _, dup := t.seenReqKeys[k]; dup {
+		return true
+	}
+	if len(t.seenReqKeys) < t.limit() {
+		t.seenReqKeys[k] = struct{}{}
+		return false
+	}
+	t.overflow = true
+	return false
+}
+
+// ObserveWithRequestHash is like Observe and counts byte-identical requests
+// (identified by reqHi, reqLo from RepeatRequestHash) once in the statistic.
+func (t *RepeatValueTracker) ObserveWithRequestHash(val string, reqHi, reqLo uint64) {
+	if t.sawNonAppFormat {
+		t.totalRecordings++
+		return
+	}
+	if t.markRequestSeen(reqHi, reqLo) {
+		return
+	}
+	t.Observe(val)
+}
+
+// ObserveHashWithRequestHash is like ObserveHash and counts byte-identical
+// requests (identified by reqHi, reqLo from RepeatRequestHash) once.
+func (t *RepeatValueTracker) ObserveHashWithRequestHash(h uint64, reqHi, reqLo uint64) {
+	if t.markRequestSeen(reqHi, reqLo) {
+		return
+	}
+	t.ObserveHash(h)
+}
+
+// ObserveRecordingWithRequestHash is like ObserveRecording and counts
+// byte-identical requests once in the statistic.
+func (t *RepeatValueTracker) ObserveRecordingWithRequestHash(reqHi, reqLo uint64, vals ...string) {
+	if len(vals) == 0 {
+		return
+	}
+	if t.sawNonAppFormat {
+		t.totalRecordings++
+		return
+	}
+	if t.markRequestSeen(reqHi, reqLo) {
+		return
+	}
+	t.ObserveRecording(vals...)
+}
+
+// ObserveRecordingHashesWithRequestHash is like ObserveRecordingHashes and
+// counts byte-identical requests once in the statistic.
+func (t *RepeatValueTracker) ObserveRecordingHashesWithRequestHash(reqHi, reqLo uint64, hashes ...uint64) {
+	if len(hashes) == 0 {
+		return
+	}
+	if t.markRequestSeen(reqHi, reqLo) {
+		return
+	}
+	t.ObserveRecordingHashes(hashes...)
+}
+
 // Observe records a single scalar value from one recording of the shape.
 func (t *RepeatValueTracker) Observe(val string) {
 	t.totalRecordings++
@@ -436,6 +532,7 @@ func (t *RepeatValueTracker) Observe(val string) {
 	if !IsAppMadePerStartValue(t.field, val) {
 		t.sawNonAppFormat = true
 		t.counts = nil
+		t.seenReqKeys = nil
 		return
 	}
 	t.observeKey(repeatValueStringKey(val))
@@ -471,6 +568,7 @@ func (t *RepeatValueTracker) ObserveRecording(vals ...string) {
 			if !IsAppMadePerStartValue(t.field, v) {
 				t.sawNonAppFormat = true
 				t.counts = nil
+				t.seenReqKeys = nil
 				return
 			}
 			k := repeatValueStringKey(v)
@@ -495,6 +593,7 @@ func (t *RepeatValueTracker) ObserveRecording(vals ...string) {
 		if !IsAppMadePerStartValue(t.field, v) {
 			t.sawNonAppFormat = true
 			t.counts = nil
+			t.seenReqKeys = nil
 			return
 		}
 		k := repeatValueStringKey(v)

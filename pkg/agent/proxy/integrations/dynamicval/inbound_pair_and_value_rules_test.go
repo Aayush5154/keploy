@@ -555,7 +555,85 @@ func TestInboundPairAndValueRules(t *testing.T) {
 		ksBulk.Freeze()
 		recBulkKnown := strings.Join(recKnownParts, " ")
 		liveBulkKnown := strings.Join(liveKnownParts, " ")
+		var (
+			bulkKnownCalls     int
+			bulkPairCalls      int
+			bulkFieldPairCalls int
+			bulkLiveHashCalls  int
+			bulkRecHashCalls   int
+		)
 		bulkOpts := Options{
+			RecordedAt: recAt,
+			Now:        now,
+			IsKnownValue: func(v string) bool {
+				bulkKnownCalls++
+				return ksBulk.FromOutside(v)
+			},
+			IsInboundPair: func(r, l string) bool {
+				bulkPairCalls++
+				return ksBulk.HasInboundPair(r, l)
+			},
+			IsInboundFieldPair: func(f, r, l string) bool {
+				bulkFieldPairCalls++
+				return ksBulk.HasInboundFieldPair(f, r, l)
+			},
+			LookupInboundLiveHashes: func(rec string) [][32]byte {
+				bulkLiveHashCalls++
+				return ksBulk.LookupInboundLiveHashes(rec)
+			},
+			LookupInboundRecHashes: func(live string) [][32]byte {
+				bulkRecHashCalls++
+				return ksBulk.LookupInboundRecHashes(live)
+			},
+		}
+		vBulk, _, msgBulk := MatchFieldValueVerdict("payload", recBulkKnown, liveBulkKnown, bulkOpts)
+		require.Equal(t, VerdictUnclear, vBulk, "500 paired IDs must serve: msg=%q", msgBulk)
+		// Linear O(N) callback work (never O(N^2) = 250,000 probes across 500 IDs).
+		require.LessOrEqual(t, bulkKnownCalls, 4*nIDs, "500 paired IDs known probes=%d must stay linear O(N)", bulkKnownCalls)
+		require.LessOrEqual(t, bulkLiveHashCalls, 2*nIDs, "500 paired IDs live-hash lookups=%d must stay linear O(N)", bulkLiveHashCalls)
+		require.LessOrEqual(t, bulkRecHashCalls, 2*nIDs, "500 paired IDs rec-hash lookups=%d must stay linear O(N)", bulkRecHashCalls)
+		require.LessOrEqual(t, bulkPairCalls, 2*nIDs, "500 paired IDs pair checks=%d must stay linear O(N)", bulkPairCalls)
+		require.LessOrEqual(t, bulkFieldPairCalls, 2*nIDs, "500 paired IDs field-pair checks=%d must stay linear O(N)", bulkFieldPairCalls)
+
+		// 3. 500 NEW (unknown) IDs in one text: with pairs wired vs without pairs
+		// MUST perform zero pair/hash lookups, identical IsKnownValue counts, and
+		// no extra heap allocations (deterministic counts, no wall-clock ratio).
+		var recNewParts, liveNewParts []string
+		for i := 0; i < nIDs; i++ {
+			recNewParts = append(recNewParts, fmt.Sprintf("11111111-1111-4111-8111-%012d", i+1))
+			liveNewParts = append(liveNewParts, fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1))
+		}
+		recNewText := strings.Join(recNewParts, " ")
+		liveNewText := strings.Join(liveNewParts, " ")
+		var baseKnownCalls int
+		baseNoPairs := Options{
+			RecordedAt: recAt,
+			Now:        now,
+			IsKnownValue: func(v string) bool {
+				baseKnownCalls++
+				return ksBulk.FromOutside(v)
+			},
+		}
+		bulkKnownCalls, bulkPairCalls, bulkFieldPairCalls, bulkLiveHashCalls, bulkRecHashCalls = 0, 0, 0, 0, 0
+		const countCalls = 20
+		for i := 0; i < countCalls; i++ {
+			v, _, _ := MatchFieldValueVerdict("payload", recNewText, liveNewText, baseNoPairs)
+			require.Equal(t, VerdictUnclear, v)
+			v, _, _ = MatchFieldValueVerdict("payload", recNewText, liveNewText, bulkOpts)
+			require.Equal(t, VerdictUnclear, v)
+		}
+		require.Equal(t, baseKnownCalls, bulkKnownCalls, "500 new IDs with pairs must make identical IsKnownValue calls")
+		require.Zero(t, bulkPairCalls, "500 new IDs must make 0 IsInboundPair calls")
+		require.Zero(t, bulkFieldPairCalls, "500 new IDs must make 0 IsInboundFieldPair calls")
+		require.Zero(t, bulkLiveHashCalls, "500 new IDs must make 0 LookupInboundLiveHashes calls")
+		require.Zero(t, bulkRecHashCalls, "500 new IDs must make 0 LookupInboundRecHashes calls")
+
+		baseNoPairsRaw := Options{
+			RecordedAt:   recAt,
+			Now:          now,
+			IsKnownValue: ksBulk.FromOutside,
+		}
+		bulkOptsRaw := Options{
 			RecordedAt:              recAt,
 			Now:                     now,
 			IsKnownValue:            ksBulk.FromOutside,
@@ -564,61 +642,21 @@ func TestInboundPairAndValueRules(t *testing.T) {
 			LookupInboundLiveHashes: ksBulk.LookupInboundLiveHashes,
 			LookupInboundRecHashes:  ksBulk.LookupInboundRecHashes,
 		}
-		tBulkStart := time.Now()
-		vBulk, _, msgBulk := MatchFieldValueVerdict("payload", recBulkKnown, liveBulkKnown, bulkOpts)
-		bulkDur := time.Since(tBulkStart)
-		require.Equal(t, VerdictUnclear, vBulk, "500 paired IDs must serve: msg=%q", msgBulk)
-		require.Less(t, bulkDur, 250*time.Millisecond, "500 paired IDs took %v (must be linear O(N))", bulkDur)
-
-		// 3. 500 NEW (unknown) IDs in one text, 2,000 calls: with pairs vs without pairs <= 1.10x.
-		var recNewParts, liveNewParts []string
-		for i := 0; i < nIDs; i++ {
-			recNewParts = append(recNewParts, fmt.Sprintf("11111111-1111-4111-8111-%012d", i+1))
-			liveNewParts = append(liveNewParts, fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1))
-		}
-		recNewText := strings.Join(recNewParts, " ")
-		liveNewText := strings.Join(liveNewParts, " ")
-		baseNoPairs := Options{
-			RecordedAt:   recAt,
-			Now:          now,
-			IsKnownValue: ksBulk.FromOutside,
-		}
-		// Warm up.
-		for i := 0; i < 20; i++ {
-			_, _, _ = MatchFieldValueVerdict("payload", recNewText, liveNewText, baseNoPairs)
-			_, _, _ = MatchFieldValueVerdict("payload", recNewText, liveNewText, bulkOpts)
-		}
-		const calls = 2000
-		// Interleave in 10 chunks to eliminate CPU frequency / thermal drift.
-		var durBase, durPairs time.Duration
-		const chunks = 10
-		const perChunk = calls / chunks
-		for c := 0; c < chunks; c++ {
-			t0 := time.Now()
-			for i := 0; i < perChunk; i++ {
-				v, _, _ := MatchFieldValueVerdict("payload", recNewText, liveNewText, baseNoPairs)
-				if v != VerdictUnclear {
-					t.Fatalf("unexpected verdict %v", v)
-				}
+		allocsBase := testing.AllocsPerRun(50, func() {
+			v, _, _ := MatchFieldValueVerdict("payload", recNewText, liveNewText, baseNoPairsRaw)
+			if v != VerdictUnclear {
+				t.Fatalf("unexpected verdict %v", v)
 			}
-			durBase += time.Since(t0)
-
-			t1 := time.Now()
-			for i := 0; i < perChunk; i++ {
-				v, _, _ := MatchFieldValueVerdict("payload", recNewText, liveNewText, bulkOpts)
-				if v != VerdictUnclear {
-					t.Fatalf("unexpected verdict %v", v)
-				}
+		})
+		allocsPairs := testing.AllocsPerRun(50, func() {
+			v, _, _ := MatchFieldValueVerdict("payload", recNewText, liveNewText, bulkOptsRaw)
+			if v != VerdictUnclear {
+				t.Fatalf("unexpected verdict %v", v)
 			}
-			durPairs += time.Since(t1)
-		}
-		ratio := float64(durPairs) / float64(durBase)
-		t.Logf("PAIRED_TOKEN_PERF_500_NEW_IDS_2000_CALLS: base=%v with_pairs=%v ratio=%.3fx bulk_500_paired_1call=%v race=%v", durBase, durPairs, ratio, bulkDur, raceDetectorEnabled)
-		maxRatio := 1.10
-		if raceDetectorEnabled {
-			maxRatio = 1.75
-		}
-		require.LessOrEqual(t, ratio, maxRatio, "500 new IDs x 2,000 calls ratio %.3fx > %.2fx (base=%v pairs=%v race=%v)", ratio, maxRatio, durBase, durPairs, raceDetectorEnabled)
+		})
+		t.Logf("PAIRED_TOKEN_COUNTS_500_NEW_IDS: knownBase=%d knownPairs=%d pairCalls=%d liveHash=%d recHash=%d allocsBase=%.1f allocsPairs=%.1f race=%v",
+			baseKnownCalls, bulkKnownCalls, bulkPairCalls, bulkLiveHashCalls, bulkRecHashCalls, allocsBase, allocsPairs, raceDetectorEnabled)
+		require.LessOrEqual(t, allocsPairs, allocsBase, "500 new IDs with pairs must not allocate more than without pairs")
 	})
 
 	t.Run("short_kv_and_dot_boundary_regressions", func(t *testing.T) {

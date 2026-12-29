@@ -141,14 +141,14 @@ func dispatchHTTPLearnedThenStrict(
 
 func buildRepeatingCustomerSet(t0 time.Time, openMocks []*models.Mock) []*models.Mock {
 	all := make([]*models.Mock, 0, len(openMocks)+6)
-	all = append(all, openMocks...)
 	for i := 0; i < 3; i++ {
-		ts := t0.Add(time.Duration(10+i) * time.Second)
+		ts := t0.Add(-time.Duration(10-i) * time.Second)
 		all = append(all,
 			makeLearnedMarkHTTPMock(fmt.Sprintf("other-a-%d", i), `{"customer":"cust-a","last4":"4539"}`, fmt.Sprintf("60%d1", i), ts, nil),
 			makeLearnedMarkHTTPMock(fmt.Sprintf("other-b-%d", i), `{"customer":"cust-b","last4":"8812"}`, fmt.Sprintf("60%d2", i), ts.Add(10*time.Millisecond), nil),
 		)
 	}
+	all = append(all, openMocks...)
 	return all
 }
 
@@ -307,6 +307,7 @@ func TestHTTPLearnedMarkRules_Test13_NeverRecordedCustomerRefusedUsesNothing(t *
 
 			mA1 := makeLearnedMarkHTTPMock("mock-5037", `{"customer":"cust-a","last4":"4539"}`, "5037", t0, mA1Noise)
 			mA2 := makeLearnedMarkHTTPMock("mock-5038", `{"customer":"cust-a","last4":"4539"}`, "5038", t0.Add(time.Millisecond), mA2Noise)
+			mA2.Spec.HTTPReq.Header["X-Call-Seq"] = "2"
 			mB := makeLearnedMarkHTTPMock("mock-5039", `{"customer":"cust-b","last4":"8812"}`, "5039", t0.Add(2*time.Millisecond), mBNoise)
 
 			open := []*models.Mock{mA1, mA2, mB}
@@ -469,16 +470,25 @@ func TestHTTPLearnedMarkRules_RAMResidentSetFallback(t *testing.T) {
 	})
 
 	t.Run("rule5c_never_recorded_c_refused_on_ram_set", func(t *testing.T) {
-		mOpenTestB := makeLearnedMarkHTTPMock("ram5-t2-b", `{"customer":"cust-b","last4":"8812"}`, "7202", t0, map[string][]string{
+		mOpenA1 := makeLearnedMarkHTTPMock("ram5-t2-a1", `{"customer":"cust-a","last4":"4539"}`, "7200", t0, map[string][]string{
 			"body.customer": nil,
 			"body.last4":    nil,
 		})
-		open := []*models.Mock{mOpenTestB}
+		mOpenA2 := makeLearnedMarkHTTPMock("ram5-t2-a2", `{"customer":"cust-a","last4":"4539"}`, "7201", t0.Add(time.Millisecond), map[string][]string{
+			"body.customer": nil,
+			"body.last4":    nil,
+		})
+		mOpenA2.Spec.HTTPReq.Header["X-Call-Seq"] = "2"
+		mOpenTestB := makeLearnedMarkHTTPMock("ram5-t2-b", `{"customer":"cust-b","last4":"8812"}`, "7202", t0.Add(2*time.Millisecond), map[string][]string{
+			"body.customer": nil,
+			"body.last4":    nil,
+		})
+		open := []*models.Mock{mOpenA1, mOpenA2, mOpenTestB}
 		db := &learnedMarkRulesMockDb{
 			concurrentMaskedMockDb: concurrentMaskedMockDb{
 				filtered: open,
 				allMocks: buildRepeatingCustomerSet(t0, open),
-				ownNames: map[string]bool{"ram5-t2-b": true},
+				ownNames: map[string]bool{"ram5-t2-a1": true, "ram5-t2-a2": true, "ram5-t2-b": true},
 				fakes:    newDeliveredPhoneFake(t),
 				setGen:   1,
 			},
@@ -566,5 +576,46 @@ func TestHTTPLearnedMarkRules_UnstartedFutureTestUnmarkedStillBlocksCustomerStea
 	stubB, err := h.learnedMatchOf(ctx, inB, db, db, learnN, opts)
 	if err != nil || stubB == nil || stubB.Name != "mock-t1-b" {
 		t.Fatalf("Test 1 own cust-b after refused cust-a: got (%v, %v), want mock-t1-b", mockNameOrNil(stubB), err)
+	}
+}
+
+func TestHTTPLearnedMarkRules_Rule6_OneRecordedPodServedInOpenTest(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+
+	// One Deployment pod name recorded on a learned-marked worker/heartbeat
+	// recording called inside an open test: live container id, replay host, and
+	// another deployment pod must all be served via Rule 6 single-rest rule.
+	for _, liveHost := range []string{
+		"3f2a9c1b7d4e",
+		"web-rpl-ab12cd",
+		"api-6b8d2f4g9h-z7w4n",
+	} {
+		t.Run(liveHost, func(t *testing.T) {
+			mPod := makeLearnedMarkHTTPMock(
+				"worker-pod-1",
+				`{"host":"web-7d4b9c8f6d-k9x2m","action":"heartbeat"}`,
+				"9101",
+				t0,
+				map[string][]string{"body.host": nil},
+			)
+			db := &learnedMarkRulesMockDb{
+				concurrentMaskedMockDb: concurrentMaskedMockDb{
+					filtered: []*models.Mock{mPod},
+					allMocks: []*models.Mock{mPod},
+					ownNames: map[string]bool{"worker-pod-1": true},
+					setGen:   1,
+				},
+			}
+			h := &HTTP{Logger: zap.NewNop()}
+			ctx := withLiveDestination(context.Background(), destination{host: "127.0.0.1:8097"})
+			opts := models.OutgoingOptions{Learn: true}
+			learnN := h.newLearnNoise(opts, nil, nil).withSources(db)
+			in := makeLearnedMarkHTTPReq(t, `{"host":"`+liveHost+`","action":"heartbeat"}`)
+			stub, err := h.learnedMatchOf(ctx, in, db, db, learnN, opts)
+			if err != nil || stub == nil || stub.Name != "worker-pod-1" {
+				t.Fatalf("live host %q vs single recorded pod: got (%v, %v), want worker-pod-1", liveHost, mockNameOrNil(stub), err)
+			}
+		})
 	}
 }

@@ -2,6 +2,7 @@ package integrations
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,9 +117,16 @@ func IsLearnedMarkRule5Exempt(
 	return false
 }
 
-// LearnedMarkRule5Lookup caches whole-shape field repeat statistics for one
-// live call so multiple candidates and differing fields evaluate Rule 5 in O(1)
-// per field without repeated set scans. An incomplete statistic never refuses.
+type openTestOwnFieldSummary struct {
+	multiDistinct bool
+	hasRepeat     bool
+	valHashes     []maskedValueHash
+}
+
+// LearnedMarkRule5Lookup caches shape field statistics for one live call so
+// multiple candidates and differing fields evaluate the unified two-step
+// changed-value rule (in open tests and pauses) in O(1) per field without
+// repeated set scans. Incomplete statistics never refuse.
 type LearnedMarkRule5Lookup struct {
 	db            MockMemDb
 	kind          models.Kind
@@ -128,6 +136,15 @@ type LearnedMarkRule5Lookup struct {
 	now           time.Time
 	mockReplay    bool
 	clockPin      *dynamicval.ClockZonePin
+
+	openTest        bool
+	outsideTest     bool
+	beforeFirstTest bool
+	step1OptsBuilt  bool
+	step1BaseOpts   dynamicval.Options
+	openOwnBuilt    bool
+	openStart       time.Time
+	openOwnShapes   map[string]map[string]openTestOwnFieldSummary
 
 	useWholeSet  bool
 	incomplete   bool
@@ -139,8 +156,147 @@ type LearnedMarkRule5Lookup struct {
 	inMemShapes map[string]map[string]maskedFieldSummary
 }
 
-// NewLearnedMarkRule5Lookup constructs a Rule 5 lookup for kind over db (using
-// the per-(store, setGen, kind) cached whole-shape summary when db supports
+func safeCurrentTestWindowStart(db MockMemDb) (start time.Time) {
+	wa, ok := db.(interface{ CurrentTestWindow() (time.Time, time.Time) })
+	if !ok || wa == nil {
+		return time.Time{}
+	}
+	defer func() {
+		if recover() != nil {
+			start = time.Time{}
+		}
+	}()
+	start, _ = wa.CurrentTestWindow()
+	return start
+}
+
+// safeBeforeFirstTest reports whether db explicitly indicates that replay is
+// still at app start (before the first test window has fired). Returns false
+// when db does not track first-test firing (e.g. minimal pause test doubles).
+func safeBeforeFirstTest(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if ws, ok := db.(interface{ WindowSnapshot() models.WindowSnapshot }); ok && ws != nil {
+		if snap, called := func() (s models.WindowSnapshot, ok bool) {
+			defer func() {
+				if recover() != nil {
+					ok = false
+				}
+			}()
+			return ws.WindowSnapshot(), true
+		}(); called {
+			return !snap.Active && !snap.FirstTestFired
+		}
+	}
+	if wa, ok := db.(interface{ HasFirstTestFired() bool }); ok && wa != nil {
+		if fired, called := func() (f bool, ok bool) {
+			defer func() {
+				if recover() != nil {
+					ok = false
+				}
+			}()
+			return wa.HasFirstTestFired(), true
+		}(); called {
+			return !fired
+		}
+	}
+	return false
+}
+
+func safeRecordedWindows(db MockMemDb) (sched *models.WindowSchedule) {
+	if db == nil {
+		return nil
+	}
+	if r, ok := db.(RecordedWindowScheduleReader); ok && r != nil {
+		defer func() {
+			if recover() != nil {
+				sched = nil
+			}
+		}()
+		if s := r.RecordedWindowSchedule(); s != nil {
+			return s
+		}
+	}
+	if r, ok := db.(RecordedWindowsReader); ok && r != nil {
+		defer func() {
+			if recover() != nil {
+				sched = nil
+			}
+		}()
+		return r.RecordedWindows()
+	}
+	return nil
+}
+
+func safeGetPerTestMocksInWindow(db MockMemDb) (mocks []*models.Mock) {
+	if db == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			mocks = nil
+		}
+	}()
+	ms, err := db.GetPerTestMocksInWindow()
+	if err != nil {
+		return nil
+	}
+	return ms
+}
+
+// pauseOrTestBucketForMock assigns a non-zero bucket ID identifying which
+// recorded test or pause m belongs to so pause Step 2 counts each field value
+// once per pause/test:
+//   - With WindowSchedule and usable timestamp:
+//     app start (before test 0) -> 1, test i -> 2*i+2, pause after test i -> 2*i+3.
+//   - Without WindowSchedule: distinct non-zero hash per ownerTest, or -1 for
+//     unowned pause/startup recordings.
+func pauseOrTestBucketForMock(sched *models.WindowSchedule, db MockMemDb, m *models.Mock, ownerTest string) int64 {
+	if m == nil {
+		return 0
+	}
+	if sched != nil && sched.Len() > 0 {
+		ts := mockRecordedTime(m)
+		if ts.IsZero() {
+			return 0
+		}
+		ri := sched.ReleaseIndex(ts)
+		if ri < 0 {
+			return 1 // app start bucket
+		}
+		if w := sched.Window(ri); !w.End.IsZero() && !ts.After(w.End) {
+			return int64(2*ri + 2) // test ri bucket
+		}
+		return int64(2*ri + 3) // pause after test ri
+	}
+	if ownerTest != "" {
+		h := hashMaskedFieldValue(ownerTest)
+		v := int64(h.hi & 0x7fffffffffffffff)
+		if v == 0 {
+			v = 1
+		}
+		return -v
+	}
+	if db != nil {
+		if wo, ok := db.(WindowOwnership); ok && wo != nil {
+			if ow, owned := wo.EdgeOwnerWindow(m); owned && ow.TestCase != "" {
+				h := hashMaskedFieldValue(ow.TestCase)
+				v := int64(h.hi & 0x7fffffffffffffff)
+				if v == 0 {
+					v = 1
+				}
+				return -v
+			}
+		}
+		// Unowned pause recording when no schedule is present.
+		return -1
+	}
+	return 0
+}
+
+// NewLearnedMarkRule5Lookup constructs a lookup for kind over db (using the
+// per-(store, setGen, kind) cached whole-shape summary when db supports
 // RecordedSetRanger, or shapeMocks for in-memory stores).
 func NewLearnedMarkRule5Lookup(
 	db MockMemDb,
@@ -150,15 +306,19 @@ func NewLearnedMarkRule5Lookup(
 	fakes *mocknoise.DeliveredFakes,
 	isMaskedPlace func(string) bool,
 ) *LearnedMarkRule5Lookup {
+	outside := db != nil && IsOutsideTest(db)
 	l := &LearnedMarkRule5Lookup{
-		db:            db,
-		kind:          kind,
-		extract:       extract,
-		fakes:         fakes,
-		isMaskedPlace: isMaskedPlace,
-		now:           AppClockNow(db, time.Now()),
-		mockReplay:    MockReplaySession(db),
-		clockPin:      dynamicValClockZonePin(db),
+		db:              db,
+		kind:            kind,
+		extract:         extract,
+		fakes:           fakes,
+		isMaskedPlace:   isMaskedPlace,
+		now:             AppClockNow(db, time.Now()),
+		mockReplay:      MockReplaySession(db),
+		clockPin:        dynamicValClockZonePin(db),
+		openTest:        db != nil && !outside,
+		outsideTest:     outside,
+		beforeFirstTest: outside && safeBeforeFirstTest(db),
 	}
 	if extract == nil {
 		l.incomplete = true
@@ -179,37 +339,130 @@ func NewLearnedMarkRule5Lookup(
 	return l
 }
 
-// RefusesField reports whether Rule 5 forbids a learned mark on candidate from
-// excusing recVal -> liveVal at field. Returns false whenever values match,
-// the field/value pair is exempt, statistics are incomplete, every recording
-// carries a distinct value (request ID), or all recordings carry one single
-// value (app-made constant). Returns true only when complete whole-shape
-// statistics show two or more distinct values with at least one repeat
-// (a repeating customer/entity field).
+// RefusesField reports whether a differing value recVal -> liveVal at field on
+// candidate must be refused.
+//
+// With a test open or in a pause between tests:
+//   - App start (before the first test) never refuses by itself.
+//   - Masked places, delivered/derived live fakes, equal Rule 6 rests, and
+//     dates/times/epoch/measured/flag exemptions (including on Rule 6 rests)
+//     are never refused.
+//   - Step 1 (origin via DynamicValOptions: IsKnownValue / IsInboundFieldValue /
+//     IsInboundPair / IsInboundPairMatch / IsDeliveredFake, never
+//     WasAnsweredBefore): if candidate's recorded value (or its Rule 6 rest)
+//     came into its test or pause (inbound request or earlier answer; <=4-digit
+//     numbers only when the same field name came in), serve if liveVal is its
+//     live counterpart and refuse otherwise (runs before request-ID and
+//     <=4-digit exemptions).
+//   - After Step 1 (origin NO): <=4-digit numbers and bare request-ID forms
+//     (UUID, ULID, long hex) are never refused.
+//   - Step 2 (app-made):
+//     In an open test, refuse ONLY when complete statistics prove ALL THREE
+//     for this field in this shape: (a) this test's own recordings (used +
+//     unused, byte-identical requests once) hold 2+ distinct values; (b) one
+//     of them repeats inside this test; (c) one of its own values also stands
+//     in an earlier test or pause recorded before this test started.
+//     In a pause between tests, count each value ONCE per pause/test and
+//     refuse ONLY when complete statistics show 2+ distinct values in the set
+//     AND at least one value appears in 2+ different pauses/tests.
+//
+// Incomplete data never refuses.
 func (l *LearnedMarkRule5Lookup) RefusesField(candidate *models.Mock, field, recVal, liveVal string) bool {
-	if l == nil || l.incomplete || candidate == nil || field == "" || recVal == liveVal {
-		return false
+	refused, _ := l.refusesFieldDetailed(candidate, field, recVal, liveVal)
+	return refused
+}
+
+func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, field, recVal, liveVal string) (refused bool, step1Matched bool) {
+	if l == nil || candidate == nil || field == "" || recVal == liveVal {
+		return false, false
 	}
-	if IsLearnedMarkRule5Exempt(
-		field, recVal, liveVal,
-		l.fakes, l.isMaskedPlace,
-		mockRecordedTime(candidate), l.now, l.mockReplay, l.clockPin,
-	) {
-		return false
+	// App start never refuses by itself.
+	if l.beforeFirstTest {
+		return false, false
 	}
-	// Rule 6: on a learned-marked compound field (customer + request ID in one
-	// field), strip structured ID pieces and compare the rest. Rest equal counts
-	// as equal without a mark; rest different is never excused by the mark.
-	// Rest empty (only an ID) falls through as before.
-	if applies, restEqual := learnedMarkRestCompare([]string{liveVal}, []string{recVal}); applies {
-		return !restEqual
+	recordedAt := mockRecordedTime(candidate)
+	if l.isMaskedPlace != nil && l.isMaskedPlace(field) {
+		return false, false
 	}
+	if liveVal != "" && l.fakes != nil && l.fakes.HasAny() &&
+		(l.fakes.ContainsLiveFake(liveVal) || l.fakes.IsDerivedFromLiveFake(liveVal)) {
+		return false, false
+	}
+
+	appliesRule6, restEqual := learnedMarkRestCompare([]string{liveVal}, []string{recVal})
+	if appliesRule6 && restEqual {
+		return false, false
+	}
+
+	// Exemptions that always apply before Step 1: flags, dates, times, epoch
+	// s/ms, measured values (both on whole values and on Rule 6 rests).
+	if isExemptBeforeStep1(field, recVal, liveVal, recordedAt, l.now, l.mockReplay, l.clockPin) {
+		return false, false
+	}
+	var recRest, liveRest string
+	if appliesRule6 {
+		recRest = stripRule6Rest(recVal)
+		liveRest = stripRule6Rest(liveVal)
+		if isExemptBeforeStep1(field, recRest, liveRest, recordedAt, l.now, l.mockReplay, l.clockPin) {
+			return false, false
+		}
+	}
+
+	if l.openTest || l.outsideTest {
+		if step1Refuses, step1Decided := l.evalStep1Origin(field, recVal, liveVal, appliesRule6, recRest, liveRest, recordedAt); step1Decided {
+			return step1Refuses, !step1Refuses
+		}
+		if isUpTo4DigitNumber(liveVal) && (recVal == "" || isUpTo4DigitNumber(recVal)) {
+			return false, false
+		}
+		if appliesRule6 && isUpTo4DigitNumber(liveRest) && (recRest == "" || isUpTo4DigitNumber(recRest)) {
+			return false, false
+		}
+		// Bare request-ID exemption (UUID, ULID, long hex) applies ONLY with a
+		// test open; in a pause evalStep2Pause decides (unique UUIDs never
+		// repeat across 2 pauses, while repeating customer UUIDs refuse).
+		if l.openTest && !appliesRule6 && dynamicval.IsBareStructuredID(recVal) && dynamicval.IsBareStructuredID(liveVal) {
+			return false, false
+		}
+		if l.incomplete {
+			return false, false
+		}
+		if l.openTest {
+			return l.evalStep2OpenTest(candidate, field), false
+		}
+		return l.evalStep2Pause(candidate, field), false
+	}
+
+	// Legacy nil-db path (standalone unit tests with no store).
+	if isUpTo4DigitNumber(liveVal) && (recVal == "" || isUpTo4DigitNumber(recVal)) {
+		return false, false
+	}
+	if appliesRule6 && isUpTo4DigitNumber(liveRest) && (recRest == "" || isUpTo4DigitNumber(recRest)) {
+		return false, false
+	}
+	if l.incomplete {
+		return false, false
+	}
+	fm, mismatch := l.lookupShapeFieldMap(candidate)
+	if mismatch || fm == nil {
+		return false, false
+	}
+	sum, ok := lookupFieldSummaryNormalized(fm, field)
+	if !ok || sum.incomplete {
+		return false, false
+	}
+	if appliesRule6 && sum.hasRecordedPiece {
+		return sum.multiDistinct, false
+	}
+	return sum.shouldRefuse(), false
+}
+
+func (l *LearnedMarkRule5Lookup) lookupShapeFieldMap(candidate *models.Mock) (fm map[string]maskedFieldSummary, mismatch bool) {
 	entries := l.extract(candidate)
 	sk, known := maskedFallbackShapeKeyOf(candidate, entries)
 	if !known {
-		return false
+		return nil, false
 	}
-	var fm map[string]maskedFieldSummary
 	if l.useWholeSet {
 		fm = l.wholeShapes[sk]
 		if fm == nil {
@@ -221,24 +474,354 @@ func (l *LearnedMarkRule5Lookup) RefusesField(candidate *models.Mock, field, rec
 			// recordings.
 			if candidate.Name != "" && l.wholeVisited != nil {
 				if _, wasRanged := l.wholeVisited[hashMaskedFieldValue(candidate.Name)]; wasRanged {
-					return true
+					return nil, true
 				}
 			}
 			l.ensureInMemShapes()
 			fm = l.inMemShapes[sk]
-			if fm == nil {
-				return false
+		}
+		return fm, false
+	}
+	l.ensureInMemShapes()
+	return l.inMemShapes[sk], false
+}
+
+func (l *LearnedMarkRule5Lookup) evalStep1Origin(
+	field, recVal, liveVal string,
+	appliesRule6 bool,
+	recRest, liveRest string,
+	recordedAt time.Time,
+) (refuses bool, decided bool) {
+	if !l.step1OptsBuilt {
+		l.step1OptsBuilt = true
+		opts := DynamicValOptions(l.db, recordedAt)
+		if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
+			if inIdx, unread := InboundOriginOf(l.db); !unread && inIdx != nil {
+				opts.IsKnownValue = inIdx.FromOutside
+				if inIdx.HasInboundFieldValues() {
+					opts.IsInboundFieldValue = inIdx.HasInboundFieldValue
+				}
+				if inIdx.HasInboundPairs() {
+					opts.IsInboundPair = inIdx.HasInboundPair
+					opts.IsInboundFieldPair = inIdx.HasInboundFieldPair
+					opts.LookupInboundLiveHashes = inIdx.LookupInboundLiveHashes
+					opts.LookupInboundRecHashes = inIdx.LookupInboundRecHashes
+				}
 			}
 		}
-	} else {
-		l.ensureInMemShapes()
-		fm = l.inMemShapes[sk]
-		if fm == nil {
-			return false
+		l.step1BaseOpts = opts
+	}
+	opts := l.step1BaseOpts
+	opts.RecordedAt = recordedAt
+	if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
+		return false, false
+	}
+
+	checkOne := func(rv, lv string) (bool, bool) {
+		if rv == "" {
+			return false, false
+		}
+		shortNum := isUpTo4DigitNumber(rv)
+		var cameIn bool
+		if shortNum {
+			// Numbers up to 4 digits check Step 1 ONLY when the same field name
+			// came in (IsInboundFieldValue), never by bare value match.
+			cameIn = opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv)
+		} else {
+			// Use IsKnownValue (inbound request or earlier answer), never
+			// WasAnsweredBefore, so app-written values echoed by a later read
+			// stay app-made.
+			cameIn = (opts.IsKnownValue != nil && opts.IsKnownValue(rv)) ||
+				(opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv))
+		}
+		if !cameIn {
+			return false, false
+		}
+		if lv != "" {
+			if opts.IsDeliveredFake != nil && opts.IsDeliveredFake(rv, lv) {
+				return false, true
+			}
+			if opts.IsInboundPairMatch(rv, lv) {
+				return false, true
+			}
+			if opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(field, rv, lv) {
+				return false, true
+			}
+			// Weak inbound URL-path pairs (e.g. /cust/12345 -> /cust/67890 or
+			// /u/alice -> /u/bob) have no field name and are not classified as
+			// strong pairs, yet still carry a valid live counterpart.
+			if !shortNum && opts.IsInboundPair != nil && opts.IsInboundPair(rv, lv) {
+				return false, true
+			}
+		}
+		return true, true
+	}
+
+	if r, d := checkOne(recVal, liveVal); d {
+		return r, true
+	}
+	if appliesRule6 && recRest != "" && recRest != recVal {
+		if r, d := checkOne(recRest, liveRest); d {
+			return r, true
 		}
 	}
-	sum, ok := lookupFieldSummaryNormalized(fm, field)
-	return ok && sum.shouldRefuse()
+	return false, false
+}
+
+func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
+	if l.openOwnBuilt {
+		return
+	}
+	l.openOwnBuilt = true
+	if l.extract == nil || l.db == nil {
+		return
+	}
+
+	var rawOwn []*models.Mock
+	ownComplete := false
+	if ol, ok := l.db.(OwnedLister); ok && ol != nil {
+		if _, owned, hasOwned := ol.OwnedRecordings(); hasOwned && len(owned) > 0 {
+			rawOwn = owned
+			ownComplete = true
+		}
+	}
+	if len(rawOwn) == 0 {
+		if rp, ok := l.db.(interface{ OpenTestRecordings() []*models.Mock }); ok && rp != nil {
+			if staged := rp.OpenTestRecordings(); len(staged) > 0 {
+				rawOwn = staged
+				ownComplete = true
+			}
+		}
+	}
+	if len(rawOwn) == 0 {
+		if winMocks := safeGetPerTestMocksInWindow(l.db); len(winMocks) > 0 {
+			rawOwn = winMocks
+		}
+	}
+	if len(rawOwn) == 0 {
+		rawOwn = l.inMemMocks
+	}
+
+	explicitStart := safeCurrentTestWindowStart(l.db)
+	if !explicitStart.IsZero() {
+		l.openStart = explicitStart
+	}
+
+	to, hasOwner := l.db.(TestOwner)
+	seenPtr := make(map[*models.Mock]struct{}, len(rawOwn))
+	seenName := make(map[string]struct{}, len(rawOwn))
+
+	type fieldAcc struct {
+		counts        map[maskedValueHash]int
+		hasRepeat     bool
+		seenReqHashes map[maskedValueHash]struct{}
+	}
+	builders := make(map[string]map[string]*fieldAcc, 4)
+
+	for _, m := range rawOwn {
+		if m == nil {
+			continue
+		}
+		if l.kind != "" && m.Kind != "" && m.Kind != l.kind {
+			continue
+		}
+		if IsOutsideEveryTestRecording(l.db, m) || MappedToOtherTest(l.db, m.Name) {
+			continue
+		}
+		if hasOwner && !to.OwnedByOpenTest(m) {
+			continue
+		}
+		if _, dup := seenPtr[m]; dup {
+			continue
+		}
+		if m.Name != "" {
+			if _, dup := seenName[m.Name]; dup {
+				continue
+			}
+			seenName[m.Name] = struct{}{}
+		}
+		seenPtr[m] = struct{}{}
+
+		// Only derive openStart from own mock timestamps when either an explicit
+		// test window start was provided or ownComplete guarantees spent own
+		// recordings are not missing from rawOwn.
+		if !explicitStart.IsZero() || ownComplete {
+			if ts := mockRecordedTime(m); !ts.IsZero() {
+				if l.openStart.IsZero() || ts.Before(l.openStart) {
+					l.openStart = ts
+				}
+			}
+		}
+
+		ents := l.extract(m)
+		if len(ents) == 0 {
+			continue
+		}
+		sk, known := maskedFallbackShapeKeyOf(m, ents)
+		if !known {
+			continue
+		}
+		ft := builders[sk]
+		if ft == nil {
+			ft = make(map[string]*fieldAcc, 4)
+			builders[sk] = ft
+		}
+		reqHash, hasReqHash := maskedMockRequestHash(m, ents)
+		seenEntry := make(map[ClearIDEntry]struct{}, len(ents))
+		fieldDedup := make(map[string]bool, 4)
+		for _, e := range ents {
+			if e.Field == "" || e.Value == "" {
+				continue
+			}
+			if _, dup := seenEntry[e]; dup {
+				continue
+			}
+			seenEntry[e] = struct{}{}
+
+			statVal := strings.TrimSpace(e.Value)
+			if rest, hadID := dynamicval.StripStructuredIDs(e.Value); hadID && rest != "" {
+				statVal = rest
+			}
+			acc := ft[e.Field]
+			if acc == nil {
+				acc = &fieldAcc{counts: make(map[maskedValueHash]int, 4)}
+				ft[e.Field] = acc
+			}
+			if hasReqHash && dynamicval.IsAppMadePerStartValue(e.Field, statVal) {
+				if dup, checked := fieldDedup[e.Field]; checked {
+					if dup {
+						continue
+					}
+				} else {
+					if acc.seenReqHashes == nil {
+						acc.seenReqHashes = make(map[maskedValueHash]struct{}, 4)
+					}
+					_, isDup := acc.seenReqHashes[reqHash]
+					if !isDup {
+						acc.seenReqHashes[reqHash] = struct{}{}
+					}
+					fieldDedup[e.Field] = isDup
+					if isDup {
+						continue
+					}
+				}
+			}
+			h := hashMaskedFieldValue(statVal)
+			acc.counts[h]++
+			if acc.counts[h] >= 2 {
+				acc.hasRepeat = true
+			}
+		}
+	}
+
+	out := make(map[string]map[string]openTestOwnFieldSummary, len(builders))
+	for sk, ft := range builders {
+		fm := make(map[string]openTestOwnFieldSummary, len(ft))
+		for field, acc := range ft {
+			hashes := make([]maskedValueHash, 0, len(acc.counts))
+			for h := range acc.counts {
+				hashes = append(hashes, h)
+			}
+			fm[field] = openTestOwnFieldSummary{
+				multiDistinct: len(acc.counts) >= 2,
+				hasRepeat:     acc.hasRepeat,
+				valHashes:     hashes,
+			}
+		}
+		out[sk] = fm
+	}
+	l.openOwnShapes = out
+}
+
+func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field string) bool {
+	fm, mismatch := l.lookupShapeFieldMap(candidate)
+	if mismatch || fm == nil {
+		return false
+	}
+	l.ensureOpenOwnShapes()
+	if l.openStart.IsZero() || len(l.openOwnShapes) == 0 {
+		return false
+	}
+	entries := l.extract(candidate)
+	sk, known := maskedFallbackShapeKeyOf(candidate, entries)
+	if !known {
+		return false
+	}
+	ownFM := l.openOwnShapes[sk]
+	ownSum, okOwn := lookupOpenOwnSummaryNormalized(ownFM, field)
+	if !okOwn || !ownSum.multiDistinct || !ownSum.hasRepeat {
+		return false
+	}
+	sum, okSet := lookupFieldSummaryNormalized(fm, field)
+	if !okSet || sum.incomplete || sum.earliestIncomplete || len(sum.earliestSorted) == 0 {
+		return false
+	}
+	openStartNano := l.openStart.UnixNano()
+	for _, h := range ownSum.valHashes {
+		if earliest, ok := sum.lookupEarliestNano(h); ok && earliest < openStartNano {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *LearnedMarkRule5Lookup) evalStep2Pause(candidate *models.Mock, field string) bool {
+	fm, mismatch := l.lookupShapeFieldMap(candidate)
+	if mismatch || fm == nil {
+		return false
+	}
+	sum, okSet := lookupFieldSummaryNormalized(fm, field)
+	if !okSet || sum.incomplete {
+		return false
+	}
+	return sum.pauseShouldRefuse
+}
+
+func lookupOpenOwnSummaryNormalized(fm map[string]openTestOwnFieldSummary, field string) (openTestOwnFieldSummary, bool) {
+	if len(fm) == 0 || field == "" {
+		return openTestOwnFieldSummary{}, false
+	}
+	if sum, ok := fm[field]; ok {
+		return sum, true
+	}
+	for _, c := range normalizedLearnedFieldNames(field) {
+		if sum, ok := fm[c]; ok {
+			return sum, true
+		}
+	}
+	return openTestOwnFieldSummary{}, false
+}
+
+func isExemptBeforeStep1(
+	field, recVal, liveVal string,
+	recordedAt, now time.Time,
+	mockReplay bool,
+	clockPin *dynamicval.ClockZonePin,
+) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if isLearnedMarkFlag(liveVal) && (recVal == "" || isLearnedMarkFlag(recVal)) {
+		return true
+	}
+	if recVal != "" && liveVal != "" && !mockReplay {
+		if isMaskedClockOrMeasuredDiff(field, recVal, liveVal, recordedAt, now, mockReplay, clockPin) {
+			return true
+		}
+		opts := dynamicval.Options{
+			RecordedAt:   recordedAt,
+			Now:          now,
+			MockReplay:   mockReplay,
+			ClockZonePin: clockPin,
+		}
+		if dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
+			return true
+		}
+		if isEpochSecondsOrMillisRestPair(recVal, liveVal, recordedAt, now) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
@@ -252,6 +835,7 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 	builders := make(map[string]map[string]*maskedFieldRepeatTracker, 4)
 	seenPtr := make(map[*models.Mock]struct{}, len(l.inMemMocks))
 	seenName := make(map[string]struct{}, len(l.inMemMocks))
+	sched := safeRecordedWindows(l.db)
 	for _, m := range l.inMemMocks {
 		if m == nil {
 			continue
@@ -282,7 +866,9 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 			ft = make(map[string]*maskedFieldRepeatTracker, 4)
 			builders[sk] = ft
 		}
-		observeEntriesIntoTrackersWithOwner(ents, nil, ft, maskedMockOwnerTestKey(l.db, m))
+		ownerTest := maskedMockOwnerTestKey(l.db, m)
+		bucketID := pauseOrTestBucketForMock(sched, l.db, m, ownerTest)
+		observeMockEntriesIntoTrackersWithBucket(m, ents, nil, ft, ownerTest, bucketID)
 	}
 	out := make(map[string]map[string]maskedFieldSummary, len(builders))
 	for sk, ft := range builders {
@@ -328,6 +914,20 @@ func ClassifyLearnedMarkMatchDetailed(
 	isMaskedPlace func(field string) bool,
 	refuseLearnedField func(field, recVal, liveVal string) bool,
 ) (LearnedMarkMatchKind, []string) {
+	return classifyLearnedMarkMatchDetailedWithOpts(
+		liveEntries, recEntries, learnedMarks, fakes, isMaskedPlace, refuseLearnedField, dynamicval.Options{},
+	)
+}
+
+func classifyLearnedMarkMatchDetailedWithOpts(
+	liveEntries []ClearIDEntry,
+	recEntries []ClearIDEntry,
+	learnedMarks map[string][]string,
+	fakes *mocknoise.DeliveredFakes,
+	isMaskedPlace func(field string) bool,
+	refuseLearnedField func(field, recVal, liveVal string) bool,
+	dvOpts dynamicval.Options,
+) (LearnedMarkMatchKind, []string) {
 	if len(liveEntries) == 0 && len(recEntries) == 0 {
 		return LearnedMarkUnmarkedMatch, nil
 	}
@@ -357,17 +957,25 @@ func ClassifyLearnedMarkMatchDetailed(
 			continue
 		}
 		if !fieldHasLearnedMark(learnedMarks, field) {
+			if exists && unmarkedFieldAcceptedByDynamicVal(field, recVals, liveVals, dvOpts) {
+				continue
+			}
 			return LearnedMarkNoMatch, nil
 		}
 		// Rule 6: for a field with a learned mark, strip structured ID pieces
 		// and compare the rest. Rest equal counts as equal without a mark
-		// (Rules 1 and 2); rest different is not excused by the mark; rest
-		// empty (only an ID) behaves as before.
+		// (Rules 1 and 2). When rests differ and Rule 5 lookup is supplied
+		// (refuseLearnedField != nil), delegate to refuseLearnedField so it
+		// counts rests across all recordings of the shape (1 rest = serve,
+		// >=2 rests = refuse, 0 recorded pieces = Rule 5, incomplete = never
+		// refuse). Without Rule 5 lookup, rest mismatch rejects the mark.
 		if applies, restEqual := learnedMarkRestCompare(liveVals, recVals); applies {
 			if restEqual {
 				continue
 			}
-			return LearnedMarkNoMatch, nil
+			if refuseLearnedField == nil {
+				return LearnedMarkNoMatch, nil
+			}
 		}
 		if refuseLearnedField != nil {
 			recSample := ""
@@ -537,6 +1145,25 @@ func filterByLearnedMarkPrecedence(
 		rule5 = NewLearnedMarkRule5Lookup(db, kind, shapeHints, extract, fakes, isMaskedPlace)
 	}
 
+	var baseDVOptsBuilt bool
+	var baseDVOpts dynamicval.Options
+	dvOptsFor := func(m *models.Mock) dynamicval.Options {
+		if !baseDVOptsBuilt {
+			baseDVOptsBuilt = true
+			if db != nil {
+				baseDVOpts = DynamicValOptions(db, mockRecordedTime(m))
+			} else {
+				baseDVOpts = dynamicval.Options{
+					Now:        AppClockNow(db, time.Now()),
+					MockReplay: MockReplaySession(db),
+				}
+			}
+		}
+		opts := baseDVOpts
+		opts.RecordedAt = mockRecordedTime(m)
+		return opts
+	}
+
 	type evaluated struct {
 		mock   *models.Mock
 		kind   LearnedMarkMatchKind
@@ -556,8 +1183,8 @@ func filterByLearnedMarkPrecedence(
 				return rule5.RefusesField(cand, field, recVal, liveVal)
 			}
 		}
-		kind, usedFields := ClassifyLearnedMarkMatchDetailed(
-			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn,
+		kind, usedFields := classifyLearnedMarkMatchDetailedWithOpts(
+			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m),
 		)
 		switch kind {
 		case LearnedMarkUnmarkedMatch:
@@ -592,8 +1219,8 @@ func filterByLearnedMarkPrecedence(
 				return rule5.RefusesField(cand, field, recVal, liveVal)
 			}
 		}
-		kind, usedFields := ClassifyLearnedMarkMatchDetailed(
-			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn,
+		kind, usedFields := classifyLearnedMarkMatchDetailedWithOpts(
+			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m),
 		)
 		switch kind {
 		case LearnedMarkUnmarkedMatch:
@@ -883,4 +1510,180 @@ func learnedMarkRestCompare(liveVals, recVals []string) (applies bool, equal boo
 		return false, false
 	}
 	return true, stringSlicesMatchBag(liveRests, recRests)
+}
+
+func stripRule6Rest(v string) string {
+	if rest, hadID := dynamicval.StripStructuredIDs(v); hadID {
+		return rest
+	}
+	return strings.TrimSpace(v)
+}
+
+// isEpochSecondsOrMillisRestPair reports whether recVal and liveVal are both
+// valid Unix epoch seconds (10 digits, requiring recordedAt within 400 days)
+// or Unix epoch milliseconds (13 digits in [2000-01-01..2100-01-01], and within
+// 400 days of their own clocks when recordedAt is non-zero).
+func isEpochSecondsOrMillisRestPair(recVal, liveVal string, recordedAt, now time.Time) bool {
+	if len(recVal) != len(liveVal) || (len(recVal) != 10 && len(recVal) != 13) {
+		return false
+	}
+	for i := 0; i < len(recVal); i++ {
+		if recVal[i] < '0' || recVal[i] > '9' || liveVal[i] < '0' || liveVal[i] > '9' {
+			return false
+		}
+	}
+	const (
+		minSec = 946684800  // 2000-01-01T00:00:00Z
+		maxSec = 4102444800 // 2100-01-01T00:00:00Z
+		maxWin = 400 * 24 * time.Hour
+	)
+	rn, err1 := strconv.ParseInt(recVal, 10, 64)
+	ln, err2 := strconv.ParseInt(liveVal, 10, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	var rt, lt time.Time
+	if len(recVal) == 10 {
+		if recordedAt.IsZero() || rn < minSec || rn > maxSec || ln < minSec || ln > maxSec {
+			return false
+		}
+		rt = time.Unix(rn, 0).UTC()
+		lt = time.Unix(ln, 0).UTC()
+	} else {
+		if rn < minSec*1000 || rn > maxSec*1000 || ln < minSec*1000 || ln > maxSec*1000 {
+			return false
+		}
+		rt = time.UnixMilli(rn).UTC()
+		lt = time.UnixMilli(ln).UTC()
+	}
+	if !recordedAt.IsZero() {
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		d1 := rt.Sub(recordedAt)
+		if d1 < 0 {
+			d1 = -d1
+		}
+		d2 := lt.Sub(now)
+		if d2 < 0 {
+			d2 = -d2
+		}
+		return d1 <= maxWin && d2 <= maxWin
+	}
+	return true
+}
+
+// isRule6RestExempt reports whether two differing Rule 6 rests (after
+// stripping structured ID pieces) are exempt before they count as different:
+// dates (DiffersOnlyByDate), times and epoch s/ms, measured values, numbers
+// up to 4 digits, flags, and masked/delivered-fake places.
+func isRule6RestExempt(
+	field, recRest, liveRest string,
+	fakes *mocknoise.DeliveredFakes,
+	isMaskedPlace func(string) bool,
+	recordedAt, now time.Time,
+	mockReplay bool,
+	clockPin *dynamicval.ClockZonePin,
+) bool {
+	if recRest == liveRest {
+		return true
+	}
+	if IsLearnedMarkRule5Exempt(
+		field, recRest, liveRest,
+		fakes, isMaskedPlace,
+		recordedAt, now, mockReplay, clockPin,
+	) {
+		return true
+	}
+	if recRest != "" && liveRest != "" && !mockReplay {
+		opts := dynamicval.Options{
+			RecordedAt:   recordedAt,
+			Now:          now,
+			MockReplay:   mockReplay,
+			ClockZonePin: clockPin,
+		}
+		if dynamicval.DiffersOnlyByDate(recRest, liveRest, opts) {
+			return true
+		}
+		if isEpochSecondsOrMillisRestPair(recRest, liveRest, recordedAt, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// isUnmarkedDynamicValAccepted reports whether an unmarked field whose value
+// differs between recorded and live is accepted by dynamicval (measured runtime
+// value, date-only diff, epoch s/ms, timestamp, or -- when origin/known lookup
+// is wired via DynamicValOptions -- a recognized app-minted ID/token), so Rules
+// 1 to 6 treat it as equal rather than rejecting the recording. When no origin
+// is wired (opts.IsKnownValue == nil && opts.RecordedAt.IsZero()), ID/token
+// kinds are not blindly accepted so foreign customer UUIDs cannot slip past.
+func isUnmarkedDynamicValAccepted(field, recVal, liveVal string, opts dynamicval.Options) bool {
+	if recVal == liveVal {
+		return true
+	}
+	if opts.MockReplay || recVal == "" || liveVal == "" {
+		return false
+	}
+	if dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
+		return true
+	}
+	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
+	if verdict != dynamicval.VerdictDifferent &&
+		(kind == dynamicval.KindTimestamp || kind == dynamicval.KindMeasured) {
+		return true
+	}
+	if verdict == dynamicval.VerdictAppMinted && opts.IsKnownValue != nil {
+		return true
+	}
+	if isEpochSecondsOrMillisRestPair(recVal, liveVal, opts.RecordedAt, opts.Now) {
+		return true
+	}
+	return false
+}
+
+func unmarkedFieldAcceptedByDynamicVal(field string, recVals, liveVals []string, opts dynamicval.Options) bool {
+	if len(recVals) == 0 || len(recVals) != len(liveVals) {
+		return false
+	}
+	if len(recVals) == 1 {
+		return isUnmarkedDynamicValAccepted(field, recVals[0], liveVals[0], opts)
+	}
+	counts := make(map[string]int, len(recVals))
+	for _, r := range recVals {
+		counts[r]++
+	}
+	var remLive []string
+	for _, l := range liveVals {
+		if n := counts[l]; n > 0 {
+			if n == 1 {
+				delete(counts, l)
+			} else {
+				counts[l] = n - 1
+			}
+			continue
+		}
+		remLive = append(remLive, l)
+	}
+	var remRec []string
+	for _, r := range recVals {
+		if n := counts[r]; n > 0 {
+			remRec = append(remRec, r)
+			if n == 1 {
+				delete(counts, r)
+			} else {
+				counts[r] = n - 1
+			}
+		}
+	}
+	if len(remRec) != len(remLive) {
+		return false
+	}
+	for i := range remLive {
+		if !isUnmarkedDynamicValAccepted(field, remRec[i], remLive[i], opts) {
+			return false
+		}
+	}
+	return true
 }

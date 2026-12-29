@@ -3,6 +3,7 @@ package integrations
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -484,7 +485,8 @@ func TestLearnedMark_Rule6_CompoundCustomerAndRequestID(t *testing.T) {
 						fakes.AddLiteral("+919965838148")
 						liveLast4 = "8148"
 					}
-					mk := func(name, val string) *models.Mock {
+					t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+					mk := func(name, val string, ts time.Time, seq string) *models.Mock {
 						noise := map[string][]string{fc.field: nil}
 						if masked {
 							noise["body.1"] = nil
@@ -493,9 +495,11 @@ func TestLearnedMark_Rule6_CompoundCustomerAndRequestID(t *testing.T) {
 							Name: name,
 							Kind: models.GRPC_EXPORT,
 							Spec: models.MockSpec{
+								ReqTimestampMock: ts,
 								GRPCReq: &models.GrpcReq{
 									Headers: models.GrpcHeaders{
-										PseudoHeaders: map[string]string{":path": "/shop.Shop/Sms"},
+										PseudoHeaders:   map[string]string{":path": "/shop.Shop/Sms"},
+										OrdinaryHeaders: map[string]string{"x-call-seq": seq},
 									},
 								},
 								Metadata:     map[string]string{"last4": "5650", "msg": val},
@@ -509,19 +513,24 @@ func TestLearnedMark_Rule6_CompoundCustomerAndRequestID(t *testing.T) {
 							{Field: fc.field, Value: m.Spec.Metadata["msg"]},
 						}
 					}
-					var all []*models.Mock
-					for _, id := range ord.seq {
+					earlierA := mk("prev-A", fc.a1Val, t0.Add(-time.Minute), "0")
+					var open []*models.Mock
+					for idx, id := range ord.seq {
+						ts := t0.Add(time.Duration(idx) * time.Second)
+						seq := fmt.Sprintf("%d", idx+1)
 						switch id {
 						case "A1":
-							all = append(all, mk("A1", fc.a1Val))
+							open = append(open, mk("A1", fc.a1Val, ts, seq))
 						case "A2":
-							all = append(all, mk("A2", fc.a2Val))
+							open = append(open, mk("A2", fc.a2Val, ts, seq))
 						case "B":
-							all = append(all, mk("B", fc.bVal))
+							open = append(open, mk("B", fc.bVal, ts, seq))
 						}
 					}
-					store := &recordedSetTestStore{setGen: 42, rangeWhole: true, allMocks: all}
-					unused := append([]*models.Mock(nil), all...)
+					all := append([]*models.Mock{earlierA}, open...)
+					ownMap := map[string]bool{"A1": true, "A2": true, "B": true}
+					store := &recordedSetTestStore{setGen: 42, rangeWhole: true, allMocks: all, owned: open, ownMock: ownMap}
+					unused := append([]*models.Mock(nil), open...)
 					removeUnused := func(picked *models.Mock) {
 						next := make([]*models.Mock, 0, len(unused)-1)
 						for _, m := range unused {
@@ -641,14 +650,17 @@ func TestSelectOwnMaskedShapeFallback_Rule6_BFirstMaskedCompoundNoSwap(t *testin
 	df := mocknoise.NewDeliveredFakes()
 	df.AddLiteral("+919104414487")
 
-	mkGRPC := func(name, last4, msg string) *models.Mock {
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	mkGRPC := func(name, last4, msg string, ts time.Time, seq string) *models.Mock {
 		return &models.Mock{
 			Name: name,
 			Kind: models.GRPC_EXPORT,
 			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
 				GRPCReq: &models.GrpcReq{
 					Headers: models.GrpcHeaders{
-						PseudoHeaders: map[string]string{":path": "/shop.Shop/Sms"},
+						PseudoHeaders:   map[string]string{":path": "/shop.Shop/Sms"},
+						OrdinaryHeaders: map[string]string{"x-call-seq": seq},
 					},
 				},
 				Metadata: map[string]string{
@@ -679,9 +691,10 @@ func TestSelectOwnMaskedShapeFallback_Rule6_BFirstMaskedCompoundNoSwap(t *testin
 	for _, ord := range orders {
 		t.Run(ord.name, func(t *testing.T) {
 			gen++
-			mA1 := mkGRPC("a1", "5650", "cust-a 23cd92ee-0a16-4961-a529-84516083ddca")
-			mA2 := mkGRPC("a2", "5650", "cust-a af8a808a-68ad-4f48-866b-d8d0435602c3")
-			mB := mkGRPC("b1", "5650", "cust-b 859580e2-b985-4ce1-86da-c838bb2e1133")
+			earlierA := mkGRPC("prev-a", "5650", "cust-a 23cd92ee-0a16-4961-a529-84516083ddca", t0.Add(-time.Minute), "0")
+			mA1 := mkGRPC("a1", "5650", "cust-a 23cd92ee-0a16-4961-a529-84516083ddca", t0, "1")
+			mA2 := mkGRPC("a2", "5650", "cust-a af8a808a-68ad-4f48-866b-d8d0435602c3", t0.Add(time.Second), "2")
+			mB := mkGRPC("b1", "5650", "cust-b 859580e2-b985-4ce1-86da-c838bb2e1133", t0.Add(2*time.Second), "3")
 			byTag := map[string]*models.Mock{"A1": mA1, "A2": mA2, "B": mB}
 			owner := map[string]string{"a1": "A", "a2": "A", "b1": "B"}
 
@@ -689,10 +702,11 @@ func TestSelectOwnMaskedShapeFallback_Rule6_BFirstMaskedCompoundNoSwap(t *testin
 			for _, tag := range ord.seq {
 				open = append(open, byTag[tag])
 			}
+			full := append([]*models.Mock{earlierA}, open...)
 			db := &recordedSetTestStore{
 				fakes:      df,
 				setGen:     gen,
-				allMocks:   open,
+				allMocks:   full,
 				owned:      open,
 				ownMock:    map[string]bool{"a1": true, "a2": true, "b1": true},
 				rangeWhole: true,
@@ -799,15 +813,21 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 				t.Fatalf("live Deployment pod %q must be answered, got (%v, %v)", livePod, got, ok)
 			}
 		}
-		// Invalid Deployment HASH/SUFFIX or different prefix MUST be refused:
-		// - different deployment prefix
+		// When the set holds TWO distinct deployments (web- and api-), invalid
+		// Deployment HASH/SUFFIX forms or a third deployment prefix MUST be
+		// refused:
+		// - third deployment prefix
 		// - all-letter HASH (no digit)
 		// - all-digit HASH (no letter)
 		// - HASH too short (7) or too long (11)
 		// - SUFFIX too short (4) or too long (6)
 		// - vowel or forbidden digit (a, e, 0, 1, 3) in HASH or SUFFIX
+		twoDeploys := append(append([]*models.Mock(nil), all...),
+			mkHostMock("api1-a", "api-7d4b9c8f6d-k9x2m", true),
+			mkHostMock("api1-b", "api-7d4b9c8f6d-k9x2m", true),
+		)
 		for _, bad := range []string{
-			"api-6b8d2f4g9h-z7w4n",
+			"worker-6b8d2f4g9h-z7w4n",
 			"web-bcdfghjk-z7w4n",
 			"web-bcdfghjklm-z7w4n",
 			"web-24567892-z7w4n",
@@ -824,9 +844,9 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 		} {
 			if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
 				nil, []ClearIDEntry{{Field: "body.2", Value: bad}},
-				all, all, nil, extract, nil, nil, nil,
+				twoDeploys, twoDeploys, nil, extract, nil, nil, nil,
 			); ok || got != nil {
-				t.Fatalf("invalid or mismatched pod %q must be refused, got (%v, %v)", bad, got, ok)
+				t.Fatalf("invalid or mismatched pod %q must be refused in 2-deployment set, got (%v, %v)", bad, got, ok)
 			}
 		}
 	})

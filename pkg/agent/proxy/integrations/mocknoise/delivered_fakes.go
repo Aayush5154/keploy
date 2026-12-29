@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,8 +60,9 @@ var (
 // a *models.Mock pointer) for a staged masked mock so consumed request and
 // response bodies remain eligible for garbage collection.
 type DeliveredFakeEntry struct {
-	Literals []string
-	Legacy   bool
+	Literals   []string
+	Legacy     bool
+	Incomplete bool
 }
 
 // DeliveredFakes tracks fake personal-data values delivered to the currently
@@ -130,12 +132,6 @@ func ExtractAnswerFakeLiterals(m *models.Mock) (DeliveredFakeEntry, bool) {
 	if m == nil || !models.MockHasPIIMaskedValues(m) {
 		return DeliveredFakeEntry{}, false
 	}
-	// Legacy mocks without Mock.Noise extract fake literals directly from the
-	// response body; bypass the process-global cache so distinct test sets
-	// reusing generic mock names (e.g. "mock-0") can never cross-contaminate.
-	if len(m.Noise) == 0 {
-		return extractAnswerFakeLiteralsUncached(m)
-	}
 	fp, cacheable := extractAnswerCacheKey(m)
 	if cacheable {
 		extractAnswerCacheMu.RLock()
@@ -183,6 +179,75 @@ func hashBoundedString(h interface{ Write([]byte) (int, error) }, s string) {
 	hashBoundedBytes(h, []byte(s))
 }
 
+func hashBoundedStringMap(h interface{ Write([]byte) (int, error) }, m map[string]string) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(m)))
+	_, _ = h.Write(buf[:])
+	if len(m) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for i, k := range keys {
+		if i >= 64 {
+			break
+		}
+		hashBoundedString(h, k)
+		hashBoundedString(h, m[k])
+	}
+}
+
+func hashBoundedCellValue(h interface{ Write([]byte) (int, error) }, v any, depth int, budget *int) {
+	if v == nil || depth > 6 || *budget <= 0 {
+		return
+	}
+	switch val := v.(type) {
+	case string:
+		_, _ = h.Write([]byte{'s'})
+		hashBoundedString(h, val)
+		*budget--
+	case []byte:
+		_, _ = h.Write([]byte{'b'})
+		hashBoundedBytes(h, val)
+		*budget--
+	case models.PostgresV3CellRaw:
+		_, _ = h.Write([]byte{'r'})
+		hashBoundedBytes(h, val.Bytes)
+		*budget--
+	case *models.PostgresV3CellRaw:
+		if val != nil {
+			_, _ = h.Write([]byte{'r'})
+			hashBoundedBytes(h, val.Bytes)
+			*budget--
+		}
+	case map[string]any:
+		_, _ = h.Write([]byte{'m'})
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if *budget <= 0 {
+				break
+			}
+			hashBoundedString(h, k)
+			hashBoundedCellValue(h, val[k], depth+1, budget)
+		}
+	case []any:
+		_, _ = h.Write([]byte{'a'})
+		for i := range val {
+			if *budget <= 0 {
+				break
+			}
+			hashBoundedCellValue(h, val[i], depth+1, budget)
+		}
+	}
+}
+
 func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 	if m == nil || m.Name == "" {
 		return [16]byte{}, false
@@ -225,12 +290,35 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 	if m.Spec.HTTPResp != nil {
 		hashBoundedString(h, m.Spec.HTTPResp.Body)
 		hashBoundedBytes(h, m.Spec.HTTPResp.BodyRaw)
+		hashBoundedStringMap(h, m.Spec.HTTPResp.Header)
+		if m.Spec.HTTPResp.BodySkipped {
+			_, _ = h.Write([]byte{1})
+		}
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.HTTPResp.StreamBody)))
+		_, _ = h.Write(buf[:])
+		for i := range m.Spec.HTTPResp.StreamBody {
+			if i >= 16 {
+				break
+			}
+			for j := range m.Spec.HTTPResp.StreamBody[i].Data {
+				if j >= 16 {
+					break
+				}
+				f := m.Spec.HTTPResp.StreamBody[i].Data[j]
+				hashBoundedString(h, f.Key)
+				hashBoundedString(h, f.Value)
+			}
+		}
 	}
 	if m.Spec.HTTP2Resp != nil {
 		hashBoundedString(h, m.Spec.HTTP2Resp.Body)
+		hashBoundedStringMap(h, m.Spec.HTTP2Resp.Headers)
+		hashBoundedStringMap(h, m.Spec.HTTP2Resp.Trailers)
 	}
 	if m.Spec.GRPCResp != nil {
 		hashBoundedString(h, m.Spec.GRPCResp.Body.DecodedData)
+		hashBoundedStringMap(h, m.Spec.GRPCResp.Headers.OrdinaryHeaders)
+		hashBoundedStringMap(h, m.Spec.GRPCResp.Trailers.OrdinaryHeaders)
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.GRPCResp.AdditionalMessages)))
 		_, _ = h.Write(buf[:])
 		for i := range m.Spec.GRPCResp.AdditionalMessages {
@@ -271,27 +359,47 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 			}
 		}
 	}
-	if m.Spec.PostgresV3 != nil && m.Spec.PostgresV3.Query != nil && m.Spec.PostgresV3.Query.Response != nil {
-		rows := m.Spec.PostgresV3.Query.Response.Rows
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(rows)))
-		_, _ = h.Write(buf[:])
+	if m.Spec.PostgresV3 != nil {
 		cellBudget := 256
-		for _, row := range rows {
-			for _, cell := range row {
+		if m.Spec.PostgresV3.Query != nil && m.Spec.PostgresV3.Query.Response != nil {
+			resp := m.Spec.PostgresV3.Query.Response
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(resp.Rows)))
+			_, _ = h.Write(buf[:])
+			for _, row := range resp.Rows {
+				for _, cell := range row {
+					if cellBudget <= 0 {
+						break
+					}
+					hashBoundedCellValue(h, cell.Value, 0, &cellBudget)
+				}
 				if cellBudget <= 0 {
 					break
 				}
-				switch val := cell.Value.(type) {
-				case string:
-					hashBoundedString(h, val)
-					cellBudget--
-				case []byte:
-					hashBoundedBytes(h, val)
-					cellBudget--
+			}
+			if resp.CopyOut != nil {
+				binary.LittleEndian.PutUint64(buf[:], uint64(len(resp.CopyOut.Data)))
+				_, _ = h.Write(buf[:])
+				for i, pkt := range resp.CopyOut.Data {
+					if i >= 16 {
+						break
+					}
+					hashBoundedBytes(h, pkt)
 				}
 			}
-			if cellBudget <= 0 {
-				break
+		}
+		if m.Spec.PostgresV3.Data != nil {
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.PostgresV3.Data.Rows)))
+			_, _ = h.Write(buf[:])
+			for _, row := range m.Spec.PostgresV3.Data.Rows {
+				for _, cell := range row {
+					if cellBudget <= 0 {
+						break
+					}
+					hashBoundedCellValue(h, cell.Value, 0, &cellBudget)
+				}
+				if cellBudget <= 0 {
+					break
+				}
 			}
 		}
 	}
@@ -393,27 +501,47 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 			rawLits = append(rawLits, lit)
 		}
 	}
+	hasInspectableResp := mockHasInspectableResponse(m)
+	var scanRes ScanAnswerResult
+	if hasInspectableResp {
+		scanRes = ScanMockResponseAnswer(m, defaultAnswerScanByteLimit)
+	}
 	if len(rawLits) == 0 {
-		if mockHasInspectableResponse(m) {
-			if legacyLits := extractLegacyPIIFieldLiterals(m); len(legacyLits) > 0 {
-				return DeliveredFakeEntry{Literals: legacyLits, Legacy: true}, true
+		if hasInspectableResp {
+			if legacyLits := extractLegacyPIIFieldLiteralsFromScan(m, &scanRes); len(legacyLits) > 0 {
+				return DeliveredFakeEntry{Literals: legacyLits, Legacy: true, Incomplete: scanRes.Incomplete}, true
 			}
 		}
-		return DeliveredFakeEntry{Legacy: true}, true
+		return DeliveredFakeEntry{Legacy: true, Incomplete: scanRes.Incomplete}, true
 	}
 
-	hasInspectableResp := mockHasInspectableResponse(m)
 	var filtered []string
 	if hasInspectableResp {
-		respTexts, hadBrokenBase64 := collectMockResponseTexts(m)
-		if len(respTexts) > 0 {
+		respTexts := scanRes.Texts
+		hadBrokenBase64 := scanRes.HadBrokenBase64
+		if len(respTexts) > 0 || len(scanRes.Fields) > 0 {
+			var fieldValSet map[string]struct{}
+			if len(scanRes.Fields) > 0 {
+				fieldValSet = make(map[string]struct{}, len(scanRes.Fields))
+				for _, f := range scanRes.Fields {
+					if f.Value != "" {
+						fieldValSet[f.Value] = struct{}{}
+					}
+				}
+			}
 			var tokenSet map[string]struct{}
-			if len(rawLits) > 8 {
+			if len(rawLits) > 8 && len(respTexts) > 0 {
 				tokenSet = buildResponseTokenSet(respTexts)
 			}
 			for _, lit := range rawLits {
 				if len(filtered) >= maxDeliveredFakesCount {
 					break
+				}
+				if fieldValSet != nil {
+					if _, hit := fieldValSet[lit]; hit {
+						filtered = append(filtered, lit)
+						continue
+					}
 				}
 				if tokenSet != nil {
 					if _, hit := tokenSet[lit]; hit {
@@ -426,9 +554,8 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 				}
 			}
 		} else if !hadBrokenBase64 {
-			// Protocol response type not directly string-collected (e.g.
-			// PostgresV3 structured messages): fall back to mockResponseMatchesNoise,
-			// capped at maxDeliveredFakesCount.
+			// Protocol response type not directly string-collected: fall back
+			// to mockResponseMatchesNoise, capped at maxDeliveredFakesCount.
 			for _, lit := range rawLits {
 				if len(filtered) >= maxDeliveredFakesCount {
 					break
@@ -439,7 +566,7 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 			}
 		}
 		if len(filtered) == 0 && hadBrokenBase64 {
-			return DeliveredFakeEntry{}, false
+			return DeliveredFakeEntry{Incomplete: scanRes.Incomplete}, false
 		}
 	} else {
 		authTexts := collectUncomparedRequestAuthTexts(m)
@@ -454,131 +581,12 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 		}
 	}
 	if len(filtered) == 0 {
-		if !hasInspectableResp || hasExplicitResponsePIIField(m.Spec.Metadata[models.PIIFieldsMetadataKey]) {
-			return DeliveredFakeEntry{Legacy: true}, true
+		if !hasInspectableResp || scanRes.Incomplete || hasExplicitResponsePIIField(m.Spec.Metadata[models.PIIFieldsMetadataKey]) {
+			return DeliveredFakeEntry{Legacy: true, Incomplete: scanRes.Incomplete}, true
 		}
-		return DeliveredFakeEntry{}, false
+		return DeliveredFakeEntry{Incomplete: scanRes.Incomplete}, false
 	}
-	return DeliveredFakeEntry{Literals: filtered}, true
-}
-
-// collectMockResponseTexts extracts response text slices in a single linear
-// pass over m's response payload so extracting 1,000 fake literals never
-// rescans the mock struct 1,000 times.
-func collectMockResponseTexts(m *models.Mock) ([]string, bool) {
-	if m == nil {
-		return nil, false
-	}
-	s := &m.Spec
-	var out []string
-	addStr := func(v string) {
-		if v != "" {
-			out = append(out, v)
-		}
-	}
-	if s.HTTPResp != nil {
-		addStr(s.HTTPResp.Body)
-		if len(s.HTTPResp.BodyRaw) > 0 {
-			addStr(string(s.HTTPResp.BodyRaw))
-		}
-		for _, v := range s.HTTPResp.Header {
-			addStr(v)
-		}
-	}
-	if s.HTTP2Resp != nil {
-		addStr(s.HTTP2Resp.Body)
-		for _, v := range s.HTTP2Resp.Headers {
-			addStr(v)
-		}
-		for _, v := range s.HTTP2Resp.Trailers {
-			addStr(v)
-		}
-	}
-	if s.GRPCResp != nil {
-		addStr(s.GRPCResp.Body.DecodedData)
-		collectProtoscopeWireStrings(s.GRPCResp.Body.DecodedData, addStr)
-		for _, v := range s.GRPCResp.Headers.OrdinaryHeaders {
-			addStr(v)
-		}
-		for _, v := range s.GRPCResp.Trailers.OrdinaryHeaders {
-			addStr(v)
-		}
-		for i := range s.GRPCResp.AdditionalMessages {
-			addStr(s.GRPCResp.AdditionalMessages[i].DecodedData)
-			collectProtoscopeWireStrings(s.GRPCResp.AdditionalMessages[i].DecodedData, addStr)
-		}
-	}
-	for i := range s.MySQLResponses {
-		resp := &s.MySQLResponses[i]
-		addStr(resp.Payload)
-		switch msg := resp.Message.(type) {
-		case *mysql.TextResultSet:
-			for _, row := range msg.Rows {
-				if row == nil {
-					continue
-				}
-				for j := range row.Values {
-					switch val := row.Values[j].Value.(type) {
-					case string:
-						addStr(val)
-					case []byte:
-						if len(val) > 0 {
-							addStr(string(val))
-						}
-					}
-				}
-			}
-		case *mysql.BinaryProtocolResultSet:
-			for _, row := range msg.Rows {
-				if row == nil {
-					continue
-				}
-				for j := range row.Values {
-					switch val := row.Values[j].Value.(type) {
-					case string:
-						addStr(val)
-					case []byte:
-						if len(val) > 0 {
-							addStr(string(val))
-						}
-					}
-				}
-			}
-		}
-	}
-	hadBrokenBase64 := false
-	for i := range s.GenericResponses {
-		for j := range s.GenericResponses[i].Message {
-			msg := s.GenericResponses[i].Message[j]
-			if strings.EqualFold(msg.Type, "base64") || strings.EqualFold(msg.Type, "binary") {
-				dec, ok := decodeBase64GenericPayload(msg.Data)
-				if !ok {
-					// Corrupt base64 payload: never fall back to raw text so
-					// broken base64 is treated as unknown, never as equal.
-					hadBrokenBase64 = true
-					continue
-				}
-				addStr(string(dec))
-				if bytes.IndexByte(dec, 0) >= 0 {
-					// Decode UTF-16LE views at both even and odd byte offsets
-					// so SQL Server TDS responses match regardless of framing.
-					if u0 := decodeUTF16LEText(dec); u0 != "" {
-						addStr(u0)
-					}
-					if len(dec) > 1 {
-						if u1 := decodeUTF16LEText(dec[1:]); u1 != "" {
-							addStr(u1)
-						}
-					}
-				}
-				continue
-			}
-			// Non-binary/non-base64 messages stay plain text (never decoded
-			// even if the text happens to look like base64).
-			addStr(msg.Data)
-		}
-	}
-	return out, hadBrokenBase64
+	return DeliveredFakeEntry{Literals: filtered, Incomplete: scanRes.Incomplete}, true
 }
 
 func decodeBase64GenericPayload(data string) ([]byte, bool) {
@@ -682,13 +690,13 @@ func mockHasInspectableResponse(m *models.Mock) bool {
 		return false
 	}
 	s := &m.Spec
-	if s.HTTPResp != nil && (s.HTTPResp.Body != "" || len(s.HTTPResp.BodyRaw) > 0 || len(s.HTTPResp.Header) > 0) {
+	if s.HTTPResp != nil && (s.HTTPResp.Body != "" || len(s.HTTPResp.BodyRaw) > 0 || len(s.HTTPResp.Header) > 0 || len(s.HTTPResp.StreamBody) > 0) {
 		return true
 	}
 	if s.HTTP2Resp != nil && (s.HTTP2Resp.Body != "" || len(s.HTTP2Resp.Headers) > 0 || len(s.HTTP2Resp.Trailers) > 0) {
 		return true
 	}
-	if s.GRPCResp != nil && (s.GRPCResp.Body.DecodedData != "" || len(s.GRPCResp.Headers.OrdinaryHeaders) > 0 || len(s.GRPCResp.AdditionalMessages) > 0) {
+	if s.GRPCResp != nil && (s.GRPCResp.Body.DecodedData != "" || len(s.GRPCResp.Headers.OrdinaryHeaders) > 0 || len(s.GRPCResp.Trailers.OrdinaryHeaders) > 0 || len(s.GRPCResp.AdditionalMessages) > 0) {
 		return true
 	}
 	if len(s.MySQLResponses) > 0 || len(s.MongoResponses) > 0 || len(s.GenericResponses) > 0 {
@@ -1485,13 +1493,11 @@ func (s legacyPIIFieldSpec) matchesField(name string) bool {
 	return false
 }
 
-// extractLegacyPIIFieldLiterals extracts the actual masked fake literal values
-// from m's inspectable response when a recording carries keployPIIFields
-// metadata without Mock.Noise regex patterns (for example recordings produced
-// by v3.13.23), so DeliveredFakes.ContainsLiveFake and IsDerivedFromLiveFake
-// recognize full and cut/derived fake values across protocols.
-func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
-	if m == nil {
+// extractLegacyPIIFieldLiteralsFromScan extracts masked fake literal values
+// from the single shared ScanMockResponseAnswer result when a recording carries
+// keployPIIFields metadata without Mock.Noise regex patterns.
+func extractLegacyPIIFieldLiteralsFromScan(m *models.Mock, scan *ScanAnswerResult) []string {
+	if m == nil || scan == nil {
 		return nil
 	}
 	spec := parseLegacyPIIFieldSpec(m.Spec.Metadata[models.PIIFieldsMetadataKey])
@@ -1513,220 +1519,23 @@ func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
 		out = append(out, v)
 	}
 
-	var walkJSON func(v any, depth int)
-	walkJSON = func(v any, depth int) {
-		if depth > 8 || v == nil || len(out) >= maxDeliveredFakesCount {
-			return
+	for _, f := range scan.Fields {
+		if len(out) >= maxDeliveredFakesCount {
+			break
 		}
-		switch x := v.(type) {
-		case map[string]any:
-			for k, val := range x {
-				if spec.matchesField(k) {
-					if str, ok := val.(string); ok {
-						addVal(str)
-					}
-				}
-				if str, ok := val.(string); ok {
-					if spec.scanShapes && legacyStringMatchesPIITypes(str, spec.piiTypes) {
-						addVal(str)
-					}
-					// Nested JSON text stored inside a JSON string field.
-					if depth < 4 {
-						st := strings.TrimSpace(str)
-						if len(st) >= 2 && (st[0] == '{' || st[0] == '[') {
-							var nested any
-							if json.Unmarshal([]byte(st), &nested) == nil {
-								walkJSON(nested, depth+1)
-							}
-						}
-					}
-				}
-				walkJSON(val, depth+1)
-			}
-		case []any:
-			limit := len(x)
-			if limit > 64 {
-				limit = 64
-			}
-			for i := 0; i < limit; i++ {
-				walkJSON(x[i], depth+1)
-			}
+		if f.Name != "" && spec.matchesField(f.Name) {
+			addVal(f.Value)
+		}
+		if spec.scanShapes && legacyStringMatchesPIITypes(f.Value, spec.piiTypes) {
+			addVal(f.Value)
 		}
 	}
-
-	scanJSONText := func(raw string) {
-		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-			if unz, ok := gunzipBounded([]byte(raw), 1<<20); ok {
-				raw = string(unz)
+	if spec.scanShapes && len(out) < maxDeliveredFakesCount {
+		for _, txt := range scan.Texts {
+			if len(out) >= maxDeliveredFakesCount {
+				break
 			}
-		}
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return
-		}
-		if trimmed[0] == '{' || trimmed[0] == '[' {
-			var doc any
-			if json.Unmarshal([]byte(trimmed), &doc) == nil {
-				walkJSON(doc, 0)
-				return
-			}
-		}
-		// Embedded JSON payload inside RESP/wire framing (e.g. "$34\r\n{...}\r\n").
-		if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
-			if end := strings.LastIndexByte(trimmed, '}'); end > idx {
-				var doc any
-				if json.Unmarshal([]byte(trimmed[idx:end+1]), &doc) == nil {
-					walkJSON(doc, 0)
-					return
-				}
-			}
-		}
-		if spec.scanShapes {
-			collectLegacyPIIShapeTokens(trimmed, spec.piiTypes, addVal)
-		}
-	}
-
-	s := &m.Spec
-	if s.HTTPResp != nil {
-		if s.HTTPResp.Body != "" {
-			scanJSONText(s.HTTPResp.Body)
-		} else if len(s.HTTPResp.BodyRaw) > 0 {
-			scanJSONText(string(s.HTTPResp.BodyRaw))
-		}
-	}
-	if s.HTTP2Resp != nil && s.HTTP2Resp.Body != "" {
-		scanJSONText(s.HTTP2Resp.Body)
-	}
-	if s.GRPCResp != nil {
-		if s.GRPCResp.Body.DecodedData != "" {
-			scanJSONText(s.GRPCResp.Body.DecodedData)
-			collectProtoscopeWireStrings(s.GRPCResp.Body.DecodedData, scanJSONText)
-		}
-		for i := range s.GRPCResp.AdditionalMessages {
-			if s.GRPCResp.AdditionalMessages[i].DecodedData != "" {
-				scanJSONText(s.GRPCResp.AdditionalMessages[i].DecodedData)
-				collectProtoscopeWireStrings(s.GRPCResp.AdditionalMessages[i].DecodedData, scanJSONText)
-			}
-		}
-	}
-	for i := range s.MySQLResponses {
-		switch msg := s.MySQLResponses[i].Message.(type) {
-		case *mysql.TextResultSet:
-			if msg == nil {
-				continue
-			}
-			for _, row := range msg.Rows {
-				if row == nil {
-					continue
-				}
-				for j := range row.Values {
-					colName := ""
-					orgName := ""
-					if j < len(msg.Columns) && msg.Columns[j] != nil {
-						colName = msg.Columns[j].Name
-						orgName = msg.Columns[j].OrgName
-					}
-					var sv string
-					switch val := row.Values[j].Value.(type) {
-					case string:
-						sv = val
-					case []byte:
-						sv = string(val)
-					}
-					if sv == "" {
-						continue
-					}
-					if spec.matchesField(colName) || spec.matchesField(orgName) {
-						addVal(sv)
-					} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
-						scanJSONText(sv)
-					}
-				}
-			}
-		case *mysql.BinaryProtocolResultSet:
-			if msg == nil {
-				continue
-			}
-			for _, row := range msg.Rows {
-				if row == nil {
-					continue
-				}
-				for j := range row.Values {
-					colName := ""
-					orgName := ""
-					if j < len(msg.Columns) && msg.Columns[j] != nil {
-						colName = msg.Columns[j].Name
-						orgName = msg.Columns[j].OrgName
-					}
-					var sv string
-					switch val := row.Values[j].Value.(type) {
-					case string:
-						sv = val
-					case []byte:
-						sv = string(val)
-					}
-					if sv == "" {
-						continue
-					}
-					if spec.matchesField(colName) || spec.matchesField(orgName) {
-						addVal(sv)
-					} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
-						scanJSONText(sv)
-					}
-				}
-			}
-		}
-	}
-	if s.PostgresV3 != nil && s.PostgresV3.Query != nil && s.PostgresV3.Query.Response != nil {
-		resp := s.PostgresV3.Query.Response
-		for _, row := range resp.Rows {
-			for j, cell := range row {
-				colName := ""
-				if j < len(resp.RowDescription) {
-					colName = resp.RowDescription[j].Name
-				}
-				var sv string
-				switch val := cell.Value.(type) {
-				case string:
-					sv = val
-				case []byte:
-					sv = string(val)
-				}
-				if sv == "" {
-					continue
-				}
-				if spec.matchesField(colName) {
-					addVal(sv)
-				} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
-					scanJSONText(sv)
-				}
-			}
-		}
-	}
-	for i := range s.MongoResponses {
-		switch msg := s.MongoResponses[i].Message.(type) {
-		case *models.MongoOpMessage:
-			if msg == nil {
-				continue
-			}
-			for _, sec := range msg.Sections {
-				scanJSONText(sec)
-			}
-		case *models.MongoOpReply:
-			if msg == nil {
-				continue
-			}
-			for _, doc := range msg.Documents {
-				scanJSONText(doc)
-			}
-		}
-	}
-	if len(s.GenericResponses) > 0 {
-		texts, _ := collectMockResponseTexts(&models.Mock{
-			Spec: models.MockSpec{GenericResponses: s.GenericResponses},
-		})
-		for _, txt := range texts {
-			scanJSONText(txt)
+			collectLegacyPIIShapeTokens(txt, spec.piiTypes, addVal)
 		}
 	}
 	return out
@@ -1809,23 +1618,24 @@ func collectLegacyPIIShapeTokens(raw string, types map[string]struct{}, addVal f
 	}
 }
 
-func gunzipBounded(b []byte, limit int64) ([]byte, bool) {
+func gunzipBounded(b []byte, limit int64) ([]byte, bool, bool) {
 	if limit <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	gr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
 	defer func() { _ = gr.Close() }()
 	out, err := io.ReadAll(io.LimitReader(gr, limit+1))
 	if err != nil || len(out) == 0 {
-		return nil, false
+		return nil, false, false
 	}
-	if int64(len(out)) > limit {
+	truncated := int64(len(out)) > limit
+	if truncated {
 		out = out[:limit]
 	}
-	return out, true
+	return out, truncated, true
 }
 
 // collectProtoscopeWireStrings assembles protoscope text back into raw protobuf

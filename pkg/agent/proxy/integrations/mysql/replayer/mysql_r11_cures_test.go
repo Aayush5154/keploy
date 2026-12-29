@@ -4039,3 +4039,434 @@ func TestMySQL_R21_Poll4500_TwoAnswers_PresentPausePreferred_GapAndOpen(t *testi
 		}
 	}
 }
+
+// TestMySQL_R22_MarkedID_NeverAnswersRecordedElsewhere_Over256 reproduces
+// INBOX 21:34 / 21:29 / 21:31 (selfm-mysql-b234d672.log): >256 dated reads
+// across pauses 1..6 + inside test T2, with ONE read in pause 3 noise-marked
+// on its ID slot (body.parameters.0.value / body.query.literals.0).
+// An ID recorded in pause 4, pause 6, or inside a test (with recorded date or
+// moved date) MUST NEVER be answered by pause 3's marked row (own-3003336):
+// exact any pause first, else refuse; only a brand-new ID recorded nowhere
+// gets the marked row.
+func TestMySQL_R22_MarkedID_NeverAnswersRecordedElsewhere_Over256(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const prepSQL = "SELECT value FROM own WHERE id=? AND made<?"
+	const recDay = "2026-12-27"
+	const liveDay = "2026-12-28"
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+		{TestCase: "T5", Start: t0.Add(40 * time.Minute), End: t0.Add(41 * time.Minute)},
+		{TestCase: "T6", Start: t0.Add(50 * time.Minute), End: t0.Add(51 * time.Minute)},
+	}
+	pauseAt := []time.Time{
+		t0.Add(2 * time.Minute),  // pause 1
+		t0.Add(12 * time.Minute), // pause 2
+		t0.Add(22 * time.Minute), // pause 3 (contains marked row own-3003336)
+		t0.Add(32 * time.Minute), // pause 4 (outside gap3 window)
+		t0.Add(42 * time.Minute), // pause 5
+		t0.Add(52 * time.Minute), // pause 6
+	}
+	inTestT2At := t0.Add(10*time.Minute + 20*time.Second)
+
+	idMarked := r11UUID(3003336)
+	idPause4 := r11UUID(1500004)
+	idPause6 := r11UUID(1500006)
+	idInTestT2 := r11UUID(1000002)
+	idBrandNew := r11UUID(8900100)
+
+	for _, kind := range []string{"exec", "query"} {
+		for _, state := range []string{"gap", "open"} {
+			t.Run(kind+"/"+state, func(t *testing.T) {
+				var allMocks []*models.Mock
+				var poolP1to3 []string
+				var allBgNames []string
+				var seq int64 = 1
+
+				mkRead := func(name, idVal, rowVal string, ts time.Time, marked bool, inPause1to3 bool, inTest bool) {
+					var m *models.Mock
+					if kind == "exec" {
+						m = mkCountedSelectExecMock(
+							name, prepSQL,
+							[]mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeVarString), Value: idVal},
+								{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+							},
+							rowVal, ts, seq,
+						)
+						if marked {
+							m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+						}
+					} else {
+						q := fmt.Sprintf("SELECT value FROM own WHERE id='%s' AND made<'%s'", idVal, recDay)
+						m = r11QueryMock(name, q, rowVal, ts, seq)
+						if marked {
+							m.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+						}
+					}
+					seq++
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					allMocks = append(allMocks, m)
+					if !inTest {
+						allBgNames = append(allBgNames, name)
+						if inPause1to3 {
+							poolP1to3 = append(poolP1to3, name)
+						}
+					}
+				}
+
+				// 300 unmarked reads across pauses 1..3 (50 per pause * 6 = 300 > 256 threshold)
+				for p := 0; p < 6; p++ {
+					for i := 0; i < 50; i++ {
+						uid := r11UUID(3100000 + p*1000 + i)
+						mkRead(fmt.Sprintf("r22-p%d-%03d", p+1, i), uid, fmt.Sprintf("own-%d", 3100000+p*1000+i),
+							pauseAt[p].Add(time.Duration(i)*time.Millisecond), false, p < 3, false)
+					}
+				}
+				// One marked read in pause 3 (matches selfm-mysql: own-3003336)
+				mkRead("r22-p3-marked", idMarked, "own-3003336", pauseAt[2].Add(200*time.Millisecond), true, true, false)
+				// Exact target reads in pause 4, pause 6, and inside closed test T2
+				mkRead("r22-p4-target", idPause4, "own-1500004", pauseAt[3].Add(200*time.Millisecond), false, false, false)
+				mkRead("r22-p6-target", idPause6, "own-1500006", pauseAt[5].Add(200*time.Millisecond), false, false, false)
+				mkRead("r22-t2-target", idInTestT2, "own-1000002", inTestT2At, false, false, true)
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(64 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for i, m := range allMocks {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add %d: %v", i, err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+
+				// In gap3, ExactPoolWindow holds pauses 1..3 (matching OutsideTestPool
+				// in selfm-mysql where pauses 4..9 are outside the active gap pool);
+				// in open T4, ExactPoolWindow holds all bg names.
+				winNames := poolP1to3
+				if state == "open" {
+					winNames = allBgNames
+				}
+				pw, err := proxy.NewExactPoolWindow(disk, 64<<10, winNames, false, t0, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				for _, tc := range []struct {
+					name string
+					end  time.Time
+				}{
+					{"T1", windows[0].End},
+					{"T2", windows[1].End},
+					{"T3", windows[2].End},
+				} {
+					mm.ServeExactTest(tc.name, nil)
+					mm.ReleaseExactTest(tc.name, tc.end)
+				}
+				if state == "gap" {
+					mm.ServeExactPool("gap3", poolP1to3)
+				} else {
+					mm.ServeExactWorker(allBgNames)
+					mm.ServeExactTest("T4", []*models.Mock{})
+				}
+
+				ask := func(idVal, dayVal string) (string, bool) {
+					var req mysql.Request
+					var dc *wire.DecodeContext
+					if kind == "exec" {
+						req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: idVal},
+							{Type: uint16(mysql.FieldTypeVarString), Value: dayVal},
+						})
+					} else {
+						req, dc = mkPauseQueryLive(fmt.Sprintf("SELECT value FROM own WHERE id='%s' AND made<'%s'", idVal, dayVal))
+					}
+					dc.Database = "shop"
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil || !ok || resp == nil {
+						return "", false
+					}
+					return firstRowString(resp), true
+				}
+
+				// 1. Pause 4 exact-recorded ID (recorded date): must serve own-1500004 or refuse, NEVER own-3003336.
+				if got, ok := ask(idPause4, recDay); ok && got != "own-1500004" {
+					t.Fatalf("pause4 exact: got WRONG marked answer %q, want own-1500004 or refuse", got)
+				}
+				// 2. Pause 6 exact-recorded ID (recorded date): must serve own-1500006 or refuse, NEVER own-3003336.
+				if got, ok := ask(idPause6, recDay); ok && got != "own-1500006" {
+					t.Fatalf("pause6 exact: got WRONG marked answer %q, want own-1500006 or refuse", got)
+				}
+				// 3. Pause 4 recorded ID with moved date (today): must serve own-1500004 or refuse, NEVER own-3003336.
+				if got, ok := ask(idPause4, liveDay); ok && got != "own-1500004" {
+					t.Fatalf("pause4 moved-date: got WRONG marked answer %q, want own-1500004 or refuse", got)
+				}
+				// 4. ID recorded ONLY inside closed test T2: must refuse, NEVER own-3003336.
+				if got, ok := ask(idInTestT2, recDay); ok && got != "own-1000002" {
+					t.Fatalf("inTest T2: got WRONG marked answer %q, want refuse", got)
+				}
+				// 5. Counter-row (INBOX 21:31 #3): brand-new ID recorded nowhere MUST still get the marked row.
+				if got, ok := ask(idBrandNew, recDay); !ok || got != "own-3003336" {
+					t.Fatalf("counter brand-new ID: got ok=%v %q, want own-3003336", ok, got)
+				}
+			})
+		}
+	}
+}
+
+// TestMySQL_R22_MarkedRow_2139_ShortIDAndMarkedHost reproduces INBOX 21:39 #3
+// rows (a) and (b) with >256 rows and a date in the query:
+//   - (a) short int id 42 marked in pause 3, id 43 recorded in pause 4, live
+//     id 43 with today's date: marked row steps aside (serves own-43 or refuses,
+//     never returns own-42).
+//   - (b) id 77 equal, marked host name worker-1, live (77, worker-2), while
+//     worker-2 is recorded with id 78: marked row ANSWERS (own-77), in both gap
+//     and open states.
+func TestMySQL_R22_MarkedRow_2139_ShortIDAndMarkedHost(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const recDay = "2026-12-27"
+	const liveDay = "2026-12-28"
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+	}
+	pauseAt := []time.Time{
+		t0.Add(2 * time.Minute),  // pause 1
+		t0.Add(12 * time.Minute), // pause 2
+		t0.Add(22 * time.Minute), // pause 3
+		t0.Add(32 * time.Minute), // pause 4
+	}
+
+	t.Run("row_a_short_id_42_marked_43_pause4_today", func(t *testing.T) {
+		const prepSQL = "SELECT value FROM short_items WHERE id=? AND made<?"
+		for _, state := range []string{"gap", "open"} {
+			t.Run(state, func(t *testing.T) {
+				var allMocks []*models.Mock
+				var poolP1to3, allBg []string
+				var seq int64 = 1
+				add := func(name string, id int64, row string, ts time.Time, marked, inP1to3 bool) {
+					m := mkCountedSelectExecMock(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: id},
+						{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+					}, row, ts, seq)
+					seq++
+					if marked {
+						m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+					}
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					allMocks = append(allMocks, m)
+					allBg = append(allBg, name)
+					if inP1to3 {
+						poolP1to3 = append(poolP1to3, name)
+					}
+				}
+				for i := 0; i < 270; i++ {
+					p := i % 4
+					id := int64(1000 + i)
+					add(fmt.Sprintf("ra-%03d", i), id, fmt.Sprintf("own-%d", id), pauseAt[p].Add(time.Duration(i)*time.Millisecond), false, p < 3)
+				}
+				add("ra-p3-42-marked", 42, "own-42", pauseAt[2].Add(500*time.Millisecond), true, true)
+				add("ra-p4-43", 43, "own-43", pauseAt[3].Add(500*time.Millisecond), false, false)
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(64 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range allMocks {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add: %v", err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+				winNames := poolP1to3
+				if state == "open" {
+					winNames = allBg
+				}
+				pw, err := proxy.NewExactPoolWindow(disk, 64<<10, winNames, false, t0, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				for _, tc := range []struct {
+					name string
+					end  time.Time
+				}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+					mm.ServeExactTest(tc.name, nil)
+					mm.ReleaseExactTest(tc.name, tc.end)
+				}
+				if state == "gap" {
+					mm.ServeExactPool("gap3", poolP1to3)
+				} else {
+					mm.ServeExactWorker(allBg)
+					mm.ServeExactTest("T4", []*models.Mock{})
+				}
+
+				req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(43)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+				})
+				dc.Database = "shop"
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err == nil && ok && resp != nil && firstRowString(resp) == "own-42" {
+					t.Fatalf("%s: id=43 with today's date got marked row own-42, marked row must step aside", state)
+				}
+			})
+		}
+	})
+
+	t.Run("row_b_id_77_marked_host_worker1_live_worker2_answers", func(t *testing.T) {
+		const prepSQL = "SELECT value FROM worker_jobs WHERE id=? AND host=? AND made<?"
+		for _, state := range []string{"gap", "open"} {
+			t.Run(state, func(t *testing.T) {
+				var allMocks []*models.Mock
+				var poolP1to3, allBg []string
+				var seq int64 = 1
+				add := func(name string, id int64, host, row string, ts time.Time, marked, inP1to3 bool) {
+					m := mkCountedSelectExecMock(name, prepSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeLongLong), Value: id},
+						{Type: uint16(mysql.FieldTypeVarString), Value: host},
+						{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+					}, row, ts, seq)
+					seq++
+					if marked {
+						m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.1.value": {}}
+					}
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					allMocks = append(allMocks, m)
+					allBg = append(allBg, name)
+					if inP1to3 {
+						poolP1to3 = append(poolP1to3, name)
+					}
+				}
+				for i := 0; i < 270; i++ {
+					p := i % 4
+					id := int64(2000 + i)
+					add(fmt.Sprintf("rb-%03d", i), id, fmt.Sprintf("worker-%d", 10+i%5), fmt.Sprintf("own-%d", id), pauseAt[p].Add(time.Duration(i)*time.Millisecond), false, p < 3)
+				}
+				add("rb-p3-77-marked", 77, "worker-1", "own-77", pauseAt[2].Add(500*time.Millisecond), true, true)
+				add("rb-p4-78-worker2", 78, "worker-2", "own-78", pauseAt[3].Add(500*time.Millisecond), false, false)
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(64 << 20)
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range allMocks {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add: %v", err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+				winNames := poolP1to3
+				if state == "open" {
+					winNames = allBg
+				}
+				pw, err := proxy.NewExactPoolWindow(disk, 64<<10, winNames, false, t0, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				for _, tc := range []struct {
+					name string
+					end  time.Time
+				}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+					mm.ServeExactTest(tc.name, nil)
+					mm.ReleaseExactTest(tc.name, tc.end)
+				}
+				if state == "gap" {
+					mm.ServeExactPool("gap3", poolP1to3)
+				} else {
+					mm.ServeExactWorker(allBg)
+					mm.ServeExactTest("T4", []*models.Mock{})
+				}
+
+				req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeLongLong), Value: int64(77)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "worker-2"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+				})
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
+					t.Fatalf("%s: id=77 with marked host worker-1 and live worker-2 MUST answer own-77, got ok=%v err=%v miss=%s", state, ok, err, miss)
+				}
+			})
+		}
+	})
+}

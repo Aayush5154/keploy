@@ -5748,7 +5748,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	if req.Header.Type == sCOM_QUERY && !queryMatched && opts.outsideSecondLook && len(outsideSecondLookQueryCands) > 0 {
 		// Second-look order: Step 1 exact (above) -> Step 2 clock-moving dates
 		// (date rule 3) -> Step 3 fits through a mark -> remaining allowed.
-		knownQueryExact := mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) && !mysqlReqHasClockDateOrTime(req, liveStatement)
+		knownQueryExact := mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx)
 		if m := pickMySQLClockDistanceMockWithOutside(ctx, mockDb, gate, outsideSecondLookQueryCands, nil, liveStatement, req, false, true); m != nil {
 			matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 		} else if knownQueryExact {
@@ -5923,6 +5923,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
 			}
 		}
+	}
+	// INBOX 21:34 / 21:29: a noise-marked recording must never answer a read
+	// whose exact call is recorded elsewhere in the set (any pause, test, or
+	// disk), even when the query carries a calendar date.
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock != nil && (outside || sameStatementOnly) &&
+		!testsOwn(matchedMock) && !live.isDML &&
+		(matchedQueryUsedMask || len(matchedMock.Spec.ReqBodyNoise) > 0 || len(matchedMock.Noise) > 0) &&
+		mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) {
+		matchedResp, matchedMock = nil, nil
 	}
 	// Known-recorded-call guard: when an exact matching recording for req
 	// exists anywhere in the staged set (used, unused, outside a test, or in
@@ -6624,15 +6633,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		var blockNoiseForKnownExec, blockNoiseForInTestNoTestExec bool
 		if sameStatementOnly || outside || opts.outsideSecondLook {
-			if !mysqlReqHasClockDateOrTime(req, liveStmtQuery) {
-				execAnyExact, execNoTestExact := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx)
-				if (outside || opts.outsideSecondLook) && execAnyExact {
-					blockNoiseForKnownExec = true
-				}
-				if sameStatementOnly && execNoTestExact {
-					blockNoiseForInTestNoTestExec = true
-					blockNoiseForKnownExec = true
-				}
+			execAnyExact, execNoTestExact := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx)
+			if (outside || opts.outsideSecondLook) && execAnyExact {
+				blockNoiseForKnownExec = true
+			}
+			if sameStatementOnly && execNoTestExact {
+				blockNoiseForInTestNoTestExec = true
+				blockNoiseForKnownExec = true
 			}
 		}
 		if opts.outsideSecondLook || outside {

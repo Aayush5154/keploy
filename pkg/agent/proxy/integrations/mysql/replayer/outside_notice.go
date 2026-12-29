@@ -63,13 +63,17 @@ type mysqlOutsideSnapshot struct {
 	queryOnce sync.Once
 	byQuery   mysqlBucketIndex
 
-	prepOnce sync.Once
-	byPrep   mysqlBucketIndex
+	prepOnce       sync.Once
+	byPrep         mysqlBucketIndex
+	prepShapeMu    sync.Mutex
+	prepShapeCache map[string][]*models.Mock
 
-	execOnce    sync.Once
-	byExec      mysqlBucketIndex
-	execStmts   []string
-	unnamedExec bool
+	execOnce      sync.Once
+	byExec        mysqlBucketIndex
+	execStmts     []string
+	unnamedExec   bool
+	execParamOnce sync.Once
+	byExecParam   mysqlBucketIndex
 
 	shapeOnce   sync.Once
 	queryShapes *mysqlOutsideQueryShapeIndex
@@ -336,11 +340,21 @@ func (s *mysqlOutsideSnapshot) hasOtherMatchingExecStmt(liveStmt string, allowRe
 		if sqlCouldDifferInDynamicTable(st, liveFold) {
 			return true
 		}
-		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb {
+		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb && sqlCouldDifferInReorderedWriteCols(st, liveFold) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *mysqlOutsideSnapshot) lookupExecParam(key string) (*models.Mock, []*models.Mock) {
+	if s == nil || key == "" {
+		return nil, nil
+	}
+	s.execParamOnce.Do(func() {
+		s.byExecParam = s.buildBuckets(executeParamIndex.Keys)
+	})
+	return s.byExecParam.lookup(key)
 }
 
 func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {
@@ -349,6 +363,90 @@ func (s *mysqlOutsideSnapshot) hasUnnamedExec(_ *mysqlOutsideCache) bool {
 	}
 	s.ensureExecute()
 	return s.unnamedExec
+}
+
+var mysqlPrepShapeCacheHits atomic.Int64
+
+// MySQLPrepShapeCacheHitsForTest returns the monotonic count of shared
+// prepareShapeCandidates cache hits across callers.
+func MySQLPrepShapeCacheHitsForTest() int64 {
+	return mysqlPrepShapeCacheHits.Load()
+}
+
+// prepareShapeCandidates narrows a missed COM_STMT_PREPARE lookup by checking
+// ONLY the distinct prepared SQL keys recorded in s.byPrep (O(distinct stmts)
+// instead of walking every pinned PREPARE mock in fullPoolCandidates). Returns
+// (cands, true) when narrowing is authoritative; len(cands)==0 proves no
+// recorded COM_STMT_PREPARE in s can match liveStmt.
+func (s *mysqlOutsideSnapshot) prepareShapeCandidates(liveStmt string, userBodyNoise map[string][]string) ([]*models.Mock, bool) {
+	if s == nil || liveStmt == "" {
+		return nil, false
+	}
+	if len(userBodyNoise) > 0 {
+		return nil, false
+	}
+	s.ensurePrepared()
+	s.prepShapeMu.Lock()
+	defer s.prepShapeMu.Unlock()
+	if s.prepShapeCache != nil {
+		if cached, hit := s.prepShapeCache[liveStmt]; hit {
+			mysqlPrepShapeCacheHits.Add(1)
+			return cached, true
+		}
+	}
+	liveMasked := maskSQLLiterals(liveStmt)
+	var out []*models.Mock
+	considerBucket := func(k string, first *models.Mock, list []*models.Mock) {
+		if !strings.HasPrefix(k, keyPrepare) {
+			return
+		}
+		recStmt := strings.TrimPrefix(k, keyPrepare)
+		if recStmt == "" {
+			return
+		}
+		matched := (liveMasked != "" && maskSQLLiterals(recStmt) == liveMasked) ||
+			sqlCouldDifferInDynamicTable(recStmt, liveStmt) ||
+			sqlCouldDifferInReorderedWriteCols(recStmt, liveStmt)
+		if !matched {
+			if first != nil && mysqlMockHasRequestMaskOrNoise(first) {
+				matched = true
+			} else {
+				for _, m := range list {
+					if m != nil && mysqlMockHasRequestMaskOrNoise(m) {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			return
+		}
+		if first != nil {
+			out = append(out, first)
+			return
+		}
+		const maxPerKey = 8
+		if len(list) <= maxPerKey {
+			out = append(out, list...)
+			return
+		}
+		out = append(out, list[:maxPerKey]...)
+	}
+	for k, m := range s.byPrep.single {
+		considerBucket(k, m, nil)
+	}
+	for k, list := range s.byPrep.multi {
+		considerBucket(k, nil, list)
+	}
+	const maxPrepShapeCache = 256
+	if s.prepShapeCache == nil {
+		s.prepShapeCache = make(map[string][]*models.Mock, 16)
+	} else if len(s.prepShapeCache) >= maxPrepShapeCache {
+		clear(s.prepShapeCache)
+	}
+	s.prepShapeCache[liveStmt] = out
+	return out, true
 }
 
 func (idx mysqlBucketIndex) lookup(key string) (*models.Mock, []*models.Mock) {
@@ -583,8 +681,17 @@ func mockHasWholeQueryNoise(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
+	for _, n := range m.Noise {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" || ln == "body.query.template" {
+			return true
+		}
+	}
 	if len(m.Noise) > 0 {
-		return true
+		p := placesOf(m)
+		if p.whole || p.statement {
+			return true
+		}
 	}
 	for k := range m.Spec.ReqBodyNoise {
 		if k == "body.query" || k == "body.query.template" || k == "query" {
@@ -737,7 +844,7 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 				b.sampleMock = m
 				b.sampleSQL = recID
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				b.hasNoise = true
 			}
 			if len(qPacket.Parameters) > 0 {
@@ -1365,16 +1472,29 @@ type mysqlSessionShapeCacheSlot struct{}
 
 var mysqlSessionShapeFastRejectCount atomic.Uint64
 
+type mysqlSessionShapeKey struct {
+	view    uint64
+	structG uint64
+	sessRev uint64
+}
+
 type mysqlSessionShapeEntry struct {
-	gen  integrations.SharedGen
+	gen  mysqlSessionShapeKey
+	snap *mysqlOutsideSnapshot
+}
+
+type mysqlSessionShapeFlight struct {
+	done chan struct{}
+	gen  mysqlSessionShapeKey
 	snap *mysqlOutsideSnapshot
 }
 
 type mysqlSessionShapeCache struct {
-	mu     sync.Mutex
-	armed  bool
-	byTest map[string]mysqlSessionShapeEntry
-	hooked map[string]bool
+	mu       sync.Mutex
+	armed    bool
+	byTest   map[string]mysqlSessionShapeEntry
+	hooked   map[string]bool
+	inFlight map[string]*mysqlSessionShapeFlight
 }
 
 func (c *mysqlSessionShapeCache) dropTest(testName string) {
@@ -1384,6 +1504,7 @@ func (c *mysqlSessionShapeCache) dropTest(testName string) {
 	c.mu.Lock()
 	delete(c.byTest, testName)
 	delete(c.hooked, testName)
+	delete(c.inFlight, testName)
 	c.mu.Unlock()
 }
 
@@ -1395,6 +1516,7 @@ func (c *mysqlSessionShapeCache) dropAll() {
 	c.armed = false
 	c.byTest = nil
 	c.hooked = nil
+	c.inFlight = nil
 	c.mu.Unlock()
 }
 
@@ -1403,25 +1525,53 @@ func (c *mysqlSessionShapeCache) dropAll() {
 // never-recorded calls inside an open test do not rescan the entire session
 // pool on every miss. The snapshot belongs strictly to openTestName (never
 // shared across tests) and is dropped on AtViewEnd and WhenRestaged.
+var mysqlSessionShapeBuildCount atomic.Int64
+
+// MySQLSessionShapeBuildCountForTest returns the cumulative number of
+// getMySQLSessionShapeSnapshot rebuilds for counter regression tests.
+func MySQLSessionShapeBuildCountForTest() int64 {
+	return mysqlSessionShapeBuildCount.Load()
+}
+
+func mysqlSessionShapeKeyFor(db integrations.MockMemDb) (mysqlSessionShapeKey, bool) {
+	if db == nil {
+		return mysqlSessionShapeKey{}, false
+	}
+	type sessRevReader interface {
+		SessionStructuralRevisionByKind(models.Kind) uint64
+	}
+	var sessRev uint64
+	if sr, ok := db.(sessRevReader); ok {
+		sessRev = sr.SessionStructuralRevisionByKind(models.MySQL)
+	} else if root := unwrapMySQLRootMockDb(db); root != nil {
+		if sr, ok := root.(sessRevReader); ok {
+			sessRev = sr.SessionStructuralRevisionByKind(models.MySQL)
+		}
+	}
+	if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG {
+		if _, okVE := db.(integrations.ViewEnd); okVE {
+			if sGen := sg.StructuralStagingGeneration(); sGen != 0 {
+				var vGen uint64
+				if sh, okSh := integrations.SharedGenerationOf(db, models.MySQL); okSh {
+					vGen = sh.View
+				}
+				return mysqlSessionShapeKey{view: vGen, structG: sGen, sessRev: sessRev}, true
+			}
+		}
+	}
+	if sh, okSh := integrations.SharedGenerationOf(db, models.MySQL); okSh && (sh.View != 0 || sh.Store != 0) {
+		return mysqlSessionShapeKey{view: sh.View, structG: sh.Store, sessRev: sessRev}, true
+	}
+	return mysqlSessionShapeKey{}, false
+}
+
 func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string) *mysqlOutsideSnapshot {
 	if db == nil || openTestName == "" || integrations.OwnRepeat(db) {
 		return nil
 	}
-	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
-	var fallbackGen uint64
-	canCache := hasGen && (gen.View != 0 || gen.Store != 0)
-	if !canCache {
-		if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG {
-			if _, okVE := db.(integrations.ViewEnd); okVE {
-				fallbackGen = sg.StructuralStagingGeneration()
-				if fallbackGen != 0 {
-					gen = integrations.SharedGen{Store: fallbackGen}
-					canCache = true
-				}
-			}
-		}
-	}
+	gen, canCache := mysqlSessionShapeKeyFor(db)
 	var cache *mysqlSessionShapeCache
+	var myFlight *mysqlSessionShapeFlight
 	if canCache {
 		if kept, ok := integrations.Keep(db, mysqlSessionShapeCacheSlot{}, func() any {
 			return &mysqlSessionShapeCache{}
@@ -1429,24 +1579,42 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			cache = kept.(*mysqlSessionShapeCache)
 			needArm := false
 			needViewHook := false
+			var waitFlight *mysqlSessionShapeFlight
 			cache.mu.Lock()
 			if entry, ok := cache.byTest[openTestName]; ok && entry.snap != nil && entry.gen == gen {
 				snap := entry.snap
 				cache.mu.Unlock()
 				return snap
 			}
-			if !cache.armed {
-				cache.armed = true
-				needArm = true
-			}
-			if !cache.hooked[openTestName] {
-				if cache.hooked == nil {
-					cache.hooked = make(map[string]bool, 4)
+			if f := cache.inFlight[openTestName]; f != nil && f.gen == gen {
+				waitFlight = f
+				cache.mu.Unlock()
+			} else {
+				if !cache.armed {
+					cache.armed = true
+					needArm = true
 				}
-				cache.hooked[openTestName] = true
-				needViewHook = true
+				if !cache.hooked[openTestName] {
+					if cache.hooked == nil {
+						cache.hooked = make(map[string]bool, 4)
+					}
+					cache.hooked[openTestName] = true
+					needViewHook = true
+				}
+				if cache.inFlight == nil {
+					cache.inFlight = make(map[string]*mysqlSessionShapeFlight, 4)
+				}
+				myFlight = &mysqlSessionShapeFlight{
+					done: make(chan struct{}),
+					gen:  gen,
+				}
+				cache.inFlight[openTestName] = myFlight
+				cache.mu.Unlock()
 			}
-			cache.mu.Unlock()
+			if waitFlight != nil {
+				<-waitFlight.done
+				return waitFlight.snap
+			}
 			if needViewHook {
 				if ve, ok := db.(integrations.ViewEnd); ok {
 					if !ve.AtViewEnd(func() { cache.dropTest(openTestName) }) {
@@ -1460,12 +1628,51 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 			}
 		}
 	}
+	var builtSnap *mysqlOutsideSnapshot
+	if myFlight != nil {
+		defer func() {
+			myFlight.snap = builtSnap
+			cache.mu.Lock()
+			if cache.inFlight[openTestName] == myFlight {
+				delete(cache.inFlight, openTestName)
+			}
+			cache.mu.Unlock()
+			close(myFlight.done)
+		}()
+	}
 	var sess []*models.Mock
 	if sr, ok := db.(integrations.SharedReads); ok {
-		var sok bool
-		_, sess, sok = sr.SharedMocks()
+		sharedPT, sharedSess, sok := sr.SharedMocks()
 		if !sok {
 			return nil
+		}
+		if len(sharedPT) == 0 {
+			sess = sharedSess
+		} else if len(sharedSess) == 0 {
+			sess = sharedPT
+		} else {
+			seen := make(map[*models.Mock]struct{}, len(sharedPT))
+			sess = make([]*models.Mock, 0, len(sharedPT)+len(sharedSess))
+			for _, m := range sharedPT {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				sess = append(sess, m)
+			}
+			for _, m := range sharedSess {
+				if m == nil {
+					continue
+				}
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				sess = append(sess, m)
+			}
 		}
 	} else {
 		startup, err := db.GetStartupMocks()
@@ -1507,17 +1714,11 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 	if len(sess) < 16 {
 		return nil
 	}
+	mysqlSessionShapeBuildCount.Add(1)
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
+	builtSnap = snap
 	if cache != nil && canCache {
-		afterSame := false
-		if hasGen {
-			if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
-				afterSame = true
-			}
-		} else if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG && sg.StructuralStagingGeneration() == fallbackGen {
-			afterSame = true
-		}
-		if afterSame {
+		if afterGen, afterOK := mysqlSessionShapeKeyFor(db); afterOK && afterGen == gen {
 			cache.mu.Lock()
 			if cache.hooked[openTestName] {
 				if cache.byTest == nil {
@@ -1569,18 +1770,23 @@ func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, ke
 		st.mu.Unlock()
 	}
 	found := false
+	var loadErr error
 	usedIdx, keyErr := integrations.RangeRecordedSetByKeys(mockDb, models.MySQL, []string{mysqlWholeMockNoiseKey}, func(_ string, load func() (*models.Mock, error)) bool {
 		m, lerr := load()
-		if lerr != nil || m == nil {
+		if lerr != nil {
+			loadErr = lerr
+			return false
+		}
+		if m == nil {
 			return true
 		}
-		if len(m.Noise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(m) {
 			found = true
 			return false
 		}
 		return true
 	})
-	if !usedIdx || keyErr != nil {
+	if !usedIdx || keyErr != nil || loadErr != nil {
 		return false, false
 	}
 	if st != nil && curOK && curKey != 0 && integrations.KeptGeneration(curKey) {
@@ -1682,7 +1888,7 @@ func mysqlGiantCohortHasMultiPlainIntSlot0(
 				}
 				continue
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				return false
 			}
 			qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
@@ -2041,7 +2247,7 @@ func mysqlGiantExecCohortHasMultiPlainIntSlot0(
 				}
 				continue
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				return false
 			}
 			r := &m.Spec.MySQLRequests[0]

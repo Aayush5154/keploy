@@ -16,7 +16,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestMySQLGiantExact_Counted200EqualCallersOnePass proves the INBOX 09:37 #3
+// TestMySQLGiantExact_Counted200EqualCallersOnePass proves the
 // counted row: 200 concurrent equal MySQL callers on a 6,003-copy off-heap
 // giant cohort share a single-flight chunked bucket so total decoded mocks
 // stay <= 1 pass (~1.28 decodes/caller, never 200 * 6,003), and single-caller
@@ -178,13 +178,13 @@ func TestMySQLGiantExact_Counted200EqualCallersOnePass(t *testing.T) {
 }
 
 // TestMySQLGiantExact_SafetyAndKeyedCacheParity verifies that:
-//  1. An open test's own recording in perTestTier is never stolen by the giant
-//     off-heap bucket.
-//  2. Fast-path ON and fast-path OFF pick the identical recording when a prior
-//     gap recording exists ahead of a giant cohort.
-//  3. Even with the giant exact bucket bypassed, RangeRecordedSetByKeys in
-//     mysqlSetExactRecordedMatchForDB is single-flight cached across concurrent
-//     callers (<= 1 scan instead of N).
+// 1. An open test's own recording in perTestTier is never stolen by the giant
+// off-heap bucket.
+// 2. Fast-path ON and fast-path OFF pick the identical recording when a prior
+// gap recording exists ahead of a giant cohort.
+// 3. Even with the giant exact bucket bypassed, RangeRecordedSetByKeys in
+// mysqlSetExactRecordedMatchForDB is single-flight cached across concurrent
+// callers (<= 1 scan instead of N).
 func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()

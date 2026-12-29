@@ -1,5 +1,7 @@
 package http
 
+import "go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+
 // SetCompareBypassFastPathsForTest toggles the fast-vs-full comparison switch
 // so differential tests can run the exact same call through both the full
 // un-shortcutted path and the fast indexed/cached path.
@@ -42,4 +44,59 @@ func SetBeforeOwnedExactClaimForTest(fn func(pos int)) {
 // tryPickOwnedExactUnbeatable.
 func OwnedExactFastHitsForTest() int64 {
 	return ownedExactFastHits.Load()
+}
+
+// HTTPArrayRouteIndexStatsForTest returns cumulative build, hit, and miss counts
+// for the HTTP/1.1 array route index.
+func HTTPArrayRouteIndexStatsForTest() (builds, hits, misses int64) {
+	return httpArrayRouteIndexBuilds.Load(), httpArrayRouteIndexHits.Load(), httpArrayRouteIndexMisses.Load()
+}
+
+// ResetHTTPArrayRouteIndexStatsForTest zeroes the array route index counters.
+func ResetHTTPArrayRouteIndexStatsForTest() {
+	httpArrayRouteIndexBuilds.Store(0)
+	httpArrayRouteIndexHits.Store(0)
+	httpArrayRouteIndexMisses.Store(0)
+}
+
+// HTTPArrayRouteIndexCacheLenForTest returns the number of route-index entries
+// currently retained in db's cache.
+func HTTPArrayRouteIndexCacheLenForTest(db integrations.MockMemDb) int {
+	c := httpArrayIndexCacheFor(db)
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// HTTPFallbackBodyBudgetStatsForTest returns current in-use and peak body bytes
+// held under the shared 32 MiB HTTP fallback read budget.
+func HTTPFallbackBodyBudgetStatsForTest() (inUse, peak int64) {
+	return httpFallbackBodyBudget.stats()
+}
+
+// ResetHTTPFallbackBodyBudgetPeakForTest resets the peak watermark of the
+// shared HTTP fallback body read budget.
+func ResetHTTPFallbackBodyBudgetPeakForTest() {
+	httpFallbackBodyBudget.resetPeak()
+}
+
+// PruneHTTPArrayRouteIndexCacheForTest simulates inserting a synthetic entry at
+// the given structural epoch so unit tests can assert bounded <=2 epoch eviction.
+func PruneHTTPArrayRouteIndexCacheForTest(db integrations.MockMemDb, path string, epoch uint64) int {
+	c := httpArrayIndexCacheFor(db)
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	c.pruneEpochsLocked(epoch)
+	k := httpArrayRouteKey{method: "POST", path: path, epoch: epoch}
+	c.entries[k] = &httpArrayRouteBuildEntry{done: make(chan struct{}), idx: &httpArrayRouteIndex{}}
+	close(c.entries[k].done)
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
 }

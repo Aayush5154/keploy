@@ -62,11 +62,135 @@ func (c *httpResidentByNameCache) reset() {
 	c.mu.Unlock()
 }
 
+const maxHTTPFallbackBodyBytes int64 = 32 << 20
+
+type httpBodyReadBudget struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	limit   int64
+	inUse   int64
+	peakUse int64
+}
+
+func newHTTPBodyReadBudget(limit int64) *httpBodyReadBudget {
+	b := &httpBodyReadBudget{limit: limit}
+	b.cond = sync.NewCond(&b.mu)
+	return b
+}
+
+func (b *httpBodyReadBudget) acquire(ctx context.Context, n int64) (int64, error) {
+	if b == nil || n <= 0 {
+		return 0, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	req := n
+	if req > b.limit {
+		req = b.limit
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var stopCancel func() bool
+	if ctx != nil && b.inUse+req > b.limit && b.inUse > 0 {
+		stopCancel = context.AfterFunc(ctx, func() {
+			b.mu.Lock()
+			b.cond.Broadcast()
+			b.mu.Unlock()
+		})
+		defer stopCancel()
+	}
+	for b.inUse+req > b.limit && b.inUse > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		b.cond.Wait()
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	b.inUse += req
+	if b.inUse > b.peakUse {
+		b.peakUse = b.inUse
+	}
+	return req, nil
+}
+
+func (b *httpBodyReadBudget) release(granted int64) {
+	if b == nil || granted <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.inUse -= granted
+	if b.inUse < 0 {
+		b.inUse = 0
+	}
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *httpBodyReadBudget) stats() (inUse, peak int64) {
+	b.mu.Lock()
+	inUse, peak = b.inUse, b.peakUse
+	b.mu.Unlock()
+	return inUse, peak
+}
+
+func (b *httpBodyReadBudget) resetPeak() {
+	b.mu.Lock()
+	b.peakUse = b.inUse
+	b.mu.Unlock()
+}
+
+var httpFallbackBodyBudget = newHTTPBodyReadBudget(maxHTTPFallbackBodyBytes)
+
+var (
+	httpArrayRouteIndexBuilds atomic.Int64
+	httpArrayRouteIndexHits   atomic.Int64
+	httpArrayRouteIndexMisses atomic.Int64
+)
+
+func httpMockBodyBytes(m *models.Mock) int64 {
+	if m == nil {
+		return 0
+	}
+	var total int64
+	if m.Spec.HTTPReq != nil {
+		total += int64(len(m.Spec.HTTPReq.Body))
+	}
+	if m.Spec.HTTPResp != nil {
+		total += int64(len(m.Spec.HTTPResp.Body))
+	}
+	return total
+}
+
+// httpStructuralStagingEpoch returns a generation that advances only on real
+// restaging or recorded-set replacement (never on consume or gap-order bumps).
+func httpStructuralStagingEpoch(db integrations.MockMemDb) (uint64, bool) {
+	if db == nil {
+		return 0, false
+	}
+	hasStruct := false
+	var structGen uint64
+	if r, ok := db.(integrations.StructuralStagingGenerationReader); ok {
+		structGen = r.StructuralStagingGeneration()
+		hasStruct = true
+	} else if ep, ok := integrations.StagingEpochOf(db); ok {
+		structGen = ep
+		hasStruct = true
+	}
+	recGen, hasRec := integrations.RecordedSetGenOf(db)
+	if hasStruct || hasRec {
+		return (recGen << 32) ^ structGen, true
+	}
+	return integrations.StagingGenerationOf(db, models.HTTP)
+}
+
 func (c *httpResidentByNameCache) lookup(rootDb integrations.MockMemDb, name string) (*models.Mock, bool) {
 	if c == nil || rootDb == nil || name == "" {
 		return nil, false
 	}
-	curStageGen, hasStageGen := integrations.StagingGenerationOf(rootDb, models.HTTP)
+	curStageGen, hasStageGen := httpStructuralStagingEpoch(rootDb)
 	if !hasStageGen {
 		return nil, false
 	}
@@ -3175,6 +3299,13 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		sawUndecided = false
 		decided := make([]*models.Mock, 0, min(len(batchRes.CandidateNames), 16))
 		var exactDecided []*models.Mock
+		const maxBatchRetainedBodyBytes int64 = maxHTTPFallbackBodyBytes / 4
+		var batchHeldBytes int64
+		defer func() {
+			if batchHeldBytes > 0 {
+				httpFallbackBodyBudget.release(batchHeldBytes)
+			}
+		}()
 		for _, name := range batchRes.CandidateNames {
 			m, hErr := hydrateOne(name)
 			if hErr != nil {
@@ -3184,17 +3315,38 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if m == nil {
 				continue
 			}
+			mBytes := httpMockBodyBytes(m)
+			granted, bErr := httpFallbackBodyBudget.acquire(ctx, mBytes)
+			if bErr != nil {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			if extractHTTPShapeBucketRecord(m, spec, headerNoise).Undecided {
+				httpFallbackBodyBudget.release(granted)
 				sawUndecided = true
 				recordUndecided(m)
 				continue
 			}
-			decided = append(decided, m)
 			if isReadLookup {
 				if fits, allEq := candidateFitsLive(m, false, ephemeralEqualRead && !spec.isWrite, false); fits && allEq {
-					exactDecided = append(exactDecided, m)
+					if batchHeldBytes+granted <= maxBatchRetainedBodyBytes || len(exactDecided) == 0 {
+						exactDecided = append(exactDecided, m)
+						batchHeldBytes += granted
+					} else {
+						httpFallbackBodyBudget.release(granted)
+					}
+					continue
 				}
+				if len(exactDecided) > 0 || (batchHeldBytes+granted > maxBatchRetainedBodyBytes && len(decided) > 0) {
+					httpFallbackBodyBudget.release(granted)
+					continue
+				}
+			} else if batchHeldBytes+granted > maxBatchRetainedBodyBytes && len(decided) > 0 {
+				httpFallbackBodyBudget.release(granted)
+				continue
 			}
+			decided = append(decided, m)
+			batchHeldBytes += granted
 		}
 		if isReadLookup && len(exactDecided) > 0 {
 			decided = exactDecided
@@ -4123,16 +4275,45 @@ type httpArrayRouteBuildEntry struct {
 }
 
 type httpArrayRouteIndexCache struct {
-	mu      sync.Mutex
-	entries map[httpArrayRouteKey]*httpArrayRouteBuildEntry
-	ownKey  httpArrayOwnKey
-	ownIdx  *httpArrayOwnIndex
-	wired   bool
+	mu        sync.Mutex
+	entries   map[httpArrayRouteKey]*httpArrayRouteBuildEntry
+	curEpoch  uint64
+	prevEpoch uint64
+	hasCur    bool
+	hasPrev   bool
+	ownKey    httpArrayOwnKey
+	ownIdx    *httpArrayOwnIndex
+	wired     bool
+}
+
+func (c *httpArrayRouteIndexCache) pruneEpochsLocked(epoch uint64) {
+	if !c.hasCur {
+		c.curEpoch = epoch
+		c.hasCur = true
+		return
+	}
+	if epoch == c.curEpoch {
+		return
+	}
+	if !c.hasPrev || epoch != c.prevEpoch {
+		c.prevEpoch = c.curEpoch
+		c.hasPrev = true
+		c.curEpoch = epoch
+	}
+	for k := range c.entries {
+		if k.epoch != c.curEpoch && (!c.hasPrev || k.epoch != c.prevEpoch) {
+			delete(c.entries, k)
+		}
+	}
 }
 
 func (c *httpArrayRouteIndexCache) clear() {
 	c.mu.Lock()
 	clear(c.entries)
+	c.curEpoch = 0
+	c.prevEpoch = 0
+	c.hasCur = false
+	c.hasPrev = false
 	c.ownKey = httpArrayOwnKey{}
 	c.ownIdx = nil
 	c.mu.Unlock()
@@ -4901,6 +5082,10 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	if gen, okGen := integrations.StagingGenerationOf(rootDb, models.HTTP); okGen {
 		epoch = gen
 	}
+	var routeEpoch uint64
+	if gen, okGen := httpStructuralStagingEpoch(rootDb); okGen {
+		routeEpoch = gen
+	}
 	var ownIdx *httpArrayOwnIndex
 	if !outsideTest && (len(perTestMocks) > 0 || (isReadLookup && !provenswitch.On() && !integrations.OwnRepeat(mockDb))) {
 		firstName, lastName := "", ""
@@ -5255,7 +5440,15 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 				seen[m.Name] = struct{}{}
 			}
-			if !visit(m) {
+			granted, bErr := httpFallbackBodyBudget.acquire(sctx, httpMockBodyBytes(m))
+			if bErr != nil {
+				loadErr = bErr
+				stopped = true
+				return false
+			}
+			keepGoing := visit(m)
+			httpFallbackBodyBudget.release(granted)
+			if !keepGoing {
 				stopped = true
 				return false
 			}
@@ -5321,10 +5514,31 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		}
 		if useGiant && exactWinKey != "" {
 			if err := integrations.StreamWindowOffHeapCohortPartitioned(
-				rootDb, models.HTTP, []string{exactWinKey}, 512, nil,
+				rootDb, models.HTTP, []string{exactWinKey}, 32, nil,
 				func(chunk []*models.Mock) bool {
+					var chunkBytes int64
 					for _, m := range chunk {
-						if !emitOne(m) {
+						chunkBytes += httpMockBodyBytes(m)
+					}
+					granted, bErr := httpFallbackBodyBudget.acquire(sctx, chunkBytes)
+					if bErr != nil {
+						loadErr = bErr
+						stopped = true
+						return false
+					}
+					defer httpFallbackBodyBudget.release(granted)
+					for _, m := range chunk {
+						if !routeSameEndpoint(m) {
+							continue
+						}
+						if m.Name != "" {
+							if _, dup := seen[m.Name]; dup {
+								continue
+							}
+							seen[m.Name] = struct{}{}
+						}
+						if !visit(m) {
+							stopped = true
 							return false
 						}
 					}
@@ -5332,6 +5546,9 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}, nil, nil,
 			); err != nil {
 				return err
+			}
+			if loadErr != nil {
+				return loadErr
 			}
 		}
 		for _, m := range residentMocks {
@@ -5415,7 +5632,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		destLegacy:    liveDest.legacy,
 		path:          livePath,
 		isWrite:       isWrite,
-		epoch:         epoch,
+		epoch:         routeEpoch,
 	}
 
 	// exact-first rule : when routeIdx is NOT yet cached
@@ -5585,6 +5802,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 
 	const maxIndexedArrayRecs = 65536
 	buildRouteIdx := func(bctx context.Context) (*httpArrayRouteIndex, error) {
+		httpArrayRouteIndexBuilds.Add(1)
 		idx := &httpArrayRouteIndex{
 			nameOff:                  make([]uint32, 1, 257),
 			hasRecPause:              arrSched != nil,
@@ -5752,6 +5970,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			idxCache.mu.Lock()
 			entry, exists := idxCache.entries[routeKey]
 			if exists {
+				httpArrayRouteIndexHits.Add(1)
 				idxCache.mu.Unlock()
 				select {
 				case <-entry.done:
@@ -5765,8 +5984,11 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 				continue
 			}
+			httpArrayRouteIndexMisses.Add(1)
+			idxCache.pruneEpochsLocked(routeKey.epoch)
 			entry = &httpArrayRouteBuildEntry{done: make(chan struct{})}
 			idxCache.entries[routeKey] = entry
+			cacheEntriesNow := len(idxCache.entries)
 			idxCache.mu.Unlock()
 
 			built, bErr := func() (b *httpArrayRouteIndex, e error) {
@@ -5782,11 +6004,31 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					}
 					close(entry.done)
 				}()
-				return buildRouteIdx(ctx)
+				// Detach singleflight index build from the leader's request ctx so a
+				// cancelled leader never aborts or poisons waiting followers; the defer
+				// above always cleans up idxCache.entries and closes entry.done on
+				// error or panic.
+				return buildRouteIdx(context.WithoutCancel(ctx))
 			}()
+			if ctx.Err() != nil {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			if bErr != nil || built == nil {
 				httpShapeBucketSlowPathCount.Add(1)
 				return httpBucketFallback, nil, ""
+			}
+			if h != nil && h.Logger != nil {
+				h.Logger.Debug("http array route index built",
+					zap.String("method", input.method),
+					zap.String("path", livePath),
+					zap.Uint64("epoch", routeKey.epoch),
+					zap.Int("recs", built.numRecs()),
+					zap.Int("cacheEntries", cacheEntriesNow),
+					zap.Int64("builds", httpArrayRouteIndexBuilds.Load()),
+					zap.Int64("hits", httpArrayRouteIndexHits.Load()),
+					zap.Int64("misses", httpArrayRouteIndexMisses.Load()),
+				)
 			}
 			routeIdx = built
 			break
@@ -5798,6 +6040,19 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			return httpBucketFallback, nil, ""
 		}
 		routeIdx = built
+	}
+
+	// Parity with loadHTTPShapeBucketIndex (idx.NumRecs <= 256): when neither
+	// the outside route index nor the open test's own index exceeds 256
+	// recordings (e.g. overlapping per-test sets with zero outside mocks),
+	// return httpBucketFallback so overlapping non-own per-test recordings
+	// stay visible to the full matcher.
+	ownCount := 0
+	if ownIdx != nil {
+		ownCount = len(ownIdx.ownMocks)
+	}
+	if !useGiant && routeIdx.numRecs() == 0 && len(routeIdx.specialNames) == 0 && ownCount <= 256 {
+		return httpBucketFallback, nil, ""
 	}
 
 	// Step 1: exact match (byte-equal body + exact UUID set / non-UUID shape).
@@ -6446,8 +6701,8 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					if pm == nil || !ownMockAvail(pm) {
 						continue
 					}
-					if len(pm.Spec.ReqBodyNoise) > 0 && len(pm.Spec.Correlations) == 0 &&
-						!hasVariables(pm) && !httpMockHasPIIMasks(pm) && !httpNoiseAffectsRequest(pm.Noise) {
+					if (len(pm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(pm.Noise)) &&
+						len(pm.Spec.Correlations) == 0 && !hasVariables(pm) && !httpMockHasPIIMasks(pm) {
 						if !markedArrFits(pm, false) {
 							continue
 						}
@@ -6465,11 +6720,19 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			if len(fallbackOwn) == 0 {
 				openOwnExhausted = true
 			} else if len(fallbackOwn) <= httpShapeBucketWindow64 {
+				hasOtherPerTest := false
+				for _, rm := range residentMocks {
+					if rm != nil && !integrations.OwnedByOpenTest(mockDb, rm) && !httpMockIsOutsideForBucket(rootDb, rm) {
+						hasOtherPerTest = true
+						break
+					}
+				}
 				// Check if any outside nonListHash matches; if NOT, own rows are
 				// the sole candidates (Case 2 open test: claim an own row directly
-				// so 200 concurrent callers cleanly claim the 5 own rows).
+				// so 200 concurrent callers cleanly claim the 5 own rows), unless
+				// overlapping non-own per-test mocks exist in residentMocks.
 				outsideHasNonList := len(routeIdx.nonListIdx.find(liveSum.nonListHash)) > 0
-				if !outsideHasNonList {
+				if !outsideHasNonList && !hasOtherPerTest {
 					if wClaims != nil {
 						for _, pm := range fallbackOwn {
 							if pm == nil || pm.Name == "" || integrations.IsRecordingUsed(mockDb, pm) {
@@ -6916,6 +7179,18 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			if outsideTest || len(fallbackOwn) == 0 {
 				return httpBucketFallback, nil, "", false
 			}
+			// When fallbackOwn was capped above httpShapeBucketWindow64 (e.g.
+			// >64 overlapping per-test array recordings with noise marks), do
+			// not blindly reserve fallbackOwn[0] and drop the remaining own
+			// recordings; hand back to the full matcher to compare body fields.
+			if len(fallbackOwn) > httpShapeBucketWindow64 {
+				return httpBucketFallback, nil, "", true
+			}
+			for _, rm := range residentMocks {
+				if rm != nil && !integrations.OwnedByOpenTest(mockDb, rm) && !httpMockIsOutsideForBucket(rootDb, rm) {
+					return httpBucketFallback, nil, "", true
+				}
+			}
 			if anyLiveUUIDNew && wClaims != nil {
 				for _, pm := range fallbackOwn {
 					if pm == nil || pm.Name == "" || integrations.IsRecordingUsed(mockDb, pm) {
@@ -7110,6 +7385,13 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		// so concurrent writers claim distinct unused mocks (B2a 200c) without
 		// ever pre-reserving an unrelated #1 ahead of #150.
 		narrowed := make([]*models.Mock, 0, min(len(bRes.CandidateNames), 64))
+		const maxNarrowedBodyBytes int64 = maxHTTPFallbackBodyBytes / 4
+		var narrowedHeldBytes int64
+		defer func() {
+			if narrowedHeldBytes > 0 {
+				httpFallbackBodyBudget.release(narrowedHeldBytes)
+			}
+		}()
 		var lastSpent string
 		for _, name := range bRes.CandidateNames {
 			if isWrite && ((wClaims != nil && wClaims.isReserved(name)) || (outClaims != nil && outClaims.isReserved(name)) ||
@@ -7125,8 +7407,14 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			if m == nil {
 				continue
 			}
+			granted, bErr := httpFallbackBodyBudget.acquire(ctx, httpMockBodyBytes(m))
+			if bErr != nil {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			if isWrite && !httpArrayMockIsReusable(mockDb, m) {
 				if len(bRes.CandidateNames) == 1 || strictFitsMock(ctx, &step6In, liveDest, m, step6Noise) {
+					httpFallbackBodyBudget.release(granted)
 					if wClaims != nil && !wClaims.tryReserve(name) {
 						lastSpent = name
 						continue
@@ -7134,7 +7422,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					return httpBucketNarrowed, []*models.Mock{m}, name
 				}
 			}
+			if narrowedHeldBytes+granted > maxNarrowedBodyBytes && len(narrowed) > 0 {
+				httpFallbackBodyBudget.release(granted)
+				break
+			}
 			narrowed = append(narrowed, m)
+			narrowedHeldBytes += granted
 		}
 		if len(narrowed) > 0 {
 			hasFallbackOwn := !outsideTest && len(fallbackOwn) > 0 && len(fallbackOwn) <= httpShapeBucketWindow64

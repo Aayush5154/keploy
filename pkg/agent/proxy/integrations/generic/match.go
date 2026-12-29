@@ -3441,12 +3441,8 @@ func fuzzyMatchWithModeCore(ctx context.Context, logger *zap.Logger, reqBuff [][
 					// test windows): never fall back to 0.4-Jaccard binary matching on
 					// unclear non-handshake payloads, while keeping keploy test startup
 					// on old recordings without windows untouched.
-					if integrations.IsMockMode(mockDb) && !integrations.ExactServing(mockDb) {
-						if b, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
-							if sched := integrations.RecordedWindowScheduleOf(mockDb); sched == nil || sched.Len() == 0 {
-								return false
-							}
-						}
+					if isUnscopedMockReplayBeforeFirstTest(mockDb) {
+						return false
 					}
 					if isReadReq() && isTDSReadPacketBuf(reqBuff) &&
 						!genericMockHasRequestMask(cand) &&

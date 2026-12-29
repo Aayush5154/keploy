@@ -10351,7 +10351,19 @@ func matchAMQP091Method(sess *dynamicMatchSession, rPay, lPay []byte) genericMat
 		if !readReserved2() {
 			return sess.markUnclear("queue_declare", "amqp_parse_unclear")
 		}
-		if v := matchShortField("queue"); v.isRefused() {
+		// AMQP 0-9-1 auto-generated ephemeral queues ("amq.gen-...") carry a
+		// per-run random suffix; accept differing auto-generated names without
+		// marking the frame unclear (matching basic.consume's consumer_tag).
+		rQueue, rQueueNext, rQueueOK := readAMQPShortStr(rPay, rPos)
+		lQueue, lQueueNext, lQueueOK := readAMQPShortStr(lPay, lPos)
+		if !rQueueOK || !lQueueOK {
+			return sess.markUnclear("queue", "amqp_parse_unclear")
+		}
+		if rQueue != lQueue &&
+			strings.HasPrefix(rQueue, "amq.gen-") && len(rQueue) > len("amq.gen-") &&
+			strings.HasPrefix(lQueue, "amq.gen-") && len(lQueue) > len("amq.gen-") {
+			rPos, lPos = rQueueNext, lQueueNext
+		} else if v := matchShortField("queue"); v.isRefused() {
 			return v
 		}
 		if v := matchFlagsOctet("queue_declare_flags"); v.isRefused() {

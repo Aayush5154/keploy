@@ -2996,6 +2996,21 @@ func isGenericOutsideOwnerFieldExempt(path, fieldName, val string, refTime time.
 	return false
 }
 
+// isUnscopedMockReplayBeforeFirstTest reports whether db is in unscoped
+// whole-pool keploy mock replay with ExactMatchingArmed (MockMode == true, no
+// exact view, before first test, and no recorded test windows).
+func isUnscopedMockReplayBeforeFirstTest(db integrations.MockMemDb) bool {
+	if !integrations.IsMockMode(db) || integrations.ExactServing(db) {
+		return false
+	}
+	b, ok := db.(integrations.BeforeFirstTestChecker)
+	if !ok || !b.BeforeFirstTest() {
+		return false
+	}
+	sched := integrations.RecordedWindowScheduleOf(db)
+	return sched == nil || sched.Len() == 0
+}
+
 func genericAllowChangedValue(
 	db integrations.MockMemDb,
 	mk *models.Mock,
@@ -3004,6 +3019,13 @@ func genericAllowChangedValue(
 	markedNoise bool,
 	isWrite bool,
 ) bool {
+	// Unscoped whole-pool keploy mock replay with ExactMatchingArmed must not
+	// accept unclear changed payloads via the before-first-test startup
+	// allowance, while keploy test startup on old recordings without windows
+	// (MockMode == false) stays untouched.
+	if verdict == dynamicval.VerdictUnclear && !markedNoise && isUnscopedMockReplayBeforeFirstTest(db) {
+		return false
+	}
 	if integrations.AllowOutsideRecordingChangedValueWithKind(
 		db, mk, verdict, kind, markedNoise, isWrite, integrations.OutsideRecordingWriteAllow,
 	) {

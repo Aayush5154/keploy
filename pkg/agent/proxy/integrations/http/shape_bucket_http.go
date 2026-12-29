@@ -910,10 +910,6 @@ func httpBucketLoginHash(hdr map[string]string, body string) uint64 {
 	return httpBucketLoginHashFiltered(hdr, body, nil, nil, nil, nil)
 }
 
-func httpBucketLoginHashForMock(m *models.Mock, body string) uint64 {
-	return httpBucketLoginHashForMockWithNC(m, body, nil, nil)
-}
-
 func httpBucketLoginHashForMockWithNoise(m *models.Mock, body string, headerNoise map[string][]string) uint64 {
 	return httpBucketLoginHashForMockWithNC(m, body, headerNoise, nil)
 }
@@ -2035,7 +2031,6 @@ func loadHTTPShapeBucketIndex(
 	cfg integrations.ShapeBucketConfig,
 ) (*integrations.ShapeBucketIndex, bool) {
 	if mockDb == nil || !integrations.ExactMatching(mockDb) ||
-		httpExactMatchingSuppressed(mockDb) || httpExactMatchingSuppressed(rootDb) ||
 		integrations.MockReplaySession(mockDb) || integrations.MockReplaySession(rootDb) ||
 		integrations.OwnRepeat(mockDb) || integrations.OwnRepeat(rootDb) {
 		return nil, false
@@ -2078,7 +2073,6 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 	}
 	rootDb := unwrapHTTPRootMockDb(mockDb)
 	if !integrations.ExactMatching(mockDb) ||
-		httpExactMatchingSuppressed(mockDb) || httpExactMatchingSuppressed(rootDb) ||
 		integrations.MockReplaySession(mockDb) || integrations.MockReplaySession(rootDb) {
 		return httpBucketFallback, nil, ""
 	}
@@ -2745,7 +2739,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					if lv == rv {
 						continue
 					}
-					slotAllowUUID := allowUnmarkedWriteUUID && !(indexUsable && !idx.PosUnsafe(p) && !idx.PosExactOnly(p))
+					slotAllowUUID := allowUnmarkedWriteUUID && (!indexUsable || idx.PosUnsafe(p) || idx.PosExactOnly(p))
 					isPlain := sl.Class == integrations.ShapeBucketSlotPlain && !looksNumeric(lv)
 					isStrictUUID := sl.Class == integrations.ShapeBucketSlotUUID && !slotAllowUUID && !isHTTPBucketUnsafeFieldName(sl.FieldName)
 					if !isPlain && !isStrictUUID {

@@ -159,7 +159,7 @@ func httpWriteDiffDisallowed(
 	diffs []strictField,
 	shapeDataFree bool,
 ) bool {
-	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
 	if !hasOutsideGuardPhaseInfo(mockDb) {
@@ -184,7 +184,7 @@ func httpWriteDiffDisallowedForOutsideBare(
 	m *models.Mock,
 	diffs []strictField,
 ) bool {
-	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) || httpExactMatchingSuppressed(mockDb) {
+	if len(diffs) == 0 || m == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
 	if !integrations.IsOutsideEveryTestRecording(mockDb, m) {

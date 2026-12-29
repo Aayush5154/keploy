@@ -925,6 +925,32 @@ func appendGenericEmbeddedJSONScalarSlots(prefix string, v any, depth int, out *
 		if len(x) > 16 {
 			return false
 		}
+		if len(x) > 1 {
+			allStr := true
+			for _, elem := range x {
+				if _, ok := elem.(string); !ok {
+					allStr = false
+					break
+				}
+			}
+			if allStr {
+				sorted := make([]string, len(x))
+				for i, elem := range x {
+					sorted[i] = elem.(string)
+				}
+				slices.Sort(sorted)
+				for i, s := range sorted {
+					if len(*out) >= 64 {
+						return false
+					}
+					*out = append(*out, rawGenericSlot{
+						fieldName: prefix + "[" + strconv.Itoa(i) + "]",
+						val:       s,
+					})
+				}
+				return true
+			}
+		}
 		for i, elem := range x {
 			sub := prefix + "[" + strconv.Itoa(i) + "]"
 			if !appendGenericEmbeddedJSONScalarSlots(sub, elem, depth+1, out) {
@@ -1057,6 +1083,71 @@ func jsonContainerListHasNonDateDiff(recVal, liveVal string, opts dynamicval.Opt
 	return false
 }
 
+func genericExtractJSONBlobsFromRaw(raw []byte) []string {
+	var blobs []string
+	if len(raw) >= 8 && (raw[0] == 0x01 || raw[0] == 0x03) {
+		if info := buildPreparedTDSInfo(raw); info != nil && info.ok && info.pktType == 0x03 && info.rpcOK {
+			for i := info.boundStartIdx; i < len(info.rpc.params); i++ {
+				tv := strings.TrimSpace(info.rpc.params[i].val)
+				if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+					blobs = append(blobs, tv)
+				}
+			}
+		}
+		return blobs
+	}
+	tr := bytes.TrimSpace(raw)
+	if len(tr) >= 2 && tr[0] == '{' && tr[len(tr)-1] == '}' {
+		return []string{string(tr)}
+	}
+	if idx := bytes.IndexByte(tr, '{'); idx > 0 {
+		tail := bytes.TrimSpace(tr[idx:])
+		if len(tail) >= 2 && tail[len(tail)-1] == '}' {
+			return []string{string(tail)}
+		}
+	}
+	for _, tok := range strings.Fields(string(tr)) {
+		if len(tok) >= 2 && ((tok[0] == '{' && tok[len(tok)-1] == '}') || (tok[0] == '[' && tok[len(tok)-1] == ']')) {
+			blobs = append(blobs, tok)
+		}
+	}
+	return blobs
+}
+
+// genericLiveJSONListUUIDs extracts all canonical lowercase UUIDs that appear
+// strictly INSIDE a JSON array ("[" in path) in liveRaw, ignoring top-level
+// fields such as request_id and non-UUID list values such as weekdays/hours.
+func genericLiveJSONListUUIDs(liveRaw []byte) []string {
+	if len(liveRaw) < 36 {
+		return nil
+	}
+	blobs := genericExtractJSONBlobsFromRaw(liveRaw)
+	if len(blobs) == 0 {
+		return nil
+	}
+	var out []string
+	for _, b := range blobs {
+		dec, ok := decodeJSONUseNumber([]byte(b))
+		if !ok {
+			continue
+		}
+		var slots []rawGenericSlot
+		if !appendGenericEmbeddedJSONScalarSlots("", dec, 0, &slots) {
+			continue
+		}
+		for _, sl := range slots {
+			if sl.isNull || !strings.Contains(sl.fieldName, "[") {
+				continue
+			}
+			v := strings.TrimSpace(sl.val)
+			if len(v) == 36 && isCanonicalUUID36(v) {
+				out = append(out, strings.ToLower(v))
+			}
+		}
+	}
+	return out
+}
+
 // genericWriteListHasNewNonDateID implements INBOX 00:08 #2 for data-bearing
 // list writes: returns true ONLY when a value INSIDE a JSON array ("[") in
 // liveRaw differs from chosen's corresponding JSON array value by a non-date
@@ -1070,40 +1161,16 @@ func genericWriteListHasNewNonDateID(chosen *models.Mock, liveRaw []byte, opts d
 	if !ok || len(recRaw) == 0 {
 		return false
 	}
-	extractJSONBlobs := func(raw []byte) []string {
-		var blobs []string
-		if len(raw) >= 8 && (raw[0] == 0x01 || raw[0] == 0x03) {
-			if info := buildPreparedTDSInfo(raw); info != nil && info.ok && info.pktType == 0x03 && info.rpcOK {
-				for i := info.boundStartIdx; i < len(info.rpc.params); i++ {
-					tv := strings.TrimSpace(info.rpc.params[i].val)
-					if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
-						blobs = append(blobs, tv)
-					}
-				}
-			}
-			return blobs
-		}
-		tr := bytes.TrimSpace(raw)
-		if len(tr) >= 2 && tr[0] == '{' && tr[len(tr)-1] == '}' {
-			return []string{string(tr)}
-		}
-		if idx := bytes.IndexByte(tr, '{'); idx > 0 {
-			tail := bytes.TrimSpace(tr[idx:])
-			if len(tail) >= 2 && tail[len(tail)-1] == '}' {
-				return []string{string(tail)}
-			}
-		}
-		for _, tok := range strings.Fields(string(tr)) {
-			if len(tok) >= 2 && ((tok[0] == '{' && tok[len(tok)-1] == '}') || (tok[0] == '[' && tok[len(tok)-1] == ']')) {
-				blobs = append(blobs, tok)
-			}
-		}
-		return blobs
+	recBlobs := genericExtractJSONBlobsFromRaw(recRaw)
+	liveBlobs := genericExtractJSONBlobsFromRaw(liveRaw)
+	if len(recBlobs) == 0 && len(liveBlobs) == 0 {
+		return false
 	}
-	recBlobs := extractJSONBlobs(recRaw)
-	liveBlobs := extractJSONBlobs(liveRaw)
-	if len(recBlobs) == 0 || len(recBlobs) != len(liveBlobs) {
+	if len(recBlobs) != len(liveBlobs) {
 		return true
+	}
+	if opts.RecordedAt.IsZero() && !chosen.Spec.ReqTimestampMock.IsZero() {
+		opts.RecordedAt = chosen.Spec.ReqTimestampMock
 	}
 	for bi := range recBlobs {
 		decR, okR := decodeJSONUseNumber([]byte(recBlobs[bi]))

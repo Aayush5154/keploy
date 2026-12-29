@@ -68,6 +68,47 @@ type outsideWriteScanSummaryState struct {
 
 	receiptOnce sync.Once
 	receiptOnly bool
+
+	distinctDataOnce sync.Once
+	distinctData     bool
+
+	recUUIDOnce sync.Once
+	recUUIDs    map[string]struct{}
+}
+
+func (st *outsideWriteScanSummaryState) hasDistinctDataAnswers() bool {
+	if st == nil || len(st.allSorted) < 2 {
+		return false
+	}
+	st.distinctDataOnce.Do(func() {
+		st.distinctData = genericShapeHasDistinctDataAnswers(st.allSorted)
+	})
+	return st.distinctData
+}
+
+func (st *outsideWriteScanSummaryState) recordedUUIDSet() map[string]struct{} {
+	if st == nil || len(st.groups) == 0 {
+		return nil
+	}
+	st.recUUIDOnce.Do(func() {
+		set := make(map[string]struct{}, len(st.groups)*2)
+		for _, g := range st.groups {
+			if g == nil {
+				continue
+			}
+			var raw []byte
+			if g.repPrep != nil && len(g.repPrep.raw) > 0 {
+				raw = g.repPrep.raw
+			} else if g.rep != nil {
+				raw, _ = mockRecordedRawBounded(g.rep)
+			}
+			for _, u := range collectGenericRawUUIDs(raw) {
+				set[u] = struct{}{}
+			}
+		}
+		st.recUUIDs = set
+	})
+	return st.recUUIDs
 }
 
 func (st *outsideWriteScanSummaryState) isReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, liveShapeKey string) bool {
@@ -932,15 +973,6 @@ func runOutsideWriteBatchedFallback(
 	sentReq := newSentRequest(reqBuff)
 	liveHasDate := reqBytesContainDateCandidate(liveRaw)
 	liveWriteUUIDs := collectGenericRawUUIDs(liveRaw)
-	liveMayHaveExactNonDate := true
-	if len(liveWriteUUIDs) > 0 && baseOpts.IsKnownRecordedValue != nil {
-		for _, u := range liveWriteUUIDs {
-			if !baseOpts.IsKnownRecordedValue(u) {
-				liveMayHaveExactNonDate = false
-				break
-			}
-		}
-	}
 
 	// Waiter-local state (evaluated synchronously inside the wave leader or
 	// directly in runDirect, never mutated concurrently).
@@ -961,11 +993,11 @@ func runOutsideWriteBatchedFallback(
 		if wFirstShapeMock == nil {
 			wFirstShapeMock = m
 		}
-		// When we already have 2 dynamic fallback fits and are only still
-		// scanning to find this recorded write's own exact-ID recording, skip
-		// candidates whose raw bytes do not contain all live UUIDs (nanoseconds
-		// per mock instead of full JSON/TDS matching).
-		if liveMayHaveExactNonDate && len(liveWriteUUIDs) > 0 && len(out.fits) >= 2 && len(m.Noise) == 0 {
+		// Once we hold 2 dynamic fallback fits, skip candidates whose raw
+		// bytes do not contain all live UUIDs (nanoseconds per mock instead of
+		// full JSON/TDS matching), preserving exact-ID matching for recorded
+		// writes (including UTF-16LE TDS list writes) while capping scan work.
+		if len(liveWriteUUIDs) > 0 && len(out.fits) >= 2 && len(m.Noise) == 0 {
 			if rawCheck, okRC := mockRecordedRawBounded(m); okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
 				return false
 			}
@@ -1100,7 +1132,7 @@ func runOutsideWriteBatchedFallback(
 			// found even when it sits later in the cohort. When the live UUID
 			// is brand-new (!liveMayHaveExactNonDate), stop at once so 200
 			// concurrent new-UUID writes never walk the full cohort.
-			if (candIsBareReceipt || !liveMayHaveExactNonDate) && len(out.fits) >= maxBatchedFitsPerWaiter && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
+			if candIsBareReceipt && len(out.fits) >= maxBatchedFitsPerWaiter && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
 				wSatisfied = true
 			}
 			return true

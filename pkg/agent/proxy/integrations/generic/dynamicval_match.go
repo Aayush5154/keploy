@@ -1681,6 +1681,13 @@ type genericDynamicEchoState struct {
 	tdsSetUUIDScanned             bool
 	tdsSetUUIDGen                 uint64
 	tdsSetUUIDHasGen              bool
+	laterPauseMu                  sync.Mutex
+	laterPauseBatch               *genericLaterPauseLookupBatch
+	tdsWriteUUIDMu                sync.Mutex
+	tdsWriteUUIDIdx               map[string][]string
+	tdsWriteUUIDScanned           bool
+	tdsWriteUUIDGen               uint64
+	tdsWriteUUIDHasGen            bool
 	pollBucketLast                map[genericPollBucketKey]*models.Mock
 	pollBucketDiff                map[genericPollBucketKey]bool
 	inFlightLiveTakes             atomic.Int32
@@ -2408,10 +2415,18 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDMu.Lock()
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 			s.tdsSetUUIDGen = 0
 			s.tdsSetUUIDHasGen = false
+			s.tdsSetUUIDMu.Unlock()
+			s.tdsWriteUUIDMu.Lock()
+			s.tdsWriteUUIDIdx = nil
+			s.tdsWriteUUIDScanned = false
+			s.tdsWriteUUIDGen = 0
+			s.tdsWriteUUIDHasGen = false
+			s.tdsWriteUUIDMu.Unlock()
 		}
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
@@ -2478,10 +2493,18 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDMu.Lock()
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 			s.tdsSetUUIDGen = 0
 			s.tdsSetUUIDHasGen = false
+			s.tdsSetUUIDMu.Unlock()
+			s.tdsWriteUUIDMu.Lock()
+			s.tdsWriteUUIDIdx = nil
+			s.tdsWriteUUIDScanned = false
+			s.tdsWriteUUIDGen = 0
+			s.tdsWriteUUIDHasGen = false
+			s.tdsWriteUUIDMu.Unlock()
 		}
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
@@ -2608,10 +2631,18 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.tdsPreparedSelectHandles = nil
 			st.tdsPreparedSelectExecDigests = nil
 			st.tdsPreparedHandleCols = nil
+			st.tdsSetUUIDMu.Lock()
 			st.tdsSetUUIDOwners = nil
 			st.tdsSetUUIDScanned = false
 			st.tdsSetUUIDGen = 0
 			st.tdsSetUUIDHasGen = false
+			st.tdsSetUUIDMu.Unlock()
+			st.tdsWriteUUIDMu.Lock()
+			st.tdsWriteUUIDIdx = nil
+			st.tdsWriteUUIDScanned = false
+			st.tdsWriteUUIDGen = 0
+			st.tdsWriteUUIDHasGen = false
+			st.tdsWriteUUIDMu.Unlock()
 		}
 		st.setNoticed = false
 		st.setUnclearNoticed = false
@@ -2758,6 +2789,27 @@ func (s *genericDynamicEchoState) hasBoundLiveSlot(scopeKey genericDynamicScopeK
 		}
 	}
 	s.mu.Unlock()
+	return false
+}
+
+func (s *genericDynamicEchoState) hasBoundLiveVal(scopeKey genericDynamicScopeKey, hasScope bool, val string) bool {
+	if s == nil || !hasScope || val == "" || !s.hasAnyBindings.Load() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.scopes[scopeKey]
+	if sc == nil || len(sc.revBound) == 0 {
+		return false
+	}
+	if _, ok := sc.revBound[val]; ok {
+		return true
+	}
+	if norm := strings.ToLower(strings.TrimSpace(val)); norm != val {
+		if _, ok := sc.revBound[norm]; ok {
+			return true
+		}
+	}
 	return false
 }
 

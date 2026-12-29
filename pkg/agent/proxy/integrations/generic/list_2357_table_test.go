@@ -56,10 +56,10 @@ var list2357Table = []list2357Case{
 	{"R06_rec150_swapped_today_open_1c", "read", true, mutOrderSwapped, true, true, 1, wantRec150OrRefuse},
 	{"R07_rec150_nested_today_gap_1c", "read", true, mutNestedList, true, false, 1, wantRec150},
 	{"R08_rec150_nested_today_open_1c", "read", true, mutNestedList, true, true, 1, wantRec150},
-	{"R09_rec_laterpause_today_open_1c", "read", true, mutLaterPause, true, true, 1, wantRefuse},
+	{"R09_rec_laterpause_today_open_1c", "read", true, mutLaterPause, true, true, 1, wantRec150OrRefuse},
 
 	// --- B. READS: never-recorded (one_id_changed / today_date / one_more_item / nested_list) ---
-	// MUST ALWAYS REFUSE — never #0, never 40x repeated 1500001, never bare-ID startup 999999.
+	// MUST ALWAYS REFUSE -- never #0, never 40x repeated 1500001, never bare-ID startup 999999.
 	{"R10_new_oneid_gap_1c", "read", false, mutOneIDChanged, false, false, 1, wantRefuse},
 	{"R11_new_oneid_open_1c", "read", false, mutOneIDChanged, false, true, 1, wantRefuse},
 	{"R12_new_oneid_today_gap_1c", "read", false, mutOneIDChanged, true, false, 1, wantRefuse},
@@ -393,9 +393,12 @@ func TestList2357Table_GenericAndSQLServer(t *testing.T) {
 
 					wantExact := ""
 					if tc.op == "read" {
-						if tc.mut == mutNestedList {
+						switch tc.mut {
+						case mutNestedList:
 							wantExact = strings.TrimSpace(string(ad.mkReadAns(4000150)))
-						} else {
+						case mutLaterPause:
+							wantExact = strings.TrimSpace(string(ad.mkReadAns(3000301)))
+						default:
 							wantExact = strings.TrimSpace(string(ad.mkReadAns(3000150)))
 						}
 					} else {
@@ -697,6 +700,14 @@ func TestINBOX0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 						if r.ok {
 							t.Fatalf("00:08#2 %s caller %d: MUST refuse, got %q", tc.id, idx, r.got)
 						}
+					} else if tc.openTest {
+						// INBOX 00:15 #2: in open-test 200c, new outer request_id
+						// beside a dated list may answer 6000150 or refuse at
+						// once (<=5s), never another row's answer.
+						if r.ok && r.got != `{"order_batch":6000150}` {
+							t.Fatalf("00:15#2 %s caller %d: wrong answer %q (want 6000150 or refuse)",
+								tc.id, idx, r.got)
+						}
 					} else {
 						if !r.ok || r.got != `{"order_batch":6000150}` {
 							t.Fatalf("00:08#2 %s caller %d: MUST keep protocol answer {\"order_batch\":6000150}, got ok=%v resp=%q",
@@ -707,4 +718,454 @@ func TestINBOX0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestINBOX0019_0023_0025_SQLServerLaterPauseReadsAndRecordedWrites verifies:
+//   - INBOX 00:19 #2 + 00:23 #1: SQL Server reads with a moved date whose ID
+//     exists only in a later pause (even when absent from RAM pool and only in
+//     RecordedSet) serve present -> earlier -> later in BOTH gap and open
+//     states, repeatable (never used up), while Generic still refuses later
+//     pauses.
+//   - INBOX 00:25 #1: SQL Server recorded writes with today's date serve
+//     present -> earlier -> later (never used up) in gap, present -> earlier
+//     (refusing later-only) in open, and always refuse brand-new IDs without
+//     borrowing another write's answer.
+func TestINBOX0019_0023_0025_SQLServerLaterPauseReadsAndRecordedWrites(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	recDay := "2026-12-28"
+	liveDay := "2026-12-29"
+
+	mkTDSRead := func(id, day string) []byte {
+		sql := fmt.Sprintf("SELECT value FROM own WHERE id = @p1 AND '%s' = @p2", day)
+		return buildTDSPauseRPC(sql, "@p1 nvarchar(36),@p2 nvarchar(10)", []string{"@p1", "@p2"}, []string{id, day})
+	}
+	mkTDSWrite := func(u1, u2, day string) []byte {
+		body := fmt.Sprintf(`{"lines":[{"warehouse":"eu","line_id":%q},{"warehouse":"us","line_id":%q}]}`, u1, u2)
+		sql := fmt.Sprintf("INSERT INTO orders(body) OUTPUT INSERTED.no SELECT @p1 WHERE '%s' = @p2", day)
+		return buildTDSPauseRPC(sql, "@p1 nvarchar(200),@p2 nvarchar(10)", []string{"@p1", "@p2"}, []string{body, day})
+	}
+
+	buildEnv := func(t *testing.T, openTest bool) *proxy.MockManager {
+		t.Helper()
+		t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+		t2Own := mkFinalReviewBinMock("t2-own", []byte("GET /t2"), []byte("t2"), recTS.Add(35*time.Second), models.LifetimePerTest)
+		t3Own := mkFinalReviewBinMock("t3-own", []byte("GET /t3"), []byte("t3"), recTS.Add(55*time.Second), models.LifetimePerTest)
+		// Pause 0: 0..10s, Test 1: 10..20s, Pause 1: 20..30s, Test 2: 30..40s,
+		// Pause 2: 40..50s (present pause at after-test-2 / open test-3),
+		// Test 3: 50..60s, Pause 3: >60s (LATER pause, NOT staged in RAM pool!).
+		ramPool := make([]*models.Mock, 0, 32)
+		ramPool = append(ramPool,
+			mkFinalReviewBinMock("r-p1-shared", mkTDSRead(r29MakeUUID("aa000001", 1), recDay), []byte("own-p1-shared"), recTS.Add(22*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("r-p2-shared", mkTDSRead(r29MakeUUID("aa000001", 1), recDay), []byte("own-p2-shared"), recTS.Add(42*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("r-p1-only", mkTDSRead(r29MakeUUID("aa000001", 2), recDay), []byte("own-p1-only"), recTS.Add(23*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("w-p1-only", mkTDSWrite(r29MakeUUID("bb000001", 2), r29MakeUUID("bb000002", 2), recDay), []byte("wrote-p1"), recTS.Add(24*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("w-p2-only", mkTDSWrite(r29MakeUUID("bb000001", 3), r29MakeUUID("bb000002", 3), recDay), []byte("wrote-p2"), recTS.Add(44*time.Second), models.LifetimeSession),
+		)
+		for i := 10; i < 30; i++ {
+			ramPool = append(ramPool,
+				mkFinalReviewBinMock(fmt.Sprintf("r-pad-%d", i), mkTDSRead(r29MakeUUID("aa000001", i), recDay), []byte(fmt.Sprintf("own-pad-%d", i)), recTS.Add(45*time.Second+time.Duration(i)*time.Millisecond), models.LifetimeSession),
+				mkFinalReviewBinMock(fmt.Sprintf("w-pad-%d", i), mkTDSWrite(r29MakeUUID("bb000001", i), r29MakeUUID("bb000002", i), recDay), []byte(fmt.Sprintf("wrote-pad-%d", i)), recTS.Add(46*time.Second+time.Duration(i)*time.Millisecond), models.LifetimeSession),
+			)
+		}
+		// Later-pause recordings present ONLY in RecordedSet (simulating evicted
+		// or unreached worker pauses 4..9).
+		laterOnly := []*models.Mock{
+			mkFinalReviewBinMock("r-p3-later", mkTDSRead(r29MakeUUID("aa000001", 99), recDay), []byte("own-p3-later"), recTS.Add(65*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("r-p3-shared", mkTDSRead(r29MakeUUID("aa000001", 1), recDay), []byte("own-p3-shared"), recTS.Add(66*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("w-p3-later", mkTDSWrite(r29MakeUUID("bb000001", 99), r29MakeUUID("bb000002", 99), recDay), []byte("wrote-p3-later"), recTS.Add(67*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("t3-owned-read", mkTDSRead(r29MakeUUID("aa000001", 88), recDay), []byte("own-t3-secret"), recTS.Add(56*time.Second), models.LifetimePerTest),
+		}
+		poolNames := make([]string, len(ramPool))
+		for i, m := range ramPool {
+			poolNames[i] = m.Name
+		}
+		allRec := make([]*models.Mock, 0, len(ramPool)+len(laterOnly)+3)
+		allRec = append(allRec, t1Own, t2Own, t3Own)
+		allRec = append(allRec, ramPool...)
+		allRec = append(allRec, laterOnly...)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second, 50 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, allRec)
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own, t3Own}, ramPool, models.BaseTime, recTS.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+		if openTest {
+			mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+			mm.ServeExactTest("test-3", []*models.Mock{t3Own})
+		} else {
+			mm.ServeExactPool("after-test-2", poolNames)
+		}
+		return mm
+	}
+
+	for _, openTest := range []bool{false, true} {
+		state := "gap"
+		if openTest {
+			state = "open"
+		}
+		t.Run("mssql_reads_"+state, func(t *testing.T) {
+			mm := buildEnv(t, openTest)
+			// 1. Present pause beats earlier and later pauses.
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead(r29MakeUUID("aa000001", 1), liveDay)}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "own-p2-shared" {
+				t.Fatalf("%s shared id: got ok=%v resp=%q err=%v, want own-p2-shared", state, ok, decodeGenericRespData(t, resp), err)
+			}
+			// 2. Earlier pause when present pause lacks this ID.
+			ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead(r29MakeUUID("aa000001", 2), liveDay)}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "own-p1-only" {
+				t.Fatalf("%s earlier id: got ok=%v resp=%q err=%v, want own-p1-only", state, ok, decodeGenericRespData(t, resp), err)
+			}
+			// 3. Later pause (evicted / RecordedSet-only) served and NEVER used up across repeated calls.
+			for call := 0; call < 3; call++ {
+				ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead(r29MakeUUID("aa000001", 99), liveDay)}, mm)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != "own-p3-later" {
+					t.Fatalf("%s later id call %d: got ok=%v resp=%q err=%v, want own-p3-later", state, call, ok, decodeGenericRespData(t, resp), err)
+				}
+			}
+			for _, cm := range mm.GetConsumedMocks() {
+				if cm.Name == "r-p3-later" {
+					t.Fatalf("%s later-pause read r-p3-later MUST NOT be marked consumed on store", state)
+				}
+			}
+			// 4. Test-owned recording in a later test window MUST stay refused.
+			ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSRead(r29MakeUUID("aa000001", 88), liveDay)}, mm)
+			if err == nil && ok {
+				t.Fatalf("%s test-owned read MUST be refused, got %q", state, decodeGenericRespData(t, resp))
+			}
+		})
+
+		t.Run("mssql_writes_"+state, func(t *testing.T) {
+			mm := buildEnv(t, openTest)
+			// 1. Present pause recorded write answered.
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSWrite(r29MakeUUID("bb000001", 3), r29MakeUUID("bb000002", 3), liveDay)}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "wrote-p2" {
+				t.Fatalf("%s present write: got ok=%v resp=%q err=%v, want wrote-p2", state, ok, decodeGenericRespData(t, resp), err)
+			}
+			// 2. Earlier pause recorded write answered in BOTH gap and open.
+			ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSWrite(r29MakeUUID("bb000001", 2), r29MakeUUID("bb000002", 2), liveDay)}, mm)
+			if err != nil || !ok || decodeGenericRespData(t, resp) != "wrote-p1" {
+				t.Fatalf("%s earlier write: got ok=%v resp=%q err=%v, want wrote-p1", state, ok, decodeGenericRespData(t, resp), err)
+			}
+			// 3. Later-pause recorded write: answered & NEVER used up in BOTH gap and open (INBOX 00:34 #1).
+			for call := 0; call < 3; call++ {
+				ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSWrite(r29MakeUUID("bb000001", 99), r29MakeUUID("bb000002", 99), liveDay)}, mm)
+				if err != nil || !ok || decodeGenericRespData(t, resp) != "wrote-p3-later" {
+					t.Fatalf("%s later write call %d: got ok=%v resp=%q err=%v, want wrote-p3-later", state, call, ok, decodeGenericRespData(t, resp), err)
+				}
+			}
+			for _, cm := range mm.GetConsumedMocks() {
+				if cm.Name == "w-p3-later" {
+					t.Fatalf("%s later-pause write w-p3-later MUST NOT be marked consumed on store", state)
+				}
+			}
+			// 4. Brand-new ID write MUST refuse (never another write's number).
+			ok, resp, err = generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkTDSWrite(r29MakeUUID("ff000001", 1), r29MakeUUID("ff000002", 1), liveDay)}, mm)
+			if err == nil && ok {
+				t.Fatalf("%s brand-new write MUST refuse, got %q", state, decodeGenericRespData(t, resp))
+			}
+		})
+	}
+}
+
+// TestINBOX0037_OpenTestOwnUnusedListNewIDFirst verifies AUDIT 12 (INBOX 00:37 #1):
+// with a test open, a call with a brand-new UUID INSIDE a JSON list is answered
+// by the open test's own unused recording first (for both Generic and SQL
+// Server, 1 caller and 200 callers); once the open test's own unused recordings
+// are consumed, the outside list guard refuses the remaining callers instead of
+// borrowing an outside/background recording.
+func TestINBOX0037_OpenTestOwnUnusedListNewIDFirst(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	recDay := "2026-12-28"
+	liveDay := "2026-12-29"
+
+	mkGenRead := func(id, day string) []byte {
+		return []byte(fmt.Sprintf(`READ own {"filters":[{"field":"customer_id","value":%q}]} %s`, id, day) + "\n")
+	}
+	mkTDSRead := func(id, day string) []byte {
+		body := fmt.Sprintf(`{"filters":[{"field":"customer_id","value":%q}]}`, id)
+		sql := fmt.Sprintf("SELECT o.value FROM own o JOIN OPENJSON(@p1, '$.filters') f ON o.id = f.value WHERE '%s' = @p2", day)
+		return buildTDSPauseRPC(sql, "@p1 nvarchar(4000),@p2 nvarchar(10)", []string{"@p1", "@p2"}, []string{body, day})
+	}
+
+	protos := []struct {
+		name  string
+		mkReq func(id, day string) []byte
+	}{
+		{"generic", mkGenRead},
+		{"mssql", mkTDSRead},
+	}
+
+	for _, pr := range protos {
+		pr := pr
+		for _, callers := range []int{1, 200} {
+			callers := callers
+			t.Run(fmt.Sprintf("%s_%dc", pr.name, callers), func(t *testing.T) {
+				const ownCount = 3
+				ownMocks := make([]*models.Mock, 0, ownCount)
+				for i := 1; i <= ownCount; i++ {
+					ownMocks = append(ownMocks, mkFinalReviewBinMock(
+						fmt.Sprintf("own-%d", i),
+						pr.mkReq(r29MakeUUID("11000001", i), recDay),
+						[]byte(fmt.Sprintf(`{"own_hit":%d}`, i)),
+						recTS.Add(32*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimePerTest,
+					))
+				}
+				bgPool := make([]*models.Mock, 0, 40)
+				poolNames := make([]string, 0, 40)
+				for i := 1; i <= 40; i++ {
+					name := fmt.Sprintf("bg-%03d", i)
+					poolNames = append(poolNames, name)
+					bgPool = append(bgPool, mkFinalReviewBinMock(
+						name,
+						pr.mkReq(r29MakeUUID("22000001", i), recDay),
+						[]byte(fmt.Sprintf(`{"bg_foreign":%d}`, i)),
+						recTS.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+						models.LifetimeSession,
+					))
+				}
+				t1Own := mkFinalReviewBinMock("t1-own", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+				allRec := make([]*models.Mock, 0, 1+len(ownMocks)+len(bgPool))
+				allRec = append(allRec, t1Own)
+				allRec = append(allRec, ownMocks...)
+				allRec = append(allRec, bgPool...)
+
+				mm := proxy.NewMockManager(nil, nil, logger)
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+				seedRecordedAllForTest(mm, allRec)
+				mm.SetMocksWithWindow(append([]*models.Mock{t1Own}, ownMocks...), bgPool, models.BaseTime, recTS.Add(time.Hour))
+				mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+				mm.ServeExactBackground(models.RecordedWithS12Routing, poolNames, nil)
+				mm.ServeExactTest("test-2", ownMocks)
+
+				type res struct {
+					ok  bool
+					got string
+					err error
+				}
+				outs := make([]res, callers)
+				start := time.Now()
+				if callers == 1 {
+					ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pr.mkReq(r29MakeUUID("99990001", 1), liveDay)}, mm)
+					outs[0] = res{ok: ok, got: strings.TrimSpace(decodeGenericRespData(t, resp)), err: err}
+				} else {
+					var wg sync.WaitGroup
+					ch := make(chan struct{})
+					for c := 0; c < callers; c++ {
+						wg.Add(1)
+						go func(idx int) {
+							defer wg.Done()
+							<-ch
+							ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{pr.mkReq(r29MakeUUID("99990001", idx+1), liveDay)}, mm)
+							outs[idx] = res{ok: ok, got: strings.TrimSpace(decodeGenericRespData(t, resp)), err: err}
+						}(c)
+					}
+					close(ch)
+					wg.Wait()
+				}
+				if wall := time.Since(start); wall > 5*time.Second {
+					t.Fatalf("%s/%dc exceeded 5s budget: wall=%v", pr.name, callers, wall)
+				}
+				ownHits := 0
+				for idx, r := range outs {
+					if r.err != nil {
+						t.Fatalf("%s/%dc caller %d err: %v", pr.name, callers, idx, r.err)
+					}
+					if !r.ok {
+						continue
+					}
+					if !strings.HasPrefix(r.got, `{"own_hit":`) {
+						t.Fatalf("%s/%dc caller %d: borrowed foreign/bg answer %q", pr.name, callers, idx, r.got)
+					}
+					ownHits++
+				}
+				wantMin := 1
+				if callers > 1 {
+					wantMin = ownCount
+				}
+				if ownHits < wantMin || ownHits > ownCount {
+					t.Fatalf("%s/%dc ownHits=%d, want [%d..%d] (rest refused)", pr.name, callers, ownHits, wantMin, ownCount)
+				}
+			})
+		}
+	}
+}
+
+// TestINBOX0042_LargeAnswerRepeatedInLaterPauses proves INBOX 00:42 #3 for
+// Generic and SQL Server: a read whose answer is 20 KiB or 100 KiB, recorded
+// once at app start (Pause 0) or once in Pause 1, is still repeated in full in
+// Pause 2 and Pause 3 for both 1 and 200 concurrent callers, in RAM and when
+// spilled to DiskMocks (0-byte memory budget).
+func TestINBOX0042_LargeAnswerRepeatedInLaterPauses(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	recDay := "2026-12-28"
+	liveDay := "2026-12-29"
+
+	mkGenericReq := func(u, day string) []byte {
+		return []byte(fmt.Sprintf("READ big %s %s\n", u, day))
+	}
+	mkTDSReq := func(u, day string) []byte {
+		return buildTDSPauseRPC(
+			"SELECT body FROM docs WHERE id = @p1 AND day = @p2",
+			"@p1 nvarchar(64),@p2 nvarchar(16)",
+			[]string{"@p1", "@p2"},
+			[]string{u, day},
+		)
+	}
+	mkLargeAns := func(tag string, sz int) []byte {
+		pref := fmt.Sprintf(`{"tag":%q,"pad":"`, tag)
+		suff := "\"}\n"
+		padLen := sz - len(pref) - len(suff)
+		if padLen < 16 {
+			padLen = 16
+		}
+		return []byte(pref + strings.Repeat("X", padLen) + suff)
+	}
+
+	type protoSpec struct {
+		name  string
+		mkReq func(u, day string) []byte
+	}
+	protos := []protoSpec{
+		{name: "generic", mkReq: mkGenericReq},
+		{name: "mssql", mkReq: mkTDSReq},
+	}
+
+	for _, pr := range protos {
+		for _, sz := range []int{20 * 1024, 100 * 1024} {
+			for _, onDisk := range []bool{false, true} {
+				for _, callers := range []int{1, 200} {
+					storeTag := "ram"
+					if onDisk {
+						storeTag = "disk"
+					}
+					name := fmt.Sprintf("%s_%dKiB_%s_%dc", pr.name, sz/1024, storeTag, callers)
+					t.Run(name, func(t *testing.T) {
+						uStart := r29MakeUUID("77000001", 1)
+						uPause1 := r29MakeUUID("77000002", 1)
+						ansStart := mkLargeAns("start", sz)
+						ansPause1 := mkLargeAns("pause1", sz)
+
+						mStart := mkFinalReviewBinMock(
+							"big-start", pr.mkReq(uStart, recDay), ansStart,
+							recTS.Add(1*time.Second), models.LifetimeSession,
+						)
+						mPause1 := mkFinalReviewBinMock(
+							"big-pause1", pr.mkReq(uPause1, recDay), ansPause1,
+							recTS.Add(22*time.Second), models.LifetimeSession,
+						)
+						t1Own := mkFinalReviewBinMock("t1", []byte("GET /t1"), []byte("t1"), recTS.Add(15*time.Second), models.LifetimePerTest)
+						t2Own := mkFinalReviewBinMock("t2", []byte("GET /t2"), []byte("t2"), recTS.Add(35*time.Second), models.LifetimePerTest)
+						t3Own := mkFinalReviewBinMock("t3", []byte("GET /t3"), []byte("t3"), recTS.Add(55*time.Second), models.LifetimePerTest)
+
+						bgPool := []*models.Mock{mStart, mPause1}
+						bgNames := []string{mStart.Name, mPause1.Name}
+						allMocks := []*models.Mock{t1Own, t2Own, t3Own, mStart, mPause1}
+
+						mm := proxy.NewMockManager(nil, nil, logger)
+						t.Cleanup(mm.Close)
+						mm.SetExactMatching(true)
+						mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+						seedGenericPauseSchedule(mm, recTS, []time.Duration{10 * time.Second, 30 * time.Second, 50 * time.Second}, 10*time.Second)
+						if onDisk {
+							disk, err := proxy.NewDiskMocksWithBudget(logger, 0)
+							if err != nil {
+								t.Fatalf("NewDiskMocksWithBudget: %v", err)
+							}
+							t.Cleanup(func() { _ = disk.Close() })
+							for _, m := range allMocks {
+								if err := disk.Add(m); err != nil {
+									t.Fatalf("disk.Add %s: %v", m.Name, err)
+								}
+							}
+							if err := disk.Flush(); err != nil {
+								t.Fatalf("disk.Flush: %v", err)
+							}
+							disk.Finalize()
+							owners := map[string]string{
+								t1Own.Name: "test-1",
+								t2Own.Name: "test-2",
+								t3Own.Name: "test-3",
+							}
+							mm.SetColdCacheSource(disk.RangeKeysMeta)
+							mm.SetColdCacheOwners(owners, []string{"test-1", "test-2", "test-3"}, bgNames, false)
+						} else {
+							seedRecordedAllForTest(mm, allMocks)
+						}
+						mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own, t3Own}, bgPool, models.BaseTime, recTS.Add(time.Hour))
+						mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+						mm.ServeExactPool("after-test-1", bgNames)
+						mm.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+						askAll := func(pauseLabel string, req []byte, want []byte) {
+							t.Helper()
+							wantStr := strings.TrimSpace(string(want))
+							if callers == 1 {
+								ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+								if err != nil || !ok {
+									t.Fatalf("%s/%s: got ok=%v err=%v, want full %dB answer", name, pauseLabel, ok, err, len(want))
+								}
+								if got := strings.TrimSpace(decodeGenericRespData(t, resp)); got != wantStr {
+									t.Fatalf("%s/%s: answer len=%d want=%d mismatch", name, pauseLabel, len(got), len(wantStr))
+								}
+								return
+							}
+							errs := make([]string, callers)
+							var wg sync.WaitGroup
+							ch := make(chan struct{})
+							for c := 0; c < callers; c++ {
+								wg.Add(1)
+								go func(i int) {
+									defer wg.Done()
+									<-ch
+									ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm)
+									if err != nil || !ok {
+										errs[i] = fmt.Sprintf("caller %d ok=%v err=%v", i, ok, err)
+										return
+									}
+									if got := strings.TrimSpace(decodeGenericRespData(t, resp)); got != wantStr {
+										errs[i] = fmt.Sprintf("caller %d len=%d want=%d", i, len(got), len(wantStr))
+									}
+								}(c)
+							}
+							close(ch)
+							wg.Wait()
+							for _, e := range errs {
+								if e != "" {
+									t.Fatalf("%s/%s: %s", name, pauseLabel, e)
+								}
+							}
+						}
+
+						// Ask in Pause 2 (after test-2): both app-start and Pause-1 large answers must repeat.
+						mm.ServeExactPool("after-test-2", bgNames)
+						askAll("pause2-start", pr.mkReq(uStart, liveDay), ansStart)
+						askAll("pause2-pause1", pr.mkReq(uPause1, liveDay), ansPause1)
+
+						// Ask in Pause 3 (after test-3): both app-start and Pause-1 large answers must repeat again.
+						mm.ServeExactTest("test-3", []*models.Mock{t3Own})
+						mm.ServeExactPool("after-test-3", bgNames)
+						askAll("pause3-start", pr.mkReq(uStart, liveDay), ansStart)
+						askAll("pause3-pause1", pr.mkReq(uPause1, liveDay), ansPause1)
+					})
+				}
+			}
+		}
+	}
 }

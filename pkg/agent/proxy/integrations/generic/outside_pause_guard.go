@@ -1215,6 +1215,30 @@ func matchOutsideChangedWritePool(
 				allShape = st.allSorted
 				sharedAllShape = true
 			}
+			// INBOX 00:48 #1: O(1) shared-shape check before pairwise list
+			// comparison across st.groups. On a distinct data-bearing write
+			// shape with zero noisy mocks, any canonical UUID strictly INSIDE
+			// a JSON list that appears in zero recordings of the shape (and is
+			// neither inbound nor bound) cannot fit any recording without a
+			// non-date list diff, so refuse immediately without scanning.
+			if !atAppStart && !sharedShapeReceiptOnly && st.hasDistinctDataAnswers() &&
+				(baseOpts.IsInboundPair == nil || baseOpts.LookupInboundRecHashes != nil) {
+				if listUUIDs := genericLiveJSONListUUIDs(liveRaw); len(listUUIDs) > 0 {
+					recUUIDSet := st.recordedUUIDSet()
+					for _, u := range listUUIDs {
+						if _, okRec := recUUIDSet[u]; okRec {
+							continue
+						}
+						if baseOpts.LookupInboundRecHashes != nil && len(baseOpts.LookupInboundRecHashes(u)) > 0 {
+							continue
+						}
+						if echo != nil && echo.hasBoundLiveVal(scopeKey, hasScope, u) {
+							continue
+						}
+						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+					}
+				}
+			}
 		}
 		fitSet = make(map[*models.Mock]bool, 4)
 		scoredByMock = make(map[*models.Mock]outsideWriteScoredCand, 4)
@@ -1310,12 +1334,19 @@ func matchOutsideChangedWritePool(
 			if liveShapeKey != "" && !sharedAllShape {
 				allShape = append(allShape, g.mocks...)
 			}
-			// Once we already hold 8 optimal fallback fits (and 8 in the
-			// present pause when applicable), skip non-matching-UUID groups
-			// in nanoseconds instead of running full JSON/TDS dynamicval on
+			// Once we already hold 2 optimal fallback fits (and 2 in the
+			// present pause when applicable), skip differing-UUID groups in
+			// nanoseconds instead of running full JSON/TDS dynamicval on
 			// hundreds of differing-UUID recordings per caller.
-			if len(liveWriteUUIDs) > 0 && optFitCount >= 8 && (curPauseOptFits >= 8 || !inCurPauseMock(g.rep)) {
-				if rawCheck, okRC := mockRecordedRawBounded(g.rep); okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
+			if len(liveWriteUUIDs) > 0 && optFitCount >= 2 && (curPauseOptFits >= 2 || !inCurPauseMock(g.rep)) {
+				var rawCheck []byte
+				var okRC bool
+				if g.repPrep != nil && len(g.repPrep.raw) > 0 {
+					rawCheck, okRC = g.repPrep.raw, true
+				} else {
+					rawCheck, okRC = mockRecordedRawBounded(g.rep)
+				}
+				if okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
 					continue
 				}
 			}
@@ -1713,7 +1744,7 @@ func matchOutsideChangedWritePool(
 	// ID/list item equals the live request and only the clock/date moved),
 	// restrict fits/fitSet to those exact-ID recordings so a recorded write
 	// never gets matched to a different write's receipt in another pause.
-	if !shapeReceiptOnly && len(fits) > 1 {
+	if !shapeReceiptOnly && len(fits) > 1 && genericLiveRawHasDroppedListDynamic(reqBuff, liveRaw, livePrep) {
 		hasExactNonDate := false
 		for _, f := range fits {
 			if !f.byNoise && !genericLiveHasNonDateDynamicDiff(f.res) && !isUsed(f.m) {
@@ -1724,7 +1755,7 @@ func matchOutsideChangedWritePool(
 		if hasExactNonDate {
 			exactFits := make([]outsideWriteScoredCand, 0, len(fits))
 			for _, f := range fits {
-				if !f.byNoise && !genericLiveHasNonDateDynamicDiff(f.res) {
+				if f.byNoise || !genericLiveHasNonDateDynamicDiff(f.res) {
 					exactFits = append(exactFits, f)
 				} else {
 					delete(fitSet, f.m)
@@ -1858,6 +1889,26 @@ func matchOutsideChangedWritePool(
 			return sc.byNoise || sc.res.unclearCount == 0
 		}
 		return true
+	}
+
+	// Early O(1) refusal for brand-new list-ID writes on distinct data-bearing
+	// shapes before running the per-caller owner-field pass over all shapeCands:
+	// when ALL fitting candidates have a non-date dynamic diff inside a digested
+	// JSON list (no exact-ID fit exists) and the shape carries distinct data
+	// answers, every candidate would be refused after DecideOutsideChangedCall.
+	if !atAppStart && len(fits) > 0 &&
+		genericLiveRawHasDroppedListDynamic(reqBuff, liveRaw, livePrep) &&
+		genericShapeHasDistinctDataAnswers(shapeCands) {
+		allNewListID := true
+		for _, f := range fits {
+			if f.byNoise || f.m == nil || !genericLiveHasNonDateDynamicDiff(f.res) || !genericWriteListHasNewNonDateID(f.m, liveRaw, baseOpts) {
+				allNewListID = false
+				break
+			}
+		}
+		if allNewListID {
+			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+		}
 	}
 
 	// Shared exact-field-owner filter (integrations.FilterOutsideFieldOwners):
@@ -3201,9 +3252,6 @@ func openTestTDSOutsideReadAllowed(
 	if bytes.Equal(recRaw, liveRaw) {
 		return true, nil
 	}
-	if genericMockInFuturePause(mockDb, cand) {
-		return false, nil
-	}
 	recSlots := extractOutsideReadFilterSlots(recRaw)
 	if len(recSlots) != len(liveSlots) || len(recSlots) == 0 {
 		return false, nil
@@ -3410,7 +3458,12 @@ func finalizeOpenTestOutsideReadServe(
 			t.ServedMock(chosen)
 		}
 	}
-	markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, chosen)
+	isFutureTDSRead := len(reqBuff) > 0 && len(reqBuff[0]) >= 8 &&
+		(reqBuff[0][0] == 0x01 || reqBuff[0][0] == 0x03) &&
+		genericMockInFuturePause(mockDb, chosen)
+	if !isFutureTDSRead {
+		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, chosen)
+	}
 	stateServed(ctx, chosen, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, shapeKey, chosen.Name)
 }

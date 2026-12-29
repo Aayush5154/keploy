@@ -1835,13 +1835,20 @@ func isHTTPBeforeFirstTest(mockDb integrations.MockMemDb) bool {
 }
 
 // httpMockIsOutsideForBucket reports whether m is an outside-every-test
-// recording eligible for the staging-scoped outside ShapeBucketIndex. Outside
-// recordings frequently carry lifetime: perTest (IsFiltered == true) on disk
-// while still belonging to no test window, so rootDb's authoritative
-// IsOutsideEveryTestRecording check takes precedence over IsFiltered.
+// recording eligible for the staging-scoped outside ShapeBucketIndex.
+// Disk-loaded per-test recordings may carry IsFiltered == false while still
+// belonging to a test window, and outside recordings frequently carry
+// lifetime: perTest (IsFiltered == true) while belonging to no test window, so
+// rootDb's authoritative OutsideEveryTestRecordingChecker takes precedence over
+// IsFiltered whenever available.
 func httpMockIsOutsideForBucket(rootDb integrations.MockMemDb, m *models.Mock) bool {
 	if m == nil {
 		return false
+	}
+	if rootDb != nil {
+		if checker, ok := rootDb.(integrations.OutsideEveryTestRecordingChecker); ok {
+			return checker.IsOutsideEveryTestRecording(m)
+		}
 	}
 	if !m.TestModeInfo.IsFiltered {
 		return true
@@ -4335,6 +4342,8 @@ type httpArrayOwnIndex struct {
 	unorderedIdx       httpArrayHashIndex
 	stableUnorderedIdx httpArrayHashIndex
 	nonListIdx         httpArrayHashIndex
+	singleUUIDIdx      httpArrayHashIndex
+	specialUUIDIdx     httpArrayHashIndex
 	specialIdxs        []uint32
 }
 
@@ -4410,38 +4419,38 @@ type httpArrayExactPauseKey struct {
 }
 
 type httpArrayRouteIndex struct {
-	nameSlab                 string
-	nameOff                  []uint32
-	reusableBits             []uint64
-	recPause                 []int16
-	hasRecPause              bool
-	exactIdx                 httpArrayHashIndex
-	uuidIdx                  httpArrayHashIndex
-	unorderedIdx             httpArrayHashIndex
-	stableUnorderedIdx       httpArrayHashIndex
-	nonListIdx               httpArrayHashIndex
-	knownNonSpecialUUIDs     []uint64
-	knownDates               []uint64
-	hasAnyWithoutDate        bool
-	noUUIDByNonDyn           map[[32]byte][]uint32
-	unorderedMu              sync.Mutex
-	unorderedCursor          map[uint64]int
-	exactPausePos            map[httpArrayExactPauseKey]int
+	nameSlab                  string
+	nameOff                   []uint32
+	reusableBits              []uint64
+	recPause                  []int16
+	hasRecPause               bool
+	exactIdx                  httpArrayHashIndex
+	uuidIdx                   httpArrayHashIndex
+	unorderedIdx              httpArrayHashIndex
+	stableUnorderedIdx        httpArrayHashIndex
+	nonListIdx                httpArrayHashIndex
+	knownNonSpecialUUIDs      []uint64
+	knownDates                []uint64
+	hasAnyWithoutDate         bool
+	noUUIDByNonDyn            map[[32]byte][]uint32
+	unorderedMu               sync.Mutex
+	unorderedCursor           map[uint64]int
+	exactPausePos             map[httpArrayExactPauseKey]int
 	otherTestUUIDOwners       map[uint64][]string
 	otherTestSingleUUIDOwners map[uint64][]string
 	otherTestNonDynOwners     map[[32]byte][]string
-	otherTestUnorderedOwners map[uint64][]string
-	bareWriteByNonDyn        map[[32]byte]*httpArrayBareWritePool
-	hasAnyBareWrite          bool
-	specialNames             []string
-	specialOverflow          bool
-	markedBodyPaths          map[string]struct{}
-	hasWildcardBodyMark      bool
-	specialMocksMu           sync.Mutex
-	specialMocksLoaded       bool
-	specialMocksLoading      bool
-	specialMocksDone         chan struct{}
-	specialMocks             []*models.Mock
+	otherTestUnorderedOwners  map[uint64][]string
+	bareWriteByNonDyn         map[[32]byte]*httpArrayBareWritePool
+	hasAnyBareWrite           bool
+	specialNames              []string
+	specialOverflow           bool
+	markedBodyPaths           map[string]struct{}
+	hasWildcardBodyMark       bool
+	specialMocksMu            sync.Mutex
+	specialMocksLoaded        bool
+	specialMocksLoading       bool
+	specialMocksDone          chan struct{}
+	specialMocks              []*models.Mock
 }
 
 // preferHTTPPresentPauseExactReads narrows an exact-read candidate slice to
@@ -5761,6 +5770,15 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					if len(pm.Spec.ReqBodyNoise) > 0 || len(pm.Spec.Correlations) > 0 ||
 						httpMockHasRequestNoise(pm) || hasVariables(pm) || httpMockHasPIIMasks(pm) {
 						built.specialIdxs = append(built.specialIdxs, rIdx)
+						if recBodyStr := strings.TrimSpace(string(recordedBody(pm.Spec.HTTPReq))); recBodyStr != "" {
+							if recSum, okRec := summarizeHTTPArrayBody([]byte(recBodyStr)); okRec {
+								for _, uv := range recSum.uuids {
+									if uv != "" {
+										built.specialUUIDIdx.append(hashHTTPArrayBytes(uv), rIdx)
+									}
+								}
+							}
+						}
 						continue
 					}
 					recBodyStr := strings.TrimSpace(string(recordedBody(pm.Spec.HTTPReq)))
@@ -5769,6 +5787,11 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 						built.unorderedIdx.append(recSum.unorderedHash, rIdx)
 						built.stableUnorderedIdx.append(recSum.stableUnorderedHash, rIdx)
 						built.nonListIdx.append(recSum.nonListHash, rIdx)
+						for _, uv := range recSum.uuids {
+							if uv != "" {
+								built.singleUUIDIdx.append(hashHTTPArrayBytes(uv), rIdx)
+							}
+						}
 					} else {
 						built.specialIdxs = append(built.specialIdxs, rIdx)
 					}
@@ -5777,6 +5800,8 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				built.unorderedIdx.sort()
 				built.stableUnorderedIdx.sort()
 				built.nonListIdx.sort()
+				built.singleUUIDIdx.sort()
+				built.specialUUIDIdx.sort()
 				return built
 			}
 			if ownBuildEntry != nil {
@@ -6388,16 +6413,16 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	buildRouteIdx := func(bctx context.Context) (*httpArrayRouteIndex, error) {
 		httpArrayRouteIndexBuilds.Add(1)
 		idx := &httpArrayRouteIndex{
-			nameOff:                  make([]uint32, 1, 257),
-			hasRecPause:              arrSched != nil,
-			noUUIDByNonDyn:           make(map[[32]byte][]uint32, 16),
-			unorderedCursor:          make(map[uint64]int, 32),
-			exactPausePos:            make(map[httpArrayExactPauseKey]int, 8),
+			nameOff:                   make([]uint32, 1, 257),
+			hasRecPause:               arrSched != nil,
+			noUUIDByNonDyn:            make(map[[32]byte][]uint32, 16),
+			unorderedCursor:           make(map[uint64]int, 32),
+			exactPausePos:             make(map[httpArrayExactPauseKey]int, 8),
 			otherTestUUIDOwners:       make(map[uint64][]string, 32),
 			otherTestSingleUUIDOwners: make(map[uint64][]string, 32),
 			otherTestNonDynOwners:     make(map[[32]byte][]string, 32),
-			otherTestUnorderedOwners: make(map[uint64][]string, 32),
-			bareWriteByNonDyn:        make(map[[32]byte]*httpArrayBareWritePool, 4),
+			otherTestUnorderedOwners:  make(map[uint64][]string, 32),
+			bareWriteByNonDyn:         make(map[[32]byte]*httpArrayBareWritePool, 4),
 		}
 		var nameSlabB strings.Builder
 		nameSlabB.Grow(4096)
@@ -7307,16 +7332,16 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	// of outside matches (combined = own + outside, B3b).
 	openOwnExhausted := false
 	if !outsideTest && ownIdx != nil && len(ownIdx.ownMocks) > 0 {
-		if tryReturnOwn != nil && !liveUUIDRecordedElsewhere {
+		if tryReturnOwn != nil {
 			tryOwnWithCase2 := func(hits []uint32, includeSpecials bool, allowRepeatable bool) (httpShapeBucketOutcome, []*models.Mock, string, bool) {
 				if len(hits) == 0 {
 					return httpBucketFallback, nil, "", false
 				}
 				if anyLiveUUIDNew && wClaims != nil {
-					// Case-2 open test burst (new UUID, with or without moved
-					// date, read or write): atomically reserve one unused own
-					// row so 200 concurrent callers claim the N own rows once
-					// each without duplicating own-0 or fighting in match.go.
+					// Open-test burst (new UUID, with or without moved date,
+					// read or write): atomically reserve one unused own row so
+					// 200 concurrent callers claim the N own rows once each
+					// without duplicating own-0 or fighting in match.go.
 					for _, idx := range hits {
 						pm := ownIdx.ownMocks[idx]
 						if pm == nil || pm.Name == "" || integrations.IsRecordingUsed(mockDb, pm) || !ownMockAvail(pm) {
@@ -7352,49 +7377,145 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 				return tryReturnOwn(hits, false, includeSpecials, allowRepeatable)
 			}
-			if out, narrowed, preRes, decided := tryOwnWithCase2(ownIdx.stableUnorderedIdx.find(liveSum.stableUnorderedHash), true, false); decided {
-				return out, narrowed, preRes
-			}
-			if !openOwnExhausted {
-				if out, narrowed, preRes, decided := tryOwnWithCase2(ownIdx.nonListIdx.find(liveSum.nonListHash), true, false); decided {
-					return out, narrowed, preRes
-				}
-			}
-			if !openOwnExhausted && len(ownIdx.specialIdxs) > 0 {
-				var fitSpecials []uint32
-				for _, idx := range ownIdx.specialIdxs {
-					pm := ownIdx.ownMocks[idx]
-					if pm == nil || !ownMockAvail(pm) {
+
+			// Step 3a: direct own-UUID match. When the live call carries a
+			// customer/entity UUID recorded on one or more of the open test's
+			// own recordings (e.g. a matching customer alongside a new list
+			// request_id), match ONLY those own recordings - even if the same
+			// customer UUID also appears in an outside recording - and never
+			// fall through to steal a sibling customer's own recording once
+			// that customer's own recordings are exhausted.
+			if len(liveSum.uuids) > 0 {
+				var ownUUIDHits []uint32
+				var seenOwnUUID map[uint32]struct{}
+				for _, uv := range liveSum.uuids {
+					if uv == "" {
 						continue
 					}
-					hasPII, hasReqNoise := httpMockMaskFlags(pm)
-					if (len(pm.Spec.ReqBodyNoise) > 0 || hasReqNoise || hasPII) &&
-						len(pm.Spec.Correlations) == 0 && !hasVariables(pm) {
-						if !markedArrFits(pm, false) {
+					for _, idx := range ownIdx.singleUUIDIdx.find(hashHTTPArrayBytes(uv)) {
+						if seenOwnUUID == nil {
+							seenOwnUUID = make(map[uint32]struct{}, 4)
+						}
+						if _, dup := seenOwnUUID[idx]; dup {
 							continue
 						}
+						seenOwnUUID[idx] = struct{}{}
+						ownUUIDHits = append(ownUUIDHits, idx)
 					}
-					fitSpecials = append(fitSpecials, idx)
 				}
-				if len(fitSpecials) > 1 {
-					var exactNonList []uint32
-					for _, idx := range fitSpecials {
-						pm := ownIdx.ownMocks[idx]
-						if pm != nil && pm.Spec.HTTPReq != nil {
-							if ps, okS := summarizeHTTPArrayBodyCached(strings.TrimSpace(pm.Spec.HTTPReq.Body)); okS && ps.nonListHash == liveSum.nonListHash {
-								exactNonList = append(exactNonList, idx)
+				if len(ownUUIDHits) > 1 {
+					sort.Slice(ownUUIDHits, func(i, j int) bool { return ownUUIDHits[i] < ownUUIDHits[j] })
+					if stableHits := ownIdx.stableUnorderedIdx.find(liveSum.stableUnorderedHash); len(stableHits) > 0 {
+						stableSet := make(map[uint32]struct{}, len(stableHits))
+						for _, idx := range stableHits {
+							stableSet[idx] = struct{}{}
+						}
+						var narrowedHits []uint32
+						for _, idx := range ownUUIDHits {
+							if _, ok := stableSet[idx]; ok {
+								narrowedHits = append(narrowedHits, idx)
 							}
 						}
-					}
-					if len(exactNonList) > 0 {
-						fitSpecials = exactNonList
-					} else if anyLiveUUIDNew && len(fitSpecials) > httpShapeBucketWindow64 {
-						return httpBucketFallback, nil, ""
+						if len(narrowedHits) > 0 {
+							ownUUIDHits = narrowedHits
+						}
 					}
 				}
-				if len(fitSpecials) > 0 {
-					if out, narrowed, preRes, decided := tryOwnWithCase2(fitSpecials, false, !anyLiveUUIDNew); decided {
+				if len(ownUUIDHits) > 0 {
+					if out, narrowed, preRes, decided := tryOwnWithCase2(ownUUIDHits, false, false); decided {
 						return out, narrowed, preRes
+					}
+					openOwnExhausted = true
+				} else if len(ownIdx.specialIdxs) > 0 {
+					var ownSpecUUIDHits []uint32
+					var seenSpecUUID map[uint32]struct{}
+					for _, uv := range liveSum.uuids {
+						if uv == "" {
+							continue
+						}
+						for _, idx := range ownIdx.specialUUIDIdx.find(hashHTTPArrayBytes(uv)) {
+							if seenSpecUUID == nil {
+								seenSpecUUID = make(map[uint32]struct{}, 4)
+							}
+							if _, dup := seenSpecUUID[idx]; dup {
+								continue
+							}
+							seenSpecUUID[idx] = struct{}{}
+							ownSpecUUIDHits = append(ownSpecUUIDHits, idx)
+						}
+					}
+					if len(ownSpecUUIDHits) > 1 {
+						sort.Slice(ownSpecUUIDHits, func(i, j int) bool { return ownSpecUUIDHits[i] < ownSpecUUIDHits[j] })
+					}
+					var fitOwnUUIDSpecials []uint32
+					for _, idx := range ownSpecUUIDHits {
+						pm := ownIdx.ownMocks[idx]
+						if pm == nil || !ownMockAvail(pm) {
+							continue
+						}
+						hasPII, hasReqNoise := httpMockMaskFlags(pm)
+						if (len(pm.Spec.ReqBodyNoise) > 0 || hasReqNoise || hasPII) &&
+							len(pm.Spec.Correlations) == 0 && !hasVariables(pm) {
+							if !markedArrFits(pm, false) {
+								continue
+							}
+						}
+						fitOwnUUIDSpecials = append(fitOwnUUIDSpecials, idx)
+					}
+					if len(fitOwnUUIDSpecials) > 0 {
+						if out, narrowed, preRes, decided := tryOwnWithCase2(fitOwnUUIDSpecials, false, !anyLiveUUIDNew); decided {
+							return out, narrowed, preRes
+						}
+						openOwnExhausted = true
+					}
+				}
+			}
+
+			if !openOwnExhausted && !liveUUIDRecordedElsewhere {
+				if out, narrowed, preRes, decided := tryOwnWithCase2(ownIdx.stableUnorderedIdx.find(liveSum.stableUnorderedHash), true, false); decided {
+					return out, narrowed, preRes
+				}
+				if !openOwnExhausted {
+					if out, narrowed, preRes, decided := tryOwnWithCase2(ownIdx.nonListIdx.find(liveSum.nonListHash), true, false); decided {
+						return out, narrowed, preRes
+					}
+				}
+				if !openOwnExhausted && len(ownIdx.specialIdxs) > 0 {
+					var fitSpecials []uint32
+					for _, idx := range ownIdx.specialIdxs {
+						pm := ownIdx.ownMocks[idx]
+						if pm == nil || !ownMockAvail(pm) {
+							continue
+						}
+						hasPII, hasReqNoise := httpMockMaskFlags(pm)
+						if (len(pm.Spec.ReqBodyNoise) > 0 || hasReqNoise || hasPII) &&
+							len(pm.Spec.Correlations) == 0 && !hasVariables(pm) {
+							if !markedArrFits(pm, false) {
+								continue
+							}
+						}
+						fitSpecials = append(fitSpecials, idx)
+					}
+					if len(fitSpecials) > 1 {
+						var exactNonList []uint32
+						for _, idx := range fitSpecials {
+							pm := ownIdx.ownMocks[idx]
+							if pm != nil && pm.Spec.HTTPReq != nil {
+								if ps, okS := summarizeHTTPArrayBodyCached(strings.TrimSpace(pm.Spec.HTTPReq.Body)); okS && ps.nonListHash == liveSum.nonListHash {
+									exactNonList = append(exactNonList, idx)
+								}
+							}
+						}
+						if len(exactNonList) > 0 {
+							fitSpecials = exactNonList
+						} else if anyLiveUUIDNew && len(fitSpecials) > httpShapeBucketWindow64 {
+							return httpBucketFallback, nil, ""
+						}
+					}
+					if len(fitSpecials) > 0 {
+						if out, narrowed, preRes, decided := tryOwnWithCase2(fitSpecials, false, !anyLiveUUIDNew); decided {
+							return out, narrowed, preRes
+						}
 					}
 				}
 			}
@@ -7860,7 +7981,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 	//     calls have allRecordedDatesDiffer == false and are NEVER refused (B4).
 	if !routeIdx.specialOverflow {
 		tryUnusedFallbackOwn := func() (httpShapeBucketOutcome, []*models.Mock, string, bool) {
-			if outsideTest || len(fallbackOwn) == 0 || liveUUIDRecordedElsewhere {
+			if outsideTest || len(fallbackOwn) == 0 || liveUUIDRecordedElsewhere || openOwnExhausted {
 				return httpBucketFallback, nil, "", false
 			}
 			// When fallbackOwn was capped above httpShapeBucketWindow64 (e.g.

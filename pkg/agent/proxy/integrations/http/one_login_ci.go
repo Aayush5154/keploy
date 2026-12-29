@@ -20,7 +20,7 @@ import (
 	"go.uber.org/zap"
 )
 
-type oneLoginCISlot struct{}
+type oneLoginCISlot struct{ scopeRev uint64 }
 
 // oneLoginCITracker holds per-replay state for the "one login in CI" rule:
 //   - seenLogins: normalized login identities actually sent by the app during
@@ -52,7 +52,8 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 		return nil
 	}
 	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
-	if v, kept := integrations.Keep(mockDb, oneLoginCISlot{}, func() any {
+	slot := oneLoginCISlot{scopeRev: httpScopedKeepRev(mockDb)}
+	if v, kept := integrations.Keep(mockDb, slot, func() any {
 		return &oneLoginCITracker{}
 	}); kept {
 		if tr, ok := v.(*oneLoginCITracker); ok && tr != nil {
@@ -78,7 +79,7 @@ func (h *HTTP) oneLoginCITrackerFor(mockDb integrations.MockMemDb) *oneLoginCITr
 				}
 				tr.mu.Unlock()
 				if needHook {
-					integrations.WhenRestaged(mockDb, oneLoginCISlot{}, func() {
+					integrations.WhenRestaged(mockDb, slot, func() {
 						tr.mu.Lock()
 						tr.lastEpoch = 0
 						tr.seenLogins = nil
@@ -690,7 +691,8 @@ func hasSeenRecordedBodyPrincipalLive(mockDb integrations.MockMemDb, input *req,
 	if liveP != "" && liveP == recP {
 		return false
 	}
-	if v, ok := integrations.Keep(mockDb, oneLoginCISlot{}, func() any { return &oneLoginCITracker{} }); ok {
+	slot := oneLoginCISlot{scopeRev: httpScopedKeepRev(mockDb)}
+	if v, ok := integrations.Keep(mockDb, slot, func() any { return &oneLoginCITracker{} }); ok {
 		if tr, ok := v.(*oneLoginCITracker); ok && tr != nil {
 			return tr.hasSeenBodyLoginPrincipal(loginBodyRouteKey(input), recP)
 		}

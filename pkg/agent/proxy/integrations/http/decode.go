@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -71,6 +72,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 		// for this connection so each connection logs its lane decision once
 		// (and again if the lane switches between fallthrough and served).
 		var lastAsyncDecision string
+		// One reusable lazy peer-disconnect watcher per connection: fast calls
+		// (<25ms, including half-closed 1-mock fault holds and 16B alloc budget
+		// loops) incur zero per-request allocations, while any slow/blocked
+		// match cancels promptly via WatchPeerEnd when the client leaves.
+		peerWatch := newHTTPPeerWatcher(ctx, clientConn)
+		defer peerWatch.close()
 		for {
 			// The whole header section first: only then is it known whether
 			// the client is waiting for a 100 (Continue) before its body.
@@ -549,6 +556,16 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				herdNonShareable       bool
 				herdShape              string
 			)
+			watchArmed := len(rest) == 0 && peerWatch != nil
+			if watchArmed {
+				reqCtx = peerWatch.begin(reqCtx)
+			}
+			stopWatch := func() {
+				if watchArmed {
+					peerWatch.end()
+					watchArmed = false
+				}
+			}
 			switch {
 			case provenswitch.ExactMatching() && opts.Learn && !integrations.LearnEnded(mockDb):
 				// Record's full round: the learn step decides every request
@@ -971,7 +988,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 				}
 			}
-			if errors.Is(err, errClientGone) {
+			if errors.Is(err, errClientGone) || (peerWatch != nil && peerWatch.peerGone.Load()) {
+				stopWatch()
 				// No one is left to answer, and a match cut short is no
 				// miss: the connection ends as if read to its end.
 				h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
@@ -983,6 +1001,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 				ok, stub, err = false, nil, nil
 			}
 			if err != nil {
+				stopWatch()
 				utils.LogError(h.Logger, err, "error while matching http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 				errCh <- err
 				return
@@ -1073,21 +1092,22 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
-				if !ok && exactForCall && reqCtx.Err() == nil && !requestHasClockDateOrTime(input) {
+				if !ok && exactForCall && reqCtx.Err() == nil && (!requestHasClockDateOrTime(input) || isReadOnlyOrLookupHTTPInput(input)) {
 					// An equal read or data-bearing lookup always gets its own
 					// recording, even when an earlier look-alike call in the same
 					// test already consumed it (extraCallOf skips look-alike
-					// claims from extraMatched).
+					// claims from extraMatched). Also recovers dated own reads
+					// stolen by a new-id lookalike call.
 					bindingStore, testStamp, _ := dynamicValBindingsFor(db)
 					servedTracker := servedInReplayFor(db)
 					if (bindingStore != nil && testStamp != 0) || servedTracker != nil {
 						repeatNoise := h.newStrictNoiseFor(reqCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 						liveDest := liveDestination(reqCtx, input)
-						if stolen := h.findConsumedExactMatch(reqCtx, input, liveDest, db, newStrictSieve(input, repeatNoise), repeatNoise, func(cm *models.Mock) bool {
+						isStolenLookalike := func(cm *models.Mock) bool {
 							if !hasHTTPResponseOrSpilled(cm) || models.IsMessageDelivery(cm) {
 								return false
 							}
-							if !isReadOnlyHTTPInput(input) && isHTTPDataFreeWrite(input, cm) {
+							if !isReadOnlyOrLookupHTTPInput(input) && isHTTPDataFreeWrite(input, cm) {
 								return false
 							}
 							if !liveReadHeadersEqual(input.header, cm.Spec.HTTPReq.Header, repeatNoise) {
@@ -1097,9 +1117,28 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								return true
 							}
 							return servedTracker != nil && servedTracker.wasServedByLookalike(cm.Name)
-						}); stolen != nil {
+						}
+						var stolen *models.Mock
+						if !requestHasClockDateOrTime(input) {
+							stolen = h.findConsumedExactMatch(reqCtx, input, liveDest, db, newStrictSieve(input, repeatNoise), repeatNoise, isStolenLookalike)
+						} else if consumed, hasConsumed := integrations.ConsumedInCallView(db); hasConsumed {
+							nowClock := integrations.AppClockNow(db, time.Now())
+							for _, cm := range consumed {
+								if cm == nil || cm.Kind != models.HTTP || !isStolenLookalike(cm) {
+									continue
+								}
+								if !integrations.OwnedByOpenTest(db, cm) {
+									continue
+								}
+								if httpMockFitsWithoutMarksClockOK(reqCtx, input, liveDest, cm, repeatNoise, nowClock) {
+									stolen = cm
+									break
+								}
+							}
+						}
+						if stolen != nil {
 							if hydrated, respErr := withResponse(stolen); respErr == nil && hydrated != nil && hydrated.Spec.HTTPResp != nil {
-								if !isReadOnlyHTTPInput(input) {
+								if !isReadOnlyOrLookupHTTPInput(input) {
 									if bindingStore != nil && testStamp != 0 {
 										bindingStore.clearLookalikeClaim(testStamp, stolen.Name)
 									}
@@ -1150,7 +1189,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					}
 					openCtx := context.WithValue(reqCtx, openAtStopOnlyKey{}, true)
 					oOK, oStub, _, oErr := h.matchOf(openCtx, input, db, nil, headerNoise, bodyNoise, urlNoise, !opts.DisableAutoURLDynamic, detect, opts.NoiseStrict(), !opts.DisableStatefulMocks, correlate)
-					if errors.Is(oErr, errClientGone) {
+					if errors.Is(oErr, errClientGone) || (peerWatch != nil && peerWatch.peerGone.Load()) {
+						stopWatch()
 						h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
 						return
@@ -1160,6 +1200,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						oErr = nil
 					}
 					if oErr != nil {
+						stopWatch()
 						utils.LogError(h.Logger, oErr, "error while matching open-at-stop http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- oErr
 						return
@@ -1179,7 +1220,8 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 					fbCtx := context.WithValue(reqCtx, absentHeaderFallbackOnlyKey{}, true)
 					fbHow := servedAs{}
 					fbOK, fbStub, _, fbErr := h.matchServing(fbCtx, &fbHow, input, db, mockDb, headerNoise, bodyNoise, urlNoise, false, false, opts.NoiseStrict(), !opts.DisableStatefulMocks, !opts.DisableMockCorrelation)
-					if errors.Is(fbErr, errClientGone) {
+					if errors.Is(fbErr, errClientGone) || (peerWatch != nil && peerWatch.peerGone.Load()) {
+						stopWatch()
 						h.Logger.Debug("the client left while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- io.EOF
 						return
@@ -1189,6 +1231,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						fbErr = nil
 					}
 					if fbErr != nil {
+						stopWatch()
 						utils.LogError(h.Logger, fbErr, "error while matching absent-header fallback http mocks", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
 						errCh <- fbErr
 						return
@@ -1200,6 +1243,12 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						}
 					}
 				}
+			}
+			stopWatch()
+			if peerWatch != nil && peerWatch.peerGone.Load() {
+				h.Logger.Debug("the client left while its call was being matched", zap.Any("metadata", utils.GetReqMeta(ctx, request)))
+				errCh <- io.EOF
+				return
 			}
 
 			// The recording matched is named, not dumped: its credentials and
@@ -2372,4 +2421,177 @@ func passOneCallThrough(ctx context.Context, logger *zap.Logger, clientConn net.
 		// the close, which resp.Write tells the client as Connection: close.
 		return resp.Close, nil
 	}
+}
+
+// httpPeerWatcher is a connection-scoped lazy peer-disconnect watcher. Fast
+// requests (<25ms, including half-closed 1-mock fault serves and hot-path
+// allocation budgets) incur zero per-request allocations; slow or blocked
+// matches arm pUtil.WatchPeerEnd and cancel reqCtx promptly with errClientGone
+// if the client closes its TCP connection.
+type httpPeerWatcher struct {
+	conn     net.Conn
+	parent   context.Context
+	timer    *time.Timer
+	done     chan struct{}
+	stopReq  chan struct{}
+	idleAck  chan struct{}
+	quit     chan struct{}
+	exited   chan struct{}
+	inFlight atomic.Bool
+	peerGone atomic.Bool
+
+	mu        sync.Mutex
+	reqParent context.Context
+	err       error
+	closed    bool
+}
+
+func newHTTPPeerWatcher(parent context.Context, conn net.Conn) *httpPeerWatcher {
+	if conn == nil {
+		return nil
+	}
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	pw := &httpPeerWatcher{
+		conn:      conn,
+		parent:    parent,
+		reqParent: parent,
+		timer:     timer,
+		done:      make(chan struct{}),
+		stopReq:   make(chan struct{}),
+		idleAck:   make(chan struct{}),
+		quit:      make(chan struct{}),
+		exited:    make(chan struct{}),
+	}
+	go pw.loop()
+	return pw
+}
+
+func (pw *httpPeerWatcher) cancel(err error, gone bool) {
+	if gone {
+		pw.peerGone.Store(true)
+	}
+	pw.mu.Lock()
+	if !pw.closed {
+		pw.closed = true
+		if err == nil {
+			err = context.Canceled
+		}
+		pw.err = err
+		close(pw.done)
+	}
+	pw.mu.Unlock()
+}
+
+func (pw *httpPeerWatcher) loop() {
+	defer close(pw.exited)
+	for {
+		select {
+		case <-pw.quit:
+			return
+		case <-pw.parent.Done():
+			pw.cancel(pw.parent.Err(), false)
+			return
+		case <-pw.timer.C:
+			if !pw.inFlight.Load() {
+				select {
+				case pw.idleAck <- struct{}{}:
+				case <-pw.quit:
+					return
+				case <-pw.parent.Done():
+					pw.cancel(pw.parent.Err(), false)
+					return
+				}
+				continue
+			}
+			stopFn, _ := pUtil.WatchPeerEnd(pw.conn, func(_ bool) {
+				pw.cancel(errClientGone, true)
+			})
+			select {
+			case <-pw.stopReq:
+				if stopFn != nil {
+					_ = stopFn()
+				}
+				select {
+				case pw.idleAck <- struct{}{}:
+				case <-pw.quit:
+					return
+				}
+			case <-pw.quit:
+				if stopFn != nil {
+					_ = stopFn()
+				}
+				return
+			case <-pw.parent.Done():
+				if stopFn != nil {
+					_ = stopFn()
+				}
+				pw.cancel(pw.parent.Err(), false)
+				return
+			}
+		}
+	}
+}
+
+func (pw *httpPeerWatcher) begin(reqParent context.Context) context.Context {
+	pw.mu.Lock()
+	pw.reqParent = reqParent
+	pw.mu.Unlock()
+	pw.inFlight.Store(true)
+	pw.timer.Reset(25 * time.Millisecond)
+	return pw
+}
+
+func (pw *httpPeerWatcher) end() {
+	pw.inFlight.Store(false)
+	if !pw.timer.Stop() {
+		select {
+		case pw.stopReq <- struct{}{}:
+			select {
+			case <-pw.idleAck:
+			case <-pw.exited:
+			}
+		case <-pw.idleAck:
+		case <-pw.exited:
+		}
+	}
+}
+
+func (pw *httpPeerWatcher) close() {
+	if pw == nil {
+		return
+	}
+	pw.inFlight.Store(false)
+	pw.timer.Stop()
+	close(pw.quit)
+	<-pw.exited
+}
+
+func (pw *httpPeerWatcher) Deadline() (time.Time, bool) {
+	pw.mu.Lock()
+	p := pw.reqParent
+	pw.mu.Unlock()
+	return p.Deadline()
+}
+
+func (pw *httpPeerWatcher) Done() <-chan struct{} {
+	return pw.done
+}
+
+func (pw *httpPeerWatcher) Err() error {
+	pw.mu.Lock()
+	err := pw.err
+	p := pw.reqParent
+	pw.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return p.Err()
+}
+
+func (pw *httpPeerWatcher) Value(key any) any {
+	pw.mu.Lock()
+	p := pw.reqParent
+	pw.mu.Unlock()
+	return p.Value(key)
 }

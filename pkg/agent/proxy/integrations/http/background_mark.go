@@ -92,7 +92,7 @@ func isHTTPLockRenewalCall(input *req) bool {
 	return input.url.RawQuery != "" && integrations.ClassifyLockShape(input.url.Path, input.url.RawQuery)
 }
 
-type httpLockRenewalWrapSlot struct{}
+type httpLockRenewalWrapSlot struct{ scopeRev uint64 }
 
 type httpLockRenewalWrapKey struct {
 	method   string
@@ -107,19 +107,24 @@ type httpLockRenewalWrapKey struct {
 // lockName) key within a staging so renewal N+1 can wrap cleanly once all N
 // unused outside lock renewals have been consumed once each in order.
 type httpLockRenewalWrapCache struct {
-	mu    sync.RWMutex
-	root  integrations.MockMemDb
-	armed bool
-	byKey map[httpLockRenewalWrapKey]*models.Mock
+	mu      sync.RWMutex
+	root    integrations.MockMemDb
+	slotKey httpLockRenewalWrapSlot
+	armed   bool
+	byKey   map[httpLockRenewalWrapKey]*models.Mock
 }
 
 func httpLockRenewalWrapCacheFor(db integrations.MockMemDb) *httpLockRenewalWrapCache {
 	if db == nil {
 		return nil
 	}
-	root := unwrapHTTPRootMockDb(db)
-	v, ok := integrations.Keep(root, httpLockRenewalWrapSlot{}, func() any {
-		return &httpLockRenewalWrapCache{root: root}
+	root := unwrapHTTPCacheKeyDb(db)
+	if root == nil {
+		root = db
+	}
+	slot := httpLockRenewalWrapSlot{scopeRev: httpScopedKeepRev(db)}
+	v, ok := integrations.Keep(root, slot, func() any {
+		return &httpLockRenewalWrapCache{root: root, slotKey: slot}
 	})
 	if !ok {
 		return nil
@@ -144,7 +149,7 @@ func (c *httpLockRenewalWrapCache) record(key httpLockRenewalWrapKey, m *models.
 	root := c.root
 	c.mu.Unlock()
 	if needArm {
-		integrations.WhenRestaged(root, httpLockRenewalWrapSlot{}, func() {
+		integrations.WhenRestaged(root, c.slotKey, func() {
 			c.mu.Lock()
 			c.byKey = nil
 			c.armed = false

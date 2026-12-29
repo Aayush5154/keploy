@@ -328,7 +328,7 @@ func buildWordSkelEligibleKeys(ctx context.Context, recs []*models.Mock) map[uin
 	return eligible
 }
 
-type wordSkelRouteSlot struct{}
+type wordSkelRouteSlot struct{ scopeRev uint64 }
 
 type wordSkelRouteSnap struct {
 	gen     uint64
@@ -338,6 +338,7 @@ type wordSkelRouteSnap struct {
 type wordSkelRouteHolder struct {
 	mu      sync.RWMutex
 	buildMu sync.Mutex
+	slotKey wordSkelRouteSlot
 	snap    *wordSkelRouteSnap
 	hooked  bool
 }
@@ -374,7 +375,7 @@ func (h *wordSkelRouteHolder) invalidateIfStale(base integrations.MockMemDb) boo
 func (h *wordSkelRouteHolder) armWhenRestaged(base integrations.MockMemDb) {
 	for {
 		var state atomic.Int32
-		integrations.WhenRestaged(base, wordSkelRouteSlot{}, func() {
+		integrations.WhenRestaged(base, h.slotKey, func() {
 			if !h.invalidateIfStale(base) {
 				if state.CompareAndSwap(0, 2) {
 					return
@@ -401,8 +402,9 @@ func getOrBuildWordSkelRouteSnap(ctx context.Context, mockDb integrations.MockMe
 	if !okGen {
 		return nil
 	}
-	rawHolder, kept := integrations.Keep(base, wordSkelRouteSlot{}, func() any {
-		return &wordSkelRouteHolder{}
+	slot := wordSkelRouteSlot{scopeRev: httpScopedKeepRev(mockDb)}
+	rawHolder, kept := integrations.Keep(base, slot, func() any {
+		return &wordSkelRouteHolder{slotKey: slot}
 	})
 	if !kept {
 		return nil

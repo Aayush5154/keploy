@@ -14,6 +14,10 @@ const (
 	// PIIFieldsMetadataKey is the Spec.Metadata key listing comma-separated
 	// masked field labels ("kind: path" or "path") for a recording.
 	PIIFieldsMetadataKey = "keployPIIFields"
+	// PIINoiseMetadataKey is the Spec.Metadata key written by modern PII
+	// masking writers ("1") to prove that every PII-masked value in the
+	// recording was also recorded into Mock.Noise.
+	PIINoiseMetadataKey = "keployPIINoise"
 	// PIIBlankedStamp is the Spec.Metadata[PIIMetadataKey] value written when
 	// fail-closed masking blanked a recording.
 	PIIBlankedStamp = "blanked"
@@ -96,6 +100,12 @@ func HasProvenMasks(m *models.Mock) bool {
 // during a PII-masked run returns false. Callers deciding whether request-side
 // indexes, guards, or fast-refusal paths may run should call
 // HasMaskedRequestValues instead so response-only masks do not disable them.
+//
+// Limitation: PostgreSQL V3 secret redaction redacts bind/literal values
+// without populating Mock.Noise or metadata, so HasMaskedValues and
+// HasMaskedRequestValues return false for those recordings; PostgreSQL guards
+// must still consult their registered redacted-bind equality callback
+// (RegisterPostgresV3RedactedBindEqual) before refusing a bind mismatch.
 func HasMaskedValues(m *models.Mock) bool {
 	if m == nil {
 		return false
@@ -113,10 +123,18 @@ func HasMaskedValues(m *models.Mock) bool {
 	if strings.EqualFold(strings.TrimSpace(md[PIIMetadataKey]), PIIBlankedStamp) {
 		return true
 	}
-	if red := strings.TrimSpace(md[RedactionMetadataKey]); red != "" && !strings.EqualFold(red, "none") {
+	if hasRedactionStamp(md) {
 		return true
 	}
 	return false
+}
+
+func hasRedactionStamp(md map[string]string) bool {
+	if len(md) == 0 {
+		return false
+	}
+	red := strings.TrimSpace(md[RedactionMetadataKey])
+	return red != "" && !strings.EqualFold(red, "none")
 }
 
 func hasNonEmptyNoise(noise []string) bool {
@@ -313,18 +331,23 @@ func (mm *MaskedValueMatcher) Match(fieldPath, recordedVal, liveVal string) Mask
 		// explicitly listed in Mock.Noise or keployPIIFields; never excuse an
 		// unlisted clear-text value (such as a customer ID) merely because
 		// another field elsewhere in the recording was masked.
-		if IsLegacyMaskedRecording(mm.mock) {
+		//
+		// Older recordings without Mock.Noise (keployPIIFields-only legacy PII
+		// recordings and keployRedaction-stamped recordings without Mock.Noise)
+		// still allow the registered record-time detector as before; bare
+		// keployPII stamps and blanked recordings never enter here.
+		if !hasNonEmptyNoise(mm.mock.Noise) && (models.MockHasPIIMaskedValues(mm.mock) || hasRedactionStamp(mm.mock.Spec.Metadata)) {
 			if mm.detector != nil {
 				if detKind, ok := mm.detector(mm.mock, fieldPath, recordedVal, liveVal); ok {
 					kind = detKind
 					listed = true
 				}
 			}
-			if !listed {
-				if legacyKind, ok := mm.legacyPIIFieldFallback(fieldPath, recordedVal, liveVal); ok {
-					kind = legacyKind
-					listed = true
-				}
+		}
+		if !listed && IsLegacyMaskedRecording(mm.mock) {
+			if legacyKind, ok := mm.legacyPIIFieldFallback(fieldPath, recordedVal, liveVal); ok {
+				kind = legacyKind
+				listed = true
 			}
 		}
 	}

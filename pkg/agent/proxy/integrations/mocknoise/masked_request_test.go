@@ -21,6 +21,7 @@ func TestHasMaskedRequestValues_AllProtocolKinds(t *testing.T) {
 		return map[string]string{
 			PIIMetadataKey:       "v1:9f86d081884c7d65",
 			PIIFieldsMetadataKey: fields,
+			PIINoiseMetadataKey:  "1",
 		}
 	}
 	b64 := func(s string) string {
@@ -224,6 +225,9 @@ func TestHasMaskedRequestValues_AllProtocolKinds(t *testing.T) {
 					Metadata: maskedMeta("email: postgresv2.email"),
 					PostgresRequestsV2: []postgres.Request{
 						{PacketBundle: postgres.PacketBundle{Packets: []postgres.Packet{{Message: pgV2Query{String: "SELECT email FROM users WHERE id = 1500001"}}}}},
+					},
+					PostgresResponsesV2: []postgres.Response{
+						{Payload: fakeEmail},
 					},
 				},
 			},
@@ -721,13 +725,147 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 			want: true,
 		},
 		{
-			name: "custom non-literal regex Noise matches request only",
+			name: "custom non-literal regex Noise matches compared request header",
 			mock: &models.Mock{
 				Kind:  models.HTTP,
-				Noise: []string{`^tok-[0-9]{4}$`},
+				Noise: []string{`^svc\.Op-[0-9]{4}$`},
 				Spec: models.MockSpec{
-					HTTPReq:  &models.HTTPReq{Method: "GET", URL: "https://api.example/items", Header: map[string]string{"X-Api-Key": "tok-1234"}},
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://api.example/items", Header: map[string]string{"X-Amz-Target": "svc.Op-1234"}},
 					HTTPResp: &models.HTTPResp{StatusCode: 200},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "HTTP masked Authorization Bearer header is not compared and returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^masked-bearer-tok-999$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    "https://api.example/users/1500001",
+						Header: map[string]string{
+							"Authorization": "Bearer masked-bearer-tok-999",
+							"X-Api-Key":     "masked-bearer-tok-999",
+						},
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":1500001}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "HTTP2 masked Authorization and X-Api-Key headers return false",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^masked-h2-tok-777$`},
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "GET",
+						URL:       "/v2/users/1500001",
+						Authority: "api.example",
+						Headers: map[string]string{
+							"authorization": "Bearer masked-h2-tok-777",
+							"x-api-key":     "masked-h2-tok-777",
+						},
+					},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"id":1500001}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "gRPC masked authorization ordinary header returns false",
+			mock: &models.Mock{
+				Kind:  models.GRPC_EXPORT,
+				Noise: []string{`^masked-grpc-tok-555$`},
+				Spec: models.MockSpec{
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders:   map[string]string{":path": "/users.Service/GetUser"},
+							OrdinaryHeaders: map[string]string{"authorization": "Bearer masked-grpc-tok-555", "x-api-key": "masked-grpc-tok-555"},
+						},
+						Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"customer_id":"1500001"}`},
+					},
+					GRPCResp: &models.GrpcResp{Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"ok":true}`}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "HTTP masked Authorization plus masked body still returns true",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^masked-bearer-tok-999$`, `^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST",
+						URL:    "https://api.example/users",
+						Header: map[string]string{"Authorization": "Bearer masked-bearer-tok-999"},
+						Body:   `{"email":"zqxk@wmbp.com"}`,
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 201},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "legacy keployPIIFields uncompared request.header.authorization returns false",
+			mock: &models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "secret: request.header.authorization, email: response.body.email",
+					},
+					HTTPReq: &models.HTTPReq{Method: "GET", URL: "https://api.example/users/1"},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "legacy keployPIIFields compared request.header.x-amz-target returns true",
+			mock: &models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "custom: request.header.x-amz-target",
+					},
+					HTTPReq: &models.HTTPReq{Method: "POST", URL: "https://api.example/"},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "value-form MySQL control packet with answer-only mask returns false",
+			mock: &models.Mock{
+				Kind:  models.MySQL,
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{
+						{PacketBundle: mysql.PacketBundle{Message: mysql.PingPacket{Command: 0x0e}}},
+					},
+					MySQLResponses: []mysql.Response{
+						{PacketBundle: mysql.PacketBundle{Message: &mysql.TextResultSet{Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "email", Value: "zqxk@wmbp.com"}}}}}}},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Kafka multiple rawBodyB64 entries matches second entry",
+			mock: &models.Mock{
+				Kind:  models.KAFKA,
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "String",
+							Data: `{"parts":[{"rawBodyB64":"Y2xlYW4="},{"rawBodyB64":"` + base64.StdEncoding.EncodeToString([]byte("email=zqxk@wmbp.com")) + `"}]}`,
+						}}},
+					},
 				},
 			},
 			want: true,
@@ -792,10 +930,346 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 					Metadata: map[string]string{
 						PIIMetadataKey:       "v1:abc",
 						PIIFieldsMetadataKey: "email: postgresv3.email",
+						PIINoiseMetadataKey:  "1",
 					},
 					PostgresV3: &models.PostgresV3Spec{
 						Type: models.PostgresV3TypeData,
-						Data: &models.PostgresV3DataSpec{Table: "users"},
+						Data: &models.PostgresV3DataSpec{
+							Table: "users",
+							Rows:  []models.PostgresV3Cells{{models.NewValueCell("zqxk@wmbp.com")}},
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "postgres v3 redacted bind without Noise returns false (guards consult redacted-bind callback)",
+			mock: &models.Mock{
+				Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							SQLNormalized: "SELECT id FROM sessions WHERE token = $1",
+							BindValues:    models.PostgresV3Cells{models.NewValueCell("obfuscated-secret-bind")},
+						},
+					},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "legacy PII writer without keployPIINoise marker and answer-only secret Noise returns true",
+			mock: &models.Mock{
+				Kind:  models.PostgresV3,
+				Noise: []string{"^redacted-api-key$"},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: postgresv3.email",
+					},
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							SQLNormalized: "SELECT id, email, api_key FROM users WHERE email = $1",
+							BindValues:    models.PostgresV3Cells{models.NewValueCell("zqxk@wmbp.com")},
+							Response: &models.PostgresV3Response{
+								Rows: []models.PostgresV3Cells{{models.NewValueCell(int64(1)), models.NewValueCell("zqxk@wmbp.com"), models.NewValueCell("redacted-api-key")}},
+							},
+						},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "HTTP2 percent-encoded form body matches decoded Noise fake",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: http2.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					HTTP2Req:  &models.HTTP2Req{Method: "POST", URL: "/v1/messages", Body: "email=zqxk%40wmbp.com&note=hello"},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "HTTP2 plus-encoded form body matches decoded space in Noise fake",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^Jane Doe$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "name: http2.name",
+						PIINoiseMetadataKey:  "1",
+					},
+					HTTP2Req:  &models.HTTP2Req{Method: "POST", URL: "/v1/profile", Body: "name=Jane+Doe"},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "HTTP2 Authorization Basic base64 is uncompared header and returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: http2.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					HTTP2Req: &models.HTTP2Req{
+						Method: "GET",
+						URL:    "/rest/api/3/issue/100",
+						Headers: map[string]string{
+							"authorization": "Basic " + base64.StdEncoding.EncodeToString([]byte("zqxk@wmbp.com:tok")),
+						},
+					},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"id":"100"}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "Basic auth base64 inside compared request body returns true",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method: "POST",
+						URL:    "/v1/proxy",
+						Body:   `{"upstream_auth":"Basic ` + base64.StdEncoding.EncodeToString([]byte("zqxk@wmbp.com:tok")) + `"}`,
+					},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "JSON escaped slash in request body matches unescaped Noise fake",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^ab/cd$`},
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://api.example/v1/items", Body: `{"secret":"ab\/cd"}`},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "JSON unicode escape u003d in request body matches unescaped Noise fake",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^tok-abc=$`},
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://api.example/v1/items", Body: `{"secret":"tok-abc\u003d"}`},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Noise pattern unaccounted for in both request and response fails closed",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^unaccounted-secret-xyz$`},
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: "https://api.example/items/1"},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"id":1}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "bare keployPII stamp with dropped request body returns true",
+			mock: &models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:         "v1:abc",
+						piiUnmaskedMetadataKey: "body-unreadable-dropped",
+					},
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://api.example/upload"},
+					HTTPResp: &models.HTTPResp{StatusCode: 200},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "bare keployPII stamp with response-only drop stays false",
+			mock: &models.Mock{
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:         "v1:abc",
+						piiUnmaskedMetadataKey: "response-body-unmasked-dropped",
+					},
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: "https://api.example/items/1"},
+					HTTPResp: &models.HTTPResp{StatusCode: 200},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default obfuscation HTTP1 Authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST",
+						URL:    "https://api.example/v1/orders/query",
+						Header: map[string]string{
+							"Authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+							"Content-Type":  "application/json",
+						},
+						Body: `{"customer_id":"1500001"}`,
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"rows":[]}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default obfuscation HTTP2 Authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "POST",
+						URL:       "/v2/orders/query",
+						Authority: "api.example",
+						Headers: map[string]string{
+							"authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+							"content-type":  "application/json",
+						},
+						Body: `{"customer_id":"1500001"}`,
+					},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"rows":[]}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default obfuscation gRPC authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.GRPC_EXPORT,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders: map[string]string{":path": "/orders.Service/List"},
+							OrdinaryHeaders: map[string]string{
+								"authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+								"content-type":  "application/grpc",
+							},
+						},
+						Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"customer_id":"1500001"}`},
+					},
+					GRPCResp: &models.GrpcResp{Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"rows":[]}`}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compared tenant header X-Tenant with masked Noise returns true",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^masked-tenant-01$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    "https://api.example/v1/items",
+						Header: map[string]string{"X-Tenant": "masked-tenant-01"},
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 payloadData masked in request returns true",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"SEND","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"email":"zqxk@wmbp.com"}`)) + `","metadataData":"` + base64.StdEncoding.EncodeToString([]byte(`topic=orders`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{Type: "json", Data: `{"type":"SEND_RECEIPT"}`}}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 metadataData masked in request returns true",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"SEND","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"id":1}`)) + `","metadataData":"` + base64.StdEncoding.EncodeToString([]byte(`owner=zqxk@wmbp.com`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{Type: "json", Data: `{"type":"SEND_RECEIPT"}`}}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 payloadData masked in response only returns false",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"FLOW","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"customer_id":"1500001"}`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"MESSAGE","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"email":"zqxk@wmbp.com"}`)) + `"}`,
+						}}},
 					},
 				},
 			},
@@ -810,4 +1284,40 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("spilled response with unaccounted Noise fails closed", func(t *testing.T) {
+		m := &models.Mock{
+			Kind:  models.HTTP,
+			Noise: []string{`^zqxk@wmbp\.com$`},
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{Method: "GET", URL: "https://api.example/users/1"},
+			},
+		}
+		m.SetResponsePayloadHydrator(func() (models.SpilledResponse, error) {
+			return models.SpilledResponse{}, nil
+		})
+		if !HasMaskedRequestValues(m) {
+			t.Fatal("spilled response with unaccounted Noise must return true")
+		}
+	})
+
+	t.Run("spilled response with Authorization-only Noise stays false", func(t *testing.T) {
+		m := &models.Mock{
+			Kind:  models.HTTP,
+			Noise: []string{`^masked-bearer-tok-999$`},
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: "GET",
+					URL:    "https://api.example/users/1",
+					Header: map[string]string{"Authorization": "Bearer masked-bearer-tok-999"},
+				},
+			},
+		}
+		m.SetResponsePayloadHydrator(func() (models.SpilledResponse, error) {
+			return models.SpilledResponse{}, nil
+		})
+		if HasMaskedRequestValues(m) {
+			t.Fatal("spilled response whose Noise is accounted for in Authorization header must return false")
+		}
+	})
 }

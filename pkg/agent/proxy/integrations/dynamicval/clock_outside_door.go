@@ -570,7 +570,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 			if !isWallTimeClockNear(rt, lt, recordedAt, now) {
 				return false, true
 			}
-			return !matchOutsideMinuteInstant(rt, lt, recordedAt, now), true
+			return !matchOutsideMinuteInstant(rt, lt, recordedAt, now, opts), true
 		}
 		return false, false
 	}
@@ -624,7 +624,7 @@ func checkOutsideClockTokenPair(rec, live string, recordedAt, now time.Time, all
 			if !isWallTimeClockNear(rt, lt, recordedAt, now) {
 				return false, true
 			}
-			return !matchOutsideHourInstant(rt, lt, recordedAt, now), true
+			return !matchOutsideHourInstant(rt, lt, recordedAt, now, opts), true
 		}
 		return false, false
 	}
@@ -1152,7 +1152,11 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		sameTimeOfDay(rTime, lTime) {
 		rDate := time.Date(rTime.Year(), rTime.Month(), rTime.Day(), 0, 0, 0, 0, time.UTC)
 		lDate := time.Date(lTime.Year(), lTime.Month(), lTime.Day(), 0, 0, 0, 0, time.UTC)
-		if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+		if !hasExplicitDateTimeZone(rFmt) && !hasExplicitDateTimeZone(lFmt) {
+			if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
+				return true
+			}
+		} else if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
 			return true
 		}
 	}
@@ -1563,11 +1567,11 @@ func matchOutsideWallGrid(rWall, lWall, recordedAt, now time.Time) bool {
 	return false
 }
 
-func matchOutsideHourInstant(recHour, liveHour, recordedAt, now time.Time) bool {
+func matchOutsideHourInstant(recHour, liveHour, recordedAt, now time.Time, opts Options) bool {
 	if recHour.Hour() == liveHour.Hour() {
 		rDate := time.Date(recHour.Year(), recHour.Month(), recHour.Day(), 0, 0, 0, 0, time.UTC)
 		lDate := time.Date(liveHour.Year(), liveHour.Month(), liveHour.Day(), 0, 0, 0, 0, time.UTC)
-		if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+		if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 			return true
 		}
 	}
@@ -1596,13 +1600,13 @@ func matchOutsideHourOffset(recHour, liveHour, recordedAt, now time.Time) bool {
 	})
 }
 
-func matchOutsideMinuteInstant(recMin, liveMin, recordedAt, now time.Time) bool {
+func matchOutsideMinuteInstant(recMin, liveMin, recordedAt, now time.Time, opts Options) bool {
 	if (recMin.Hour() == 0 && recMin.Minute() == 0 && liveMin.Hour() == 0 && liveMin.Minute() == 0) ||
 		(recMin.Hour() == 23 && recMin.Minute() == 59 && liveMin.Hour() == 23 && liveMin.Minute() == 59) ||
 		(recMin.Hour() == liveMin.Hour() && recMin.Minute() == liveMin.Minute()) {
 		rDate := time.Date(recMin.Year(), recMin.Month(), recMin.Day(), 0, 0, 0, 0, time.UTC)
 		lDate := time.Date(liveMin.Year(), liveMin.Month(), liveMin.Day(), 0, 0, 0, 0, time.UTC)
-		if matchOutsideCalendarDay(rDate, lDate, recordedAt, now) {
+		if matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now, opts) {
 			return true
 		}
 	}
@@ -2134,6 +2138,53 @@ func matchOutsideCalendarDayWithOpts(rDate, lDate, recordedAt, now time.Time, op
 	}
 	if pz1, pz2, pinned := opts.ClockZonePin.Pair(); pinned {
 		if matchOutsideCalendarDay(rDate, lDate, recordedAt.In(fixedQuarterHourZone(pz1)), now.In(fixedQuarterHourZone(pz2))) {
+			return true
+		}
+		return false
+	}
+	if opts.AppZone == nil {
+		return matchOutsideUnknownZoneLocalToday(rDate, lDate, recordedAt, now)
+	}
+	return false
+}
+
+// matchOutsideUnknownZoneLocalToday accepts a zoneless "today" pair when both
+// proxy clocks are UTC (no known AppZone) and one standard IANA offset puts
+// both recorded and live dates on their own calendar "today" (e.g. US evening
+// UTC-1d or India 00:00-05:30 UTC+1d). Never loosens non-today offsets (e.g.
+// yesterday -> today) or explicit-zone timestamps.
+func matchOutsideUnknownZoneLocalToday(rDate, lDate, recordedAt, now time.Time) bool {
+	_, recOff := recordedAt.Zone()
+	_, nowOff := now.Zone()
+	if recOff != 0 || nowOff != 0 {
+		return false
+	}
+	recUTC := recordedAt.UTC()
+	nowUTC := now.UTC()
+	recUTCDay := time.Date(recUTC.Year(), recUTC.Month(), recUTC.Day(), 0, 0, 0, 0, time.UTC)
+	nowUTCDay := time.Date(nowUTC.Year(), nowUTC.Month(), nowUTC.Day(), 0, 0, 0, 0, time.UTC)
+	liveOffUTC := !lDate.Equal(nowUTCDay)
+	recOffUTC := !rDate.Equal(recUTCDay)
+	if !liveOffUTC && !recOffUTC {
+		return false
+	}
+	for _, loc := range commonUTCOffsets {
+		if loc == time.UTC {
+			continue
+		}
+		rT := recordedAt.In(loc)
+		lT := now.In(loc)
+		// When live already matches UTC today and only rec differed from UTC,
+		// restrict to populated zones (UTC-10..+14) so UTC 10:15 yesterday
+		// does not phantom-match Baker Island (UTC-12) or Pago Pago (UTC-11).
+		if !liveOffUTC {
+			if _, off := rT.Zone(); off < -10*3600 {
+				continue
+			}
+		}
+		rClockDay := time.Date(rT.Year(), rT.Month(), rT.Day(), 0, 0, 0, 0, time.UTC)
+		lClockDay := time.Date(lT.Year(), lT.Month(), lT.Day(), 0, 0, 0, 0, time.UTC)
+		if rDate.Equal(rClockDay) && lDate.Equal(lClockDay) {
 			return true
 		}
 	}

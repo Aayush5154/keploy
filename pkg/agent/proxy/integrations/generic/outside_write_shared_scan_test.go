@@ -4833,3 +4833,297 @@ func TestAudit10_ListDroppedIDsAndMarkedReadLoginKey(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit11_PlainSearchWeekdayRecordedOnAnotherDay covers INBOX 23:34:
+//   - "friday" recorded on Monday (2026-12-28) with date=2026-12-28 and
+//     replayed on Tuesday (2026-12-29) with date=2026-12-29 is an ordinary
+//     search value (equal to the recording, only the date moved) and MUST be
+//     served in BOTH gap (300-row giant bucket) and open test (5 own rows x 80
+//     calls + 200 concurrent callers), for Generic JSON and SQL Server TDS.
+//   - Twin: "monday" recorded on Monday (fitted its date!) and replayed as
+//     "friday" on Tuesday MUST still be refused.
+func TestAudit11_PlainSearchWeekdayRecordedOnAnotherDay(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	// 2026-12-28 is Monday; 2026-12-29 is Tuesday.
+	recMon := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveTue := recMon.Add(24 * time.Hour)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: recMon.Add(10 * time.Second), End: recMon.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: recMon.Add(30 * time.Second), End: recMon.Add(40 * time.Second)},
+	})
+	sqlStmt := "SELECT val FROM sched_tbl WHERE day_of_week = @p1 AND day = @p2 AND rid = @p3"
+	paramDecl := "@p1 nvarchar(16),@p2 nvarchar(32),@p3 nvarchar(64)"
+	mkUUID := func(pfx string, seq int) string {
+		node := (uint64(seq)*0x9e3779b1 + 0x123456789abc) & 0xffffffffffff
+		return fmt.Sprintf("%s-%04x-4%03x-9%03x-%012x",
+			pfx, (seq*37+0x1a2b)&0xffff, (seq*13+0x3c4)&0xfff, (seq*29+0x5e6)&0xfff, node)
+	}
+
+	t.Run("tds_giant_300_plain_friday_served_and_twin_refused", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 300)
+		bgNames := make(map[string]bool, 300)
+		for i := 0; i < 300; i++ {
+			nm := fmt.Sprintf("a11-tds-fri-%04d", i)
+			req := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"friday", "2026-12-28", mkUUID("a1100001", i+1)})
+			resp := buildSharedScanTDSTabularData("ok-friday")
+			pool = append(pool, makeBinaryGenericMock(nm, req, resp, recMon.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+			bgNames[nm] = true
+		}
+		for _, outside := range []bool{true, false} {
+			st := "open"
+			if outside {
+				st = "gap"
+			}
+			db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 1, outside)
+			db.now = liveTue
+			// 20 callers with new UUIDs, day_of_week="friday", day="2026-12-29" (Tuesday):
+			// MUST ALL be served (friday did not fit Monday in the recording).
+			for c := 0; c < 20; c++ {
+				live := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"friday", "2026-12-29", mkUUID("b2200002", c+1)})
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{live}, db)
+				if err != nil || !ok || len(resp) == 0 {
+					t.Fatalf("tds %s caller %d (plain friday on Tuesday): ok=%v err=%v, want served (Audit 11)", st, c+1, ok, err)
+				}
+			}
+		}
+
+		// Twin: "monday" recorded on Monday (fitted its date!), live sends
+		// "friday" on Tuesday -> MUST be refused.
+		twinPool := make([]*models.Mock, 0, 300)
+		twinBG := make(map[string]bool, 300)
+		for i := 0; i < 300; i++ {
+			nm := fmt.Sprintf("a11-tds-mon-%04d", i)
+			req := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"monday", "2026-12-28", mkUUID("c3300003", i+1)})
+			resp := buildSharedScanTDSTabularData("ok-monday")
+			twinPool = append(twinPool, makeBinaryGenericMock(nm, req, resp, recMon.Add(21*time.Second+time.Duration(i)*time.Millisecond)))
+			twinBG[nm] = true
+		}
+		dbTwin := newSharedWriteScanKeptMockDB(nil, twinPool, twinBG, sched, 1, true)
+		dbTwin.now = liveTue
+		liveMisfit := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{"friday", "2026-12-29", mkUUID("d4400004", 1)})
+		if ok, _, _ := fuzzyMatch(ctx, logger, [][]byte{liveMisfit}, dbTwin); ok {
+			t.Fatalf("tds twin (monday fitted Monday, live friday on Tuesday): expected refused, got served")
+		}
+	})
+
+	t.Run("generic_open_5_own_rows_80_calls_and_gap_300_plain_friday", func(t *testing.T) {
+		own := make([]*models.Mock, 0, 5)
+		for i := 0; i < 5; i++ {
+			nm := fmt.Sprintf("a11-own-fri-%d", i)
+			req := fmt.Sprintf("READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n")
+			own = append(own, makePlainLineGenericMock(nm, req, "own-friday-ok\n", recMon.Add(31*time.Second+time.Duration(i)*time.Millisecond), true))
+		}
+		dbOpen := newSharedWriteScanKeptMockDB(own, nil, map[string]bool{}, sched, 1, false)
+		dbOpen.now = liveTue
+		liveOpen := []byte("READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-29\",\"id\":\"k1\"}\n")
+		for call := 1; call <= 80; call++ {
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveOpen}, dbOpen)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "own-friday-ok\n" {
+				t.Fatalf("open own call %d/80 (plain friday on Tuesday): ok=%v resp=%v err=%v", call, ok, resp, err)
+			}
+		}
+
+		// Gap 300-row giant bucket with plain "friday" recorded on Monday.
+		gapPool := make([]*models.Mock, 0, 300)
+		gapBG := make(map[string]bool, 300)
+		for i := 0; i < 300; i++ {
+			nm := fmt.Sprintf("a11-gap-fri-%04d", i)
+			req := fmt.Sprintf("READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n")
+			gapPool = append(gapPool, makePlainLineGenericMock(nm, req, "gap-friday-ok\n", recMon.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+			gapBG[nm] = true
+		}
+		dbGap := newSharedWriteScanKeptMockDB(nil, gapPool, gapBG, sched, 1, true)
+		dbGap.now = liveTue
+		for call := 1; call <= 20; call++ {
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveOpen}, dbGap)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "gap-friday-ok\n" {
+				t.Fatalf("gap giant call %d/20 (plain friday on Tuesday): ok=%v resp=%v err=%v", call, ok, resp, err)
+			}
+		}
+	})
+}
+
+// TestR30_UTF16LEEcho_DistinctServerReceipts_And_200Callers1Build covers
+// lanefix R29 B1 (UTF-16LE TDS UUID echo), B2 (distinct server-minted receipts
+// {"reservation_id":"res-N"} with and without a date), and INBOX 23:32 #2
+// (200 equal callers on *heldScope/live store -> 1 build beside 2 WorkerViews -> 2 builds).
+func TestR30_UTF16LEEcho_DistinctServerReceipts_And_200Callers1Build(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: recTS.Add(30 * time.Second), End: recTS.Add(40 * time.Second)},
+	})
+	baseOpts := dynamicval.Options{
+		RecordedAt: recTS.Add(21 * time.Second),
+		Now:        liveNow,
+		AppZone:    time.UTC,
+	}
+	mkUUID := func(pfx string, seq int) string {
+		node := (uint64(seq)*0x9e3779b1 + 0x123456789abc) & 0xffffffffffff
+		return fmt.Sprintf("%s-%04x-4%03x-9%03x-%012x",
+			pfx, (seq*37+0x1a2b)&0xffff, (seq*13+0x3c4)&0xfff, (seq*29+0x5e6)&0xfff, node)
+	}
+	encUTF16LE := func(s string) []byte {
+		out := make([]byte, len(s)*2)
+		for i := 0; i < len(s); i++ {
+			out[2*i] = s[i]
+		}
+		return out
+	}
+
+	// B1: SQL Server UTF-16LE NVARCHAR request & response echoing recorded UUID.
+	t.Run("b1_tds_utf16le_foreign_uuid_refused", func(t *testing.T) {
+		sqlStmt := "INSERT INTO res_tbl(payload) OUTPUT INSERTED.echo_id VALUES (@p1)"
+		paramDecl := "@p1 nvarchar(4000)"
+		recUUID := mkUUID("a10b1001", 1)
+		liveUUID := mkUUID("b20b2002", 99)
+		recReq := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{fmt.Sprintf(`{"id":%q}`, recUUID)})
+		liveReq := buildTDSSpExecuteSQLListWriteRPC(sqlStmt, paramDecl, []string{fmt.Sprintf(`{"id":%q}`, liveUUID)})
+		// UTF-16LE TDS response echoing recUUID (not ASCII).
+		utf16Resp := append([]byte{0x04, 0x01, 0x00, 0x50, 0x00, 0x33, 0x01, 0x00}, encUTF16LE("wrote-"+recUUID)...)
+		cand := makeBinaryGenericMock("b1-tds-utf16", recReq, utf16Resp, recTS.Add(21*time.Second))
+		if !genericRespEchoesForeignRecordedUUID(cand, liveReq) {
+			t.Fatalf("B1: expected genericRespEchoesForeignRecordedUUID=true for UTF-16LE TDS request+response")
+		}
+		// Control: same UUID in liveReq -> NOT foreign.
+		if genericRespEchoesForeignRecordedUUID(cand, recReq) {
+			t.Fatalf("B1 control: expected genericRespEchoesForeignRecordedUUID=false when liveReq carries same UTF-16LE UUID")
+		}
+	})
+
+	// B2: 300 list-only-ID writes returning distinct server-minted receipts
+	// {"reservation_id":"res-N"} (NO echoed UUID!), both without date (listred)
+	// and with today's date (listredd), gap & open.
+	t.Run("b2_distinct_server_minted_receipts_list_only_ids", func(t *testing.T) {
+		for _, withDate := range []bool{false, true} {
+			dateTag := "nodate"
+			if withDate {
+				dateTag = "withdate"
+			}
+			mkReq := func(seq int, day string, flipped bool) []byte {
+				a := fmt.Sprintf(`{"id":%q,"name":"alpha"}`, mkUUID("c94f82e1", seq*2+1))
+				b := fmt.Sprintf(`{"id":%q,"name":"beta"}`, mkUUID("7d2e61b4", seq*2+2))
+				items := a + "," + b
+				if flipped {
+					items = b + "," + a
+				}
+				if withDate {
+					return []byte(fmt.Sprintf(`WRITE res {"op":"reserve","day":%q,"items":[%s]}`+"\n", day, items))
+				}
+				return []byte(fmt.Sprintf(`WRITE res {"op":"reserve","items":[%s]}`+"\n", items))
+			}
+			for _, outside := range []bool{true, false} {
+				st := "open"
+				if outside {
+					st = "gap"
+				}
+				t.Run(dateTag+"_"+st, func(t *testing.T) {
+					pool := make([]*models.Mock, 0, 300)
+					bgNames := make(map[string]bool, 300)
+					for i := 0; i < 300; i++ {
+						nm := fmt.Sprintf("b2-res-%04d", i)
+						ans := fmt.Sprintf(`{"reservation_id":"res-%d"}`+"\n", 2000000+i)
+						pool = append(pool, makePlainLineGenericMock(nm, string(mkReq(i, "2026-12-27", false)), ans, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+						bgNames[nm] = true
+					}
+					db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 1, outside)
+					db.now = liveNow
+					claimFn := func(cand *models.Mock) bool {
+						db.mu.Lock()
+						defer db.mu.Unlock()
+						if db.usedNames[cand.Name] {
+							return false
+						}
+						db.usedNames[cand.Name] = true
+						return true
+					}
+					// 1. Recorded ID #150 (flipped order, moved date when withDate):
+					// MUST serve b2-res-0150 (never b2-res-0000).
+					live150 := mkReq(150, "2026-12-28", true)
+					wCtx150, _ := withGenericShapeBucketStoreClaim(ctx, claimFn)
+					m150, _, ref150, _, _, _, _ := matchOutsideChangedWritePool(
+						wCtx150, zap.NewNop(), db, [][]byte{live150}, pool, !outside, "direct", "b2-150-"+dateTag+"-"+st, nil, nil, baseOpts,
+					)
+					if ref150 || m150 == nil || m150.Name != "b2-res-0150" {
+						t.Fatalf("%s/%s recorded #150: got m=%v ref=%v, want b2-res-0150", dateTag, st, m150, ref150)
+					}
+					// 2. Brand-new never-recorded reservation IDs inside list:
+					// MUST refuse (never return foreign res-2000000).
+					liveNew := mkReq(9999, "2026-12-28", false)
+					wCtxNew, _ := withGenericShapeBucketStoreClaim(ctx, claimFn)
+					mNew, _, refNew, _, _, _, _ := matchOutsideChangedWritePool(
+						wCtxNew, zap.NewNop(), db, [][]byte{liveNew}, pool, !outside, "direct", "b2-new-"+dateTag+"-"+st, nil, nil, baseOpts,
+					)
+					if !refNew || mNew != nil {
+						t.Fatalf("%s/%s new list ID: got m=%v ref=%v, want refused (B2)", dateTag, st, mNew, refNew)
+					}
+				})
+			}
+		}
+	})
+
+	// INBOX 23:32 #2: 200 concurrent equal callers on *heldScope/live store ->
+	// 1 shared ShapeBucketIndex build; 2 distinct WorkerViews -> 2 isolated builds.
+	t.Run("2332_200_equal_callers_1_build_vs_2_worker_views_2_builds", func(t *testing.T) {
+		pool := make([]*models.Mock, 0, 32)
+		bg := make(map[string]bool, 32)
+		for i := 0; i < 32; i++ {
+			nm := fmt.Sprintf("w-rec-%02d", i)
+			req := fmt.Sprintf("READ share {\"k\":\"v\",\"id\":%q,\"day\":\"2026-12-27\"}\n", mkUUID("e1000000", i+1))
+			pool = append(pool, makePlainLineGenericMock(nm, req, "ans\n", recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+			bg[nm] = true
+		}
+		base := newSharedWriteScanKeptMockDB(nil, pool, bg, sched, 1, true)
+		liveRaw := []byte(fmt.Sprintf("READ share {\"k\":\"v\",\"id\":%q,\"day\":\"2026-12-28\"}\n", mkUUID("e1000000", 1)))
+		live, okL := ExtractGenericShapeBucketLive([][]byte{liveRaw}, liveRaw, nil, 0)
+		if !okL {
+			t.Fatalf("failed to extract live slots")
+		}
+		// 200 concurrent callers each wrapped in a distinct RoundScope (*heldScope)
+		// sharing the same base store MUST produce exactly 1 ShapeBucketIndex build.
+		type heldScopeWithGen struct {
+			*sharedWriteScanKeptMockDB
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		idxPtrs := make([]*integrations.ShapeBucketIndex, 200)
+		for c := 0; c < 200; c++ {
+			wg.Add(1)
+			go func(ci int) {
+				defer wg.Done()
+				<-start
+				held := &heldScopeWithGen{sharedWriteScanKeptMockDB: base}
+				idx, ok := getOrBuildGenericShapeBucketIndexMode(ctx, held, "v2332:held", live, false, nil, pool, nil)
+				if ok {
+					idxPtrs[ci] = idx
+				}
+			}(c)
+		}
+		close(start)
+		wg.Wait()
+		if idxPtrs[0] == nil {
+			t.Fatalf("expected non-nil ShapeBucketIndex for heldScope callers")
+		}
+		for c := 1; c < 200; c++ {
+			if idxPtrs[c] != idxPtrs[0] {
+				t.Fatalf("caller %d got distinct index pointer %p != %p (200 equal callers MUST share 1 build)", c, idxPtrs[c], idxPtrs[0])
+			}
+		}
+
+		// 2 distinct WorkerViews (each with its own OutsidePoolRevisionReader)
+		// MUST NOT share each other's ShapeBucketIndex (2 isolated builds).
+		viewA := newSharedWriteScanKeptMockDB(nil, pool[:16], bg, sched, 1, true)
+		viewB := newSharedWriteScanKeptMockDB(nil, pool[16:], bg, sched, 1, true)
+		idxA, okA := getOrBuildGenericShapeBucketIndexMode(ctx, viewA, "v2332:view", live, false, nil, pool[:16], nil)
+		idxB, okB := getOrBuildGenericShapeBucketIndexMode(ctx, viewB, "v2332:view", live, false, nil, pool[16:], nil)
+		if !okA || !okB || idxA == nil || idxB == nil {
+			t.Fatalf("expected both WorkerViews to build indexes: okA=%v okB=%v", okA, okB)
+		}
+		if idxA == idxB {
+			t.Fatalf("2 distinct WorkerViews MUST NOT share the same ShapeBucketIndex pointer")
+		}
+	})
+}

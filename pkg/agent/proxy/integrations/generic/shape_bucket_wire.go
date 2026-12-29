@@ -1663,11 +1663,13 @@ func isGenericOrTDSLockShape(liveRaw []byte) bool {
 	return integrations.ClassifyLockShape(target, payload)
 }
 
-// genericLiveWeekdayImpossibleForDate reports whether live carries a weekday
-// slot whose value cannot match live's calendar date (or nowAt) under any
-// weekday numbering/naming convention (0-based, ISO 1..7, SQL DATEFIRST 7, or
-// English weekday names).
-func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, nowAt time.Time, zone *time.Location) bool {
+// genericLiveWeekdayImpossibleForDate reports whether live carries a rewritten
+// date-derived weekday slot whose value cannot match live's calendar date (or
+// nowAt) under any weekday convention. Per INBOX 23:34, when querySlots[p]
+// equals live.Slots[p] (the recording itself carried that exact weekday string,
+// e.g. "friday" recorded on Monday), it is an ordinary search value and is NOT
+// refused.
+func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, querySlots []integrations.ShapeBucketSlot, nowAt time.Time, zone *time.Location) bool {
 	var liveCallDate time.Time
 	hasCallDate := false
 	for _, sl := range live.Slots {
@@ -1689,7 +1691,7 @@ func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, nowAt time
 		refTime = nowAt
 		refZone = zone
 	}
-	for _, sl := range live.Slots {
+	for p, sl := range live.Slots {
 		if sl.IsNullOrAbsent {
 			continue
 		}
@@ -1698,6 +1700,9 @@ func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, nowAt time
 			continue
 		}
 		if !isTDSWeekdayFieldName(sl.FieldName) {
+			continue
+		}
+		if p < len(querySlots) && strings.EqualFold(strings.TrimSpace(querySlots[p].Value), val) {
 			continue
 		}
 		if !tdsWeekdayPairFitsDates("", time.Time{}, val, refTime, refZone) {
@@ -2766,7 +2771,7 @@ func tryGenericShapeBucketClaimTDSRead(
 		poolCache = echo.getOrBuildSharedRuleAPoolMeta(ctx, mockDb, echoEp, allMocks)
 	}
 	liveHasDate := genericLiveHasDateSlot(live.Slots)
-	if genericLiveWeekdayImpossibleForDate(live, qOpts.Now, qOpts.AppZone) {
+	if genericLiveWeekdayImpossibleForDate(live, querySlots, qOpts.Now, qOpts.AppZone) {
 		return nil, true, false
 	}
 	if liveHasDate && idx != nil {

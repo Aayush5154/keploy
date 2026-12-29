@@ -1102,8 +1102,9 @@ func genericMarkedMockEchoesID(m *models.Mock, canonResp []byte) bool {
 }
 
 // genericRespEchoesForeignRecordedUUID reports whether cand's canonical answer
-// echoes a 36-char UUID that appeared in cand's recorded request (including
-// inside JSON lists or UTF-16LE TDS parameters) and is absent from liveRaw.
+// echoes a 36-char UUID (ASCII or UTF-16LE) that appeared in cand's recorded
+// request (including inside JSON lists or UTF-16LE TDS parameters) and is
+// absent from liveRaw.
 func genericRespEchoesForeignRecordedUUID(cand *models.Mock, liveRaw []byte) bool {
 	if cand == nil || len(liveRaw) == 0 {
 		return false
@@ -1116,24 +1117,90 @@ func genericRespEchoesForeignRecordedUUID(cand *models.Mock, liveRaw []byte) boo
 	if !okRec || len(recRaw) == 0 {
 		return false
 	}
-	respLow := strings.ToLower(string(canonResp))
 	var recLow, liveLow string
-	for i := 0; i+36 <= len(respLow); i++ {
-		if respLow[i+8] != '-' || respLow[i+13] != '-' || respLow[i+18] != '-' || respLow[i+23] != '-' {
-			continue
-		}
-		candUUID := respLow[i : i+36]
+	checkForeign := func(candUUID string) bool {
 		if !dynamicval.IsUUID(candUUID) {
-			continue
+			return false
 		}
 		if recLow == "" {
 			recLow = strings.ToLower(string(recRaw))
 			liveLow = strings.ToLower(string(liveRaw))
 		}
-		if strings.Contains(recLow, candUUID) && !strings.Contains(liveLow, candUUID) {
+		inRec := strings.Contains(recLow, candUUID) || utf16ContainsCI(recRaw, candUUID)
+		if !inRec {
+			return false
+		}
+		inLive := strings.Contains(liveLow, candUUID) || utf16ContainsCI(liveRaw, candUUID)
+		return !inLive
+	}
+	respLow := strings.ToLower(string(canonResp))
+	for i := 0; i+36 <= len(respLow); i++ {
+		if respLow[i+8] != '-' || respLow[i+13] != '-' || respLow[i+18] != '-' || respLow[i+23] != '-' {
+			continue
+		}
+		if checkForeign(respLow[i : i+36]) {
 			return true
 		}
 		i += 35
+	}
+	// Scan UTF-16LE 36-char UUIDs (72 bytes, even or odd offset) for SQL Server
+	// TDS NVARCHAR response rows.
+	if len(canonResp) >= 72 {
+		var buf [36]byte
+		for i := 0; i+72 <= len(canonResp); i++ {
+			if canonResp[i+16] != '-' || canonResp[i+17] != 0 ||
+				canonResp[i+26] != '-' || canonResp[i+27] != 0 ||
+				canonResp[i+36] != '-' || canonResp[i+37] != 0 ||
+				canonResp[i+46] != '-' || canonResp[i+47] != 0 {
+				continue
+			}
+			okASCII := true
+			for k := 0; k < 36; k++ {
+				if canonResp[i+2*k+1] != 0 {
+					okASCII = false
+					break
+				}
+				b := canonResp[i+2*k]
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				buf[k] = b
+			}
+			if okASCII && checkForeign(string(buf[:])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func genericLiveHasNonDateDynamicDiff(res dynamicMatchResult) bool {
+	return res.nonDateAppMadeInt || res.nonTimestampAppMadeInt ||
+		len(res.nonDateAppMadeStrHashes) > 0 || res.nonDateAppMadeOverflow
+}
+
+func genericLiveRawHasDroppedListDynamic(reqBuff [][]byte, liveRaw []byte, livePrep *preparedGenericPayload) bool {
+	live, ok := ExtractGenericShapeBucketLive(reqBuff, liveRaw, livePrep, 0)
+	return ok && genericLiveHasDroppedListDynamic(live.Slots)
+}
+
+func genericShapeHasDistinctDataAnswers(cands []*models.Mock) bool {
+	var first []byte
+	for _, c := range cands {
+		if c == nil {
+			continue
+		}
+		ans := genericCanonicalAnswerBytesForPause(c)
+		if len(ans) == 0 {
+			continue
+		}
+		if first == nil {
+			first = ans
+			continue
+		}
+		if !bytes.Equal(first, ans) {
+			return true
+		}
 	}
 	return false
 }

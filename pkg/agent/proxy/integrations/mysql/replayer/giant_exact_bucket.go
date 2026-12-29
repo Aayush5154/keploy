@@ -605,7 +605,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		}
 
 		mockReq := &m.Spec.MySQLRequests[0]
-		if mockReq.PacketBundle.Header == nil || mockReq.PacketBundle.Header.Type != cmdType {
+		if mockReq.Header == nil || mockReq.Header.Type != cmdType {
 			return false
 		}
 		switch cmdType {
@@ -615,7 +615,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				return false
 			}
 		case comStmtExecute:
-			expMsg, eOk := mockReq.PacketBundle.Message.(*mysql.StmtExecutePacket)
+			expMsg, eOk := mockReq.Message.(*mysql.StmtExecutePacket)
 			if !eOk || expMsg == nil || legacyRecorded(expMsg) || mysqlMockAllRecordedParamsNull(m) {
 				return false
 			}

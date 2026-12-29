@@ -158,7 +158,7 @@ func sameMySQLPacketIdentity(a, b *mysql.PacketBundle) bool {
 		return false
 	}
 	va, vb := reflect.ValueOf(a.Message), reflect.ValueOf(b.Message)
-	return va.Type() == vb.Type() && va.Kind() == reflect.Ptr && va.Pointer() == vb.Pointer()
+	return va.Type() == vb.Type() && va.Kind() == reflect.Pointer && va.Pointer() == vb.Pointer()
 }
 
 // ensureMySQLMockHydrated enforces the fail-closed serve boundary for any MySQL

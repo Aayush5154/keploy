@@ -294,9 +294,10 @@ func TestMySQL_DateAndUUID_CountedRedRows(t *testing.T) {
 			start := time.Now()
 			var lastMiss atomic.Value
 			offset := 0
-			if step.label == "warm_1c" {
+			switch step.label {
+			case "warm_1c":
 				offset = 500
-			} else if step.label == "200c" {
+			case "200c":
 				offset = 1000
 			}
 			ans, err := runCallers(step.callers, func(idx int) (bool, error) {
@@ -969,9 +970,10 @@ func TestMySQL_ShapeBucket_ParityAgainstUnindexedSpecialValues(t *testing.T) {
 					if !tc.otherP2 {
 						for i := 1; i <= 18; i++ {
 							v := 2000 + i
-							if tc.name == "day_of_week_5_vs_6_with_date" {
+							switch tc.name {
+							case "day_of_week_5_vs_6_with_date":
 								v = (i % 4) + 1
-							} else if tc.name == "fixed_birth_date_beside_today" {
+							case "fixed_birth_date_beside_today":
 								v = (i % 20) + 1
 							}
 							addMock(fmt.Sprintf("pad-%d", i), fmt.Sprintf(tc.padFmt, v), p1TS.Add(time.Duration(i)*time.Millisecond), int64(i+1))

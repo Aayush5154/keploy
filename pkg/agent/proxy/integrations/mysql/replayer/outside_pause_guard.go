@@ -1744,7 +1744,7 @@ func decideMySQLOutsidePauseMock(
 					}
 				} else if sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
 					nonClockEqualCount++
-				} else if !(rOK && lOK && mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls)) {
+				} else if !rOK || !lOK || !mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) {
 					nonClockDiffCount++
 				}
 				if (rOK && lOK && mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls)) ||

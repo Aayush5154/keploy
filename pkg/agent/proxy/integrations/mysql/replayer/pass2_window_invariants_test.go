@@ -240,7 +240,7 @@ func (s *coarseGuardSpyMockDb) EnsureWindowCohort(kind models.Kind, keys ...stri
 		if s.triggerMidEviction {
 			before := s.win.Stats().EvictCount
 			n := s.evictTestCounter.Add(1)
-			s.MockManager.ServeExactTest(fmt.Sprintf("mid-coarse-evict-%d", n), nil)
+			s.ServeExactTest(fmt.Sprintf("mid-coarse-evict-%d", n), nil)
 			if s.win.Stats().EvictCount > before {
 				s.evictedMidCoarse.Add(1)
 			}

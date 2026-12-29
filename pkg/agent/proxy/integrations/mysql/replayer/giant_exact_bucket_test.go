@@ -53,7 +53,7 @@ func TestMySQLGiantExact_Counted200EqualCallersOnePass(t *testing.T) {
 		)
 		// SERVER_STATUS_AUTOCOMMIT (0x0002): matches real MySQL autocommit OK responses
 		// so sequential 1c calls on one connection do not flip AutocommitOff/InTx.
-		m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+		m.Spec.MySQLResponses[0].Message = &mysql.OKPacket{
 			AffectedRows: 0,
 			LastInsertID: 0,
 			StatusFlags:  0x0002,
@@ -393,7 +393,7 @@ func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 				recBase.Add(time.Duration(i)*time.Microsecond),
 			)
 			// SERVER_STATUS_CURSOR_EXISTS (0x0040) marks an incomplete exchange.
-			m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+			m.Spec.MySQLResponses[0].Message = &mysql.OKPacket{
 				AffectedRows: 0,
 				LastInsertID: 0,
 				StatusFlags:  0x0040,
@@ -432,7 +432,7 @@ func TestMySQLGiantExact_SafetyAndKeyedCacheParity(t *testing.T) {
 				recBase.Add(time.Duration(i)*time.Microsecond),
 			)
 			// Non-tx recorded response (StatusFlags=0x0002 AUTOCOMMIT, no IN_TRANS).
-			m.Spec.MySQLResponses[0].PacketBundle.Message = &mysql.OKPacket{
+			m.Spec.MySQLResponses[0].Message = &mysql.OKPacket{
 				AffectedRows: 0,
 				LastInsertID: 0,
 				StatusFlags:  0x0002,

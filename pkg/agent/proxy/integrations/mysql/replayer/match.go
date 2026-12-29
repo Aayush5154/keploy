@@ -8244,7 +8244,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				places := logged.places().or(placesOf(sldClosest)).or(gate.closestPlaces)
 				fieldDiffs := gate.reportDiffs(places)
 				if len(fieldDiffs) == 0 {
-					if actSLD, ok := req.PacketBundle.Message.(*mysql.StmtSendLongDataPacket); ok && actSLD != nil {
+					if actSLD, ok := req.Message.(*mysql.StmtSendLongDataPacket); ok && actSLD != nil {
 						for _, mr := range sldClosest.Spec.MySQLRequests {
 							if expSLD, ok := mr.Message.(*mysql.StmtSendLongDataPacket); ok && expSLD != nil {
 								if expSLD.ParameterID != actSLD.ParameterID {

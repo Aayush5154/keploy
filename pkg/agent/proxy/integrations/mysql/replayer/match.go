@@ -4811,7 +4811,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							usedMask := false
-							if (sameStatementOnly || outside || opts.outsideSecondLook) && len(mock.Noise) > 0 {
+							if (sameStatementOnly || outside || opts.outsideSecondLook) && len(mock.Noise) > 0 && mysqlMockHasRequestMaskOrNoise(mock) {
 								liveSQL := live.identity
 								if !live.ready {
 									if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
@@ -5078,7 +5078,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							logger.Debug("queries comparison", zap.String("expected_query", sqlLogShape(expectedQuery)), zap.String("actual_query", sqlLogShape(actualQuery)), zap.Uint32("mock_statement_id", expMsg.StatementID), zap.Uint32("actual_statment_id", actMsg.StatementID), zap.Any("connID", mock.Spec.Metadata["connID"]), zap.String("mock_name", mock.Name))
 						}
 
-						ev.ok, ev.score, ev.queryExact, ev.usedMask, ev.rejectedMask = matchStmtExecuteLiveWithMask(logger, mockReq.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, mock.Name, util.NewNoiseChecker(mock.Noise), sameStatementOnly, isAhead(mock))
+						ev.ok, ev.score, ev.queryExact, ev.usedMask, ev.rejectedMask = matchStmtExecuteLiveWithMask(logger, mockReq.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, mock.Name, mysqlRequestNoiseChecker(mock), sameStatementOnly, isAhead(mock))
 						if sameStatementOnly && !ev.ok {
 							ev.score = 0
 						}
@@ -5587,7 +5587,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						if err != nil || expectedQuery == "" {
 							continue
 						}
-						if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, util.NewNoiseChecker(cand.Noise)); ok {
+						if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, mysqlRequestNoiseChecker(cand)); ok {
 							gate.recordedQuery(cand, expectedQuery)
 							if !gate.allows(cand) {
 								continue
@@ -6146,7 +6146,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			var markedCands []*models.Mock
 			hasNonDateMarked := false
 			for _, cand := range outsideSecondLookQueryCands {
-				if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
+				if cand != nil && len(cand.Spec.MySQLResponses) > 0 && mysqlMockHasRequestMaskOrNoise(cand) &&
 					!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) &&
 					gate.allowsLiterals(cand) {
 					markedCands = append(markedCands, cand)
@@ -6327,12 +6327,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	// INBOX 21:34 / 21:39: a noise-marked recording must never answer a read
-	// whose exact or moved-date unmarked call is recorded elsewhere in the set
-	// (any pause, test, or disk).
+	// A noise-marked recording must never answer a read whose exact or
+	// moved-date unmarked call is recorded elsewhere in the set (any pause,
+	// test, or disk).
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock != nil && (outside || sameStatementOnly) &&
 		!testsOwn(matchedMock) && !live.isDML &&
-		(matchedQueryUsedMask || len(matchedMock.Spec.ReqBodyNoise) > 0 || len(matchedMock.Noise) > 0) &&
+		(matchedQueryUsedMask || mysqlMockHasRequestMaskOrNoise(matchedMock)) &&
 		(mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) ||
 			(mysqlMockHasNonDateReqNoiseForReq(matchedMock, req, liveStatement, decodeCtx) &&
 				mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx))) {
@@ -6411,7 +6411,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				if recQP == nil {
 					continue
 				}
-				if mysqlQueryEqualAtUnmaskedPlaces(sqlStatementIdentity(recQP.Query), liveSQL, live.maskedLiterals(), util.NewNoiseChecker(cand.Noise)) {
+				if mysqlQueryEqualAtUnmaskedPlaces(sqlStatementIdentity(recQP.Query), liveSQL, live.maskedLiterals(), mysqlRequestNoiseChecker(cand)) {
 					hasDeferredMaskedQuery = true
 					break
 				}
@@ -6565,7 +6565,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					if !live.isDML && !knownWrite && len(excCands) > 0 {
 						hasNonDateMarked := false
 						for _, c := range excCands {
-							if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
+							if c != nil && mysqlMockHasRequestMaskOrNoise(c) &&
 								!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
 								if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStatement, decodeCtx) {
 									hasNonDateMarked = true
@@ -7330,7 +7330,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				} else if len(oslCands) > 0 && !mysqlCommandIsWrite(req, decodeCtx) {
 					var markedOsl []*models.Mock
 					for _, cand := range oslCands {
-						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
+						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && mysqlMockHasRequestMaskOrNoise(cand) &&
 							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) &&
 							mysqlMarkedExecFitsUnmarkedParamsAndClock(ctx, mockDb, cand, req) {
 							markedOsl = append(markedOsl, cand)
@@ -7469,7 +7469,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if qErr != nil {
 								continue
 							}
-							if ok, _, _, _, _ := matchStmtExecuteLiveWithMask(logger, cand.Spec.MySQLRequests[0].PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, util.NewNoiseChecker(cand.Noise), sameStatementOnly, isAhead(cand)); ok {
+							if ok, _, _, _, _ := matchStmtExecuteLiveWithMask(logger, cand.Spec.MySQLRequests[0].PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, mysqlRequestNoiseChecker(cand), sameStatementOnly, isAhead(cand)); ok {
 								hasDeferredMaskedExec = true
 								break
 							}
@@ -7582,7 +7582,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								if !knownWrite && !mysqlCommandIsWrite(req, decodeCtx) && len(excCands) > 0 {
 									hasNonDateMarked := false
 									for _, c := range excCands {
-										if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
+										if c != nil && mysqlMockHasRequestMaskOrNoise(c) &&
 											!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
 											if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStmtQuery, decodeCtx) {
 												hasNonDateMarked = true
@@ -8640,7 +8640,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			(noiseEngine == nil || !noiseEngine.DetectionEnabled()) && len(userBodyNoise) == 0 && decodeCtx != nil &&
 			matchedMock != nil && !testsOwn(matchedMock) &&
 			(matchedMock.TestModeInfo.Lifetime == models.LifetimeConnection || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) &&
-			len(matchedMock.Noise) == 0 && len(matchedMock.Spec.ReqBodyNoise) == 0 {
+			!mysqlMockHasRequestMaskOrNoise(matchedMock) {
 			liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 			if req.Header.Type == sCOM_STMT_PREP && queryMatched && !readsQueryAttributes(liveStatement) && matchedResp != nil {
 				if sp, ok := req.Message.(*mysql.StmtPreparePacket); ok && sp != nil && sp.Query != "" {
@@ -8712,7 +8712,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if err != nil || expectedQuery == "" {
 								continue
 							}
-							if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, util.NewNoiseChecker(cand.Noise)); ok {
+							if ok, _, _ := matchStmtExecuteLive(logger, mr.PacketBundle, req.PacketBundle, expectedQuery, liveExec, liveStatementParams, cand.Name, mysqlRequestNoiseChecker(cand)); ok {
 								gate.recordedQuery(cand, expectedQuery)
 								if !gate.allows(cand) {
 									continue

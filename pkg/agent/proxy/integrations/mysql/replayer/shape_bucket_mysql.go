@@ -1363,6 +1363,13 @@ func mysqlMockHasRequestMaskOrNoise(m *models.Mock) bool {
 	return mocknoise.HasMaskedRequestValues(m)
 }
 
+func mysqlRequestNoiseChecker(m *models.Mock) *util.NoiseChecker {
+	if m == nil || len(m.Noise) == 0 || !mysqlMockHasRequestMaskOrNoise(m) {
+		return nil
+	}
+	return util.NewNoiseChecker(m.Noise)
+}
+
 func mysqlPlaceRedactsSlot(p redactedPlaces, isQuery bool, slotIdx int) bool {
 	if p.statement || p.whole {
 		return true
@@ -1413,8 +1420,12 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || m.HasSpilledResponse() {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
+	var pRed redactedPlaces
+	if len(m.Noise) > 0 {
+		pRed = placesOf(m)
+	}
 	allowPerSlotNoise := mysqlMockAllowsPerSlotNoiseIndexing(m)
-	if !extractMarkedReadSlots && !allowPerSlotNoise && (placesOf(m).redactsAny() || mocknoise.HasMaskedRequestValues(m)) {
+	if !extractMarkedReadSlots && !allowPerSlotNoise && (pRed.redactsAny() || mocknoise.HasMaskedRequestValues(m)) {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
 	req := m.Spec.MySQLRequests[0]
@@ -1509,7 +1520,12 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			ownMarked := mysqlPlaceRedactsSlot(pRed, true, k) || mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			if !ownMarked && len(m.Noise) > 0 && mysqlSlotValueIsListOrCompound(strings.TrimSpace(rv)) {
+				if nc := mysqlRequestNoiseChecker(m); nc != nil && nc.IsNoisyWithin(rv) {
+					ownMarked = true
+				}
+			}
 			if !extractMarkedReadSlots && ownMarked {
 				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
 				if isUUIDSlot || !allowPerSlotNoise {
@@ -1610,7 +1626,12 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 				role = roles[k]
 			}
 			rv := rawVals[k]
-			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
+			ownMarked := mysqlPlaceRedactsSlot(pRed, false, k) || mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
+			if !ownMarked && len(m.Noise) > 0 && mysqlSlotValueIsListOrCompound(strings.TrimSpace(rv)) {
+				if nc := mysqlRequestNoiseChecker(m); nc != nil && nc.IsNoisyWithin(rv) {
+					ownMarked = true
+				}
+			}
 			if !extractMarkedReadSlots && ownMarked {
 				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
 				if isUUIDSlot || !allowPerSlotNoise {
@@ -1651,7 +1672,12 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 			}
 			idxPos := len(ep.Parameters) + k
 			rv := rawVals[idxPos]
-			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			ownMarked := mysqlPlaceRedactsSlot(pRed, true, k) || mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
+			if !ownMarked && len(m.Noise) > 0 && mysqlSlotValueIsListOrCompound(strings.TrimSpace(rv)) {
+				if nc := mysqlRequestNoiseChecker(m); nc != nil && nc.IsNoisyWithin(rv) {
+					ownMarked = true
+				}
+			}
 			if !extractMarkedReadSlots && ownMarked {
 				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
 				if isUUIDSlot || !allowPerSlotNoise {
@@ -2275,7 +2301,17 @@ func mysqlRunShapeBucketQuery(
 	const mysqlBigShapeWindowCap = 64
 	bigShapeNoWalk := !atAppStart && idx.NumRecs > mysqlBigShapeNoWalkMin && hydrateOne != nil
 	if res.UseSlowPath {
-		if !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil && idx.NumRecs > 0 && idx.NumSlots == 0 && len(liveSlots) > 0 {
+		allSlotsUnsafe := idx.NumSlots == 0
+		if !allSlotsUnsafe {
+			allSlotsUnsafe = true
+			for p := 0; p < idx.NumSlots; p++ {
+				if !idx.PosUnsafe(p) {
+					allSlotsUnsafe = false
+					break
+				}
+			}
+		}
+		if !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil && idx.NumRecs > 0 && allSlotsUnsafe && len(liveSlots) > 0 {
 			isQueryReq := req.Header != nil && req.Header.Type == comQuery
 			baseSlotCount := len(liveSlots)
 			for p := range liveSlots {
@@ -2642,6 +2678,7 @@ func mysqlRunShapeBucketQuery(
 		var compoundSlots []int
 		var indexedCompoundReadSlots []int
 		hasCalWeekdayNameSlot := false
+		needScalarBatchedFallback := false
 		// Count non-null, non-redacted compound JSON slots in the base prefix
 		// so each raw compound slot p maps cleanly to its fixed 3-slot virtual
 		// group [virtBase, virtBase+1, virtBase+2] appended by
@@ -2704,8 +2741,8 @@ func mysqlRunShapeBucketQuery(
 				}
 				if !isWrite {
 					if !mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, sl, atAppStart) {
-						mysqlShapeBucketSlowPathCalls.Add(1)
-						return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+						needScalarBatchedFallback = true
+						continue
 					}
 					if mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, p, sl) {
 						calReadSlots = append(calReadSlots, p)
@@ -2743,6 +2780,17 @@ func mysqlRunShapeBucketQuery(
 				ctx, mockDb, idx, shapeKey, tag, now, appZone, false, outside,
 				scope, liveSlots, compoundSlots, streamFn, isHidden, hasRedaction, hydrateOne,
 			)
+		}
+		if !isWrite && needScalarBatchedFallback {
+			if !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil {
+				isQueryReq := req.Header != nil && req.Header.Type == comQuery
+				return mysqlRunScalarWindowBatchedFallback(
+					ctx, mockDb, idx, shapeKey, tag, now, appZone, false, isQueryReq, outside,
+					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, streamFn, isHidden, hasRedaction, hydrateOne,
+				)
+			}
+			mysqlShapeBucketSlowPathCalls.Add(1)
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}
 		if isWrite && idx.AllAnswersHaveData && len(compoundSlots) > 0 && !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil {
 			bfRes := mysqlRunCompoundJSONBatchedFallback(
@@ -4833,7 +4881,7 @@ func mysqlRunScalarWindowBatchedFallback(
 			if name == "" {
 				continue
 			}
-			m, herr := hydrateOne(name)
+			m, herr := hydrateMySQLShapeMarkedShared(mockDb, shapeKey, curPause, outside, name, hydrateOne)
 			if herr != nil || m == nil {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 			}
@@ -4864,6 +4912,7 @@ func mysqlRunScalarWindowBatchedFallback(
 			if len(out) == 0 {
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 			}
+			out = shareMySQLMarkedReadSlice(mockDb, shapeKey, curPause, outside, out)
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 	}
@@ -4974,7 +5023,16 @@ func mysqlRunScalarWindowBatchedFallback(
 			return visit(m)
 		})
 	}
-	allUndecidedShape := idx != nil && idx.NumSlots == 0
+	allSlotsUnsafe := idx != nil
+	if idx != nil {
+		for p := 0; p < idx.NumSlots; p++ {
+			if !idx.PosUnsafe(p) {
+				allSlotsUnsafe = false
+				break
+			}
+		}
+	}
+	allUndecidedShape := idx != nil && (idx.NumSlots == 0 || allSlotsUnsafe)
 	var liveJSONIDPairs [][][2]string
 	if !isWrite {
 		for p := 0; p < baseSlotCount; p++ {
@@ -5124,7 +5182,7 @@ func mysqlRunScalarWindowBatchedFallback(
 				return false
 			}
 		}
-		if !allUndecidedShape {
+		if !allUndecidedShape && !isMarked {
 			if matchedCount >= capCandidates {
 				capHit = true
 				return false

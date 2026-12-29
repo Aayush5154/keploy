@@ -214,7 +214,7 @@ func mysqlMockSlotMarkedNoiseWithVal(m *models.Mock, isQuery bool, slotIdx int, 
 	if mysqlMockSlotMarkedNoise(m, isQuery, slotIdx) {
 		return true
 	}
-	if len(m.Noise) > 0 && recVal != "" {
+	if len(m.Noise) > 0 && recVal != "" && mysqlMockHasRequestMaskOrNoise(m) {
 		if nc := util.NewNoiseChecker(m.Noise); nc != nil && nc.IsNoisy(recVal) {
 			return true
 		}
@@ -791,6 +791,7 @@ func mysqlAdmitBareReceiptJSONContainerDiff(
 	ctx context.Context,
 	rv, lv string,
 	cOpts dynamicval.Options,
+	maskedLeaf mysqlMaskedLeafMatcher,
 ) (admitted bool, measuredOrClockOnly bool) {
 	sawNonClockID := false
 	leafEval := func(fp, lrv, llv string) (dynamicval.Verdict, string) {
@@ -802,6 +803,9 @@ func mysqlAdmitBareReceiptJSONContainerDiff(
 			leafKey = leafKey[dot+1:]
 		}
 		leafKey = strings.TrimSuffix(leafKey, "[]")
+		if maskedLeaf != nil && maskedLeaf(leafKey, lrv, llv) {
+			return dynamicval.VerdictAppMinted, ""
+		}
 		leafOpts := cOpts
 		leafOpts.FieldName = leafKey
 		if v, kind, _ := dynamicval.MatchFieldValueVerdict(leafKey, lrv, llv, leafOpts); v != dynamicval.VerdictDifferent && kind == dynamicval.KindMeasured {
@@ -938,8 +942,9 @@ func mysqlClassifyOutsideSlotDiff(
 		dynamicval.SameClockDistance(rv, lv, cOpts) {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
 	}
+	maskedLeaf := newMySQLMaskedLeafMatcher(m)
 	var tr mysqlUnclearTracker
-	v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, colName, rv, lv, cOpts, false, false, &tr, nil)
+	v, _ := evaluateMySQLCompoundOrIdentPairWithMask(ctx, colName, rv, lv, cOpts, false, false, &tr, nil, maskedLeaf)
 	if v == dynamicval.VerdictAppMinted {
 		knd := tr.outsideGuardKind()
 		if !isWrite && knd != dynamicval.KindTimestamp &&
@@ -950,7 +955,7 @@ func mysqlClassifyOutsideSlotDiff(
 		if knd == dynamicval.KindNone && tr.sawCorrelationAppMinted {
 			knd = dynamicval.KindTimestamp
 		}
-		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
+		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd, MarkedOrMasked: tr.sawMaskedLeaf}, true
 	}
 	if v == dynamicval.VerdictUnclear && tr.onlyMeasured() && tr.unclearLeaves == 0 && tr.unclearLockField == "" && !tr.sawNonClockAppMinted {
 		return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindTimestamp}, true
@@ -970,7 +975,7 @@ func mysqlClassifyOutsideSlotDiff(
 			return integrations.OutsideWriteDiff{Verdict: dynamicval.VerdictAppMinted, Kind: dynamicval.KindID}, true
 		}
 		if mysqlMockIsPlainOKNoData(m) && isJSONContainerString(rv) && isJSONContainerString(lv) {
-			if okJSON, measuredOrClockOnly := mysqlAdmitBareReceiptJSONContainerDiff(ctx, rv, lv, cOpts); okJSON {
+			if okJSON, measuredOrClockOnly := mysqlAdmitBareReceiptJSONContainerDiff(ctx, rv, lv, cOpts, maskedLeaf); okJSON {
 				knd := dynamicval.KindID
 				if measuredOrClockOnly {
 					knd = dynamicval.KindTimestamp

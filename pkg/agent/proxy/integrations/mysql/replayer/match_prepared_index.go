@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
@@ -425,7 +426,7 @@ func executeParamKeys(m *models.Mock) []string {
 	if m == nil || m.Kind != models.MySQL {
 		return nil
 	}
-	hasNoise := len(m.Noise) > 0 && mysqlMockHasRequestMaskOrNoise(m)
+	hasNoise := mocknoise.HasMaskedRequestValues(m)
 	var keys []string
 	for i := range m.Spec.MySQLRequests {
 		r := &m.Spec.MySQLRequests[i]

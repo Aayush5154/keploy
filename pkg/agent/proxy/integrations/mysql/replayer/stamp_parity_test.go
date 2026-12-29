@@ -22,14 +22,14 @@ import (
 	"go.uber.org/zap"
 )
 
-const audit21BarePIIStamp = "v1:pii"
+const barePIIStampValue = "v1:pii"
 
-func audit21UUID(seed int) string {
-	h := fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("audit21-%d", seed))))
+func spDeterministicUUID(seed int) string {
+	h := fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("mysql-sp-%d", seed))))
 	return fmt.Sprintf("%s-%s-4%s-a%s-%s", h[:8], h[8:12], h[13:16], h[17:20], h[20:32])
 }
 
-func audit21Windows(t0 time.Time) ([]models.TestWindow, []time.Time) {
+func spTestWindows(t0 time.Time) ([]models.TestWindow, []time.Time) {
 	windows := []models.TestWindow{
 		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
 		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
@@ -44,7 +44,7 @@ func audit21Windows(t0 time.Time) ([]models.TestWindow, []time.Time) {
 	return windows, pauseAt
 }
 
-func audit21ExecMock(name, prepSQL string, params []mysql.Parameter, rowCols []mysql.ColumnEntry, ts time.Time, sortOrd int64) *models.Mock {
+func spExecMock(name, prepSQL string, params []mysql.Parameter, rowCols []mysql.ColumnEntry, ts time.Time, sortOrd int64) *models.Mock {
 	var resp mysql.Response
 	if len(rowCols) > 0 {
 		cols := make([]*mysql.ColumnDefinition41, len(rowCols))
@@ -105,7 +105,57 @@ func audit21ExecMock(name, prepSQL string, params []mysql.Parameter, rowCols []m
 	}
 }
 
-func audit21ExecLive(prepSQL string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
+func spQueryMock(name, querySQL string, rowCols []mysql.ColumnEntry, ts time.Time, sortOrd int64) *models.Mock {
+	cols := make([]*mysql.ColumnDefinition41, len(rowCols))
+	for i, c := range rowCols {
+		cols[i] = &mysql.ColumnDefinition41{Name: c.Name, Type: byte(mysql.FieldTypeVarString)}
+	}
+	payload := fmt.Sprint(rowCols[0].Value)
+	resp := mysql.Response{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{
+				Header: &mysql.Header{PayloadLength: uint32(len(payload) + 16), SequenceID: 1},
+				Type:   "TextResultSet",
+			},
+			Message: &mysql.TextResultSet{
+				ColumnCount: uint64(len(rowCols)),
+				Columns:     cols,
+				Rows:        []*mysql.TextRow{{Values: rowCols}},
+			},
+		},
+		Payload: payload,
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: querySQL},
+		},
+	}
+	return &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    name,
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				"type":     "mocks",
+				"database": "shop",
+				"user":     "app",
+				"connID":   "c1",
+			},
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+			MySQLRequests:    []mysql.Request{req},
+			MySQLResponses:   []mysql.Response{resp},
+		},
+		TestModeInfo: models.TestModeInfo{
+			ID:        int(sortOrd),
+			SortOrder: sortOrd,
+			Lifetime:  models.LifetimeSession,
+		},
+	}
+}
+
+func spExecLive(prepSQL string, params []mysql.Parameter) (mysql.Request, *wire.DecodeContext) {
 	req := mysql.Request{
 		PacketBundle: mysql.PacketBundle{
 			Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
@@ -127,7 +177,21 @@ func audit21ExecLive(prepSQL string, params []mysql.Parameter) (mysql.Request, *
 	return req, dc
 }
 
-func audit21RowCol0(resp *mysql.Response) string {
+func spQueryLive(querySQL string) (mysql.Request, *wire.DecodeContext) {
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_QUERY"},
+			Message: &mysql.QueryPacket{Query: querySQL},
+		},
+	}
+	dc := &wire.DecodeContext{
+		Database: "shop",
+		Username: "app",
+	}
+	return req, dc
+}
+
+func spRowCol0(resp *mysql.Response) string {
 	if resp == nil {
 		return ""
 	}
@@ -137,7 +201,7 @@ func audit21RowCol0(resp *mysql.Response) string {
 	return resp.Payload
 }
 
-func setupAudit21Env(
+func setupStampParityEnv(
 	t *testing.T,
 	allMocks []*models.Mock,
 	windows []models.TestWindow,
@@ -218,21 +282,21 @@ func setupAudit21Env(
 	return mm, diskLoads, shapeIndexScans
 }
 
-// TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn verifies AUDIT 21:
-// a bare Spec.Metadata["keployPII"] stamp (empty Noise, empty ReqBodyNoise,
-// empty keployPIIFields) MUST NOT disable MySQL ShapeBucketIndex, BodyKeyIndex,
-// or writeUUIDRepeatBuilder, while genuinely request-masked mocks (Noise or
+// TestMySQL_BareKeployPIIStamp_QuickPathsStayOn verifies that a bare
+// Spec.Metadata["keployPII"] stamp (empty Noise, empty ReqBodyNoise, empty
+// keployPIIFields) does NOT disable MySQL ShapeBucketIndex, BodyKeyIndex, or
+// writeUUIDRepeatBuilder, while genuinely request-masked mocks (Noise or
 // keployPIIFields) remain Undecided / Marked.
-func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
+func TestMySQL_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-	windows, pauseAt := audit21Windows(t0)
+	windows, pauseAt := spTestWindows(t0)
 
 	// 1. shape_bucket_300_bare_pii
 	t.Run("shape_bucket_300_bare_pii", func(t *testing.T) {
-		const prepSQL = "SELECT val FROM audit21_orders WHERE cust = ? AND reqid = ?"
+		const prepSQL = "SELECT val FROM sp_orders WHERE cust = ? AND reqid = ?"
 		const nRecs = 300
 		const nCust = 10
 
@@ -240,9 +304,9 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 			out := make([]*models.Mock, 0, nRecs)
 			for i := 0; i < nRecs; i++ {
 				cust := fmt.Sprintf("cust-%02d", i%nCust)
-				reqID := audit21UUID(200000 + i)
+				reqID := spDeterministicUUID(200000 + i)
 				ts := pauseAt[i%len(pauseAt)].Add(time.Duration(i) * time.Millisecond)
-				m := audit21ExecMock(
+				m := spExecMock(
 					fmt.Sprintf("sb-%03d", i),
 					prepSQL,
 					[]mysql.Parameter{
@@ -254,7 +318,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 					int64(i+1),
 				)
 				if bareStamp {
-					m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+					m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 				}
 				out = append(out, m)
 			}
@@ -269,40 +333,31 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 		runMode := func(t *testing.T, openTest, bareStamp bool) outcome {
 			t.Helper()
 			recs := buildRecs(bareStamp)
-			// budgetBytes=1 forces off-heap disk cohort so undecided fallback walks
-			// are immediately caught by diskLoads and ShapeBucketSlowPathCalls.
-			mm, diskLoads, shapeIndexScans := setupAudit21Env(t, recs, windows, t0, liveNow, openTest, 1)
+			mm, diskLoads, shapeIndexScans := setupStampParityEnv(t, recs, windows, t0, liveNow, openTest, 1)
 
-			primeReq, primeDC := audit21ExecLive(prepSQL, []mysql.Parameter{
+			primeReq, primeDC := spExecLive(prepSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-prime-unrec"},
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(990000)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(990000)},
 			})
-			unrecReq, unrecDC := audit21ExecLive(prepSQL, []mysql.Parameter{
+			unrecReq, unrecDC := spExecLive(prepSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-999"},
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(999999)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(999999)},
 			})
-			recReq, recDC := audit21ExecLive(prepSQL, []mysql.Parameter{
+			recReq, recDC := spExecLive(prepSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-00"},
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(200000)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(200000)},
 			})
 
 			qBefore := replayer.MySQLShapeBucketQueryCallsForTest()
 			slowBefore := replayer.MySQLShapeBucketSlowPathCallsForTest()
 
-			// Call 1 primes the ShapeBucketIndex once on an unrecorded customer.
-			// When !Undecided, ShapeBucketIndex streams the 300 recordings once and
-			// returns NeverRecorded with 0 candidate hydrations (total loads <= nRecs).
-			// When bare keployPII wrongly sets Undecided=true, it hydrates undecided
-			// candidates on top of the 300-mock build scan (loads > nRecs).
 			loadsBeforePrime := diskLoads.Load()
 			if resp, ok, _, err := replayer.MatchForTest(ctx, logger, primeReq, mm, primeDC); err != nil || ok {
 				t.Fatalf("open=%v bareStamp=%v prime unrecorded want refused, got ok=%v row=%q err=%v",
-					openTest, bareStamp, ok, audit21RowCol0(resp), err)
+					openTest, bareStamp, ok, spRowCol0(resp), err)
 			}
 			loadsPrime := diskLoads.Load() - loadsBeforePrime
 
-			// Call 2: unrecorded customer after prime must refuse via ShapeBucketIndex
-			// in 0 disk reads and 0 slow-path calls.
 			loadsBeforeUnrec := diskLoads.Load()
 			_, okUnrec, _, errUnrec := replayer.MatchForTest(ctx, logger, unrecReq, mm, unrecDC)
 			readsUnrec := diskLoads.Load() - loadsBeforeUnrec
@@ -310,7 +365,6 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 				t.Fatalf("open=%v bareStamp=%v unrecorded err: %v", openTest, bareStamp, errUnrec)
 			}
 
-			// Call 3: recorded customer must be served identically.
 			loadsBeforeRec := diskLoads.Load()
 			respRec, okRec, missRec, errRec := replayer.MatchForTest(ctx, logger, recReq, mm, recDC)
 			readsRec := diskLoads.Load() - loadsBeforeRec
@@ -331,11 +385,11 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 				t.Fatalf("open=%v bareStamp=%v: ShapeBucketSlowPathCalls delta=%d, want 0", openTest, bareStamp, slowDelta)
 			}
 			if loadsPrime > nRecs {
-				t.Fatalf("open=%v bareStamp=%v: prime unrecorded customer loaded %d recordings (want <= %d build-only with 0 undecided hydrations; bare keployPII stamp set Undecided=true)",
+				t.Fatalf("open=%v bareStamp=%v: prime unrecorded customer loaded %d recordings (want <= %d build-only with 0 undecided hydrations)",
 					openTest, bareStamp, loadsPrime, nRecs)
 			}
 			if readsUnrec != 0 {
-				t.Fatalf("open=%v bareStamp=%v: unrecorded customer read %d recordings from disk after index build, want 0 (bare stamp forced Undecided/walk)",
+				t.Fatalf("open=%v bareStamp=%v: unrecorded customer read %d recordings from disk after index build, want 0",
 					openTest, bareStamp, readsUnrec)
 			}
 			if readsRec > 64 {
@@ -344,7 +398,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 			}
 			return outcome{
 				recOK:   okRec,
-				recVal:  audit21RowCol0(respRec),
+				recVal:  spRowCol0(respRec),
 				unrecOK: okUnrec,
 			}
 		}
@@ -372,7 +426,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 
 	// 2. body_key_300_bare_pii
 	t.Run("body_key_300_bare_pii", func(t *testing.T) {
-		const prepSQL = "SELECT value FROM audit21_json_reads WHERE JSON_CONTAINS(?, tag) LIMIT 1"
+		const prepSQL = "SELECT value FROM sp_json_reads WHERE JSON_CONTAINS(?, tag) LIMIT 1"
 		const nRecs = 300
 		const recDay = "2026-12-28"
 		const liveDay = "2026-12-29"
@@ -382,10 +436,10 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 			for i := 0; i < nRecs; i++ {
 				body := fmt.Sprintf(
 					`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"status","op":"eq","value":"open"}]}`,
-					audit21UUID(300000+i), recDay,
+					spDeterministicUUID(300000+i), recDay,
 				)
 				ts := pauseAt[i%len(pauseAt)].Add(time.Duration(i) * time.Millisecond)
-				m := audit21ExecMock(
+				m := spExecMock(
 					fmt.Sprintf("bk-%03d", i),
 					prepSQL,
 					[]mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: body}},
@@ -394,7 +448,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 					int64(i+1),
 				)
 				if bareStamp {
-					m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+					m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 				}
 				out = append(out, m)
 			}
@@ -409,28 +463,28 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 		runMode := func(t *testing.T, openTest, bareStamp bool) outcome {
 			t.Helper()
 			recs := buildRecs(bareStamp)
-			mm, diskLoads, shapeIndexScans := setupAudit21Env(t, recs, windows, t0, liveNow, openTest, 1)
+			mm, diskLoads, shapeIndexScans := setupStampParityEnv(t, recs, windows, t0, liveNow, openTest, 1)
 
 			primeBody := fmt.Sprintf(
 				`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"status","op":"eq","value":"open"}]}`,
-				audit21UUID(910000), liveDay,
+				spDeterministicUUID(910000), liveDay,
 			)
 			recBody := fmt.Sprintf(
 				`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"status","op":"eq","value":"open"}]}`,
-				audit21UUID(910001), liveDay,
+				spDeterministicUUID(910001), liveDay,
 			)
 			unrecBody := fmt.Sprintf(
 				`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"status","op":"eq","value":"closed"}]}`,
-				audit21UUID(920000), liveDay,
+				spDeterministicUUID(920000), liveDay,
 			)
-			primeReq, primeDC := audit21ExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: primeBody}})
-			recReq, recDC := audit21ExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: recBody}})
-			unrecReq, unrecDC := audit21ExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: unrecBody}})
+			primeReq, primeDC := spExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: primeBody}})
+			recReq, recDC := spExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: recBody}})
+			unrecReq, unrecDC := spExecLive(prepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: unrecBody}})
 
 			b0, h0, _, fb0, _ := replayer.MySQLBodyKeyStatsForTest()
-			if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, primeReq, mm, primeDC); err != nil || !ok || audit21RowCol0(resp) != "own-open" {
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, logger, primeReq, mm, primeDC); err != nil || !ok || spRowCol0(resp) != "own-open" {
 				t.Fatalf("open=%v bareStamp=%v prime JSON call failed: ok=%v row=%q err=%v miss=%s",
-					openTest, bareStamp, ok, audit21RowCol0(resp), err, miss)
+					openTest, bareStamp, ok, spRowCol0(resp), err, miss)
 			}
 
 			loadsBeforeRec := diskLoads.Load()
@@ -452,10 +506,10 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 				t.Fatalf("open=%v bareStamp=%v: BodyKey builds delta=%d, want 1", openTest, bareStamp, b1-b0)
 			}
 			if h1-h0 <= 0 {
-				t.Fatalf("open=%v bareStamp=%v: BodyKey KeyHits delta=%d, want > 0 (bare stamp forced Marked overflow/fallback)", openTest, bareStamp, h1-h0)
+				t.Fatalf("open=%v bareStamp=%v: BodyKey KeyHits delta=%d, want > 0", openTest, bareStamp, h1-h0)
 			}
 			if fb1-fb0 != 0 {
-				t.Fatalf("open=%v bareStamp=%v: BodyKey FallbackCalls delta=%d, want 0 (bare stamp forced Marked fallback)", openTest, bareStamp, fb1-fb0)
+				t.Fatalf("open=%v bareStamp=%v: BodyKey FallbackCalls delta=%d, want 0", openTest, bareStamp, fb1-fb0)
 			}
 			if scans := shapeIndexScans.Load(); scans > 1 {
 				t.Fatalf("open=%v bareStamp=%v: shapeIndexScans=%d, want <= 1", openTest, bareStamp, scans)
@@ -468,7 +522,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 			}
 			return outcome{
 				recOK:   okRec,
-				recVal:  audit21RowCol0(respRec),
+				recVal:  spRowCol0(respRec),
 				unrecOK: okUnrec,
 			}
 		}
@@ -496,27 +550,27 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 
 	// 3. write_uuid_repeat_300_bare_pii
 	t.Run("write_uuid_repeat_300_bare_pii", func(t *testing.T) {
-		const prepSQL = "INSERT INTO audit21_orders_log(cust, reqid) VALUES (?, ?)"
+		const prepSQL = "INSERT INTO sp_orders_log(cust, reqid) VALUES (?, ?)"
 		const nRecs = 300
-		recCust := audit21UUID(400001)
+		recCust := spDeterministicUUID(400001)
 
 		buildRecs := func(bareStamp bool) []*models.Mock {
 			out := make([]*models.Mock, 0, nRecs)
 			for i := 0; i < nRecs; i++ {
 				ts := pauseAt[i%len(pauseAt)].Add(time.Duration(i) * time.Millisecond)
-				m := audit21ExecMock(
+				m := spExecMock(
 					fmt.Sprintf("wr-%03d", i),
 					prepSQL,
 					[]mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: recCust},
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(500000 + i)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(500000 + i)},
 					},
-					nil, // bare OK packet
+					nil,
 					ts,
 					int64(i+1),
 				)
 				if bareStamp {
-					m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+					m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 				}
 				out = append(out, m)
 			}
@@ -530,15 +584,15 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 		runMode := func(t *testing.T, openTest, bareStamp bool) outcome {
 			t.Helper()
 			recs := buildRecs(bareStamp)
-			mm, _, _ := setupAudit21Env(t, recs, windows, t0, liveNow, openTest, 64<<20)
+			mm, _, _ := setupStampParityEnv(t, recs, windows, t0, liveNow, openTest, 64<<20)
 
-			newCustReq, newCustDC := audit21ExecLive(prepSQL, []mysql.Parameter{
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(980001)},
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(980002)},
+			newCustReq, newCustDC := spExecLive(prepSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(980001)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(980002)},
 			})
-			recCustReq, recCustDC := audit21ExecLive(prepSQL, []mysql.Parameter{
+			recCustReq, recCustDC := spExecLive(prepSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: recCust},
-				{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(990001)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(990001)},
 			})
 
 			respNew, okNew, _, errNew := replayer.MatchForTest(ctx, logger, newCustReq, mm, newCustDC)
@@ -574,7 +628,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 				}
 				stamped := runMode(t, openTest, true)
 				if stamped.newCustOK {
-					t.Fatalf("%s bare-stamp: brand-new cust UUID write was CONFIRMED (writeUUIDRepeatBuilder disabled by bare keployPII stamp!), want refused", mode)
+					t.Fatalf("%s bare-stamp: brand-new cust UUID write was CONFIRMED, want refused", mode)
 				}
 				if stamped != clean {
 					t.Fatalf("%s bare-stamp vs unstamped mismatch: stamped=%+v clean=%+v", mode, stamped, clean)
@@ -583,18 +637,17 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 		}
 	})
 
-	// 4. real_masked_fields_still_undecided (negative control — must PASS both
-	//    on unmodified fd00bdea44 AND after switching to HasMaskedValues /
-	//    request-side masking).
+	// 4. real_masked_fields_still_undecided (negative control: genuinely
+	// request-masked recordings remain Undecided / Marked).
 	t.Run("real_masked_fields_still_undecided", func(t *testing.T) {
-		const jsonSQL = "SELECT val FROM audit21_neg_json WHERE JSON_CONTAINS(payload, ?) LIMIT 1"
-		const writeSQL = "INSERT INTO audit21_neg_write(customer_id, note) VALUES (?, ?)"
+		const jsonSQL = "SELECT val FROM sp_neg_json WHERE JSON_CONTAINS(payload, ?) LIMIT 1"
+		const writeSQL = "INSERT INTO sp_neg_write(customer_id, note) VALUES (?, ?)"
 		const fakeEmail = "redacted@example.invalid"
 
 		cases := []struct {
 			name         string
 			apply        func(m *models.Mock)
-			checkWriteOk bool // true when Noise regex allows live replacement without external remasker
+			checkWriteOk bool
 		}{
 			{
 				name: "request_noise_pattern",
@@ -606,7 +659,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 			{
 				name: "keployPII_with_request_keployPIIFields",
 				apply: func(m *models.Mock) {
-					m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+					m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 					m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: body.email"
 				},
 			},
@@ -620,15 +673,13 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				// (a) 300 compound JSON reads with real request-side mask -> BodyKey
-				//     MUST still mark them Marked=true (overflowing 256 -> FallbackCalls > 0, KeyHits == 0).
 				recs := make([]*models.Mock, 0, 300)
 				for i := 0; i < 300; i++ {
 					body := fmt.Sprintf(
 						`{"request_id":"%s","email":"%s","filters":[{"field":"status","op":"eq","value":"open"}]}`,
-						audit21UUID(600000+i), fakeEmail,
+						spDeterministicUUID(600000+i), fakeEmail,
 					)
-					m := audit21ExecMock(
+					m := spExecMock(
 						fmt.Sprintf("neg-bk-%03d", i),
 						jsonSQL,
 						[]mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: body}},
@@ -639,13 +690,13 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 					tc.apply(m)
 					recs = append(recs, m)
 				}
-				mm, diskLoads, _ := setupAudit21Env(t, recs, windows, t0, liveNow, false, 1)
+				mm, diskLoads, _ := setupStampParityEnv(t, recs, windows, t0, liveNow, false, 1)
 
 				liveBody := fmt.Sprintf(
 					`{"request_id":"%s","email":"%s","filters":[{"field":"status","op":"eq","value":"open"}]}`,
-					audit21UUID(950000), fakeEmail,
+					spDeterministicUUID(950000), fakeEmail,
 				)
-				liveReq, liveDC := audit21ExecLive(jsonSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: liveBody}})
+				liveReq, liveDC := spExecLive(jsonSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: liveBody}})
 				b0, h0, _, _, _ := replayer.MySQLBodyKeyStatsForTest()
 				loadsBefore := diskLoads.Load()
 				_, _, _, err := replayer.MatchForTest(ctx, logger, liveReq, mm, liveDC)
@@ -661,23 +712,17 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 					t.Fatalf("%s: real request-masked mocks must stay Marked=true (want KeyHits==0, got hits=%d)",
 						tc.name, h1-h0)
 				}
-
-				// (b) ShapeBucket undecided check: real request-masked mocks must hydrate
-				//     undecided candidates on top of the 300-mock build scan (loads > 300),
-				//     proving Undecided=true (never 0-hydration NeverRecorded).
 				if loadsCall1 <= 300 {
 					t.Fatalf("%s: real request-masked mocks must stay Undecided=true (got %d total disk loads on call 1, want > 300)",
 						tc.name, loadsCall1)
 				}
 
-				// (c) Masked write peer check (Noise): cust2 recorded with request-side fake
-				//     must still be answered when live sends an unmasked value.
 				if tc.checkWriteOk {
-					cust1 := audit21UUID(650001)
-					cust2 := audit21UUID(650002)
+					cust1 := spDeterministicUUID(650001)
+					cust2 := spDeterministicUUID(650002)
 					wMocks := make([]*models.Mock, 0, 21)
 					for i := 0; i < 20; i++ {
-						wMocks = append(wMocks, audit21ExecMock(
+						wMocks = append(wMocks, spExecMock(
 							fmt.Sprintf("neg-w-%02d", i),
 							writeSQL,
 							[]mysql.Parameter{
@@ -689,7 +734,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 							int64(i+1),
 						))
 					}
-					mPeer := audit21ExecMock(
+					mPeer := spExecMock(
 						"neg-w-cust2",
 						writeSQL,
 						[]mysql.Parameter{
@@ -703,8 +748,8 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 					tc.apply(mPeer)
 					wMocks = append(wMocks, mPeer)
 
-					wMM, _, _ := setupAudit21Env(t, wMocks, windows, t0, liveNow, false, 64<<20)
-					wReq, wDC := audit21ExecLive(writeSQL, []mysql.Parameter{
+					wMM, _, _ := setupStampParityEnv(t, wMocks, windows, t0, liveNow, false, 64<<20)
+					wReq, wDC := spExecLive(writeSQL, []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: cust2},
 						{Type: uint16(mysql.FieldTypeVarString), Value: "alice@real-customer.org"},
 					})
@@ -718,111 +763,168 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 	})
 }
 
-// TestMySQL_Q17_StampParity_RandomCalls verifies INBOX 05:03 #3 (AUDIT 22 —
-// Q17 STAMP PARITY): the exact same seeded random calls (reads, writes,
-// heartbeats, recorded customer, never-recorded customer, moved date, new
-// pod/host name, app-made key, shape recorded once) against the same >256
-// recording pool under THREE metadata modes:
+// TestMySQL_StampParity_RandomCalls verifies parity of verdicts and served
+// recordings across seeded random calls (COM_STMT_EXECUTE reads/writes,
+// COM_QUERY reads, JSON reads, heartbeats, recorded & never-recorded
+// customers, moved dates, new pod/host names, app-made keys, and shapes
+// recorded once) over a >256 off-heap pool under all metadata/masking modes:
 //
-//	(i)   without stamp (clean recordings),
-//	(ii)  with the bare keployPII stamp only,
-//	(iii) with a masked field ONLY in the answer (fake email in response packet,
-//	      keployPII + keployPIIFields="email: mysql.email" + anchored Noise on
-//	      the response fake, while request bytes contain zero masked values),
+//	(i)   unstamped clean recordings,
+//	(ii)  bare keployPII stamp only,
+//	(iii) answer-only masked (keployPII+keployPIIFields+keployPIINoise,
+//	      keployRedaction answer-only, and secret-redactor response-only Noise),
+//	(iv)  real masked request values (masked email on reads + masked bcrypt
+//	      password_hash on writes),
 //
 // across BOTH between-tests and open-test states AND BOTH 1 caller and 200
-// concurrent callers:
-//   - verdict AND served recording name are IDENTICAL across (i), (ii), (iii),
-//   - never-recorded customer is REFUSED in all three modes,
-//   - quick path stays ON (builds == 1, KeyHits > 0, 0 BodyKey fallbacks, 0 slow-path walks).
-func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
+// concurrent callers (off-heap budgetBytes=1).
+func TestMySQL_StampParity_RandomCalls(t *testing.T) {
 	withoutViewVerify(t)
 	ctx := context.Background()
 	logger := zap.NewNop()
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
-	windows, pauseAt := audit21Windows(t0)
+	windows, pauseAt := spTestWindows(t0)
 
 	const (
-		sqlReadPlain  = "SELECT rec, email FROM q17_orders WHERE cust = ? AND reqid = ?"
-		sqlReadJSON   = "SELECT rec, email FROM q17_json_reads WHERE JSON_CONTAINS(?, tag) LIMIT 1"
-		sqlReadOnce   = "SELECT rec, email FROM q17_once_read WHERE cust = ? AND made < ?"
-		sqlWriteRep   = "INSERT INTO q17_write_rep(customer_id, order_id, made) VALUES (?, ?, ?)"
-		sqlWriteAppID = "INSERT INTO q17_write_appid(event_id, made) VALUES (?, ?)"
-		sqlWritePod   = "UPDATE q17_heartbeats SET pod_name = ?, updated_at = ? WHERE service = ?"
-		sqlWriteOnce  = "INSERT INTO q17_once_write(id, made) VALUES (?, ?)"
+		sqlReadPlain  = "SELECT rec, email FROM sp_p_orders WHERE cust = ? AND reqid = ? AND email = ?"
+		sqlReadJSON   = "SELECT rec, email FROM sp_p_json_reads WHERE JSON_CONTAINS(?, tag) LIMIT 1"
+		sqlReadOnce   = "SELECT rec, email FROM sp_p_once_read WHERE cust = ? AND made < ?"
+		sqlWriteRep   = "INSERT INTO sp_p_write_rep(customer_id, order_id, made, password_hash) VALUES (?, ?, ?, ?)"
+		sqlWriteAppID = "INSERT INTO sp_p_write_appid(event_id, made, password_hash) VALUES (?, ?, ?)"
+		sqlWritePod   = "UPDATE sp_p_heartbeats SET pod_name = ?, updated_at = ? WHERE service = ?"
+		sqlWriteOnce  = "INSERT INTO sp_p_once_write(id, made) VALUES (?, ?)"
 
 		recDay          = "2026-12-28"
 		liveDay         = "2026-12-29"
 		cleanEmail      = "alice@example.com"
-		maskedRespEmail = "redacted@example.invalid"
+		maskedEmail     = "redacted@example.invalid"
+		cleanHash       = "$2b$10$PLAINBCRYPTHASHVALUE0000000000000000000000000000000000"
+		maskedHash      = "$2b$10$REDACTEDBCRYPTHASHVALUE000000000000000000000000000000"
+		maskedRespToken = "Bearer REDACTED_SECRET_TOKEN_0001"
 		// 6 customers x 50 recs = 300: 50 > 32 (GiantBucket -> BodyKeyIndex) and
-		// 50 <= 64 (bodyKeySmallBucketCap -> inline bucket, 0 non-uniform fallback).
+		// 50 <= 64 (small-bucket inline cap, 0 non-uniform fallback).
 		nCust = 6
 	)
 
-	recWriteCust := audit21UUID(610001)
-	onceReadCust := audit21UUID(610002)
+	recWriteCust := spDeterministicUUID(610001)
+	onceReadCust := spDeterministicUUID(610002)
 
 	type stampMode int
 	const (
 		modeUnstamped stampMode = iota
 		modeBareStamp
 		modeAnswerOnlyMask
+		modeRedactionAnswerOnly
 		modeSecretNoiseNonRequest
+		modeRealRequestMask
+		modeCount
 	)
-	modeNames := [...]string{"unstamped", "bare_pii_stamp", "answer_only_masked", "secret_noise_non_request"}
+	modeNames := [modeCount]string{
+		"unstamped",
+		"bare_pii_stamp",
+		"answer_only_pii",
+		"answer_only_redaction",
+		"secret_noise_non_request",
+		"real_request_masked",
+	}
 
-	buildPool := func(sm stampMode) []*models.Mock {
+	buildPool := func(t *testing.T, sm stampMode) []*models.Mock {
+		t.Helper()
 		var mocks []*models.Mock
 		seq := int64(1)
-		applyMode := func(m *models.Mock, isRead bool) {
+		applyMode := func(m *models.Mock, isRead, reqMasked bool) {
 			switch sm {
 			case modeUnstamped:
 			case modeBareStamp:
-				m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+				m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 			case modeAnswerOnlyMask:
-				m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
+				m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
 				if isRead {
 					m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: mysql.email"
 					m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
-					m.Noise = []string{"^redacted@example\\.invalid$"}
+					m.Noise = []string{`^redacted@example\.invalid$`}
+				}
+			case modeRedactionAnswerOnly:
+				if isRead {
+					m.Spec.Metadata[mocknoise.RedactionMetadataKey] = "v1"
+					m.Noise = []string{`^redacted@example\.invalid$`}
 				}
 			case modeSecretNoiseNonRequest:
-				// Default secret redactor (INBOX 05:08 #5 / 05:12 #1): anchored
-				// Noise pattern only (no keployPII / keployRedaction), where the
-				// redacted secret is in the answer and not in the SQL request.
 				if isRead {
-					m.Noise = []string{"^Bearer REDACTED_SECRET_TOKEN_0001$"}
+					m.Noise = []string{`^Bearer REDACTED_SECRET_TOKEN_0001$`}
+				}
+			case modeRealRequestMask:
+				m.Spec.Metadata[mocknoise.PIIMetadataKey] = barePIIStampValue
+				if reqMasked && isRead {
+					m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: mysql.email"
+					m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
+					m.Noise = []string{`^redacted@example\.invalid$`}
+				} else if reqMasked && !isRead {
+					m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "password: mysql.password"
+					m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
+					m.Noise = []string{`^\$2b\$10\$REDACTEDBCRYPTHASHVALUE000000000000000000000000000000$`}
 				}
 			}
-		}
-		emailVal := cleanEmail
-		switch sm {
-		case modeAnswerOnlyMask:
-			emailVal = maskedRespEmail
-		case modeSecretNoiseNonRequest:
-			emailVal = "Bearer REDACTED_SECRET_TOKEN_0001"
+			wantReqMask := sm == modeRealRequestMask && reqMasked
+			if got := mocknoise.HasMaskedRequestValues(m); got != wantReqMask {
+				t.Fatalf("mode=%s mock=%s: HasMaskedRequestValues=%v, want %v", modeNames[sm], m.Name, got, wantReqMask)
+			}
 		}
 
-		// 300 plain ShapeBucket reads (3 repeating customers x 100)
+		respEmailVal := cleanEmail
+		switch sm {
+		case modeAnswerOnlyMask, modeRedactionAnswerOnly:
+			respEmailVal = maskedEmail
+		case modeSecretNoiseNonRequest:
+			respEmailVal = maskedRespToken
+		}
+		reqEmailVal := cleanEmail
+		reqHashVal := cleanHash
+		if sm == modeRealRequestMask {
+			reqEmailVal = maskedEmail
+			reqHashVal = maskedHash
+		}
+
+		// 300 plain COM_STMT_EXECUTE reads (6 repeating customers x 50)
 		for i := 0; i < 300; i++ {
 			ci := i % nCust
-			name := fmt.Sprintf("q17-plain-c%d-%03d", ci, i)
+			name := fmt.Sprintf("sp-plain-c%d-%03d", ci, i)
 			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
-			m := audit21ExecMock(
+			m := spExecMock(
 				name, sqlReadPlain,
 				[]mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("cust-%02d", ci)},
-					{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(710000 + i)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(710000 + i)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqEmailVal},
 				},
 				[]mysql.ColumnEntry{
 					{Name: "rec", Value: name},
-					{Name: "email", Value: emailVal},
+					{Name: "email", Value: respEmailVal},
 				},
 				ts, seq,
 			)
-			applyMode(m, true)
+			applyMode(m, true, true)
+			mocks = append(mocks, m)
+			seq++
+		}
+
+		// 300 plain COM_QUERY reads (6 repeating customers x 50)
+		for i := 0; i < 300; i++ {
+			ci := i % nCust
+			name := fmt.Sprintf("sp-qplain-c%d-%03d", ci, i)
+			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
+			qSQL := fmt.Sprintf("SELECT rec, email FROM sp_q_orders WHERE cust = 'cust-%02d' AND reqid = '%s' AND email = '%s'",
+				ci, spDeterministicUUID(715000+i), reqEmailVal)
+			m := spQueryMock(
+				name, qSQL,
+				[]mysql.ColumnEntry{
+					{Name: "rec", Value: name},
+					{Name: "email", Value: respEmailVal},
+				},
+				ts, seq,
+			)
+			applyMode(m, true, true)
 			mocks = append(mocks, m)
 			seq++
 		}
@@ -830,32 +932,32 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		// 300 compound JSON BodyKey reads (6 repeating customers x 50)
 		for i := 0; i < 300; i++ {
 			ci := i % nCust
-			name := fmt.Sprintf("q17-json-c%d-%03d", ci, i)
+			name := fmt.Sprintf("sp-json-c%d-%03d", ci, i)
 			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
 			body := fmt.Sprintf(
-				`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-%02d"}]}`,
-				audit21UUID(720000+i), recDay, ci,
+				`{"request_id":"%s","customer":"%s","email":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-%02d"}]}`,
+				spDeterministicUUID(720000+i), spDeterministicUUID(700000+ci), reqEmailVal, recDay, ci,
 			)
-			m := audit21ExecMock(
+			m := spExecMock(
 				name, sqlReadJSON,
 				[]mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeVarString), Value: body},
 				},
 				[]mysql.ColumnEntry{
-					{Name: "rec", Value: fmt.Sprintf("q17-json-c%d", ci)},
-					{Name: "email", Value: emailVal},
+					{Name: "rec", Value: fmt.Sprintf("sp-json-c%d", ci)},
+					{Name: "email", Value: respEmailVal},
 				},
 				ts, seq,
 			)
-			applyMode(m, true)
+			applyMode(m, true, true)
 			mocks = append(mocks, m)
 			seq++
 		}
 
 		// Shape recorded ONCE (read)
 		{
-			name := "q17-read-once"
-			m := audit21ExecMock(
+			name := "sp-read-once"
+			m := spExecMock(
 				name, sqlReadOnce,
 				[]mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeVarString), Value: onceReadCust},
@@ -863,55 +965,57 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				},
 				[]mysql.ColumnEntry{
 					{Name: "rec", Value: name},
-					{Name: "email", Value: emailVal},
+					{Name: "email", Value: respEmailVal},
 				},
 				pauseAt[0].Add(time.Duration(seq)*time.Millisecond), seq,
 			)
-			applyMode(m, true)
+			applyMode(m, true, false)
 			mocks = append(mocks, m)
 			seq++
 		}
 
 		// 300 bare-OK repeating-customer writes (writeUUIDRepeat > 256)
 		for i := 0; i < 300; i++ {
-			name := fmt.Sprintf("q17-wrep-%03d", i)
+			name := fmt.Sprintf("sp-wrep-%03d", i)
 			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
-			m := audit21ExecMock(
+			m := spExecMock(
 				name, sqlWriteRep,
 				[]mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeVarString), Value: recWriteCust},
-					{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(740000 + i)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(740000 + i)},
 					{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqHashVal},
 				},
 				nil, ts, seq,
 			)
-			applyMode(m, false)
+			applyMode(m, false, true)
 			mocks = append(mocks, m)
 			seq++
 		}
 
 		// 40 app-made distinct-UUID writes
 		for i := 0; i < 40; i++ {
-			name := fmt.Sprintf("q17-wapp-%02d", i)
+			name := fmt.Sprintf("sp-wapp-%02d", i)
 			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
-			m := audit21ExecMock(
+			m := spExecMock(
 				name, sqlWriteAppID,
 				[]mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(750000 + i)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(750000 + i)},
 					{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqHashVal},
 				},
 				nil, ts, seq,
 			)
-			applyMode(m, false)
+			applyMode(m, false, true)
 			mocks = append(mocks, m)
 			seq++
 		}
 
 		// 4 heartbeat writes with distinct pod/host names
 		for i := 0; i < 4; i++ {
-			name := fmt.Sprintf("q17-pod-%d", i)
+			name := fmt.Sprintf("sp-pod-%d", i)
 			ts := pauseAt[i%len(pauseAt)].Add(time.Duration(seq) * time.Millisecond)
-			m := audit21ExecMock(
+			m := spExecMock(
 				name, sqlWritePod,
 				[]mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("api-pod-rec-%d", i)},
@@ -920,23 +1024,23 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				},
 				nil, ts, seq,
 			)
-			applyMode(m, false)
+			applyMode(m, false, false)
 			mocks = append(mocks, m)
 			seq++
 		}
 
 		// Shape recorded ONCE (write)
 		{
-			name := "q17-write-once"
-			m := audit21ExecMock(
+			name := "sp-write-once"
+			m := spExecMock(
 				name, sqlWriteOnce,
 				[]mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(760001)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(760001)},
 					{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
 				},
 				nil, pauseAt[0].Add(time.Duration(seq)*time.Millisecond), seq,
 			)
-			applyMode(m, false)
+			applyMode(m, false, false)
 			mocks = append(mocks, m)
 		}
 		return mocks
@@ -944,11 +1048,12 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 
 	type callSpec struct {
 		desc       string
+		isQuery    bool
 		sql        string
 		params     []mysql.Parameter
 		isRead     bool
 		isUnrec    bool
-		wantPrefix string // non-empty for recorded reads to verify no cross-customer row
+		wantPrefix string
 	}
 
 	makeCalls := func(seed int64, count int, concurrent bool) []callSpec {
@@ -957,11 +1062,9 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		emittedReadOnce := false
 		emittedWriteOnce := false
 		for step := 0; step < count; step++ {
-			kind := rng.Intn(9)
-			// In a concurrent 200-caller open-test burst, shapes recorded ONCE
-			// are single-use: multiple concurrent callers racing for the same
-			// single mock would produce schedule-dependent winners. Emit each
-			// once per concurrent burst so parity across modes is deterministic.
+			kind := rng.Intn(11)
+			// Shapes recorded ONCE are single-use; deduplicate in concurrent
+			// bursts so parity across modes is 100% deterministic.
 			if concurrent && kind == 4 && emittedReadOnce {
 				kind = 0
 			}
@@ -969,7 +1072,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				kind = 0
 			}
 			switch kind {
-			case 0: // Plain read: recorded customer
+			case 0: // Plain COM_STMT_EXECUTE read: recorded customer
 				ci := rng.Intn(nCust)
 				recIdx := ci + nCust*(rng.Intn(10))
 				calls = append(calls, callSpec{
@@ -977,18 +1080,20 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 					sql:  sqlReadPlain,
 					params: []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("cust-%02d", ci)},
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(710000 + recIdx)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(710000 + recIdx)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: cleanEmail},
 					},
 					isRead:     true,
-					wantPrefix: fmt.Sprintf("q17-plain-c%d-", ci),
+					wantPrefix: fmt.Sprintf("sp-plain-c%d-", ci),
 				})
-			case 1: // Plain read: never-recorded customer -> refused
+			case 1: // Plain COM_STMT_EXECUTE read: never-recorded customer -> refused
 				calls = append(calls, callSpec{
 					desc: fmt.Sprintf("step%d_plain_read_unrec", step),
 					sql:  sqlReadPlain,
 					params: []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("cust-never-%03d", step)},
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(810000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(810000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: cleanEmail},
 					},
 					isRead:  true,
 					isUnrec: true,
@@ -996,8 +1101,8 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 			case 2: // JSON read: recorded tenant with fresh request_id + moved date
 				ci := rng.Intn(nCust)
 				body := fmt.Sprintf(
-					`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-%02d"}]}`,
-					audit21UUID(820000+step), liveDay, ci,
+					`{"request_id":"%s","customer":"%s","email":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-%02d"}]}`,
+					spDeterministicUUID(820000+step), spDeterministicUUID(700000+ci), cleanEmail, liveDay, ci,
 				)
 				calls = append(calls, callSpec{
 					desc: fmt.Sprintf("step%d_json_read_rec_c%d", step, ci),
@@ -1006,12 +1111,12 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 						{Type: uint16(mysql.FieldTypeVarString), Value: body},
 					},
 					isRead:     true,
-					wantPrefix: fmt.Sprintf("q17-json-c%d", ci),
+					wantPrefix: fmt.Sprintf("sp-json-c%d", ci),
 				})
 			case 3: // JSON read: never-recorded tenant -> refused
 				body := fmt.Sprintf(
-					`{"request_id":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-never-%03d"}]}`,
-					audit21UUID(840000+step), liveDay, step,
+					`{"request_id":"%s","customer":"%s","email":"%s","filters":[{"field":"created_at","op":"gte","value":"%s"},{"field":"tenant","op":"eq","value":"t-never-%03d"}]}`,
+					spDeterministicUUID(840000+step), spDeterministicUUID(845000+step), cleanEmail, liveDay, step,
 				)
 				calls = append(calls, callSpec{
 					desc: fmt.Sprintf("step%d_json_read_unrec", step),
@@ -1032,7 +1137,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 						{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
 					},
 					isRead:     true,
-					wantPrefix: "q17-read-once",
+					wantPrefix: "sp-read-once",
 				})
 			case 5: // Repeating-customer write: recorded customer + fresh order_id + moved date
 				calls = append(calls, callSpec{
@@ -1040,8 +1145,9 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 					sql:  sqlWriteRep,
 					params: []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: recWriteCust},
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(860000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(860000 + step)},
 						{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+						{Type: uint16(mysql.FieldTypeVarString), Value: cleanHash},
 					},
 				})
 			case 6: // Repeating-customer write: never-recorded customer -> refused
@@ -1049,9 +1155,10 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 					desc: fmt.Sprintf("step%d_write_rep_unrec", step),
 					sql:  sqlWriteRep,
 					params: []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(870000 + step)},
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(880000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(870000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(880000 + step)},
 						{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+						{Type: uint16(mysql.FieldTypeVarString), Value: cleanHash},
 					},
 					isUnrec: true,
 				})
@@ -1060,8 +1167,9 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 					desc: fmt.Sprintf("step%d_write_appid", step),
 					sql:  sqlWriteAppID,
 					params: []mysql.Parameter{
-						{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(890000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(890000 + step)},
 						{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+						{Type: uint16(mysql.FieldTypeVarString), Value: cleanHash},
 					},
 				})
 			case 8: // Heartbeat new pod/host name + moved date, or shape recorded ONCE write
@@ -1081,14 +1189,43 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 						desc: fmt.Sprintf("step%d_write_once", step),
 						sql:  sqlWriteOnce,
 						params: []mysql.Parameter{
-							{Type: uint16(mysql.FieldTypeVarString), Value: audit21UUID(900000 + step)},
+							{Type: uint16(mysql.FieldTypeVarString), Value: spDeterministicUUID(900000 + step)},
 							{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
 						},
 					})
 				}
+			case 9: // COM_QUERY read: recorded customer
+				ci := rng.Intn(nCust)
+				recIdx := ci + nCust*(rng.Intn(10))
+				qSQL := fmt.Sprintf("SELECT rec, email FROM sp_q_orders WHERE cust = 'cust-%02d' AND reqid = '%s' AND email = '%s'",
+					ci, spDeterministicUUID(715000+recIdx), cleanEmail)
+				calls = append(calls, callSpec{
+					desc:       fmt.Sprintf("step%d_query_read_rec_c%d", step, ci),
+					isQuery:    true,
+					sql:        qSQL,
+					isRead:     true,
+					wantPrefix: fmt.Sprintf("sp-qplain-c%d-", ci),
+				})
+			case 10: // COM_QUERY read: never-recorded customer -> refused
+				qSQL := fmt.Sprintf("SELECT rec, email FROM sp_q_orders WHERE cust = 'cust-never-%03d' AND reqid = '%s' AND email = '%s'",
+					step, spDeterministicUUID(815000+step), cleanEmail)
+				calls = append(calls, callSpec{
+					desc:    fmt.Sprintf("step%d_query_read_unrec", step),
+					isQuery: true,
+					sql:     qSQL,
+					isRead:  true,
+					isUnrec: true,
+				})
 			}
 		}
 		return calls
+	}
+
+	makeLive := func(c callSpec) (mysql.Request, *wire.DecodeContext) {
+		if c.isQuery {
+			return spQueryLive(c.sql)
+		}
+		return spExecLive(c.sql, c.params)
 	}
 
 	type callResult struct {
@@ -1105,21 +1242,21 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 
 	runSeq := func(t *testing.T, openTest bool, sm stampMode, calls []callSpec) ([]callResult, map[string]bool, runStats) {
 		t.Helper()
-		mocks := buildPool(sm)
-		mm, _, _ := setupAudit21Env(t, mocks, windows, t0, liveNow, openTest, 1)
+		mocks := buildPool(t, sm)
+		mm, _, _ := setupStampParityEnv(t, mocks, windows, t0, liveNow, openTest, 1)
 		slowBefore := replayer.MySQLShapeBucketSlowPathCallsForTest()
 		bkB0, bkH0, _, bkFB0, _ := replayer.MySQLBodyKeyStatsForTest()
 
 		out := make([]callResult, len(calls))
 		for i, cs := range calls {
-			req, dc := audit21ExecLive(cs.sql, cs.params)
+			req, dc := makeLive(cs)
 			resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
 			if err != nil {
 				t.Fatalf("mode=%s open=%v %s err: %v", modeNames[sm], openTest, cs.desc, err)
 			}
 			recName := ""
 			if ok && cs.isRead {
-				recName = audit21RowCol0(resp)
+				recName = spRowCol0(resp)
 			}
 			if cs.isUnrec && ok {
 				t.Errorf("mode=%s open=%v %s: never-recorded customer was ANSWERED (rec=%q), want REFUSED",
@@ -1146,8 +1283,9 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 
 	runConcurrent200 := func(t *testing.T, openTest bool, sm stampMode, calls []callSpec) ([]callResult, runStats) {
 		t.Helper()
-		mocks := buildPool(sm)
-		mm, _, _ := setupAudit21Env(t, mocks, windows, t0, liveNow, openTest, 64<<20)
+		mocks := buildPool(t, sm)
+		// Off-heap budgetBytes=1 exercises full disk-backed streaming under 200 concurrent callers.
+		mm, _, _ := setupStampParityEnv(t, mocks, windows, t0, liveNow, openTest, 1)
 		slowBefore := replayer.MySQLShapeBucketSlowPathCallsForTest()
 		bkB0, bkH0, _, bkFB0, _ := replayer.MySQLBodyKeyStatsForTest()
 
@@ -1160,7 +1298,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 			go func(idx int, c callSpec) {
 				defer wg.Done()
 				<-start
-				req, dc := audit21ExecLive(c.sql, c.params)
+				req, dc := makeLive(c)
 				resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
 				if err != nil {
 					errs[idx] = err
@@ -1168,7 +1306,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				}
 				recName := ""
 				if ok && c.isRead {
-					recName = audit21RowCol0(resp)
+					recName = spRowCol0(resp)
 				}
 				out[idx] = callResult{ok: ok, recName: recName, miss: miss}
 			}(i, cs)
@@ -1199,8 +1337,23 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		}
 	}
 
-	seqCalls := makeCalls(20261229, 64, false)
+	seqCalls := makeCalls(20261229, 72, false)
 	concCalls := makeCalls(20261230, 200, true)
+
+	allModes := []stampMode{
+		modeUnstamped,
+		modeBareStamp,
+		modeAnswerOnlyMask,
+		modeRedactionAnswerOnly,
+		modeSecretNoiseNonRequest,
+		modeRealRequestMask,
+	}
+	unmaskedReqModes := []stampMode{
+		modeBareStamp,
+		modeAnswerOnlyMask,
+		modeRedactionAnswerOnly,
+		modeSecretNoiseNonRequest,
+	}
 
 	for _, openTest := range []bool{false, true} {
 		state := "between"
@@ -1209,32 +1362,36 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		}
 
 		t.Run(state+"_1_caller", func(t *testing.T) {
-			var results [4][]callResult
-			var spents [4]map[string]bool
-			for _, sm := range []stampMode{modeUnstamped, modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
+			var results [modeCount][]callResult
+			var spents [modeCount]map[string]bool
+			for _, sm := range allModes {
 				res, spent, st := runSeq(t, openTest, sm, seqCalls)
 				results[sm] = res
 				spents[sm] = spent
 				if st.slowDelta != 0 {
 					t.Errorf("%s 1c mode=%s: ShapeBucket slowPath=%d, want 0", state, modeNames[sm], st.slowDelta)
 				}
-				if st.bkBuilds != 1 {
-					t.Errorf("%s 1c mode=%s: BodyKey builds=%d, want 1", state, modeNames[sm], st.bkBuilds)
-				}
-				if st.bkHits <= 0 {
-					t.Errorf("%s 1c mode=%s: BodyKey hits=%d, want > 0", state, modeNames[sm], st.bkHits)
-				}
-				if st.bkFB != 0 {
-					t.Errorf("%s 1c mode=%s: BodyKey fallbacks=%d, want 0", state, modeNames[sm], st.bkFB)
+				if sm != modeRealRequestMask {
+					if st.bkBuilds != 1 {
+						t.Errorf("%s 1c mode=%s: BodyKey builds=%d, want 1", state, modeNames[sm], st.bkBuilds)
+					}
+					if st.bkHits <= 0 {
+						t.Errorf("%s 1c mode=%s: BodyKey hits=%d, want > 0", state, modeNames[sm], st.bkHits)
+					}
+					if st.bkFB != 0 {
+						t.Errorf("%s 1c mode=%s: BodyKey fallbacks=%d, want 0", state, modeNames[sm], st.bkFB)
+					}
 				}
 			}
-			for _, sm := range []stampMode{modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
+			for _, sm := range append(append([]stampMode(nil), unmaskedReqModes...), modeRealRequestMask) {
 				for i, cs := range seqCalls {
 					if results[sm][i].ok != results[modeUnstamped][i].ok || results[sm][i].recName != results[modeUnstamped][i].recName {
 						t.Errorf("%s 1c %s parity mismatch (%s vs unstamped): got={ok:%v rec:%q} want={ok:%v rec:%q}",
 							state, cs.desc, modeNames[sm], results[sm][i].ok, results[sm][i].recName, results[modeUnstamped][i].ok, results[modeUnstamped][i].recName)
 					}
 				}
+			}
+			for _, sm := range unmaskedReqModes {
 				for name, wantSpent := range spents[modeUnstamped] {
 					if spents[sm][name] != wantSpent {
 						t.Errorf("%s 1c spent mismatch on %s (%s vs unstamped): got=%v want=%v",
@@ -1246,28 +1403,32 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		})
 
 		t.Run(state+"_200_callers", func(t *testing.T) {
-			var results [4][]callResult
-			for _, sm := range []stampMode{modeUnstamped, modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
+			var results [modeCount][]callResult
+			for _, sm := range allModes {
 				res, st := runConcurrent200(t, openTest, sm, concCalls)
 				results[sm] = res
 				if st.slowDelta != 0 {
 					t.Errorf("%s 200c mode=%s: ShapeBucket slowPath=%d, want 0", state, modeNames[sm], st.slowDelta)
 				}
-				if st.bkBuilds != 1 {
-					t.Errorf("%s 200c mode=%s: BodyKey builds=%d, want 1", state, modeNames[sm], st.bkBuilds)
-				}
-				if st.bkHits <= 0 {
-					t.Errorf("%s 200c mode=%s: BodyKey hits=%d, want > 0", state, modeNames[sm], st.bkHits)
-				}
-				if st.bkFB != 0 {
-					t.Errorf("%s 200c mode=%s: BodyKey fallbacks=%d, want 0", state, modeNames[sm], st.bkFB)
+				if sm != modeRealRequestMask {
+					if st.bkBuilds != 1 {
+						t.Errorf("%s 200c mode=%s: BodyKey builds=%d, want 1", state, modeNames[sm], st.bkBuilds)
+					}
+					if st.bkHits <= 0 {
+						t.Errorf("%s 200c mode=%s: BodyKey hits=%d, want > 0", state, modeNames[sm], st.bkHits)
+					}
+					if st.bkFB != 0 {
+						t.Errorf("%s 200c mode=%s: BodyKey fallbacks=%d, want 0", state, modeNames[sm], st.bkFB)
+					}
 				}
 			}
-			for _, sm := range []stampMode{modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
+			for _, sm := range append(append([]stampMode(nil), unmaskedReqModes...), modeRealRequestMask) {
 				for i, cs := range concCalls {
-					if results[sm][i].ok != results[modeUnstamped][i].ok {
-						t.Errorf("%s 200c %s verdict mismatch (%s vs unstamped): got ok=%v(miss=%q) want ok=%v(miss=%q)",
-							state, cs.desc, modeNames[sm], results[sm][i].ok, results[sm][i].miss, results[modeUnstamped][i].ok, results[modeUnstamped][i].miss)
+					if results[sm][i].ok != results[modeUnstamped][i].ok || results[sm][i].recName != results[modeUnstamped][i].recName {
+						t.Errorf("%s 200c %s parity mismatch (%s vs unstamped): got={ok:%v rec:%q miss:%q} want={ok:%v rec:%q miss:%q}",
+							state, cs.desc, modeNames[sm],
+							results[sm][i].ok, results[sm][i].recName, results[sm][i].miss,
+							results[modeUnstamped][i].ok, results[modeUnstamped][i].recName, results[modeUnstamped][i].miss)
 					}
 				}
 			}

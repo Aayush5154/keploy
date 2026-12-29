@@ -3502,7 +3502,7 @@ func mysqlMarkedExecFitsUnmarkedParamsAndClock(
 // non-date slot (or whole body/query) for req. Date-only marks already compare
 // every non-date field strictly and must not be stripped by unmarked-fit checks.
 func mysqlMockHasNonDateReqNoiseForReq(m *models.Mock, req mysql.Request, liveSQL string, decodeCtx *wire.DecodeContext) bool {
-	if m == nil || (len(m.Spec.ReqBodyNoise) == 0 && len(m.Noise) == 0) || req.Header == nil {
+	if m == nil || !mysqlMockHasRequestMaskOrNoise(m) || req.Header == nil {
 		return false
 	}
 	if liveSQL == "" {

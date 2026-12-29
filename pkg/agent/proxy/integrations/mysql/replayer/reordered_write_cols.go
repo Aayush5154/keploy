@@ -1316,7 +1316,7 @@ func pickReorderedMySQLWriteMockWithStop(
 			return false, dynamicval.VerdictDifferent, "", "", false, false
 		}
 
-		nc := util.NewNoiseChecker(m.Noise)
+		nc := mysqlRequestNoiseChecker(m)
 		opts := baseOpts
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		if candPin != nil {
@@ -2218,8 +2218,8 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 							}
 						}
 						if sameTpl {
-							if len(m.Noise) > 0 {
-								if fit, _ := queryMaskedLiteralsFit(recSQL, liveSQL, util.NewNoiseChecker(m.Noise)); !fit {
+							if nc := mysqlRequestNoiseChecker(m); nc != nil {
+								if fit, _ := queryMaskedLiteralsFit(recSQL, liveSQL, nc); !fit {
 									continue
 								}
 							}
@@ -3996,7 +3996,7 @@ func mysqlNoLaterExactInCands(
 }
 
 func mysqlHasAnyOutsideNoise(m *models.Mock, gate *strictGate) bool {
-	if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+	if mysqlMockHasRequestMaskOrNoise(m) {
 		return true
 	}
 	return gate != nil && (len(gate.userBodyNoise) > 0 || len(gate.shapeNoise()) > 0)

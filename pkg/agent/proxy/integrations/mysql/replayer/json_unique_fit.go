@@ -2763,7 +2763,7 @@ func pickExcusedMySQLMockWithOpts(
 							if m == nil || len(m.Spec.MySQLRequests) == 0 {
 								continue
 							}
-							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+							if mysqlMockHasRequestMaskOrNoise(m) {
 								allPlainIntOnly = false
 								break
 							}
@@ -2836,7 +2836,7 @@ func pickExcusedMySQLMockWithOpts(
 							if m == nil || len(m.Spec.MySQLRequests) == 0 {
 								continue
 							}
-							if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+							if mysqlMockHasRequestMaskOrNoise(m) {
 								allPlainIntOnly = false
 								break
 							}
@@ -3159,7 +3159,7 @@ func pickExcusedMySQLMockWithOpts(
 					continue
 				}
 				if tracker.diffLeaves > 0 {
-					markedNoise := gate.explicitNoiseAllowsMock(m)
+					markedNoise := gate.explicitNoiseAllowsMock(m) || tracker.sawMaskedLeaf
 					if !mysqlOutsideChangedAllowed(mockDb, m, dynamicval.VerdictAppMinted, tracker.outsideGuardKind(), markedNoise, isWrite) {
 						continue
 					}

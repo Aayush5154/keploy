@@ -12,6 +12,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
@@ -2841,6 +2842,7 @@ type mysqlUnclearTracker struct {
 	sawShortUnrecognizedCode bool
 	sawClockAppMinted        bool
 	sawCorrelationAppMinted  bool
+	sawMaskedLeaf            bool
 	sawNonClockAppMinted     bool
 	nonClockAppMintedKind    dynamicval.Kind
 	diffLeaves               int
@@ -3098,12 +3100,38 @@ func newMySQLDynamicValVerdictEvaluatorWithTracker(ctx context.Context, baseOpts
 	return newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx, baseOpts, cand, names, attrNames, tracker, nil)
 }
 
+type mysqlMaskedLeafMatcher func(fieldName, recVal, liveVal string) bool
+
+func newMySQLMaskedLeafMatcher(m *models.Mock) mysqlMaskedLeafMatcher {
+	if !mysqlMockHasRequestMaskOrNoise(m) {
+		return nil
+	}
+	nc := mysqlRequestNoiseChecker(m)
+	mm := mocknoise.NewMaskedValueMatcher(m)
+	if nc == nil && mm == nil {
+		return nil
+	}
+	return func(fieldName, rv, lv string) bool {
+		if rv == "" || lv == "" || rv == lv {
+			return false
+		}
+		if nc != nil && nc.IsNoisy(rv) {
+			return maskedMySQLValueMatch(rv, lv)
+		}
+		if mm != nil && mm.Match(fieldName, rv, lv).Matched {
+			return true
+		}
+		return false
+	}
+}
+
 func newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx context.Context, baseOpts dynamicval.Options, cand *models.Mock, names sqlFieldNames, attrNames []string, tracker *mysqlUnclearTracker, rcLookup mysqlRandomCodeLookup) mysqlLeafEvaluator {
 	if cand == nil {
 		return nil
 	}
 	opts := baseOpts
 	opts.RecordedAt = cand.Spec.ReqTimestampMock
+	maskedLeaf := newMySQLMaskedLeafMatcher(cand)
 	return func(fieldPath, recVal, liveVal string) (dynamicval.Verdict, string) {
 		if fieldPath == "body.query.template" {
 			return evaluateMySQLCompoundOrIdentPairWithMode(ctx, "table_name", recVal, liveVal, opts, true, false, tracker, nil)
@@ -3118,7 +3146,7 @@ func newMySQLDynamicValVerdictEvaluatorWithRandomCode(ctx context.Context, baseO
 		}
 		callOpts := opts
 		callOpts.ClockZonePinReadOnly = !isWriteSlot
-		return evaluateMySQLCompoundOrIdentPairWithMode(ctx, fieldName, recVal, liveVal, callOpts, false, allowUnnamedNum, tracker, rcCheck)
+		return evaluateMySQLCompoundOrIdentPairWithMask(ctx, fieldName, recVal, liveVal, callOpts, false, allowUnnamedNum, tracker, rcCheck, maskedLeaf)
 	}
 }
 
@@ -3205,14 +3233,18 @@ func mysqlDatedIdentOnlyDateChanged(recVal, liveVal string) bool {
 }
 
 func evaluateMySQLCompoundOrIdentPairWithMode(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
-	v, r := evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx, fieldName, recVal, liveVal, opts, isIdent, allowUnnamedNum, tracker, rcCheck)
+	return evaluateMySQLCompoundOrIdentPairWithMask(ctx, fieldName, recVal, liveVal, opts, isIdent, allowUnnamedNum, tracker, rcCheck, nil)
+}
+
+func evaluateMySQLCompoundOrIdentPairWithMask(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck, maskedLeaf mysqlMaskedLeafMatcher) (dynamicval.Verdict, string) {
+	v, r := evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx, fieldName, recVal, liveVal, opts, isIdent, allowUnnamedNum, tracker, rcCheck, maskedLeaf)
 	if v == dynamicval.VerdictUnclear && tracker != nil && tracker.unclearLockField == "" && integrations.IsLockNameField(fieldName) {
 		tracker.unclearLockField = fieldName
 	}
 	return v, r
 }
 
-func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck) (dynamicval.Verdict, string) {
+func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName, recVal, liveVal string, opts dynamicval.Options, isIdent bool, allowUnnamedNum bool, tracker *mysqlUnclearTracker, rcCheck mysqlRandomCodeLeafCheck, maskedLeaf mysqlMaskedLeafMatcher) (dynamicval.Verdict, string) {
 	if recVal == liveVal {
 		return dynamicval.VerdictAppMinted, ""
 	}
@@ -3230,7 +3262,7 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 			if tracker != nil {
 				ordTr := *tracker
 				ordLeafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
-					return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, &ordTr, nil)
+					return evaluateMySQLCompoundOrIdentPairWithMask(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, &ordTr, nil, maskedLeaf)
 				}
 				ordV, ordR := sameJSONStringValueVerdict(ctx, recVal, liveVal, false, ordLeafEval)
 				if ordV == dynamicval.VerdictAppMinted {
@@ -3239,7 +3271,7 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 				}
 				if ordV == dynamicval.VerdictUnclear {
 					probeLeafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
-						return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, nil, nil)
+						return evaluateMySQLCompoundOrIdentPairWithMask(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, nil, nil, maskedLeaf)
 					}
 					if uv, _ := sameJSONStringValueVerdict(ctx, recVal, liveVal, true, probeLeafEval); uv != dynamicval.VerdictAppMinted {
 						*tracker = ordTr
@@ -3251,7 +3283,7 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 				}
 			}
 			leafEval := func(fp, rv, lv string) (dynamicval.Verdict, string) {
-				return evaluateMySQLCompoundOrIdentPairWithMode(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, tracker, nil)
+				return evaluateMySQLCompoundOrIdentPairWithMask(ctx, strings.TrimPrefix(fp, "json:"), rv, lv, opts, false, false, tracker, nil, maskedLeaf)
 			}
 			jv, jr := sameJSONStringValueVerdict(ctx, recVal, liveVal, true, leafEval)
 			if jv == dynamicval.VerdictUnclear && isMySQLStructuralUnclearReason(jr) {
@@ -3276,6 +3308,13 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 	// helper (shared with PostgreSQL so both SQL parsers apply identical rules).
 	if tracker != nil {
 		tracker.diffLeaves++
+	}
+	if !isIdent && maskedLeaf != nil && maskedLeaf(fieldName, recVal, liveVal) {
+		if tracker != nil {
+			tracker.sawMaskedLeaf = true
+			tracker.sawCorrelationAppMinted = true
+		}
+		return dynamicval.VerdictAppMinted, ""
 	}
 	allowCrossZone := func(v dynamicval.Verdict, reason string) bool {
 		if v == dynamicval.VerdictAppMinted || opts.RecordedAt.IsZero() || opts.IndexIncomplete {

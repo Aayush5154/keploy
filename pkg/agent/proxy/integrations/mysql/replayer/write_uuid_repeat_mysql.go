@@ -193,6 +193,7 @@ func (b *mysqlWriteUUIDRepeatBuilder) observeSlotUUID(p int, val string) {
 
 type mysqlJSONUUIDLeaf struct {
 	path   string
+	val    string
 	hash   uint64
 	inList bool
 }
@@ -231,6 +232,7 @@ func collectMySQLJSONUUIDLeaves(slotIdx int, raw string) []mysqlJSONUUIDLeaf {
 			if looksLikeMySQLUUID36(x) {
 				out = append(out, mysqlJSONUUIDLeaf{
 					path:   path,
+					val:    x,
 					hash:   mysqlWriteUUIDHash(x),
 					inList: inList,
 				})
@@ -411,7 +413,7 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 				if !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
 					nc := util.NewNoiseChecker(m.Noise)
 					for _, lf := range collectMySQLJSONUUIDLeaves(p, tr) {
-						if nc == nil || nc.IsNoisyWithin(tr) {
+						if nc == nil || nc.IsNoisy(lf.val) || nc.IsNoisyWithin(lf.val) {
 							if lf.inList {
 								if b.jsonListUnclear == nil {
 									b.jsonListUnclear = make(map[string]bool, 4)
@@ -474,7 +476,12 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 	b.distinctWholeReqs++
 
 	baseN := mysqlWriteBaseSlotCount(slots)
-	var recJSONDedup map[mysqlJSONUUIDLeaf]struct{}
+	type recJSONDedupKey struct {
+		path   string
+		hash   uint64
+		inList bool
+	}
+	var recJSONDedup map[recJSONDedupKey]struct{}
 	for p, sl := range slots {
 		if sl.IsNullOrAbsent {
 			continue
@@ -489,13 +496,14 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 				leaves := collectMySQLJSONUUIDLeaves(p, tr)
 				if len(leaves) > 0 {
 					if recJSONDedup == nil {
-						recJSONDedup = make(map[mysqlJSONUUIDLeaf]struct{}, len(leaves))
+						recJSONDedup = make(map[recJSONDedupKey]struct{}, len(leaves))
 					}
 					for _, lf := range leaves {
-						if _, seen := recJSONDedup[lf]; seen {
+						dk := recJSONDedupKey{path: lf.path, hash: lf.hash, inList: lf.inList}
+						if _, seen := recJSONDedup[dk]; seen {
 							continue
 						}
-						recJSONDedup[lf] = struct{}{}
+						recJSONDedup[dk] = struct{}{}
 						if lf.inList {
 							b.observeJSONListLeaf(lf.path, lf.hash)
 						} else {

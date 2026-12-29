@@ -253,6 +253,7 @@ type mysqlClosedTestUUIDState struct {
 	byShapeTuple       map[string]map[[32]byte]struct{}
 	markedByShape      map[string]map[string]struct{}
 	bigShapeMovedDate  map[string]struct{}
+	recIsWrite         map[string]bool
 	markedHydrateRev   [2]uint64
 	markedHydrated     map[mysqlMarkedHydrateKey]*models.Mock
 	markedHydrateFly   map[mysqlMarkedHydrateKey]*mysqlMarkedHydrateFlight
@@ -274,12 +275,69 @@ func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb
 		s.byShapeTuple = nil
 		s.markedByShape = nil
 		s.bigShapeMovedDate = nil
+		s.recIsWrite = nil
 		s.markedHydrateRev = [2]uint64{}
 		s.markedHydrated = nil
 		s.markedHydrateFly = nil
 		s.markedSharedSlices = nil
 		s.mu.Unlock()
 	})
+}
+
+// mysqlRecordingIsWriteCached decides write vs read at most once per recorded
+// mock per staged set and caches the boolean on mysqlClosedTestUUIDState under
+// an RLock fast path so candidate loops never re-parse SQL per call.
+func mysqlRecordingIsWriteCached(mockDb integrations.MockMemDb, m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if mockDb == nil || m.Name == "" {
+		return models.ClassifyOutsideCall(m) == models.OutsideCallWrite
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return models.ClassifyOutsideCall(m) == models.OutsideCallWrite
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return models.ClassifyOutsideCall(m) == models.OutsideCallWrite
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	if !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
+		return models.ClassifyOutsideCall(m) == models.OutsideCallWrite
+	}
+	st.mu.RLock()
+	if st.builtKey == curKey && st.recIsWrite != nil {
+		if isW, hit := st.recIsWrite[m.Name]; hit {
+			st.mu.RUnlock()
+			return isW
+		}
+	}
+	st.mu.RUnlock()
+
+	isW := models.ClassifyOutsideCall(m) == models.OutsideCallWrite
+	st.mu.Lock()
+	if st.builtKey != curKey {
+		st.byShapeTuple = nil
+		st.markedByShape = nil
+		st.bigShapeMovedDate = nil
+		st.recIsWrite = nil
+		st.markedHydrateRev = [2]uint64{}
+		st.markedHydrated = nil
+		st.markedSharedSlices = nil
+		st.builtKey = curKey
+	}
+	if st.recIsWrite == nil {
+		st.recIsWrite = make(map[string]bool, 64)
+	}
+	if len(st.recIsWrite) < 65536 {
+		st.recIsWrite[m.Name] = isW
+	}
+	st.mu.Unlock()
+	st.armWhenRestaged(mockDb)
+	return isW
 }
 
 func isMySQLShapeBigForMovedDateCheck(mockDb integrations.MockMemDb, shapeKey string) bool {
@@ -4289,8 +4347,11 @@ func mysqlScalarWindowExactLiveKey(
 	shapeKey, viewTag string,
 	isWrite, outside bool,
 	now time.Time,
+	hasCurPause bool,
+	curPause int,
 	hasOpenWin bool,
 	openWin models.TestWindow,
+	loginHash uint64,
 	liveSlots []integrations.ShapeBucketSlot,
 	baseSlotCount int,
 ) [32]byte {
@@ -4299,7 +4360,7 @@ func mysqlScalarWindowExactLiveKey(
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(viewTag))
 	_, _ = h.Write([]byte{0})
-	var flags [3]byte
+	var flags [4]byte
 	if isWrite {
 		flags[0] = 1
 	}
@@ -4309,7 +4370,16 @@ func mysqlScalarWindowExactLiveKey(
 	if hasOpenWin {
 		flags[2] = 1
 	}
+	if hasCurPause {
+		flags[3] = 1
+	}
 	_, _ = h.Write(flags[:])
+	var metaBuf [16]byte
+	binary.LittleEndian.PutUint64(metaBuf[0:8], loginHash)
+	if hasCurPause {
+		binary.LittleEndian.PutUint64(metaBuf[8:16], uint64(curPause))
+	}
+	_, _ = h.Write(metaBuf[:])
 	if !now.IsZero() {
 		_, _ = h.Write([]byte(now.UTC().Format("2006-01-02T15")))
 	}
@@ -4369,8 +4439,8 @@ func mysqlRunScalarWindowBatchedFallback(
 	if baseSlotCount <= 0 || baseSlotCount > len(liveSlots) {
 		baseSlotCount = len(liveSlots)
 	}
-	_, sched, _, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
-	exactLiveKey := mysqlScalarWindowExactLiveKey(shapeKey, viewTag, isWrite, outside, now, hasOpenWin, openWin, liveSlots, baseSlotCount)
+	curPause, sched, hasCurPause, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
+	exactLiveKey := mysqlScalarWindowExactLiveKey(shapeKey, viewTag, isWrite, outside, now, hasCurPause, curPause, hasOpenWin, openWin, qOpts.LoginHash, liveSlots, baseSlotCount)
 
 	hydrateResult := func(names []string) mysqlShapeBucketResult {
 		if len(names) == 0 || hydrateOne == nil {

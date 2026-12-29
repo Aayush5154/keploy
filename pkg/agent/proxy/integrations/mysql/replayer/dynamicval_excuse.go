@@ -2051,7 +2051,16 @@ func (s *mysqlDynamicNoticeState) exactReadUsedLocked(mockDb integrations.MockMe
 		_, ok := s.outsideServed[name]
 		return ok
 	}
-	return mysqlOutsideSnapshotUsed(mockDb, name)
+	if mysqlOutsideSnapshotUsed(mockDb, name) {
+		return true
+	}
+	if _, inTest := s.workerInTestServed[name]; inTest {
+		return true
+	}
+	if sg, hasSG := mockDb.(integrations.StagingGenerations); hasSG && sg.MockSpent(name) {
+		return true
+	}
+	return false
 }
 
 func (s *mysqlDynamicNoticeState) exactReadLastPresentLocked(mockDb integrations.MockMemDb, ek mysqlExactReadKey, curSet, curView uint64) *models.Mock {
@@ -2178,6 +2187,13 @@ func tryClaimMySQLExactRead(
 			}
 			if len(state.outsideServed) < maxMySQLReplayServedTracked {
 				state.outsideServed[mName] = struct{}{}
+			}
+		} else if committed && !outside && mysqlStoreIsWorkerScope(mockDb, mName) {
+			if state.workerInTestServed == nil {
+				state.workerInTestServed = make(map[string]struct{}, 16)
+			}
+			if len(state.workerInTestServed) < maxMySQLReplayServedTracked {
+				state.workerInTestServed[mName] = struct{}{}
 			}
 		}
 		if !committed && isPresent && state.exactReadLastPresent[ek] == m {
@@ -2340,6 +2356,13 @@ func resolveMySQLExactReadUnderLock(
 				}
 				if len(state.outsideServed) < maxMySQLReplayServedTracked {
 					state.outsideServed[mName] = struct{}{}
+				}
+			} else if committed && !outside && mysqlStoreIsWorkerScope(mockDb, mName) {
+				if state.workerInTestServed == nil {
+					state.workerInTestServed = make(map[string]struct{}, 16)
+				}
+				if len(state.workerInTestServed) < maxMySQLReplayServedTracked {
+					state.workerInTestServed[mName] = struct{}{}
 				}
 			}
 			if !committed && isPres && state.exactReadLastPresent[ek] == pick {

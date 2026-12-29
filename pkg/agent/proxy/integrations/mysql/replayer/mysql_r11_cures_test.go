@@ -5488,3 +5488,538 @@ func TestMySQL_R24_2247_PollK1AndK3_200Callers_50Rounds_PresentPauseNeverOld(t *
 		})
 	}
 }
+
+// TestMySQL_R25_2312_OpenTest_VisitedCountFlatAt3800And30000 proves INBOX 23:12 #1:
+// with a test open and N (3,800 vs 30,000) worker recordings staged in memory,
+// both the open test's OWN recorded calls (PREPARE / EXECUTE / CLOSE) and an
+// unowned poll (K=3 present pause + 40 old pauses) must visit the SAME small
+// constant number of candidates at 3,800 and 30,000 (0 walk over other tests'
+// or unrelated worker rows), while preserving exact answers under 200 callers.
+func TestMySQL_R25_2312_OpenTest_VisitedCountFlatAt3800And30000(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(12 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(32 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(50 * time.Second), End: t0.Add(52 * time.Second)},
+		{TestCase: "T4", Start: t0.Add(90 * time.Second), End: t0.Add(92 * time.Second)},
+	}
+	const prepSQL = "SELECT status FROM items_r25 WHERE id = ?"
+	const ownSQL = "SELECT status FROM own_items_r25 WHERE id = ?"
+
+	buildSet := func(t *testing.T, totalWorker int) (*proxy.MockManager, []int64) {
+		t.Helper()
+		unfiltered := make([]*models.Mock, 0, totalWorker+50)
+		workerNames := make([]string, 0, totalWorker+50)
+		sortOrd := int64(1)
+
+		// Connection/session PREPARE + CLOSE mocks for both statements.
+		for idx, sqlText := range []string{prepSQL, ownSQL} {
+			pm := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    fmt.Sprintf("prep-%d", idx),
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "connection", "database": "shop", "connID": "c1"},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_PREPARE)},
+							Message: &mysql.StmtPreparePacket{Query: sqlText},
+						},
+					}},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: mysql.StatusToString(mysql.OK)},
+							Message: &mysql.StmtPrepareOkPacket{
+								Status:      0,
+								StatementID: uint32(idx + 1),
+								NumColumns:  1,
+								NumParams:   1,
+							},
+						},
+					}},
+					ReqTimestampMock: t0.Add(time.Duration(idx+1) * time.Millisecond),
+					ResTimestampMock: t0.Add(time.Duration(idx+2) * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection, SortOrder: sortOrd},
+			}
+			sortOrd++
+			unfiltered = append(unfiltered, pm)
+			workerNames = append(workerNames, pm.Name)
+
+			cm := &models.Mock{
+				Version: models.GetVersion(),
+				Kind:    models.MySQL,
+				Name:    fmt.Sprintf("close-%d", idx),
+				Spec: models.MockSpec{
+					Metadata: map[string]string{"type": "connection", "database": "shop", "connID": "c1", "query": sqlText},
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_CLOSE)},
+							Message: &mysql.StmtClosePacket{StatementID: uint32(idx + 1)},
+						},
+					}},
+					MySQLResponses:   []mysql.Response{{}},
+					ReqTimestampMock: t0.Add(time.Duration(10+idx) * time.Millisecond),
+					ResTimestampMock: t0.Add(time.Duration(11+idx) * time.Millisecond),
+				},
+				TestModeInfo: models.TestModeInfo{Lifetime: models.LifetimeConnection, SortOrder: sortOrd},
+			}
+			sortOrd++
+			unfiltered = append(unfiltered, cm)
+			workerNames = append(workerNames, cm.Name)
+		}
+
+		// 20 old polls in pause 1, 20 in pause 2, 3 present polls in pause 3.
+		pollParams := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)}}
+		for i := 0; i < 20; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p1-%02d", i), prepSQL, pollParams, "old-p1", t0.Add(15*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+		for i := 0; i < 20; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p2-%02d", i), prepSQL, pollParams, "old-p2", t0.Add(35*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+		for i := 0; i < 3; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p3-%02d", i), prepSQL, pollParams, fmt.Sprintf("present-b%d", i+1), t0.Add(55*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+
+		// Background worker mocks for other IDs (3,800 vs 30,000).
+		for i := 0; i < totalWorker; i++ {
+			m := mkCountedSelectExecMock(
+				fmt.Sprintf("wrk-%05d", i),
+				prepSQL,
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100000 + i)}},
+				fmt.Sprintf("row-%d", i),
+				t0.Add(16*time.Second+time.Duration(i)*time.Microsecond),
+				sortOrd,
+			)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+
+		// Open test T4's 5 OWN recordings.
+		ownIDs := []int64{7001, 7002, 7003, 7004, 7005}
+		t4Own := make([]*models.Mock, 0, len(ownIDs))
+		for i, id := range ownIDs {
+			m := mkCountedSelectExecMock(
+				fmt.Sprintf("t4-own-%d", i+1),
+				ownSQL,
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: id}},
+				fmt.Sprintf("own-t4-%d", i+1),
+				t0.Add(90*time.Second+time.Duration(i+1)*time.Millisecond),
+				sortOrd,
+			)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			t4Own = append(t4Own, m)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(t4Own, unfiltered, models.BaseTime, t0.Add(2*time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		for _, tc := range []struct {
+			name string
+			end  time.Time
+		}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+			mm.ServeExactTest(tc.name, nil)
+			mm.ReleaseExactTest(tc.name, tc.end)
+		}
+		mm.ServeExactWorker(workerNames)
+		mm.ServeExactTest("T4", t4Own)
+		return mm, ownIDs
+	}
+
+	measure := func(t *testing.T, totalWorker int) (prepVisited, ownExecVisited, pollVisited int) {
+		t.Helper()
+		mm, ownIDs := buildSet(t, totalWorker)
+
+		// 1. PREPARE for ownSQL (must NOT walk 3,800 / 30,000 worker data mocks!)
+		prepReq := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_PREPARE)},
+				Message: &mysql.StmtPreparePacket{Query: ownSQL},
+			},
+		}
+		dcPrep := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{}, PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}}
+		_, okP, exP, errP := replayer.MatchExaminedForTest(ctx, zap.NewNop(), prepReq, mm, dcPrep)
+		if errP != nil || !okP {
+			t.Fatalf("N=%d PREPARE ownSQL: ok=%v err=%v", totalWorker, okP, errP)
+		}
+		prepVisited = exP
+
+		// 2. OWN EXECUTE (must visit only T4's own mocks!)
+		reqOwn, dcOwn := mkPauseExecLive(ownSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: ownIDs[0]}})
+		dcOwn.Database = "shop"
+		respOwn, okOwn, exOwn, errOwn := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqOwn, mm, dcOwn)
+		if errOwn != nil || !okOwn || respOwn == nil || firstRowString(respOwn) != "own-t4-1" {
+			t.Fatalf("N=%d own EXEC: ok=%v err=%v got=%q", totalWorker, okOwn, errOwn, firstRowString(respOwn))
+		}
+		ownExecVisited = exOwn
+
+		// 2b. CLOSE for ownSQL (must NOT walk 3,800 / 4,090 / 30,000 worker data mocks!)
+		closeReq := mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_CLOSE)},
+				Message: &mysql.StmtClosePacket{StatementID: 2},
+			},
+		}
+		dcClose := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{2: ownSQL}, PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}}
+		_, okC, exC, errC := replayer.MatchExaminedForTest(ctx, zap.NewNop(), closeReq, mm, dcClose)
+		if errC != nil || !okC {
+			t.Fatalf("N=%d CLOSE ownSQL: ok=%v err=%v", totalWorker, okC, errC)
+		}
+		if exC > prepVisited {
+			prepVisited = exC
+		}
+
+		// 3. UNOWNED POLL EXECUTE (must visit only T4's 5 own mocks + 43 exact poll copies, NEVER the 3,800/4,090/30,000 unrelated worker mocks!)
+		pollParams := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)}}
+		wantPoll := []string{"present-b1", "present-b2", "present-b3", "present-b3", "present-b3"}
+		for i, want := range wantPoll {
+			reqPoll, dcPoll := mkPauseExecLive(prepSQL, pollParams)
+			dcPoll.Database = "shop"
+			respPoll, okPoll, exPoll, errPoll := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqPoll, mm, dcPoll)
+			if errPoll != nil || !okPoll || respPoll == nil || firstRowString(respPoll) != want {
+				t.Fatalf("N=%d poll step %d: want %q, got ok=%v err=%v resp=%q", totalWorker, i+1, want, okPoll, errPoll, firstRowString(respPoll))
+			}
+			if exPoll > pollVisited {
+				pollVisited = exPoll
+			}
+		}
+
+		// 4. 200 concurrent callers with T4 open: 0 old, 0 miss, 0 races.
+		var wg sync.WaitGroup
+		var bad200 atomic.Int64
+		var firstBad atomic.Value
+		start := make(chan struct{})
+		for c := 0; c < 200; c++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				reqP, dcP := mkPauseExecLive(prepSQL, pollParams)
+				dcP.Database = "shop"
+				respP, okP, _, errP := replayer.MatchForTest(ctx, zap.NewNop(), reqP, mm, dcP)
+				if errP != nil || !okP || respP == nil || firstRowString(respP) != "present-b3" {
+					if bad200.Add(1) == 1 {
+						firstBad.Store(fmt.Sprintf("ok=%v err=%v resp=%q", okP, errP, firstRowString(respP)))
+					}
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if bad200.Load() != 0 {
+			t.Fatalf("N=%d 200 concurrent open-test polls: bad=%d/200 first=%v (want 0)", totalWorker, bad200.Load(), firstBad.Load())
+		}
+		return prepVisited, ownExecVisited, pollVisited
+	}
+
+	prep3800, own3800, poll3800 := measure(t, 3800)
+	prep4090, own4090, poll4090 := measure(t, 4090)
+	prep8150, own8150, poll8150 := measure(t, 8150)
+	prep30k, own30k, poll30k := measure(t, 30000)
+	t.Logf("visited at 3,800: prep=%d own=%d poll=%d | at 4,090: prep=%d own=%d poll=%d | at 8,150: prep=%d own=%d poll=%d | at 30,000: prep=%d own=%d poll=%d",
+		prep3800, own3800, poll3800, prep4090, own4090, poll4090, prep8150, own8150, poll8150, prep30k, own30k, poll30k)
+	if prep3800 != prep4090 || prep3800 != prep8150 || prep3800 != prep30k || prep30k > 20 {
+		t.Fatalf("PREPARE visited count grew or too large: 3800=%d 4090=%d 8150=%d 30000=%d (want identical and <= 20)", prep3800, prep4090, prep8150, prep30k)
+	}
+	if own3800 != own4090 || own3800 != own8150 || own3800 != own30k || own30k > 20 {
+		t.Fatalf("OWN EXEC visited count grew or too large: 3800=%d 4090=%d 8150=%d 30000=%d (want identical and <= 20)", own3800, own4090, own8150, own30k)
+	}
+	if poll3800 != poll4090 || poll3800 != poll8150 || poll3800 != poll30k || poll30k > 60 {
+		t.Fatalf("POLL EXEC visited count grew or too large: 3800=%d 4090=%d 8150=%d 30000=%d (want identical and <= 60)", poll3800, poll4090, poll8150, poll30k)
+	}
+}
+
+// TestMySQL_R25_2315_OpenTest_OwnVisitedCountFlatAt5And50And200 verifies
+// INBOX 23:15 #1: with 5, 50, and 200 own recordings in one open test (plus
+// 3,800 background worker recordings and a K=3 poll), an own PREPARE, own
+// EXECUTE (in-order and reverse order), own CLOSE, and background poll EXECUTE
+// (which also triggers OwnRepeatCall/ownExactRepeats) all visit a flat O(1)
+// number of recordings rather than scanning all own recordings of the test.
+func TestMySQL_R25_2315_OpenTest_OwnVisitedCountFlatAt5And50And200(t *testing.T) {
+	ctx := context.Background()
+	const prepSQL = "SELECT val FROM items WHERE id = ?"
+	t0 := time.Date(2026, 12, 29, 4, 0, 0, 0, time.UTC)
+	liveNow := t0.Add(time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(11 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(31 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(50 * time.Second), End: t0.Add(51 * time.Second)},
+		{TestCase: "T4", Start: t0.Add(90 * time.Second), End: t0.Add(95 * time.Second)},
+	}
+
+	mkPrep := func(name string, stmtID uint32, ts time.Time, sortOrd int64, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "connection", "database": "shop", "connID": "c1"},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_PREPARE)},
+						Message: &mysql.StmtPreparePacket{Query: prepSQL},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: mysql.StatusToString(mysql.OK)},
+						Message: &mysql.StmtPrepareOkPacket{
+							Status:      0,
+							StatementID: stmtID,
+							NumColumns:  1,
+							NumParams:   1,
+						},
+					},
+				}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(100 * time.Microsecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: lt, SortOrder: sortOrd},
+		}
+	}
+	mkClose := func(name string, stmtID uint32, ts time.Time, sortOrd int64, lt models.Lifetime) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"type": "connection", "database": "shop", "connID": "c1", "query": prepSQL},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_CLOSE)},
+						Message: &mysql.StmtClosePacket{StatementID: stmtID},
+					},
+				}},
+				MySQLResponses:   []mysql.Response{{}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(100 * time.Microsecond),
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: lt, SortOrder: sortOrd},
+		}
+	}
+
+	measure := func(t *testing.T, nOwn int) (prepVisited, ownExecVisited, closeVisited, pollVisited int) {
+		t.Helper()
+		unfiltered := make([]*models.Mock, 0, 3900)
+		workerNames := make([]string, 0, 3900)
+		sortOrd := int64(1)
+
+		pm := mkPrep("pool-prep-1", 1, t0.Add(time.Millisecond), sortOrd, models.LifetimeConnection)
+		sortOrd++
+		unfiltered = append(unfiltered, pm)
+		workerNames = append(workerNames, pm.Name)
+
+		cm := mkClose("pool-close-1", 1, t0.Add(2*time.Millisecond), sortOrd, models.LifetimeConnection)
+		sortOrd++
+		unfiltered = append(unfiltered, cm)
+		workerNames = append(workerNames, cm.Name)
+
+		// 40 old polls + 3 present polls + 3,800 unrelated worker mocks.
+		pollParams := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)}}
+		for i := 0; i < 20; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p1-%02d", i), prepSQL, pollParams, "old-p1", t0.Add(15*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+		for i := 0; i < 20; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p2-%02d", i), prepSQL, pollParams, "old-p2", t0.Add(35*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+		for i := 0; i < 3; i++ {
+			m := mkCountedSelectExecMock(fmt.Sprintf("poll-p3-%02d", i), prepSQL, pollParams, fmt.Sprintf("present-b%d", i+1), t0.Add(55*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+		for i := 0; i < 3800; i++ {
+			m := mkCountedSelectExecMock(
+				fmt.Sprintf("wrk-%05d", i),
+				prepSQL,
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(700000 + i)}},
+				fmt.Sprintf("w-%d", i),
+				t0.Add(16*time.Second+time.Duration(i)*time.Microsecond),
+				sortOrd,
+			)
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			unfiltered = append(unfiltered, m)
+			workerNames = append(workerNames, m.Name)
+		}
+
+		// T4 (open test) owns nOwn reads: PREPARE + EXECUTE + CLOSE (3 * nOwn own mocks).
+		t4Own := make([]*models.Mock, 0, nOwn*3)
+		for i := 0; i < nOwn; i++ {
+			ts := t0.Add(90*time.Second + time.Duration(i*3+1)*time.Millisecond)
+			ownPrep := mkPrep(fmt.Sprintf("t4-prep-%03d", i), uint32(10+i), ts, sortOrd, models.LifetimePerTest)
+			sortOrd++
+			t4Own = append(t4Own, ownPrep)
+
+			ownExec := mkCountedSelectExecMock(
+				fmt.Sprintf("t4-exec-%03d", i),
+				prepSQL,
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(50000 + i)}},
+				fmt.Sprintf("own-row-%d", i),
+				ts.Add(time.Millisecond),
+				sortOrd,
+			)
+			sortOrd++
+			ownExec.Spec.Metadata["database"] = "shop"
+			ownExec.Spec.Metadata["connID"] = "c1"
+			ownExec.TestModeInfo.Lifetime = models.LifetimePerTest
+			t4Own = append(t4Own, ownExec)
+
+			ownClose := mkClose(fmt.Sprintf("t4-close-%03d", i), uint32(10+i), ts.Add(2*time.Millisecond), sortOrd, models.LifetimePerTest)
+			sortOrd++
+			t4Own = append(t4Own, ownClose)
+		}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetMocksWithWindow(t4Own, unfiltered, models.BaseTime, t0.Add(2*time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		for _, tc := range []struct {
+			name string
+			end  time.Time
+		}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+			mm.ServeExactTest(tc.name, nil)
+			mm.ReleaseExactTest(tc.name, tc.end)
+		}
+		mm.ServeExactWorker(workerNames)
+		mm.ServeExactTest("T4", t4Own)
+
+		// Run all nOwn own reads in reverse order (worst case for linear own scan).
+		for i := nOwn - 1; i >= 0; i-- {
+			dc := &wire.DecodeContext{Database: "shop", StmtIDToQuery: map[uint32]string{}, PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{}}
+			reqP := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_PREPARE)},
+				Message: &mysql.StmtPreparePacket{Query: prepSQL},
+			}}
+			respP, okP, exP, errP := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqP, mm, dc)
+			if errP != nil || !okP || respP == nil {
+				t.Fatalf("nOwn=%d i=%d PREPARE failed: ok=%v err=%v", nOwn, i, okP, errP)
+			}
+			if exP > prepVisited {
+				prepVisited = exP
+			}
+
+			stmtID := uint32(1)
+			if po, okPO := respP.Message.(*mysql.StmtPrepareOkPacket); okPO && po != nil {
+				stmtID = po.StatementID
+			}
+			dc.StmtIDToQuery[stmtID] = prepSQL
+			reqE := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE)},
+				Message: &mysql.StmtExecutePacket{
+					StatementID:       stmtID,
+					NewParamsBindFlag: 1,
+					Parameters:        []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(50000 + i)}},
+				},
+			}}
+			respE, okE, exE, errE := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqE, mm, dc)
+			wantRow := fmt.Sprintf("own-row-%d", i)
+			if errE != nil || !okE || respE == nil || firstRowString(respE) != wantRow {
+				t.Fatalf("nOwn=%d i=%d OWN EXEC: want %q, got ok=%v err=%v resp=%q", nOwn, i, wantRow, okE, errE, firstRowString(respE))
+			}
+			if exE > ownExecVisited {
+				ownExecVisited = exE
+			}
+
+			reqC := mysql.Request{PacketBundle: mysql.PacketBundle{
+				Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: mysql.CommandStatusToString(mysql.COM_STMT_CLOSE)},
+				Message: &mysql.StmtClosePacket{StatementID: stmtID},
+			}}
+			_, okC, exC, errC := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqC, mm, dc)
+			if errC != nil || !okC {
+				t.Fatalf("nOwn=%d i=%d CLOSE failed: ok=%v err=%v", nOwn, i, okC, errC)
+			}
+			if exC > closeVisited {
+				closeVisited = exC
+			}
+		}
+
+		// Background poll EXECUTE while T4 is open (also triggers OwnRepeatCall -> ownExactRepeats).
+		for step, want := range []string{"present-b1", "present-b2", "present-b3", "present-b3"} {
+			reqPoll, dcPoll := mkPauseExecLive(prepSQL, pollParams)
+			dcPoll.Database = "shop"
+			respPoll, okPoll, exPoll, errPoll := replayer.MatchExaminedForTest(ctx, zap.NewNop(), reqPoll, mm, dcPoll)
+			if errPoll != nil || !okPoll || respPoll == nil || firstRowString(respPoll) != want {
+				t.Fatalf("nOwn=%d poll step %d: want %q, got ok=%v err=%v resp=%q", nOwn, step+1, want, okPoll, errPoll, firstRowString(respPoll))
+			}
+			if exPoll > pollVisited {
+				pollVisited = exPoll
+			}
+		}
+
+		return prepVisited, ownExecVisited, closeVisited, pollVisited
+	}
+
+	p5, e5, c5, q5 := measure(t, 5)
+	p50, e50, c50, q50 := measure(t, 50)
+	p200, e200, c200, q200 := measure(t, 200)
+	t.Logf("own visited at 5: prep=%d exec=%d close=%d poll=%d | at 50: prep=%d exec=%d close=%d poll=%d | at 200: prep=%d exec=%d close=%d poll=%d",
+		p5, e5, c5, q5, p50, e50, c50, q50, p200, e200, c200, q200)
+	if p5 != p50 || p5 != p200 || p200 > 10 {
+		t.Fatalf("PREPARE visited count grew with nOwn: 5=%d 50=%d 200=%d (want identical and <= 10)", p5, p50, p200)
+	}
+	if e5 != e50 || e5 != e200 || e200 > 10 {
+		t.Fatalf("OWN EXEC visited count grew with nOwn: 5=%d 50=%d 200=%d (want identical and <= 10)", e5, e50, e200)
+	}
+	if c5 != c50 || c5 != c200 || c200 > 10 {
+		t.Fatalf("CLOSE visited count grew with nOwn: 5=%d 50=%d 200=%d (want identical and <= 10)", c5, c50, c200)
+	}
+	if q5 != q50 || q5 != q200 || q200 > 50 {
+		t.Fatalf("POLL EXEC visited count grew with nOwn: 5=%d 50=%d 200=%d (want identical and <= 50)", q5, q50, q200)
+	}
+}

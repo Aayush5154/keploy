@@ -579,17 +579,24 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 		if hasMySQLLiveAnswered(ctx, held, req, decodeCtx) {
 			return true
 		}
-		own = ownCommands.Of(held, commandType(req.PacketBundle))
-		exactReps := ownExactRepeats(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 0)
-		if len(exactReps) == 0 {
+		cands, keyed := ownExactIndex.allForLive(held, req, decodeCtx)
+		if !keyed {
+			own = cands
+		}
+		if len(cands) == 0 {
 			return false
 		}
 		sg, hasSG := held.(integrations.StagingGenerations)
-		for _, r := range exactReps {
+		var single [1]*models.Mock
+		for _, r := range cands {
 			if r == nil || r.Name == "" {
 				continue
 			}
-			if !hasSG || !sg.MockSpent(r.Name) || !wasMySQLMockTakenByOtherLive(held, req, decodeCtx, r.Name) {
+			if hasSG && sg.MockSpent(r.Name) && wasMySQLMockTakenByOtherLive(held, req, decodeCtx, r.Name) {
+				continue
+			}
+			single[0] = r
+			if len(ownExactRepeats(ctx, req, held, single[:], decodeCtx, noiseEngine, userBodyNoise, 1)) > 0 {
 				return true
 			}
 		}
@@ -943,7 +950,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 						return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 					}
 				}
-				repeats := ownRepeatsWithOpts(ctx, req, held, own, decodeCtx, noiseEngine, userBodyNoise, 0, true)
+				exactCands, _ := ownExactIndex.allForLive(held, req, decodeCtx)
+				repeats := ownRepeatsWithOpts(ctx, req, held, exactCands, decodeCtx, noiseEngine, userBodyNoise, 0, true)
 				if len(repeats) == 0 {
 					repeats = ownNoiseMarkedRepeats(req, own, decodeCtx, userBodyNoise)
 				}
@@ -2546,21 +2554,57 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	}
 	windowReader, hasWindowReader := mockDb.(integrations.SessionWindowReader)
 	ranger, ranges := mockDb.(integrations.PerTestRanger)
+	ptKeyRanger, hasPTKeyRanger := mockDb.(integrations.PerTestKeyRanger)
+	pass1UsedExactOwnOnly := false
 	makeKeyedCandidates := func(index *integrations.MockIndex, key string, tryExecParam bool) iter.Seq[*models.Mock] {
 		return func(yield func(*models.Mock) bool) {
 			stopped := false
-			if ranges {
-				if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
-					stopped = !yield(mk)
-					return !stopped
-				}); err != nil {
-					walkErr = err
-					return
+			usedOwnedOnly := false
+			if exactServing && !outside {
+				if strictExact && !opts.fullScan && !opts.wholeWalk && opts.probed == nil &&
+					len(userBodyNoise) == 0 && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
+					(req.Header.Type != sCOM_STMT_EXEC || tryExecParam) {
+					if exactOwn, okExact := ownExactIndex.unspentForLive(mockDb, req, decodeCtx); okExact {
+						usedOwnedOnly = true
+						pass1UsedExactOwnOnly = true
+						sg, hasSG := mockDb.(integrations.StagingGenerations)
+						for _, mk := range exactOwn {
+							if mk == nil || (hasSG && mk.Name != "" && sg.MockSpent(mk.Name)) {
+								continue
+							}
+							if stopped = !yield(mk); stopped {
+								break
+							}
+						}
+					}
 				}
-			} else {
-				for _, mk := range perTestTier {
-					if stopped = !yield(mk); stopped {
-						break
+				if !usedOwnedOnly {
+					if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+						if owned, okOwn := sr.OwnedUnanswered(); okOwn {
+							usedOwnedOnly = true
+							for _, mk := range owned {
+								if stopped = !yield(mk); stopped {
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+			if !usedOwnedOnly {
+				if ranges {
+					if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+						stopped = !yield(mk)
+						return !stopped
+					}); err != nil {
+						walkErr = err
+						return
+					}
+				} else {
+					for _, mk := range perTestTier {
+						if stopped = !yield(mk); stopped {
+							break
+						}
 					}
 				}
 			}
@@ -2576,8 +2620,21 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}); err != nil {
 					walkErr = err
 					return
-				} else if !hasExecHit {
-					// No session mocks exist for this statement; skip straight
+				}
+				if !hasExecHit && usedOwnedOnly && hasPTKeyRanger {
+					if err := ptKeyRanger.RangePerTestMocksWithKey(executeIndex, execFallbackKey, func(mk *models.Mock) bool {
+						if testsOwn(mk) {
+							return true
+						}
+						hasExecHit = true
+						return false
+					}); err != nil {
+						walkErr = err
+						return
+					}
+				}
+				if !hasExecHit {
+					// No session or worker mocks exist for this statement; skip straight
 					// to connectionTier without building executeParamIndex.
 					walkIndex = nil
 				} else {
@@ -2588,6 +2645,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}); err != nil {
 						hasSkip = true
 					}
+					if !hasSkip && usedOwnedOnly && hasPTKeyRanger {
+						if err := ptKeyRanger.RangePerTestMocksWithKey(executeParamIndex, execParamSkipKey, func(mk *models.Mock) bool {
+							if testsOwn(mk) {
+								return true
+							}
+							hasSkip = true
+							return false
+						}); err != nil {
+							hasSkip = true
+						}
+					}
 					if !hasSkip {
 						hasParamHit := false
 						if err := keyReader.RangeSessionMocksWithKey(executeParamIndex, execParamKey, func(*models.Mock) bool {
@@ -2596,17 +2664,52 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}); err == nil && hasParamHit {
 							walkIndex, walkKey = executeParamIndex, execParamKey
 							keyedExecParam = true
+						} else if usedOwnedOnly && hasPTKeyRanger {
+							if err := ptKeyRanger.RangePerTestMocksWithKey(executeParamIndex, execParamKey, func(mk *models.Mock) bool {
+								if testsOwn(mk) {
+									return true
+								}
+								hasParamHit = true
+								return false
+							}); err == nil && hasParamHit {
+								walkIndex, walkKey = executeParamIndex, execParamKey
+								keyedExecParam = true
+							}
 						}
 					}
 				}
 			}
 			if walkIndex != nil {
+				var seenYielded map[*models.Mock]struct{}
 				if err := keyReader.RangeSessionMocksWithKey(walkIndex, walkKey, func(mk *models.Mock) bool {
+					if usedOwnedOnly && hasPTKeyRanger && mk != nil {
+						if seenYielded == nil {
+							seenYielded = make(map[*models.Mock]struct{}, 8)
+						}
+						seenYielded[mk] = struct{}{}
+					}
 					stopped = !yield(mk)
 					return !stopped
 				}); err != nil {
 					walkErr = err
 					return
+				}
+				if !stopped && usedOwnedOnly && hasPTKeyRanger {
+					if err := ptKeyRanger.RangePerTestMocksWithKey(walkIndex, walkKey, func(mk *models.Mock) bool {
+						if mk == nil || testsOwn(mk) {
+							return true
+						}
+						if seenYielded != nil {
+							if _, dup := seenYielded[mk]; dup {
+								return true
+							}
+						}
+						stopped = !yield(mk)
+						return !stopped
+					}); err != nil {
+						walkErr = err
+						return
+					}
 				}
 			}
 			if stopped {
@@ -2784,8 +2887,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			opts.probed == nil && opts.examined == nil {
 			switch req.Header.Type {
 			case sCOM_QUERY:
-				hasExactHit := false
-				if scanIndex != nil {
+				hasExactHit := ownExactIndex.hasUnspentExact(mockDb, req, decodeCtx)
+				if !hasExactHit && scanIndex != nil {
 					_ = keyReader.RangeSessionMocksWithKey(scanIndex, scanKey, func(*models.Mock) bool {
 						hasExactHit = true
 						return false
@@ -2892,11 +2995,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			case sCOM_STMT_EXEC:
 				if liveExec.identity != "" {
+					hasOwnExact := ownExactIndex.hasUnspentExact(mockDb, req, decodeCtx)
 					hasExecHit := false
-					_ = keyReader.RangeSessionMocksWithKey(executeIndex, execFallbackKey, func(*models.Mock) bool {
-						hasExecHit = true
-						return false
-					})
+					if !hasOwnExact {
+						_ = keyReader.RangeSessionMocksWithKey(executeIndex, execFallbackKey, func(*models.Mock) bool {
+							hasExecHit = true
+							return false
+						})
+					}
 					if hasExecHit {
 						hasExactParamHit := false
 						if execParamKey != "" {
@@ -4130,7 +4236,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				(isMySQLOutsideMockUsed(mockDb, mock.Name) ||
 					isMySQLMockServedInReplay(mockDb, mock.Name) ||
 					mysqlStoreOutsideUsed(mockDb, mock.Name)) &&
-				models.ClassifyOutsideCall(mock) == models.OutsideCallWrite {
+				mysqlRecordingIsWriteCached(mockDb, mock) {
 				allowPureOKRepeat := false
 				if _, isPureOK := mysqlPureOKReceipt(mock); isPureOK {
 					isExplicitSession := mock.RecordedAsState() ||
@@ -4242,7 +4348,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}
 			}
 			if exactServing && !outside && testsOwn(mock) &&
-				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
+				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+				cmdIsWrite() {
 				bgCheckSQL := liveStatement
 				if req.Header.Type == sCOM_STMT_EXEC {
 					bgCheckSQL = liveStmtQuery
@@ -4264,7 +4371,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				!isMySQLOutsideStrictBypassed(mockDb) &&
 				(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 				isMySQLOutsideMockUsed(mockDb, mock.Name) &&
-				models.ClassifyOutsideCall(mock) == models.OutsideCallWrite {
+				mysqlRecordingIsWriteCached(mockDb, mock) {
 				if _, isPureOK := mysqlPureOKReceipt(mock); !isPureOK {
 					continue
 				}
@@ -5062,6 +5169,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									}
 								}
 								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name)
+								if !candUsed {
+									if sg, hasSG := mockDb.(integrations.StagingGenerations); hasSG && sg.MockSpent(mock.Name) {
+										candUsed = true
+									}
+								}
 								if betterUnownedExactPick(defExecMock, defExecUsed, mock, candUsed) {
 									defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 								}
@@ -5123,7 +5235,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						// (sameStatementOnly). The strict gate decides on
 						// them after the walk, when the selection reads its
 						// pick (execFallbacks).
-						if !outside && mysqlCommandIsWrite(req, decodeCtx) &&
+						if !outside && cmdIsWrite() &&
 							!mysqlChangedWriteAllowedBySharedGuard(mockDb, mock, true) {
 							continue
 						}
@@ -5378,8 +5490,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// on the parameters alone and its FIFO candidate rank above
 			// every unowned one, and the FIFO and definitive candidates of
 			// the live query above the rest.
-			(keyedExec && !keyedExecParam && (defExecMock != nil || paramsOnlyMockWindow != nil ||
-				fallbacks.windowPick() != nil || (!outside && fallbacks.anyPick() != nil))) ||
+			(keyedExec && !keyedExecParam && (defExecMock != nil || (!pass1UsedExactOwnOnly && (paramsOnlyMockWindow != nil ||
+				fallbacks.windowPick() != nil || (!outside && fallbacks.anyPick() != nil))))) ||
 			// A COM_QUERY's walk that stopped at an exact match the open test
 			// does not own (queryUnowned: exact serving alone, which zeroes the
 			// window, so no window pass runs) has compared every unanswered
@@ -9705,6 +9817,17 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 	}
 
 	if isSessionOrConnection {
+		if integrations.ExactServing(mockDb) && len(detectedNoise) == 0 && matchedMock.Name != "" && len(matchedMock.Spec.MySQLRequests) > 0 {
+			cmdType := commandType(matchedMock.Spec.MySQLRequests[0].PacketBundle)
+			if cmdType == comStmtPrepare || cmdType == comStmtClose {
+				if usedOrRefused() {
+					if outsideCache != nil {
+						outsideCache.markUsed(matchedMock.Name)
+					}
+					return true
+				}
+			}
+		}
 		updated := mockDb.UpdateUnFilteredMock(matchedMock, &updatedMock) || usedOrRefused()
 		if !updated {
 			logger.Debug("failed to update matched session/connection mock",

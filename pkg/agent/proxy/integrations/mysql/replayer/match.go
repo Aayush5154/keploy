@@ -3050,6 +3050,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							hasExecHit = true
 							return false
 						})
+						if !hasExecHit && hasPTKeyRanger {
+							_ = ptKeyRanger.RangePerTestMocksWithKey(executeIndex, execFallbackKey, func(mk *models.Mock) bool {
+								if testsOwn(mk) {
+									return true
+								}
+								hasExecHit = true
+								return false
+							})
+						}
 					}
 					if hasExecHit {
 						hasExactParamHit := false
@@ -3061,11 +3070,31 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}); err != nil {
 								hasSkip = true
 							}
+							if !hasSkip && hasPTKeyRanger {
+								if err := ptKeyRanger.RangePerTestMocksWithKey(executeParamIndex, execParamSkipKey, func(mk *models.Mock) bool {
+									if testsOwn(mk) {
+										return true
+									}
+									hasSkip = true
+									return false
+								}); err != nil {
+									hasSkip = true
+								}
+							}
 							if !hasSkip {
 								_ = keyReader.RangeSessionMocksWithKey(executeParamIndex, execParamKey, func(*models.Mock) bool {
 									hasExactParamHit = true
 									return false
 								})
+								if !hasExactParamHit && hasPTKeyRanger {
+									_ = ptKeyRanger.RangePerTestMocksWithKey(executeParamIndex, execParamKey, func(mk *models.Mock) bool {
+										if testsOwn(mk) {
+											return true
+										}
+										hasExactParamHit = true
+										return false
+									})
+								}
 							}
 						}
 						if !hasExactParamHit {

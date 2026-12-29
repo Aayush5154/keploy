@@ -987,8 +987,8 @@ func getOrBuildMySQLOwnTestIndex(mockDb integrations.MockMemDb) *mysqlOwnTestInd
 
 	var ownMocks []*models.Mock
 	if integrations.ExactServing(mockDb) {
-		if l, okL := mockDb.(integrations.OwnedLister); okL {
-			if _, owned, okOwn := l.OwnedRecordings(); okOwn {
+		if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+			if owned, okOwn := sr.OwnedUnanswered(); okOwn {
 				ownMocks = owned
 			}
 		}

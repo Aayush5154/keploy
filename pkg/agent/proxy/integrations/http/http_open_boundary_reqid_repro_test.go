@@ -224,14 +224,15 @@ func TestHTTP_OpenBoundary_ReqID_200c_Repro(t *testing.T) {
 				firstBad := make(chan string, 5)
 				start := make(chan struct{})
 
-				if sc.openMode == "race_open" {
+				switch sc.openMode {
+				case "race_open":
 					wg.Add(1)
 					go func() {
 						defer wg.Done()
 						<-start
 						mm.ServeExactTest("tc-4", openOwn)
 					}()
-				} else if sc.openMode == "race_presend_release" {
+				case "race_presend_release":
 					wg.Add(1)
 					go func() {
 						defer wg.Done()

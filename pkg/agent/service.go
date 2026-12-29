@@ -1737,6 +1737,13 @@ type ProxyInFlightWaiter interface {
 	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool)
 }
 
+// ProxyInFlightJumpWaiter is an optional extension on a proxy that couples
+// pre-jump idle-wait waking (entry + pre-return re-wake using one per-jump
+// sequence so surviving waits never double-shift) with WaitProxyInFlight.
+type ProxyInFlightJumpWaiter interface {
+	WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (inFlight int, timedOut bool)
+}
+
 // ProxyIdleJumpWaker is an optional extension on a proxy that synchronously
 // wakes active idle dependency-time waits (long polls, blocking reads, fault
 // delays) whose remaining delay falls within delta right before a monotonic

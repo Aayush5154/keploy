@@ -51,10 +51,16 @@ import (
 // release, an accept, a close. A read that waited out its deadline with
 // nothing (a parser polling an idle connection) is no progress.
 type idleWaitEntry struct {
-	tc       *trackedConn
-	deadline time.Time
-	wake     func()
+	tc          *trackedConn
+	deadline    time.Time
+	wake        func()
+	lastJumpSeq uint64
 }
+
+// proxyJumpSeq numbers pre-jump wake passes so re-running wakeIdleWaitsForJumpSeq
+// before WaitProxyInFlightForJump returns wakes idle waits started during the
+// wait without ever double-shifting surviving waits within the same jump.
+var proxyJumpSeq atomic.Uint64
 
 type inflight struct {
 	mu    sync.Mutex
@@ -1481,7 +1487,7 @@ func (c *trackedConn) RegisterIdleWait(deadline time.Time, wake func()) (unregis
 	}
 }
 
-func (t *inflight) wakeIdleWaitsForJump(delta time.Duration) int {
+func (t *inflight) wakeIdleWaitsForJumpSeq(delta time.Duration, seq uint64) int {
 	if delta <= 0 {
 		return 0
 	}
@@ -1493,15 +1499,20 @@ func (t *inflight) wakeIdleWaitsForJump(delta time.Duration) int {
 			delete(t.idleWaits, id)
 			continue
 		}
+		if seq != 0 && e.lastJumpSeq == seq {
+			continue
+		}
 		if e.deadline.Sub(now) <= delta {
 			e.tc.wakingForJump.Store(true)
 			delete(t.idleWaits, id)
 			toWake = append(toWake, e.wake)
 		} else {
 			// Virtual time is advancing by delta: shift the remaining virtual
-			// deadline down so a subsequent jump wakes the wait before the
-			// application's own timeout expires cumulatively.
+			// deadline down once per jump (guarded by lastJumpSeq) so a
+			// subsequent jump wakes the wait before the application's own
+			// timeout expires cumulatively.
 			e.deadline = e.deadline.Add(-delta)
+			e.lastJumpSeq = seq
 			t.idleWaits[id] = e
 		}
 	}
@@ -1515,6 +1526,13 @@ func (t *inflight) wakeIdleWaitsForJump(delta time.Duration) int {
 	return len(toWake)
 }
 
+func (p *Proxy) wakeIdleWaitsForJumpSeq(delta time.Duration, seq uint64) int {
+	if delta <= 0 {
+		return 0
+	}
+	return p.inflight.wakeIdleWaitsForJumpSeq(delta, seq) + p.clockInFlight.wakeIdleWaitsForJumpSeq(delta, seq)
+}
+
 // WakeIdleWaitsForJump implements agent.ProxyIdleJumpWaker: synchronously wakes
 // active idle dependency waits (SQS empty polls, Redis XREAD BLOCK, HTTP
 // FaultDelay, etc.) whose remaining delay falls within delta, keeping them
@@ -1523,21 +1541,22 @@ func (p *Proxy) WakeIdleWaitsForJump(delta time.Duration) int {
 	if delta <= 0 {
 		return 0
 	}
-	return p.inflight.wakeIdleWaitsForJump(delta) + p.clockInFlight.wakeIdleWaitsForJump(delta)
+	return p.wakeIdleWaitsForJumpSeq(delta, proxyJumpSeq.Add(1))
 }
 
 var (
-	_ agent.InFlightReader        = (*Proxy)(nil)
-	_ agent.InFlightScoper        = (*Proxy)(nil)
-	_ agent.InFlightWindower      = (*Proxy)(nil)
-	_ agent.ProxyInFlightWaiter   = (*Proxy)(nil)
-	_ agent.ProxyIdleJumpWaker    = (*Proxy)(nil)
-	_ integrations.RequestHolder  = (*trackedConn)(nil)
-	_ integrations.UnknownMarker  = (*trackedConn)(nil)
-	_ integrations.IdleMarker     = (*trackedConn)(nil)
-	_ integrations.IdleJumpWaiter = (*trackedConn)(nil)
-	_ syscall.Conn                = (*trackedConn)(nil)
-	_ util.HangUpTeller           = (*trackedConn)(nil)
+	_ agent.InFlightReader          = (*Proxy)(nil)
+	_ agent.InFlightScoper          = (*Proxy)(nil)
+	_ agent.InFlightWindower        = (*Proxy)(nil)
+	_ agent.ProxyInFlightWaiter     = (*Proxy)(nil)
+	_ agent.ProxyInFlightJumpWaiter = (*Proxy)(nil)
+	_ agent.ProxyIdleJumpWaker      = (*Proxy)(nil)
+	_ integrations.RequestHolder    = (*trackedConn)(nil)
+	_ integrations.UnknownMarker    = (*trackedConn)(nil)
+	_ integrations.IdleMarker       = (*trackedConn)(nil)
+	_ integrations.IdleJumpWaiter   = (*trackedConn)(nil)
+	_ syscall.Conn                  = (*trackedConn)(nil)
+	_ util.HangUpTeller             = (*trackedConn)(nil)
 )
 
 // tracksClockInFlight reports whether accepted connections not kept in
@@ -1675,17 +1694,40 @@ func (p *Proxy) describeClockInFlightHolders(now time.Time) []string {
 
 // WaitProxyInFlight waits until no accepted proxy connection has an active
 // handshake or unanswered request (inFlight == 0), bounded by maxWait.
-// Returns immediately (0ms) when inFlight == 0 on entry. When inFlight > 0 on
-// entry, waits a brief 5ms quiescence window on Changed() after reaching 0 so
-// multi-round handshakes (e.g. MongoDB SCRAM, AMQP setup) complete cleanly.
 func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool) {
+	return p.WaitProxyInFlightForJump(ctx, maxWait, 0)
+}
+
+// WaitProxyInFlightForJump implements agent.ProxyInFlightJumpWaiter: when
+// jumpDelta > 0 it allocates a single per-jump sequence, wakes active idle
+// waits whose remaining delay falls within jumpDelta on entry, waits until no
+// accepted connection is in flight (plus a 5ms quiescence window for
+// multi-round handshakes), and re-checks for any new idle waits that started
+// DURING the wait right before returning (0, false) so those waits also emit
+// their recorded empty/delayed answers before the monotonic clock jumps.
+func (p *Proxy) WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (int, bool) {
 	started := time.Now()
+	var jumpSeq uint64
+	if jumpDelta > 0 {
+		jumpSeq = proxyJumpSeq.Add(1)
+		p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+	}
 	pending := p.clockInFlightPending()
 	if pending == 0 || maxWait <= 0 {
-		return pending, pending > 0
+		if pending == 0 && jumpDelta > 0 && maxWait > 0 {
+			if p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
+				pending = p.clockInFlightPending()
+			}
+		}
+		if pending == 0 || maxWait <= 0 {
+			return pending, pending > 0
+		}
 	}
 	initialHolders := p.describeClockInFlightHolders(started)
 	logWait := func(finalPending int, timedOut bool) (int, bool) {
+		if timedOut && jumpDelta > 0 {
+			p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+		}
 		waited := time.Since(started)
 		if p.logger != nil && (timedOut || waited >= 100*time.Millisecond) {
 			holders := initialHolders
@@ -1732,6 +1774,9 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
+			if jumpDelta > 0 {
+				p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+			}
 			return logWait(0, false)
 		}
 		q := handshakeQuiesce
@@ -1759,6 +1804,12 @@ func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 		case <-timer.C:
 			pending = p.clockInFlightPending()
 			if pending == 0 {
+				// Re-check for any idle wait (e.g. a fresh SQS ReceiveMessage)
+				// that started during the wait after the entry wake ran; if one
+				// wakes now, loop once more to wait for its answer Write.
+				if jumpDelta > 0 && p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
+					continue
+				}
 				return logWait(0, false)
 			}
 		}

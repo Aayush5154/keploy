@@ -492,7 +492,7 @@ func mysqlSQLIdentity(m *Mock) string {
 		return ""
 	}
 	for _, req := range m.Spec.MySQLRequests {
-		switch req.PacketBundle.Message.(type) {
+		switch req.Message.(type) {
 		case *mysql.StmtExecutePacket, mysql.StmtExecutePacket:
 			if q := strings.TrimSpace(mysqlMetaSQL(req.Meta, m.Spec.Metadata)); q != "" {
 				return q
@@ -519,7 +519,7 @@ func mysqlRawParams(m *Mock) ([]mysql.Parameter, bool) {
 		return nil, false
 	}
 	for _, req := range m.Spec.MySQLRequests {
-		switch pkt := req.PacketBundle.Message.(type) {
+		switch pkt := req.Message.(type) {
 		case *mysql.StmtExecutePacket:
 			if pkt != nil {
 				return pkt.Parameters, true
@@ -944,7 +944,7 @@ func mysqlRequestValueLabels(asked, recorded *Mock) (string, string) {
 
 func mysqlParamStrings(m *Mock) []string {
 	for _, req := range m.Spec.MySQLRequests {
-		switch pkt := req.PacketBundle.Message.(type) {
+		switch pkt := req.Message.(type) {
 		case *mysql.StmtExecutePacket:
 			if pkt != nil && len(pkt.Parameters) > 0 {
 				out := make([]string, 0, len(pkt.Parameters))
@@ -984,7 +984,7 @@ func mysqlParamStrings(m *Mock) []string {
 
 func mysqlQueryText(m *Mock) string {
 	for _, req := range m.Spec.MySQLRequests {
-		switch pkt := req.PacketBundle.Message.(type) {
+		switch pkt := req.Message.(type) {
 		case *mysql.QueryPacket:
 			if pkt != nil {
 				if q := strings.TrimSpace(firstNonEmpty(pkt.Query, pkt.LegacyQuery)); q != "" {

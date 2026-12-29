@@ -1290,7 +1290,7 @@ func isValidInlineRedisCmd(cmd string) bool {
 	}
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
 			return false
 		}
 	}

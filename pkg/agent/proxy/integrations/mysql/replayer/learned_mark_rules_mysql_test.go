@@ -319,7 +319,7 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 		}
 	})
 
-	// Shared-reader invariant (INBOX 09:42 #3): running the masked fallback
+	// Shared-reader invariant: running the masked fallback
 	// FIRST (populating whole-shape statistics for models.MySQL) must still
 	// let Rule 5 refuse an unrecorded customer on a repeating customer field,
 	// and running Rule 5 FIRST must still let the masked fallback serve an own
@@ -402,6 +402,92 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 					}
 				}
 			})
+		}
+	})
+
+	// Response-only m.Noise (no masked request values) must never cause
+	// Rules 2 or 5 to be bypassed on a learned request mark.
+	t.Run("unmasked_mock_noise_does_not_bypass_rule2_or_rule5", func(t *testing.T) {
+		mA1 := mkExec("open-a1", "cust-a", "k1", "req-1", 801, t0.Add(11*time.Second), 1, nil)
+		mA2 := mkExec("open-a2", "cust-a", "k1", "req-2", 802, t0.Add(12*time.Second), 2, nil)
+		mB := mkExec("open-b1", "cust-b", "k1", "req-3", 803, t0.Add(13*time.Second), 3, map[string][]string{
+			"parameters.0.value": {},
+		})
+		// Response-only PII mask: mB.Noise matches the response payload
+		// "cust-c-unrecorded", NOT mB's request ("cust-b"), so
+		// HasMaskedRequestValues(mB) is false.
+		mB.Spec.Metadata[models.PIIMetadataKey] = "v1:deadcafe"
+		mB.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.note"
+		mB.Spec.MySQLResponses[0].Payload = "cust-c-unrecorded"
+		mB.Noise = []string{`^cust-c-unrecorded$`}
+		other := []*models.Mock{
+			mkExec("t2-a", "cust-a", "k1", "req-4", 811, t0.Add(31*time.Second), 10, nil),
+			mkExec("t2-b", "cust-b", "k1", "req-5", 812, t0.Add(32*time.Second), 11, nil),
+		}
+		mm := setupOpenTest(t, []*models.Mock{mA1, mA2, mB}, other)
+
+		call := func(cust, rid string) (uint64, bool) {
+			req, dc := mkMySQLExecLive(1, execSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: rid},
+			})
+			dc.Database = "shop"
+			resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil {
+				t.Fatalf("MatchForTest(%s): %v", cust, err)
+			}
+			if !ok || resp == nil {
+				return 0, false
+			}
+			if okPkt, ok := resp.Message.(*mysql.OKPacket); ok && okPkt != nil {
+				return okPkt.LastInsertID, true
+			}
+			return 0, true
+		}
+		if id, ok := call("cust-a", "req-1"); !ok || id != 801 {
+			t.Fatalf("call 1 cust-a = (%d, %v), want (801, true)", id, ok)
+		}
+		if id, ok := call("cust-a", "req-2"); !ok || id != 802 {
+			t.Fatalf("call 2 cust-a = (%d, %v), want (802, true)", id, ok)
+		}
+		// Extra cust-a must be refused by Rule 2 (not steal mB despite unmasked mB.Noise).
+		if id, ok := call("cust-a", "req-1"); ok {
+			t.Fatalf("extra cust-a must be refused despite unmasked m.Noise, got id=%d", id)
+		}
+		// Brand-new cust-c must be refused by Rule 5 despite unmasked mB.Noise.
+		if id, ok := call("cust-c-unrecorded", "req-3"); ok {
+			t.Fatalf("unrecorded cust-c must be refused despite unmasked m.Noise, got id=%d", id)
+		}
+		// Recorded cust-b still gets its own mB (803).
+		if id, ok := call("cust-b", "req-3"); !ok || id != 803 {
+			t.Fatalf("cust-b = (%d, %v), want (803, true)", id, ok)
+		}
+	})
+
+	// Whole-container learned keys ("body.parameters" / "body.query") must be
+	// governed by Rules 1/2/5 just like per-field keys.
+	t.Run("whole_container_learned_key_does_not_bypass_rule5", func(t *testing.T) {
+		mA1 := mkExec("open-a1", "cust-a", "k1", "req-1", 851, t0.Add(11*time.Second), 1, map[string][]string{
+			"body.parameters": {},
+		})
+		mB1 := mkExec("open-b1", "cust-b", "k1", "req-2", 852, t0.Add(12*time.Second), 2, map[string][]string{
+			"body.parameters": {},
+		})
+		other := []*models.Mock{
+			mkExec("t2-a", "cust-a", "k1", "req-3", 861, t0.Add(31*time.Second), 10, nil),
+			mkExec("t2-b", "cust-b", "k1", "req-4", 862, t0.Add(32*time.Second), 11, nil),
+		}
+		mm := setupOpenTest(t, []*models.Mock{mA1, mB1}, other)
+
+		req, dc := mkMySQLExecLive(1, execSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-z-unrecorded"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "req-1"},
+		})
+		dc.Database = "shop"
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || ok || resp != nil {
+			t.Fatalf("whole-container learned key must not bypass Rule 5, got ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
 }

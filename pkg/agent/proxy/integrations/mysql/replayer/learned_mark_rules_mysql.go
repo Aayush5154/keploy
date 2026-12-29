@@ -36,31 +36,19 @@ type mysqlLearnedMarkContext struct {
 	rule5       *integrations.LearnedMarkRule5Lookup
 	allOpen     []*models.Mock
 	openByMock  map[*models.Mock]map[string][]string
-	fnames      sqlFieldNames
-	fnamesReady bool
 
 	anyExactChecked bool
 	anyExactVal     bool
 }
 
-func (c *mysqlLearnedMarkContext) colNameForClearField(field string) string {
-	if c == nil || c.liveSQL == "" || field == "" {
-		return ""
+func mysqlMaskedNoiseChecker(m *models.Mock) *util.NoiseChecker {
+	if m == nil || len(m.Noise) == 0 {
+		return nil
 	}
-	if !c.fnamesReady {
-		c.fnamesReady = true
-		c.fnames = extractSQLValueFieldNames(c.liveSQL)
+	if !mocknoise.HasMaskedRequestValues(m) {
+		return nil
 	}
-	if strings.HasPrefix(field, "param.") {
-		if idx, err := strconv.Atoi(strings.TrimPrefix(field, "param.")); err == nil && idx >= 0 && idx < len(c.fnames.paramCols) {
-			return c.fnames.paramCols[idx]
-		}
-	} else if strings.HasPrefix(field, "lit.") {
-		if idx, err := strconv.Atoi(strings.TrimPrefix(field, "lit.")); err == nil && idx >= 0 && idx < len(c.fnames.litCols) {
-			return c.fnames.litCols[idx]
-		}
-	}
-	return ""
+	return util.NewNoiseChecker(m.Noise)
 }
 
 func newMySQLLearnedMarkContext(
@@ -289,6 +277,18 @@ func mysqlNoiseKeyToClearField(reqType, key string) (string, bool) {
 	}
 }
 
+func mysqlNoiseKeyIsWholeContainer(reqType, key string) bool {
+	k := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(key)), "body.")
+	switch reqType {
+	case comStmtExecute:
+		return k == "parameters"
+	case comQuery:
+		return k == "query" || k == "query.literals"
+	default:
+		return false
+	}
+}
+
 func mysqlUserNoiseCoversKey(userBodyNoise map[string][]string, key string) bool {
 	if len(userBodyNoise) == 0 || key == "" {
 		return false
@@ -447,10 +447,7 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		return learned
 	}
 
-	var mockNC *util.NoiseChecker
-	if len(m.Noise) > 0 {
-		mockNC = util.NewNoiseChecker(m.Noise)
-	}
+	mockNC := mysqlMaskedNoiseChecker(m)
 
 	var candDiffFields []string
 	candDiffReady := false
@@ -462,57 +459,40 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		return candDiffFields
 	}
 
-	var out map[string][]string
-	droppedAny := false
-	for key := range learned {
-		field, ok := mysqlNoiseKeyToClearField(c.reqType, key)
-		if !ok {
-			continue
-		}
+	fieldBlocked := func(field string) bool {
 		liveVals := c.liveByField[field]
 		recVals := recByField[field]
 		if mysqlStringSliceEqualBag(liveVals, recVals) {
-			continue
+			return false
 		}
 		// User-configured noise in keploy.yml / console is never restricted.
-		if mysqlUserNoiseCoversKey(c.userBodyNoise, key) || mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
-			continue
+		if mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
+			return false
 		}
 		// Rule 3: masked places and delivered/derived fakes stay untouched.
 		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) {
-			continue
+			return false
 		}
 
 		recSample := ""
 		if len(recVals) > 0 {
 			recSample = recVals[0]
 		}
-		colName := c.colNameForClearField(field)
 		// Rule 5: repeating multi-distinct customer field at a learned mark is
-		// refused (unless exempt by column/value class, worker/host label, or
-		// incomplete statistics).
-		blocked := false
-		if colName == "" || !isMySQLWorkerIdentityColName(colName) {
-			for _, lv := range liveVals {
-				if recSample != "" && lv == recSample {
-					continue
-				}
-				if colName != "" && integrations.IsLearnedMarkRule5Exempt(
-					colName, recSample, lv, c.fakes, nil, m.Spec.ReqTimestampMock,
-					integrations.AppClockNow(c.mockDb, m.Spec.ReqTimestampMock),
-					integrations.MockReplaySession(c.mockDb), nil,
-				) {
-					continue
-				}
-				if c.rule5.RefusesField(m, field, recSample, lv) {
-					blocked = true
-					break
-				}
+		// refused (exemptions for masked/fake/<=4-digit/flag/clock/measured are
+		// handled centrally inside rule5.RefusesField without inspecting column
+		// names).
+		for _, lv := range liveVals {
+			if recSample != "" && lv == recSample {
+				continue
 			}
-			if !blocked && len(liveVals) == 0 && recSample != "" {
-				if c.rule5.RefusesField(m, field, recSample, "") {
-					blocked = true
-				}
+			if c.rule5.RefusesField(m, field, recSample, lv) {
+				return true
+			}
+		}
+		if len(liveVals) == 0 && recSample != "" {
+			if c.rule5.RefusesField(m, field, recSample, "") {
+				return true
 			}
 		}
 
@@ -520,27 +500,39 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		// matches live on field literally with a strict subset of m's differing
 		// clear fields, OR any unmarked exact recording of this live call exists
 		// anywhere in the set, m may not use a learned mark on field.
-		if !blocked {
-			if c.anyExactInSet() {
-				blocked = true
+		if c.anyExactInSet() {
+			return true
+		}
+		mDiffs := getCandDiffs()
+		for _, other := range c.allOpen {
+			if other == nil || other == m {
+				continue
+			}
+			otherFields := c.fieldsOf(other)
+			if !mysqlStringSliceEqualBag(liveVals, otherFields[field]) {
+				continue
+			}
+			otherNC := mysqlMaskedNoiseChecker(other)
+			otherDiffs := mysqlDiffClearFields(c.liveByField, otherFields, c.fakes, c.reqType, c.userBodyNoise, otherNC)
+			if mysqlStrictSortedSubset(otherDiffs, mDiffs) {
+				return true
 			}
 		}
-		if !blocked {
-			mDiffs := getCandDiffs()
-			for _, other := range c.allOpen {
-				if other == nil || other == m {
-					continue
-				}
-				otherFields := c.fieldsOf(other)
-				if !mysqlStringSliceEqualBag(liveVals, otherFields[field]) {
-					continue
-				}
-				var otherNC *util.NoiseChecker
-				if len(other.Noise) > 0 {
-					otherNC = util.NewNoiseChecker(other.Noise)
-				}
-				otherDiffs := mysqlDiffClearFields(c.liveByField, otherFields, c.fakes, c.reqType, c.userBodyNoise, otherNC)
-				if mysqlStrictSortedSubset(otherDiffs, mDiffs) {
+		return false
+	}
+
+	var out map[string][]string
+	droppedAny := false
+	for key := range learned {
+		if mysqlUserNoiseCoversKey(c.userBodyNoise, key) {
+			continue
+		}
+		blocked := false
+		if field, ok := mysqlNoiseKeyToClearField(c.reqType, key); ok {
+			blocked = fieldBlocked(field)
+		} else if mysqlNoiseKeyIsWholeContainer(c.reqType, key) {
+			for _, df := range getCandDiffs() {
+				if fieldBlocked(df) {
 					blocked = true
 					break
 				}

@@ -306,3 +306,211 @@ func TestMySQL_CaseE_NewID_AllEqualAnswersRead_StartGapOpen(t *testing.T) {
 		}
 	})
 }
+
+// TestMySQL_CaseE_NewID_CacheInvalidatesAcrossMultipleRestages verifies that
+// mysqlReadEqualAnswerCache clears and re-arms across repeated restages on a
+// single MockManager so Set 3 (differing answers) never receives Set 2's stale
+// equal-answer mock and Set 4 (equal "1") never receives Set 2's stale "0".
+func TestMySQL_CaseE_NewID_CacheInvalidatesAcrossMultipleRestages(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	const sqlText = "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?"
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+	}
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+
+	stageSet := func(t *testing.T, setNum int, baseAnswer string, varyLast bool) {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("set %d NewDiskMocksWithBudget: %v", setNum, err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var workerNames []string
+		for i := 1; i <= 10; i++ {
+			ans := baseAnswer
+			if varyLast && i == 10 {
+				ans = "9"
+			}
+			m := mkCountedSelectExecMock(
+				fmt.Sprintf("set%d-m%02d", setNum, i),
+				sqlText,
+				[]mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(setNum*10000 + i)}},
+				ans,
+				t0.Add(20*time.Second+time.Duration(i)*10*time.Millisecond),
+				int64(i),
+			)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("set %d disk.Add: %v", setNum, err)
+			}
+			workerNames = append(workerNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("set %d disk.Flush: %v", setNum, err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 64<<10, workerNames, false, t0, zap.NewNop())
+		if err != nil {
+			t.Fatalf("set %d NewExactPoolWindow: %v", setNum, err)
+		}
+		mm.SeedRecordedWindows(windows)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool(fmt.Sprintf("gap-set%d", setNum), workerNames)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+	}
+
+	callLive := func(idSeed int) (*mysql.Response, bool, string, error) {
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(idSeed)},
+		})
+		dc.Database = "shop"
+		return replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+	}
+
+	// Set 1: all equal "0" -> answered "0" (populates cache).
+	stageSet(t, 1, "0", false)
+	if resp, ok, miss, err := callLive(950001); err != nil || !ok || resp == nil || firstRowString(resp) != "0" {
+		t.Fatalf("set 1: want '0', got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+	}
+
+	// Restage -> Set 2: all equal "0" -> answered "0" (populates Set 2 after
+	// first restage consumed initial WhenRestaged hook).
+	stageSet(t, 2, "0", false)
+	if resp, ok, miss, err := callLive(950002); err != nil || !ok || resp == nil || firstRowString(resp) != "0" {
+		t.Fatalf("set 2: want '0', got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+	}
+
+	// Restage -> Set 3: differing answers ("0" vs "9") -> MUST refuse (never
+	// leak Set 2's stale cached "0").
+	stageSet(t, 3, "0", true)
+	if resp, ok, _, err := callLive(950003); err != nil || (ok && resp != nil) {
+		t.Fatalf("set 3 (differing answers after 2nd restage) must refuse, got ok=%v row=%q err=%v", ok, firstRowString(resp), err)
+	}
+
+	// Restage -> Set 4: all equal "1" -> MUST answer "1" (never stale "0").
+	stageSet(t, 4, "1", false)
+	if resp, ok, miss, err := callLive(950004); err != nil || !ok || resp == nil || firstRowString(resp) != "1" {
+		t.Fatalf("set 4 (all equal '1' after 3rd restage): want '1', got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+	}
+}
+
+// TestMySQL_HBeatTwo_PartialPauseWindowUsesWholeShape verifies that when a
+// two-pod heartbeat shape (podA x10, podB x10 across the whole set) enters p1
+// with only {podA, podB, podA} visible in the local pause window, the repeat
+// guard inspects the whole shape (zero singletons) and confirms a new boot ID.
+func TestMySQL_HBeatTwo_PartialPauseWindowUsesWholeShape(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	const sqlText = "INSERT INTO beats (instance_id, at) VALUES (?, ?)"
+	podA := r11UUID(7700001)
+	podB := r11UUID(7700002)
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+	}
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(64 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	var p1Subset []string
+	for i := 0; i < 20; i++ {
+		id := podA
+		if i%2 == 1 {
+			id = podB
+		}
+		ts := t0.Add(20*time.Second + time.Duration(i)*200*time.Millisecond)
+		if i == 0 {
+			ts = t0.Add(1 * time.Second)
+		} else if i >= 3 {
+			ts = t0.Add(50*time.Second + time.Duration(i)*200*time.Millisecond)
+		}
+		m := mkBareOKExecWriteMock(
+			fmt.Sprintf("hb2-%02d", i),
+			sqlText,
+			[]mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: ts.Format(time.RFC3339)},
+			},
+			ts,
+			int64(i+1),
+		)
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %d: %v", i, err)
+		}
+		// Only expose {podA, podB, podA} in gap1 pool window.
+		if i < 3 {
+			p1Subset = append(p1Subset, m.Name)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 64<<10, p1Subset, false, t0, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+	mm.ServeExactTest("T1", nil)
+	mm.ReleaseExactTest("T1", windows[0].End)
+	mm.ServeExactPool("gap1", p1Subset)
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8800001)},
+		{Type: uint16(mysql.FieldTypeVarString), Value: liveNow.Format(time.RFC3339)},
+	})
+	dc.Database = "shop"
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+	if err != nil || !ok || resp == nil {
+		t.Fatalf("hbeattwo p1 with partial window {A,B,A} must confirm using whole-shape summary, got ok=%v err=%v miss=%s", ok, err, miss)
+	}
+}

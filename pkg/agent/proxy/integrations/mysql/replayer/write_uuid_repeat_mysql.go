@@ -1,6 +1,7 @@
 package replayer
 
 import (
+	"context"
 	"encoding/json"
 	"hash/fnv"
 	"strconv"
@@ -8,8 +9,10 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 const (
@@ -801,6 +804,96 @@ func lookupMySQLWriteUUIDRepeatMeta(mockDb integrations.MockMemDb, shapeKey, vie
 	}
 	st.mu.RUnlock()
 	return out
+}
+
+// getOrBuildMySQLWriteUUIDRepeatMetaAll returns the recording-driven UUID
+// repeat summary computed across ALL recordings of the write shape in the set
+// (never only the current pause's partial candidate slice, which can create
+// false singletons such as two-pod hbeattwo at p1 when only {A, B, A} are
+// visible). Cached once per (set generation, shapeKey) via
+// storeMySQLWriteUUIDRepeatMeta; falls back to fallbackCands only when
+// RangeAllRecordedSetByKeys is unavailable.
+func getOrBuildMySQLWriteUUIDRepeatMetaAll(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	decodeCtx *wire.DecodeContext,
+	sbShapeKey string,
+	scope mysqlShapeBucketScope,
+	fallbackCands []*models.Mock,
+) *mysqlWriteUUIDRepeatMeta {
+	if mockDb == nil || sbShapeKey == "" {
+		return nil
+	}
+	const allTag = "all|shape"
+	if cached := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag); cached != nil {
+		return cached
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	wrb := newMySQLWriteUUIDRepeatBuilder()
+	usedIdx := false
+	if shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx); len(shapeKeys) > 0 {
+		seen := make(map[string]struct{}, 32)
+		uIdx, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, shapeKeys, func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				wrb.MarkIncomplete()
+				return false
+			}
+			if name != "" {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+				seen[name] = struct{}{}
+			}
+			m, lErr := load()
+			if lErr != nil {
+				wrb.MarkIncomplete()
+				return false
+			}
+			if m == nil || m.Kind != models.MySQL {
+				return true
+			}
+			if mkShape, okShape := mysqlShapeBucketKeyForRec(m, false); !okShape || mkShape != sbShapeKey {
+				return true
+			}
+			ex := extractMySQLShapeBucketRec(m, scope)
+			if ex.Undecided || len(ex.Slots) == 0 {
+				wrb.MarkIncomplete()
+			} else {
+				wrb.Observe(m, ex.Slots)
+			}
+			return true
+		})
+		if rErr != nil {
+			wrb.MarkIncomplete()
+		}
+		usedIdx = uIdx
+	}
+	if !usedIdx {
+		for _, cm := range fallbackCands {
+			if cm == nil {
+				continue
+			}
+			ex := extractMySQLShapeBucketRec(cm, scope)
+			if ex.Undecided || len(ex.Slots) == 0 {
+				wrb.MarkIncomplete()
+			} else {
+				wrb.Observe(cm, ex.Slots)
+			}
+		}
+	}
+	if wrb.recCount < 1 {
+		return nil
+	}
+	meta := wrb.Finalize()
+	if usedIdx {
+		storeMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag, meta)
+	}
+	return meta
 }
 
 func mysqlWriteUUIDRepeatRefusesSlots(

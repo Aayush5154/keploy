@@ -1,15 +1,26 @@
 package integrations
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"net/url"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
-const maxMaskedFallbackFieldDistinct = 65536
+const (
+	maxMaskedFallbackFieldDistinct = dynamicval.DefaultRepeatValueMaxDistinct
+	maxMaskedFallbackShapeBuckets  = 4096
+)
 
 // DeliveredFakesReader is an optional MockMemDb capability exposing the bounded
 // set of fake personal-data values delivered to the currently open test by
@@ -61,13 +72,16 @@ type ClearIDEntry struct {
 //     that exact (field, val) may be selected (literal-equal rows first, in
 //     recorded order); otherwise the call is refused.
 //     2. For a clear-text value recorded nowhere at its field in this shape
-//     (isRecordedInShape == false) that is neither a delivered fake nor a
-//     cut/derived fragment of one (IsDerivedFromLiveFake): if the shape's
-//     recorded values at that field repeat across recordings AND have two or
-//     more distinct values (for example [A, A, B] or two repeating pods
-//     [pod-1, pod-1, pod-2, pod-2]), refuse BEFORE any row is taken. When
-//     every recording carries a different value (no repeats) or all
-//     recordings share one single value, allow as before.
+//     (isRecordedInShape == false) that is neither a delivered fake, nor a
+//     cut/derived fragment of one (IsDerivedFromLiveFake), nor a moved clock
+//     timestamp or measured runtime value: inspect the whole shape's recorded
+//     values across the staged set (built once per set generation via
+//     singleflight, never per call; incomplete scans never refuse). If the
+//     shape's recorded values at that field repeat across recordings AND have
+//     two or more distinct values (for example [A, A, B], own-m x5 plus 20
+//     other customers elsewhere, or two repeating pods), refuse BEFORE any row
+//     is taken. When every recording carries a different value (no repeats) or
+//     all recordings share one single value, allow as before.
 func SelectOwnMaskedShapeFallbackWithLookup(
 	db MockMemDb,
 	liveClearIDs []ClearIDEntry,
@@ -135,7 +149,7 @@ func selectOwnMaskedShapeFallback(
 			if e.Field == "" || e.Value == "" {
 				continue
 			}
-			if fakes.ContainsLiveFake(e.Value) {
+			if fakes.ContainsLiveFake(e.Value) || fakes.IsDerivedFromLiveFake(e.Value) {
 				continue
 			}
 			if isRecordedInShape(e.Field, e.Value) {
@@ -150,7 +164,6 @@ func selectOwnMaskedShapeFallback(
 		if hasRefusedUnrecordedClearValue(
 			db,
 			fakes,
-			liveClearIDs,
 			unrecorded,
 			ownUnusedInOrder,
 			shapeHintMocks,
@@ -195,33 +208,444 @@ func selectOwnMaskedShapeFallback(
 	return nil, false
 }
 
-type maskedFieldRepeatStats struct {
-	seen      map[string]uint8
-	distinct  int
-	hasRepeat bool
+// maskedFieldSummary is the compact, immutable per-field summary retained in
+// the per-(store, setGen, kind) whole-shape cache after the single set-wide
+// scan finishes and temporary hash maps are discarded.
+type maskedFieldSummary struct {
+	multiDistinct bool
+	hasRepeat     bool
+	incomplete    bool
 }
 
-func (s *maskedFieldRepeatStats) isMultiRepeating() bool {
-	return s.hasRepeat && s.distinct >= 2
+func (s maskedFieldSummary) shouldRefuse() bool {
+	return !s.incomplete && s.multiDistinct && s.hasRepeat
+}
+
+type maskedValueHash struct {
+	hi uint64
+	lo uint64
+}
+
+func hashMaskedFieldValue(s string) maskedValueHash {
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 10995981039346656037
+		altOffset64 uint64 = 0x9e3779b97f4a7c15
+	)
+	hi := fnvOffset64
+	lo := altOffset64 ^ uint64(len(s))
+	for i := 0; i < len(s); i++ {
+		hi ^= uint64(s[i])
+		hi *= fnvPrime64
+		lo ^= uint64(s[len(s)-1-i])
+		lo *= fnvPrime64
+	}
+	return maskedValueHash{hi: hi, lo: lo}
+}
+
+// maskedFieldRepeatTracker streams values across recordings of one shape field
+// without retaining raw strings, performing zero heap allocations when all
+// recordings carry a single value and capping distinct keys at
+// maxMaskedFallbackFieldDistinct (setting overflow -> incomplete so the guard
+// never refuses on capped/incomplete sets).
+type maskedFieldRepeatTracker struct {
+	hasFirst   bool
+	firstKey   maskedValueHash
+	firstCount uint8
+	hasRepeat  bool
+	multi      bool
+	overflow   bool
+	counts     map[maskedValueHash]uint8
+}
+
+func (t *maskedFieldRepeatTracker) observe(k maskedValueHash) {
+	if !t.hasFirst {
+		t.hasFirst = true
+		t.firstKey = k
+		t.firstCount = 1
+		return
+	}
+	if t.counts == nil {
+		if k == t.firstKey {
+			if t.firstCount == 1 {
+				t.firstCount = 2
+				t.hasRepeat = true
+			}
+			return
+		}
+		t.counts = make(map[maskedValueHash]uint8, 4)
+		t.counts[t.firstKey] = t.firstCount
+		t.counts[k] = 1
+		t.multi = true
+		return
+	}
+	switch t.counts[k] {
+	case 0:
+		if len(t.counts) < maxMaskedFallbackFieldDistinct {
+			t.counts[k] = 1
+		} else {
+			t.overflow = true
+		}
+	case 1:
+		t.counts[k] = 2
+		t.hasRepeat = true
+	}
+}
+
+func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
+	return maskedFieldSummary{
+		multiDistinct: t.multi,
+		hasRepeat:     t.hasRepeat,
+		incomplete:    t.overflow,
+	}
+}
+
+type maskedShapeRepeatCacheSlot struct{}
+
+type maskedShapeRepeatCache struct {
+	mu     sync.Mutex
+	hooked bool
+	byKind map[models.Kind]*maskedKindRepeatState
+}
+
+type maskedKindRepeatState struct {
+	mu         sync.Mutex
+	built      bool
+	builtGen   uint64
+	incomplete bool
+	building   chan struct{}
+	shapes     map[string]map[string]maskedFieldSummary
+}
+
+func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
+	c.mu.Lock()
+	if c.hooked {
+		c.mu.Unlock()
+		return
+	}
+	c.hooked = true
+	c.mu.Unlock()
+	WhenRestaged(db, maskedShapeRepeatCacheSlot{}, func() {
+		c.mu.Lock()
+		c.byKind = nil
+		c.hooked = false
+		c.mu.Unlock()
+	})
+}
+
+func (c *maskedShapeRepeatCache) kindState(kind models.Kind) *maskedKindRepeatState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.byKind == nil {
+		c.byKind = make(map[models.Kind]*maskedKindRepeatState, 4)
+	}
+	ks := c.byKind[kind]
+	if ks == nil {
+		ks = &maskedKindRepeatState{}
+		c.byKind[kind] = ks
+	}
+	return ks
+}
+
+func maskedFallbackSetGen(db MockMemDb) (uint64, bool) {
+	if g, ok := RecordedSetGenOf(db); ok && g != 0 {
+		return g, KeptGeneration(g)
+	}
+	if e, ok := StagingEpochOf(db); ok && e != 0 {
+		return e, KeptGeneration(e)
+	}
+	return 0, false
+}
+
+func hasKindRecordedSetRanger(db MockMemDb) bool {
+	if db == nil {
+		return false
+	}
+	if _, ok := db.(RecordedSetRequestsOnlyRanger); ok {
+		return true
+	}
+	_, ok := db.(RecordedSetRanger)
+	return ok
+}
+
+// getOrBuildWholeShapeRepeatSummaries returns the immutable
+// shapeKey -> field -> maskedFieldSummary map for kind across the entire
+// staged test set, built once per (store, setGen, kind) with singleflight
+// deduplication across concurrent callers. Returns (nil, true) when the set scan
+// is incomplete or uncacheable (callers must never refuse when incomplete).
+func getOrBuildWholeShapeRepeatSummaries(
+	db MockMemDb,
+	kind models.Kind,
+	extractClearIDs func(*models.Mock) []ClearIDEntry,
+) (shapes map[string]map[string]maskedFieldSummary, incomplete bool) {
+	curGen, genOK := maskedFallbackSetGen(db)
+	if !genOK || curGen == 0 {
+		return nil, true
+	}
+	raw, kept := Keep(db, maskedShapeRepeatCacheSlot{}, func() any {
+		return &maskedShapeRepeatCache{}
+	})
+	if !kept {
+		return nil, true
+	}
+	cache, ok := raw.(*maskedShapeRepeatCache)
+	if !ok || cache == nil {
+		return nil, true
+	}
+	ks := cache.kindState(kind)
+
+	for {
+		curGen, genOK = maskedFallbackSetGen(db)
+		if !genOK || curGen == 0 {
+			return nil, true
+		}
+		ks.mu.Lock()
+		if ks.built && ks.builtGen == curGen {
+			sh := ks.shapes
+			inc := ks.incomplete
+			ks.mu.Unlock()
+			return sh, inc
+		}
+		if waitCh := ks.building; waitCh != nil {
+			ks.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		ch := make(chan struct{})
+		ks.building = ch
+		ks.mu.Unlock()
+
+		builtShapes, builtIncomplete := buildWholeShapeRepeatSummaries(db, kind, extractClearIDs)
+		afterGen, afterOK := maskedFallbackSetGen(db)
+		sameGen := afterOK && afterGen == curGen
+
+		ks.mu.Lock()
+		if sameGen {
+			ks.built = true
+			ks.builtGen = curGen
+			ks.incomplete = builtIncomplete
+			if builtIncomplete {
+				ks.shapes = nil
+			} else {
+				ks.shapes = builtShapes
+			}
+		}
+		if ks.building == ch {
+			ks.building = nil
+		}
+		ks.mu.Unlock()
+		close(ch)
+		if sameGen {
+			cache.armWhenRestaged(db)
+		}
+		if !sameGen {
+			return nil, true
+		}
+		return builtShapes, builtIncomplete
+	}
+}
+
+func buildWholeShapeRepeatSummaries(
+	db MockMemDb,
+	kind models.Kind,
+	extractClearIDs func(*models.Mock) []ClearIDEntry,
+) (map[string]map[string]maskedFieldSummary, bool) {
+	builders := make(map[string]map[string]*maskedFieldRepeatTracker, 8)
+	incomplete := false
+
+	visit := func(_ string, load func() (*models.Mock, error)) bool {
+		m, err := load()
+		if err != nil {
+			incomplete = true
+			return false
+		}
+		if m == nil || (kind != "" && m.Kind != kind) {
+			return true
+		}
+		if IsOutsideEveryTestRecording(db, m) {
+			return true
+		}
+		entries := extractClearIDs(m)
+		if len(entries) == 0 {
+			return true
+		}
+		shapeKey, knownShape := maskedFallbackShapeKeyOf(m, entries)
+		if !knownShape {
+			return true
+		}
+		fieldTrackers := builders[shapeKey]
+		if fieldTrackers == nil {
+			if len(builders) >= maxMaskedFallbackShapeBuckets {
+				incomplete = true
+				return false
+			}
+			fieldTrackers = make(map[string]*maskedFieldRepeatTracker, 4)
+			builders[shapeKey] = fieldTrackers
+		}
+		observeEntriesIntoTrackers(entries, nil, fieldTrackers)
+		return true
+	}
+
+	whole, err := RangeRecordedSetRequestsOnly(db, kind, visit)
+	if err != nil || !whole || incomplete {
+		return nil, true
+	}
+
+	out := make(map[string]map[string]maskedFieldSummary, len(builders))
+	for sk, ft := range builders {
+		fm := make(map[string]maskedFieldSummary, len(ft))
+		for field, tr := range ft {
+			fm[field] = tr.summary()
+		}
+		out[sk] = fm
+	}
+	return out, false
+}
+
+// observeEntriesIntoTrackers records entries from a single mock into
+// fieldTrackers, deduplicating (field, value) within that mock so duplicate
+// list elements inside one recording do not count as a cross-recording repeat.
+// When checkFields is non-nil, only fields present in checkFields are tracked.
+func observeEntriesIntoTrackers(
+	entries []ClearIDEntry,
+	checkFields map[string]struct{},
+	fieldTrackers map[string]*maskedFieldRepeatTracker,
+) bool {
+	if len(entries) == 0 {
+		return false
+	}
+	var smallSeen [8]ClearIDEntry
+	smallN := 0
+	var largeSeen map[ClearIDEntry]struct{}
+	for _, e := range entries {
+		if e.Field == "" || e.Value == "" {
+			continue
+		}
+		if checkFields != nil {
+			if _, want := checkFields[e.Field]; !want {
+				continue
+			}
+		}
+		if largeSeen != nil {
+			if _, dup := largeSeen[e]; dup {
+				continue
+			}
+			largeSeen[e] = struct{}{}
+		} else {
+			dup := false
+			for i := 0; i < smallN; i++ {
+				if smallSeen[i] == e {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if smallN < len(smallSeen) {
+				smallSeen[smallN] = e
+				smallN++
+			} else {
+				largeSeen = make(map[ClearIDEntry]struct{}, 16)
+				for i := 0; i < smallN; i++ {
+					largeSeen[smallSeen[i]] = struct{}{}
+				}
+				largeSeen[e] = struct{}{}
+			}
+		}
+
+		tr := fieldTrackers[e.Field]
+		if tr == nil {
+			tr = &maskedFieldRepeatTracker{}
+			fieldTrackers[e.Field] = tr
+		}
+		tr.observe(hashMaskedFieldValue(e.Value))
+		if checkFields != nil && tr.summary().shouldRefuse() {
+			return true
+		}
+	}
+	return false
 }
 
 // hasRefusedUnrecordedClearValue reports whether any live clear-text entry in
-// unrecorded (recorded nowhere at its field in this shape and not derived from
-// a delivered fake) targets a field whose recorded values in this shape both
-// repeat across recordings and contain two or more distinct values.
+// unrecorded (recorded nowhere at its field in this shape, not derived from a
+// delivered fake, and not a moved clock timestamp or measured runtime value)
+// targets a field whose recorded values in this shape both repeat across
+// recordings and contain two or more distinct values.
 func hasRefusedUnrecordedClearValue(
 	db MockMemDb,
 	fakes *mocknoise.DeliveredFakes,
-	liveClearIDs []ClearIDEntry,
 	unrecorded []ClearIDEntry,
 	ownUnusedInOrder []*models.Mock,
 	shapeHintMocks []*models.Mock,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
 ) bool {
+	// Collect valid own mocks and a recorded sample value per field for
+	// timestamp/measured classification (never touching start-up or foreign rows).
+	var sample *models.Mock
+	var sampleEntries []ClearIDEntry
+	var validOwn []*models.Mock
+	var ownSampleVals map[string]string
+	var ownSampleMock map[string]*models.Mock
+	for _, m := range ownUnusedInOrder {
+		if m == nil {
+			continue
+		}
+		if IsOutsideEveryTestRecording(db, m) || MappedToOtherTest(db, m.Name) {
+			continue
+		}
+		if o, ok := db.(TestOwner); ok && !o.OwnedByOpenTest(m) {
+			continue
+		}
+		validOwn = append(validOwn, m)
+		if sample == nil {
+			sample = m
+		}
+	}
+	if sample == nil {
+		return false
+	}
+
+	// Filter unrecorded entries: skip cut/derived fragments of delivered fakes,
+	// and skip moved clock timestamps or measured runtime values via the shared
+	// dynamicval classifier (never exempting UUIDs or customer identifiers).
 	var checkFields map[string]struct{}
+	nowClock := AppClockNow(db, time.Now())
+	mockReplay := MockReplaySession(db)
+	clockPin := dynamicValClockZonePin(db)
+
+	ensureOwnSamples := func() {
+		if ownSampleVals != nil {
+			return
+		}
+		ownSampleVals = make(map[string]string, 8)
+		ownSampleMock = make(map[string]*models.Mock, 8)
+		for idx, m := range validOwn {
+			ents := extractClearIDs(m)
+			if idx == 0 {
+				sampleEntries = ents
+			}
+			for _, re := range ents {
+				if re.Field == "" || re.Value == "" {
+					continue
+				}
+				if _, exists := ownSampleVals[re.Field]; !exists {
+					ownSampleVals[re.Field] = re.Value
+					ownSampleMock[re.Field] = m
+				}
+			}
+		}
+	}
+
 	for _, e := range unrecorded {
 		if fakes.IsDerivedFromLiveFake(e.Value) {
 			continue
+		}
+		ensureOwnSamples()
+		if recVal, hasRec := ownSampleVals[e.Field]; hasRec {
+			if isMaskedClockOrMeasuredDiff(e.Field, recVal, e.Value, mockRecordedTime(ownSampleMock[e.Field]), nowClock, mockReplay, clockPin) {
+				continue
+			}
 		}
 		if checkFields == nil {
 			checkFields = make(map[string]struct{}, len(unrecorded))
@@ -232,16 +656,53 @@ func hasRefusedUnrecordedClearValue(
 		return false
 	}
 
-	stats := make(map[string]*maskedFieldRepeatStats, len(checkFields))
-	visitedPtr := make(map[*models.Mock]struct{}, len(ownUnusedInOrder)+len(shapeHintMocks))
-	visitedName := make(map[string]struct{}, len(ownUnusedInOrder)+len(shapeHintMocks))
-	shapeFields := make(map[string]struct{}, len(liveClearIDs)+4)
-	for _, e := range liveClearIDs {
-		if e.Field != "" {
-			shapeFields[e.Field] = struct{}{}
+	// Whole-shape path: when db supports RecordedSetRanger, consult the
+	// per-(store, setGen, kind) singleflight-shared whole-shape summary map
+	// built once per set generation. Incomplete scans never refuse.
+	if hasKindRecordedSetRanger(db) {
+		shapes, incomplete := getOrBuildWholeShapeRepeatSummaries(db, sample.Kind, extractClearIDs)
+		if incomplete || shapes == nil {
+			return false
 		}
+		// Look up the sample's shape bucket (and any distinct shape bucket
+		// represented in validOwn, e.g. if an optional field was omitted on one
+		// own mock). Unknown shape -> never refuse.
+		checkedKey := make(map[string]struct{}, 2)
+		for idx, m := range validOwn {
+			var ents []ClearIDEntry
+			if idx == 0 && sampleEntries != nil {
+				ents = sampleEntries
+			} else {
+				ents = extractClearIDs(m)
+			}
+			sk, known := maskedFallbackShapeKeyOf(m, ents)
+			if !known {
+				continue
+			}
+			if _, seen := checkedKey[sk]; seen {
+				continue
+			}
+			checkedKey[sk] = struct{}{}
+			fm := shapes[sk]
+			if fm == nil {
+				continue
+			}
+			for f := range checkFields {
+				if sum, exists := fm[f]; exists && sum.shouldRefuse() {
+					return true
+				}
+			}
+		}
+		return false
 	}
 
+	// Fallback path for in-memory stores without RecordedSetRanger (such as
+	// minimal unit test doubles or SelectOwnMaskedShapeFallback with
+	// allShapeMocks): inspect validOwn + shapeHintMocks + same-shape spent own
+	// recordings from OwnedRecordings().
+	fieldTrackers := make(map[string]*maskedFieldRepeatTracker, len(checkFields))
+	visitedPtr := make(map[*models.Mock]struct{}, len(validOwn)+len(shapeHintMocks))
+	visitedName := make(map[string]struct{}, len(validOwn)+len(shapeHintMocks))
 	markVisited := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -259,101 +720,25 @@ func hasRefusedUnrecordedClearValue(
 		return true
 	}
 
-	addEntries := func(entries []ClearIDEntry, recordShapeFields bool) bool {
-		if len(entries) == 0 {
-			return false
-		}
-		// Deduplicate (field, value) within a single recording so duplicate
-		// elements in one list field do not count as a cross-recording repeat.
-		var smallSeen [8]ClearIDEntry
-		smallN := 0
-		var largeSeen map[ClearIDEntry]struct{}
-		for _, e := range entries {
-			if e.Field == "" || e.Value == "" {
-				continue
-			}
-			if recordShapeFields {
-				shapeFields[e.Field] = struct{}{}
-			}
-			if _, want := checkFields[e.Field]; !want {
-				continue
-			}
-			if largeSeen != nil {
-				if _, dup := largeSeen[e]; dup {
-					continue
-				}
-				largeSeen[e] = struct{}{}
-			} else {
-				dup := false
-				for i := 0; i < smallN; i++ {
-					if smallSeen[i] == e {
-						dup = true
-						break
-					}
-				}
-				if dup {
-					continue
-				}
-				if smallN < len(smallSeen) {
-					smallSeen[smallN] = e
-					smallN++
-				} else {
-					largeSeen = make(map[ClearIDEntry]struct{}, 16)
-					for i := 0; i < smallN; i++ {
-						largeSeen[smallSeen[i]] = struct{}{}
-					}
-					largeSeen[e] = struct{}{}
-				}
-			}
-
-			st := stats[e.Field]
-			if st == nil {
-				st = &maskedFieldRepeatStats{seen: make(map[string]uint8, 4)}
-				stats[e.Field] = st
-			}
-			switch st.seen[e.Value] {
-			case 0:
-				if len(st.seen) < maxMaskedFallbackFieldDistinct {
-					st.seen[e.Value] = 1
-					st.distinct++
-				}
-			case 1:
-				st.seen[e.Value] = 2
-				st.hasRepeat = true
-			}
-			if st.isMultiRepeating() {
-				return true
-			}
-		}
-		return false
-	}
-
-	// 1. Inspect all own recordings in ownUnusedInOrder (including already-used
-	// own recordings when callers did not pre-filter them, but never start-up,
-	// outside-every-test, or foreign-test recordings).
-	var sample *models.Mock
-	for _, m := range ownUnusedInOrder {
-		if m == nil {
-			continue
-		}
-		if IsOutsideEveryTestRecording(db, m) || MappedToOtherTest(db, m.Name) {
-			continue
-		}
-		if o, ok := db.(TestOwner); ok && !o.OwnedByOpenTest(m) {
-			continue
-		}
-		if sample == nil {
-			sample = m
-		}
+	ownShapeKeys := make(map[string]struct{}, 2)
+	for idx, m := range validOwn {
 		if !markVisited(m) {
 			continue
 		}
-		if addEntries(extractClearIDs(m), true) {
+		var ents []ClearIDEntry
+		if idx == 0 && sampleEntries != nil {
+			ents = sampleEntries
+		} else {
+			ents = extractClearIDs(m)
+		}
+		if sk, known := maskedFallbackShapeKeyOf(m, ents); known {
+			ownShapeKeys[sk] = struct{}{}
+		}
+		if observeEntriesIntoTrackers(ents, checkFields, fieldTrackers) {
 			return true
 		}
 	}
 
-	// 2. Inspect caller-supplied allShapeMocks when provided (SelectOwnMaskedShapeFallback).
 	for _, m := range shapeHintMocks {
 		if m == nil || IsOutsideEveryTestRecording(db, m) {
 			continue
@@ -361,16 +746,15 @@ func hasRefusedUnrecordedClearValue(
 		if !markVisited(m) {
 			continue
 		}
-		if addEntries(extractClearIDs(m), true) {
+		if observeEntriesIntoTrackers(extractClearIDs(m), checkFields, fieldTrackers) {
 			return true
 		}
 	}
 
-	// 3. When protocol callers pre-filter ownUnusedInOrder to omit already-used
-	// recordings (e.g. C between or C last after A1/A2 were consumed), recover
-	// the open test's already-used recordings of the same shape from
-	// OwnedRecordings without polluting from other shapes (such as a spent GET).
-	if sample != nil {
+	// Recover already-used own recordings of the EXACT same shape from
+	// OwnedRecordings when callers pre-filtered ownUnusedInOrder (e.g. C
+	// between or C last). Unknown shape -> never count.
+	if len(ownShapeKeys) > 0 {
 		if ol, ok := db.(OwnedLister); ok {
 			if _, owned, hasOwned := ol.OwnedRecordings(); hasOwned && len(owned) > 0 {
 				for _, m := range owned {
@@ -391,17 +775,21 @@ func hasRefusedUnrecordedClearValue(
 					if !IsRecordingUsed(db, m) {
 						continue
 					}
-					if !sameMaskedFallbackShapeMeta(sample, m) {
+					if m.Kind != sample.Kind {
 						continue
 					}
-					entries := extractClearIDs(m)
-					if !entriesMatchMaskedShapeFields(entries, shapeFields, checkFields) {
+					ents := extractClearIDs(m)
+					sk, known := maskedFallbackShapeKeyOf(m, ents)
+					if !known {
+						continue
+					}
+					if _, match := ownShapeKeys[sk]; !match {
 						continue
 					}
 					if !markVisited(m) {
 						continue
 					}
-					if addEntries(entries, false) {
+					if observeEntriesIntoTrackers(ents, checkFields, fieldTrackers) {
 						return true
 					}
 				}
@@ -412,153 +800,582 @@ func hasRefusedUnrecordedClearValue(
 	return false
 }
 
-func sameMaskedFallbackShapeMeta(sample, cand *models.Mock) bool {
-	if sample == nil || cand == nil {
+func isMaskedClockOrMeasuredDiff(
+	field, recVal, liveVal string,
+	recordedAt, now time.Time,
+	mockReplay bool,
+	clockPin *dynamicval.ClockZonePin,
+) bool {
+	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return false
 	}
-	if sample.Kind != cand.Kind {
+	opts := dynamicval.Options{
+		RecordedAt:   recordedAt,
+		Now:          now,
+		MockReplay:   mockReplay,
+		ClockZonePin: clockPin,
+	}
+	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
+	return verdict != dynamicval.VerdictDifferent &&
+		(kind == dynamicval.KindTimestamp || kind == dynamicval.KindMeasured)
+}
+
+func mockRecordedTime(m *models.Mock) time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	if !m.Spec.ReqTimestampMock.IsZero() {
+		return m.Spec.ReqTimestampMock
+	}
+	if m.Spec.HTTPReq != nil && !m.Spec.HTTPReq.Timestamp.IsZero() {
+		return m.Spec.HTTPReq.Timestamp
+	}
+	if m.Spec.HTTP2Req != nil && !m.Spec.HTTP2Req.Timestamp.IsZero() {
+		return m.Spec.HTTP2Req.Timestamp
+	}
+	if m.Spec.GRPCReq != nil && !m.Spec.GRPCReq.Timestamp.IsZero() {
+		return m.Spec.GRPCReq.Timestamp
+	}
+	if m.Spec.Created > 0 {
+		return time.Unix(m.Spec.Created, 0)
+	}
+	return time.Time{}
+}
+
+// maskedFallbackShapeKeyOf derives an exact per-statement / per-route shape key
+// for m so recordings of different statements, routes, or operations never mix
+// in whole-shape repeat counts. Returns ("", false) when the mock's shape
+// cannot be determined safely (unknown shape = never count or mix).
+func maskedFallbackShapeKeyOf(m *models.Mock, entries []ClearIDEntry) (string, bool) {
+	if m == nil || len(entries) == 0 {
+		return "", false
+	}
+	fieldSig := canonicalMaskedFieldSignature(entries)
+	if fieldSig == "" {
+		return "", false
+	}
+
+	var b strings.Builder
+	b.WriteString(string(m.Kind))
+	b.WriteByte(0)
+
+	switch {
+	case m.Spec.HTTPReq != nil:
+		b.WriteString("http|")
+		b.WriteString(string(m.Spec.HTTPReq.Method))
+		b.WriteByte('|')
+		b.WriteString(canonicalMaskedHTTPURL(m.Spec.HTTPReq.URL))
+		appendMaskedHTTPRPCHeaders(&b, m.Spec.HTTPReq.Header)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case m.Spec.HTTP2Req != nil:
+		b.WriteString("h2|")
+		b.WriteString(string(m.Spec.HTTP2Req.Method))
+		b.WriteByte('|')
+		if auth := strings.ToLower(strings.TrimSpace(m.Spec.HTTP2Req.Authority)); auth != "" {
+			b.WriteString(auth)
+			b.WriteByte('|')
+		}
+		b.WriteString(canonicalMaskedHTTPURL(m.Spec.HTTP2Req.URL))
+		appendMaskedHTTPRPCHeaders(&b, m.Spec.HTTP2Req.Headers)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case m.Spec.GRPCReq != nil:
+		p := strings.TrimSpace(m.Spec.GRPCReq.Headers.PseudoHeaders[":path"])
+		if p == "" {
+			return "", false
+		}
+		b.WriteString("grpc|")
+		b.WriteString(p)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case len(m.Spec.MySQLRequests) > 0:
+		skel := extractMySQLStatementSkeleton(m)
+		if skel == "" {
+			return "", false
+		}
+		b.WriteString("mysql|")
+		b.WriteString(skel)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case m.Spec.PostgresV3 != nil:
+		skel := extractPostgresV3Skeleton(m)
+		if skel == "" {
+			return "", false
+		}
+		b.WriteString("pg3|")
+		b.WriteString(skel)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case len(m.Spec.PostgresRequestsV2) > 0:
+		skel := extractMetadataSQLSkeleton(m.Spec.Metadata)
+		if skel == "" {
+			return "", false
+		}
+		b.WriteString("pg2|")
+		b.WriteString(skel)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case len(m.Spec.MongoRequests) > 0:
+		metaSig := structuralMetadataSignature(m.Spec.Metadata)
+		if metaSig == "" {
+			return "", false
+		}
+		b.WriteString("mongo|")
+		b.WriteString(metaSig)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	case len(m.Spec.GenericRequests) > 0:
+		disc, ok := extractGenericOrWireDiscriminator(m, entries)
+		if !ok {
+			return "", false
+		}
+		b.WriteString("wire|")
+		b.WriteString(disc)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+
+	default:
+		// Synthetic/metadata-only mocks (e.g. unit tests with non-positional
+		// named fields): require explicit non-positional field names or
+		// structural metadata so unnamed positional mocks never mix.
+		metaSig := structuralMetadataSignature(m.Spec.Metadata)
+		if metaSig == "" && !entriesHaveNamedField(entries) {
+			return "", false
+		}
+		b.WriteString("meta|")
+		b.WriteString(metaSig)
+		b.WriteByte(0)
+		b.WriteString(fieldSig)
+		return b.String(), true
+	}
+}
+
+func canonicalMaskedFieldSignature(entries []ClearIDEntry) string {
+	var fields []string
+	var seen map[string]struct{}
+	for _, e := range entries {
+		if e.Field == "" {
+			continue
+		}
+		if seen == nil {
+			dup := false
+			for _, f := range fields {
+				if f == e.Field {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			if len(fields) < 8 {
+				fields = append(fields, e.Field)
+				continue
+			}
+			seen = make(map[string]struct{}, len(entries))
+			for _, f := range fields {
+				seen[f] = struct{}{}
+			}
+		}
+		if _, dup := seen[e.Field]; dup {
+			continue
+		}
+		seen[e.Field] = struct{}{}
+		fields = append(fields, e.Field)
+	}
+	if len(fields) == 0 {
+		return ""
+	}
+	if len(fields) == 1 {
+		return fields[0]
+	}
+	sort.Strings(fields)
+	return strings.Join(fields, "\x00")
+}
+
+func canonicalMaskedHTTPURL(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	var host, path string
+	if u, err := url.Parse(rawURL); err == nil {
+		host = strings.ToLower(u.Host)
+		path = u.Path
+	} else {
+		path = rawURL
+		if idx := strings.IndexByte(path, '?'); idx >= 0 {
+			path = path[:idx]
+		}
+	}
+	var b strings.Builder
+	b.WriteString(host)
+	b.WriteByte('|')
+	segs := strings.Split(path, "/")
+	for _, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		b.WriteByte('/')
+		if isLikelyDynamicHTTPPathSegment(seg) {
+			b.WriteString("{id}")
+		} else {
+			b.WriteString(strings.ToLower(seg))
+		}
+	}
+	return b.String()
+}
+
+func isLikelyDynamicHTTPPathSegment(seg string) bool {
+	if seg == "" {
 		return false
 	}
-	for _, k := range [...]string{"operation", "type", "table", "topic", "queue", "collection"} {
-		sv := sample.Spec.Metadata[k]
-		cv := cand.Spec.Metadata[k]
-		if sv != "" && cv != "" && sv != cv {
-			return false
+	if isAllDigitsStr(seg) {
+		return true
+	}
+	if strings.Contains(seg, "@") || strings.Contains(seg, "%") {
+		return true
+	}
+	// UUID or long hex/digit-heavy token segment (e.g. "cust-1001", UUID, ULID).
+	hasDigit := false
+	for i := 0; i < len(seg); i++ {
+		if seg[i] >= '0' && seg[i] <= '9' {
+			hasDigit = true
+			break
 		}
 	}
-	if sample.Spec.HTTPReq != nil || cand.Spec.HTTPReq != nil {
-		if sample.Spec.HTTPReq == nil || cand.Spec.HTTPReq == nil {
-			return false
-		}
-		if sample.Spec.HTTPReq.Method != cand.Spec.HTTPReq.Method {
-			return false
-		}
-		if !httpURLShapeCompatible(sample.Spec.HTTPReq.URL, cand.Spec.HTTPReq.URL) {
-			return false
-		}
-	}
-	if sample.Spec.HTTP2Req != nil || cand.Spec.HTTP2Req != nil {
-		if sample.Spec.HTTP2Req == nil || cand.Spec.HTTP2Req == nil {
-			return false
-		}
-		if sample.Spec.HTTP2Req.Method != cand.Spec.HTTP2Req.Method {
-			return false
-		}
-		if !httpURLShapeCompatible(sample.Spec.HTTP2Req.URL, cand.Spec.HTTP2Req.URL) {
-			return false
-		}
-	}
-	if sample.Spec.GRPCReq != nil || cand.Spec.GRPCReq != nil {
-		if sample.Spec.GRPCReq == nil || cand.Spec.GRPCReq == nil {
-			return false
-		}
-		if sample.Spec.GRPCReq.Headers.PseudoHeaders[":path"] != cand.Spec.GRPCReq.Headers.PseudoHeaders[":path"] {
-			return false
-		}
-	}
-	if sample.Spec.PostgresV3 != nil || cand.Spec.PostgresV3 != nil {
-		if sample.Spec.PostgresV3 == nil || cand.Spec.PostgresV3 == nil {
-			return false
-		}
-		if sample.Spec.PostgresV3.Type != cand.Spec.PostgresV3.Type {
-			return false
-		}
-	}
-	if len(sample.Spec.GenericRequests) != len(cand.Spec.GenericRequests) {
+	if !hasDigit {
 		return false
 	}
-	if len(sample.Spec.GenericRequests) > 0 {
-		sv := genericFirstTextVerb(sample.Spec.GenericRequests[0])
-		cv := genericFirstTextVerb(cand.Spec.GenericRequests[0])
-		if sv != "" && cv != "" && sv != cv {
-			return false
-		}
-	}
-	if len(sample.Spec.MySQLRequests) != len(cand.Spec.MySQLRequests) {
-		return false
-	}
-	if len(sample.Spec.MongoRequests) != len(cand.Spec.MongoRequests) {
-		return false
-	}
-	if len(sample.Spec.PostgresRequestsV2) != len(cand.Spec.PostgresRequestsV2) {
+	// Preserve short version prefixes like "v1", "v2", "v10".
+	if (seg[0] == 'v' || seg[0] == 'V') && len(seg) <= 4 && isAllDigitsStr(seg[1:]) {
 		return false
 	}
 	return true
 }
 
-func httpURLShapeCompatible(a, b string) bool {
-	if a == b {
-		return true
+func isAllDigitsStr(s string) bool {
+	if s == "" {
+		return false
 	}
-	ua, errA := url.Parse(a)
-	ub, errB := url.Parse(b)
-	if errA == nil && errB == nil {
-		if ua.Host != "" && ub.Host != "" && !strings.EqualFold(ua.Host, ub.Host) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
 			return false
 		}
 	}
-	return httpPathSegmentCount(a) == httpPathSegmentCount(b)
+	return true
 }
 
-func httpPathSegmentCount(rawURL string) int {
-	if rawURL == "" {
-		return 0
+func appendMaskedHTTPRPCHeaders(b *strings.Builder, headers map[string]string) {
+	if len(headers) == 0 {
+		return
 	}
-	path := rawURL
-	if u, err := url.Parse(rawURL); err == nil && u.Path != "" {
-		path = u.Path
-	} else if idx := strings.IndexByte(path, '?'); idx >= 0 {
-		path = path[:idx]
-	}
-	count := 0
-	for _, seg := range strings.Split(path, "/") {
-		if seg != "" {
-			count++
+	for _, want := range [...]string{"x-amz-target", "soapaction", "x-rpc-method", "grpc-method"} {
+		for k, v := range headers {
+			if strings.EqualFold(k, want) && v != "" {
+				b.WriteByte('|')
+				b.WriteString(want)
+				b.WriteByte('=')
+				b.WriteString(v)
+				break
+			}
 		}
 	}
-	return count
 }
 
-func genericFirstTextVerb(p models.Payload) string {
-	if len(p.Message) == 0 {
+func extractMySQLStatementSkeleton(m *models.Mock) string {
+	if m == nil || len(m.Spec.MySQLRequests) == 0 {
 		return ""
 	}
-	m := p.Message[0]
-	if strings.EqualFold(m.Type, "base64") || strings.EqualFold(m.Type, "binary") {
+	if qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket); ok && qp != nil && strings.TrimSpace(qp.Query) != "" {
+		return normalizeMaskedSQLSkeleton(qp.Query)
+	}
+	return extractMetadataSQLSkeleton(m.Spec.Metadata)
+}
+
+func extractPostgresV3Skeleton(m *models.Mock) string {
+	if m == nil || m.Spec.PostgresV3 == nil {
 		return ""
 	}
-	trimmed := strings.TrimSpace(m.Data)
-	if trimmed == "" || trimmed[0] == '{' || trimmed[0] == '[' {
+	if q := m.Spec.PostgresV3.Query; q != nil {
+		if q.SQLAstHash != "" {
+			return q.SQLAstHash
+		}
+		if strings.TrimSpace(q.SQLNormalized) != "" {
+			return normalizeMaskedSQLSkeleton(q.SQLNormalized)
+		}
+	}
+	return extractMetadataSQLSkeleton(m.Spec.Metadata)
+}
+
+func extractMetadataSQLSkeleton(meta map[string]string) string {
+	for _, k := range [...]string{"query", "sql", "statement"} {
+		if v := strings.TrimSpace(meta[k]); v != "" {
+			return normalizeMaskedSQLSkeleton(v)
+		}
+	}
+	return ""
+}
+
+func normalizeMaskedSQLSkeleton(query string) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	n := len(query)
+	for i := 0; i < n; i++ {
+		c := query[i]
+		if c == '\'' {
+			b.WriteByte('?')
+			j := i + 1
+			for j < n {
+				if query[j] == '\\' && j+1 < n {
+					j += 2
+					continue
+				}
+				if query[j] == '\'' {
+					if j+1 < n && query[j+1] == '\'' {
+						j += 2
+						continue
+					}
+					break
+				}
+				j++
+			}
+			i = j
+			continue
+		}
+		if (c == 'N' || c == 'n') && i+4 <= n && strings.EqualFold(query[i:i+4], "NULL") &&
+			(i == 0 || !isMaskedSQLIdentByte(query[i-1])) &&
+			(i+4 == n || !isMaskedSQLIdentByte(query[i+4])) {
+			b.WriteByte('?')
+			i += 3
+			continue
+		}
+		if c >= '0' && c <= '9' && (i == 0 || !isMaskedSQLIdentByte(query[i-1])) {
+			j := i + 1
+			for j < n && ((query[j] >= '0' && query[j] <= '9') || query[j] == '.') {
+				j++
+			}
+			if j == n || !isMaskedSQLIdentByte(query[j]) {
+				b.WriteByte('?')
+				i = j - 1
+				continue
+			}
+		}
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte(c + ('a' - 'A'))
+		} else if c == '\t' || c == '\n' || c == '\r' {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func isMaskedSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$'
+}
+
+func structuralMetadataSignature(meta map[string]string) string {
+	if len(meta) == 0 {
 		return ""
 	}
+	var b strings.Builder
+	for _, k := range [...]string{"operation", "command", "table", "topic", "queue", "collection", "set", "namespace", "bucket", "path", "method"} {
+		if v := strings.TrimSpace(meta[k]); v != "" {
+			if b.Len() > 0 {
+				b.WriteByte('|')
+			}
+			b.WriteString(k)
+			b.WriteByte('=')
+			b.WriteString(v)
+		}
+	}
+	return b.String()
+}
+
+func extractGenericOrWireDiscriminator(m *models.Mock, entries []ClearIDEntry) (string, bool) {
+	if m == nil || len(m.Spec.GenericRequests) == 0 {
+		return "", false
+	}
+	metaSig := structuralMetadataSignature(m.Spec.Metadata)
+	req0 := m.Spec.GenericRequests[0]
+	var wireTag string
+	if len(req0.Message) > 0 {
+		msg0 := req0.Message[0]
+		if strings.EqualFold(msg0.Type, "base64") || strings.EqualFold(msg0.Type, "binary") {
+			if dec, ok := decodeBase64PayloadBytes(msg0.Data); ok && len(dec) > 0 {
+				if respCmd := extractRESPCommandTag(dec); respCmd != "" {
+					wireTag = "resp:" + respCmd
+				} else if tdsSkel := extractTDSSQLSkeleton(dec); tdsSkel != "" {
+					wireTag = "tds:" + tdsSkel
+				}
+			}
+		} else {
+			if txtTag := extractGenericTextShapeTag(msg0.Data); txtTag != "" {
+				wireTag = "txt:" + txtTag
+			}
+		}
+	}
+
+	if wireTag != "" || metaSig != "" {
+		return strconv.Itoa(len(m.Spec.GenericRequests)) + "|" + metaSig + "|" + wireTag, true
+	}
+	// Named non-generic protocol kinds (e.g. Aerospike, Couchbase, Memcached,
+	// Kafka, Pulsar, ZooKeeper) that store wire frames in GenericRequests and
+	// emit named schema fields (not positional lit.N/param.N/tok.N) are
+	// discriminated by their Kind + canonical named field signature.
+	if m.Kind != "" && m.Kind != models.GENERIC && entriesHaveNamedField(entries) {
+		return strconv.Itoa(len(m.Spec.GenericRequests)) + "|named", true
+	}
+	// Unknown binary Generic payload: never mix across statements.
+	return "", false
+}
+
+func decodeBase64PayloadBytes(data string) ([]byte, bool) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, false
+	}
+	if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil {
+		return dec, true
+	}
+	if dec, err := base64.RawStdEncoding.DecodeString(trimmed); err == nil {
+		return dec, true
+	}
+	return nil, false
+}
+
+func extractRESPCommandTag(dec []byte) string {
+	// RESP array: *<count>\r\n$<len>\r\n<CMD>\r\n...
+	if len(dec) < 8 || dec[0] != '*' {
+		return ""
+	}
+	nl1 := strings.Index(string(dec[:min(len(dec), 64)]), "\r\n")
+	if nl1 <= 1 {
+		return ""
+	}
+	rest := dec[nl1+2:]
+	if len(rest) < 4 || rest[0] != '$' {
+		return ""
+	}
+	nl2 := strings.Index(string(rest[:min(len(rest), 32)]), "\r\n")
+	if nl2 <= 1 {
+		return ""
+	}
+	cmdLen, err := strconv.Atoi(string(rest[1:nl2]))
+	if err != nil || cmdLen <= 0 || cmdLen > 32 || nl2+2+cmdLen > len(rest) {
+		return ""
+	}
+	cmd := strings.ToUpper(string(rest[nl2+2 : nl2+2+cmdLen]))
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
+		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '.' && c != '_' && c != '-' {
+			return ""
+		}
+	}
+	return cmd
+}
+
+func extractTDSSQLSkeleton(dec []byte) string {
+	// SQL Server TDS packet header is 8 bytes:
+	// byte 0: packet type (0x01 = SQLBatch, 0x03 = RPC)
+	// bytes 2..3: big-endian packet length
+	if len(dec) < 12 || (dec[0] != 0x01 && dec[0] != 0x03) {
+		return ""
+	}
+	pktLen := int(binary.BigEndian.Uint16(dec[2:4]))
+	if pktLen < 12 || pktLen > len(dec) {
+		return ""
+	}
+	payload := dec[8:pktLen]
+	// TDS 7.2+ SQLBatch/RPC starts with ALL_HEADERS (4-byte total length LE).
+	if len(payload) >= 4 {
+		allHdrLen := int(binary.LittleEndian.Uint32(payload[:4]))
+		if allHdrLen >= 4 && allHdrLen < len(payload) {
+			payload = payload[allHdrLen:]
+		}
+	}
+	text := decodeTDSUTF16LE(payload)
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	return normalizeMaskedSQLSkeleton(text)
+}
+
+func decodeTDSUTF16LE(b []byte) string {
+	n := len(b) / 2
+	if n == 0 {
+		return ""
+	}
+	if n > 4096 {
+		n = 4096
+	}
+	u := make([]uint16, 0, n)
+	for i := 0; i < n; i++ {
+		ch := binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+		if ch == 0 {
+			continue
+		}
+		if (ch >= 0x20 && ch <= 0x7e) || ch == '\t' || ch == '\n' || ch == '\r' {
+			u = append(u, ch)
+		} else {
+			u = append(u, ' ')
+		}
+	}
+	if len(u) == 0 {
+		return ""
+	}
+	return string(utf16.Decode(u))
+}
+
+func extractGenericTextShapeTag(data string) string {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return "json"
+	}
+	// Keep leading static command tokens (e.g. "WRITE sms" before JSON tail or
+	// arguments) so different text commands never mix.
 	fields := strings.Fields(trimmed)
 	if len(fields) == 0 {
 		return ""
 	}
+	if len(fields) >= 2 && !strings.HasPrefix(fields[1], "{") && !strings.HasPrefix(fields[1], "[") && !isLikelyDynamicHTTPPathSegment(fields[1]) {
+		return fields[0] + " " + fields[1]
+	}
 	return fields[0]
 }
 
-func entriesMatchMaskedShapeFields(
-	entries []ClearIDEntry,
-	shapeFields map[string]struct{},
-	checkFields map[string]struct{},
-) bool {
-	if len(entries) == 0 || len(shapeFields) == 0 {
-		return false
-	}
-	hasCheckField := false
+func entriesHaveNamedField(entries []ClearIDEntry) bool {
 	for _, e := range entries {
-		if e.Field == "" || e.Value == "" {
+		f := e.Field
+		if f == "" {
 			continue
 		}
-		if _, ok := shapeFields[e.Field]; !ok {
-			return false
+		if strings.HasPrefix(f, "lit.") || strings.HasPrefix(f, "param.") || strings.HasPrefix(f, "tok.") || strings.HasPrefix(f, "arg.") || strings.HasPrefix(f, "pos.") {
+			continue
 		}
-		if _, ok := checkFields[e.Field]; ok {
-			hasCheckField = true
-		}
+		return true
 	}
-	return hasCheckField
+	return false
 }
 
 func clearIDEntriesMatchAll(

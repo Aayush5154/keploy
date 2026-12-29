@@ -1,14 +1,17 @@
 package integrations
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 type fakeDeliveredStore struct {
@@ -970,6 +973,785 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 		gotB1, okB1 := SelectOwnMaskedShapeFallback(db, map[string]string{"customer": "cust-b", "last4": "8841"}, []*models.Mock{mB1}, all, exMap)
 		if !okB1 || gotB1 != mB1 {
 			t.Fatalf("B after C: got (%v, %v), want rec-b1", gotB1, okB1)
+		}
+	})
+}
+
+type recordedSetTestStore struct {
+	MockMemDb
+	fakes       *mocknoise.DeliveredFakes
+	mu          sync.Mutex
+	setGen      uint64
+	allMocks    []*models.Mock
+	owned       []*models.Mock
+	ownMock     map[string]bool
+	outsideMock map[string]bool
+	mapped      map[string]bool
+	usedMock    map[string]bool
+	keepStore   map[any]any
+	restagedCBs map[any]func()
+	rangeWhole  bool
+	rangeErr    error
+	loadErrAt   string
+	rangeCalls  atomic.Int64
+	totalLoads  atomic.Int64
+	loadsByName map[string]int64
+}
+
+func (s *recordedSetTestStore) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes { return s.fakes }
+func (s *recordedSetTestStore) IsOutsideTest() bool                                { return false }
+func (s *recordedSetTestStore) MappedToOtherTest(name string) bool                 { return s.mapped[name] }
+func (s *recordedSetTestStore) IsOutsideEveryTestRecording(m *models.Mock) bool {
+	return m != nil && s.outsideMock[m.Name]
+}
+func (s *recordedSetTestStore) OwnedByOpenTest(m *models.Mock) bool {
+	return m != nil && s.ownMock[m.Name]
+}
+func (s *recordedSetTestStore) IsOutsidePoolUsed(name string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.usedMock[name]
+}
+func (s *recordedSetTestStore) OwnedRecordings() (uint64, []*models.Mock, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setGen, s.owned, true
+}
+func (s *recordedSetTestStore) RecordedSetGen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setGen
+}
+func (s *recordedSetTestStore) Keep(slot any, mk func() any) (any, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.keepStore == nil {
+		s.keepStore = make(map[any]any)
+	}
+	if v, ok := s.keepStore[slot]; ok {
+		return v, true
+	}
+	v := mk()
+	s.keepStore[slot] = v
+	return v, true
+}
+func (s *recordedSetTestStore) WhenRestaged(slot any, release func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.restagedCBs == nil {
+		s.restagedCBs = make(map[any]func())
+	}
+	s.restagedCBs[slot] = release
+}
+func (s *recordedSetTestStore) triggerRestage(newGen uint64, newAll, newOwned []*models.Mock, newOwn, newMapped map[string]bool) {
+	s.mu.Lock()
+	cbs := make([]func(), 0, len(s.restagedCBs))
+	for _, fn := range s.restagedCBs {
+		cbs = append(cbs, fn)
+	}
+	s.restagedCBs = nil
+	s.setGen = newGen
+	s.allMocks = newAll
+	s.owned = newOwned
+	s.ownMock = newOwn
+	s.mapped = newMapped
+	s.usedMock = map[string]bool{}
+	s.mu.Unlock()
+	for _, fn := range cbs {
+		fn()
+	}
+}
+func (s *recordedSetTestStore) RangeRecordedSetRequestsOnly(_ MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	s.rangeCalls.Add(1)
+	s.mu.Lock()
+	whole := s.rangeWhole
+	rErr := s.rangeErr
+	loadErrAt := s.loadErrAt
+	mocks := append([]*models.Mock(nil), s.allMocks...)
+	s.mu.Unlock()
+	if rErr != nil {
+		return false, rErr
+	}
+	if !whole {
+		return false, nil
+	}
+	for _, m := range mocks {
+		if m == nil || (kind != "" && m.Kind != kind) {
+			continue
+		}
+		mc := m
+		if !visit(mc.Name, func() (*models.Mock, error) {
+			s.totalLoads.Add(1)
+			s.mu.Lock()
+			if s.loadsByName == nil {
+				s.loadsByName = make(map[string]int64, len(mocks))
+			}
+			s.loadsByName[mc.Name]++
+			s.mu.Unlock()
+			if loadErrAt != "" && mc.Name == loadErrAt {
+				return nil, errors.New("simulated disk load error")
+			}
+			return mc, nil
+		}) {
+			break
+		}
+	}
+	return true, nil
+}
+func (s *recordedSetTestStore) maxLoadsPerMock() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var maxL int64
+	for _, c := range s.loadsByName {
+		if c > maxL {
+			maxL = c
+		}
+	}
+	return maxL
+}
+
+func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing.T) {
+	makeSMS := func(name, cust, last4 string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc/sms",
+				},
+				Metadata: map[string]string{
+					"customer": cust,
+					"last4":    last4,
+				},
+			},
+		}
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		if m == nil {
+			return nil
+		}
+		var out []ClearIDEntry
+		if c := m.Spec.Metadata["customer"]; c != "" {
+			out = append(out, ClearIDEntry{Field: "customer", Value: c})
+		}
+		if l := m.Spec.Metadata["last4"]; l != "" {
+			out = append(out, ClearIDEntry{Field: "last4", Value: l})
+		}
+		return out
+	}
+	buildLookup := func(all []*models.Mock) func(field, val string) bool {
+		set := make(map[ClearIDEntry]struct{}, len(all)*2)
+		for _, m := range all {
+			for _, e := range extract(m) {
+				set[e] = struct{}{}
+			}
+		}
+		return func(field, val string) bool {
+			_, ok := set[ClearIDEntry{Field: field, Value: val}]
+			return ok
+		}
+	}
+
+	buildOwnIDSet := func(otherCount int) (*recordedSetTestStore, []*models.Mock, func(string, string) bool) {
+		df := mocknoise.NewDeliveredFakes()
+		df.AddLiteral("+1-555-019-8841")
+
+		ownMocks := make([]*models.Mock, 0, 5)
+		ownMap := make(map[string]bool, 5)
+		all := make([]*models.Mock, 0, 5+otherCount+1)
+
+		// Include a spent GET /profile mock to ensure non-matching shapes stay isolated.
+		mRead := &models.Mock{
+			Name: "read-profile-1",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq:  &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc/profile"},
+				Metadata: map[string]string{"customer": "own-m"},
+			},
+		}
+		all = append(all, mRead)
+		ownMap[mRead.Name] = true
+
+		for i := 1; i <= 5; i++ {
+			m := makeSMS(fmt.Sprintf("own-m-%d", i), "own-m", "6760")
+			ownMocks = append(ownMocks, m)
+			ownMap[m.Name] = true
+			all = append(all, m)
+		}
+		mapped := make(map[string]bool, otherCount)
+		for i := 1; i <= otherCount; i++ {
+			name := fmt.Sprintf("other-cust-%04d", i)
+			mapped[name] = true
+			all = append(all, makeSMS(name, fmt.Sprintf("cust-%04d", i), fmt.Sprintf("%04d", (i*73)%10000)))
+		}
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     1,
+			allMocks:   all,
+			owned:      append([]*models.Mock{mRead}, ownMocks...),
+			ownMock:    ownMap,
+			mapped:     mapped,
+			usedMock:   map[string]bool{mRead.Name: true},
+			rangeWhole: true,
+		}
+		return db, ownMocks, buildLookup(all)
+	}
+
+	filterUnused := func(db *recordedSetTestStore, pool []*models.Mock) []*models.Mock {
+		db.mu.Lock()
+		defer db.mu.Unlock()
+		out := make([]*models.Mock, 0, len(pool))
+		for _, m := range pool {
+			if !db.usedMock[m.Name] {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	// 1. ownid- tests 10 and 11 (1 caller): open test has 5 recordings of "own-m",
+	// 20 other customers recorded in other tests of the same shape.
+	t.Run("ownid_test10_fresh_x6_all_refused_1c", func(t *testing.T) {
+		db, ownMocks, lookup := buildOwnIDSet(20)
+		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+		for i := 0; i < 6; i++ {
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, filterUnused(db, ownMocks), lookup, extract); ok || got != nil {
+				t.Fatalf("ownid test 10 call %d: fresh-m must refuse before taking any row, got (%v, %v)", i+1, got, ok)
+			}
+		}
+		if got := db.rangeCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 recorded-set scan across 6 calls, got %d", got)
+		}
+	})
+
+	t.Run("ownid_test11_fresh_refused_then_all_5_own_m_answered_1c", func(t *testing.T) {
+		db, ownMocks, lookup := buildOwnIDSet(20)
+		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+		liveOwn := []ClearIDEntry{{Field: "customer", Value: "own-m"}, {Field: "last4", Value: "8841"}}
+
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, filterUnused(db, ownMocks), lookup, extract); ok || got != nil {
+			t.Fatalf("ownid test 11: fresh-m must refuse before taking any row, got (%v, %v)", got, ok)
+		}
+		for i := 1; i <= 5; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveOwn, filterUnused(db, ownMocks), lookup, extract)
+			want := fmt.Sprintf("own-m-%d", i)
+			if !ok || got == nil || got.Name != want {
+				t.Fatalf("ownid test 11 own-m write %d: got (%v, %v), want %q", i, got, ok, want)
+			}
+			db.mu.Lock()
+			db.usedMock[got.Name] = true
+			db.mu.Unlock()
+		}
+		if got := db.rangeCalls.Load(); got != 1 {
+			t.Fatalf("expected exactly 1 recorded-set scan, got %d", got)
+		}
+	})
+
+	// 2. ownid- test 11 with 200 concurrent callers (-race): 195 fresh-m + 5 own-m.
+	t.Run("ownid_test11_200_concurrent_callers", func(t *testing.T) {
+		db, ownMocks, lookup := buildOwnIDSet(20)
+		var freshGot atomic.Int32
+		var ownGot atomic.Int32
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 200; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				isOwn := idx < 5
+				cust := "fresh-m"
+				if isOwn {
+					cust = "own-m"
+				}
+				live := []ClearIDEntry{{Field: "customer", Value: cust}, {Field: "last4", Value: "8841"}}
+				for {
+					unused := filterUnused(db, ownMocks)
+					got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live, unused, lookup, extract)
+					if !ok || got == nil {
+						return
+					}
+					db.mu.Lock()
+					if !db.usedMock[got.Name] {
+						db.usedMock[got.Name] = true
+						db.mu.Unlock()
+						if isOwn {
+							ownGot.Add(1)
+						} else {
+							freshGot.Add(1)
+						}
+						return
+					}
+					db.mu.Unlock()
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if freshGot.Load() != 0 {
+			t.Fatalf("200c ownid: fresh-m stole %d rows, want 0", freshGot.Load())
+		}
+		if ownGot.Load() != 5 {
+			t.Fatalf("200c ownid: own-m got %d rows, want 5", ownGot.Load())
+		}
+		if got := db.rangeCalls.Load(); got != 1 {
+			t.Fatalf("200c ownid: expected singleflight 1 recorded-set scan, got %d", got)
+		}
+		if maxL := db.maxLoadsPerMock(); maxL != 1 {
+			t.Fatalf("200c ownid: expected max 1 disk load per mock, got %d", maxL)
+		}
+	})
+
+	// 3. 4,096 recordings scale + disk read count (1 caller & 200 concurrent callers).
+	t.Run("scale_4096_recordings_disk_read_count_1c_and_200c", func(t *testing.T) {
+		// 1 caller cold + 200 sequential calls across 4,096 recordings.
+		db1, own1, lk1 := buildOwnIDSet(4090) // 1 read + 5 own + 4090 others = 4,096 HTTP mocks
+		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+		liveOwn := []ClearIDEntry{{Field: "customer", Value: "own-m"}, {Field: "last4", Value: "8841"}}
+
+		t0 := time.Now()
+		for i := 0; i < 200; i++ {
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db1, liveFresh, filterUnused(db1, own1), lk1, extract); ok || got != nil {
+				t.Fatalf("4096 1c call %d: fresh-m must refuse, got (%v, %v)", i, got, ok)
+			}
+		}
+		for i := 1; i <= 5; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(db1, liveOwn, filterUnused(db1, own1), lk1, extract)
+			if !ok || got == nil {
+				t.Fatalf("4096 1c own-m %d refused", i)
+			}
+			db1.mu.Lock()
+			db1.usedMock[got.Name] = true
+			db1.mu.Unlock()
+		}
+		elapsed1c := time.Since(t0)
+		if got := db1.rangeCalls.Load(); got != 1 {
+			t.Fatalf("4096 1c: expected 1 recorded-set scan across 205 calls, got %d", got)
+		}
+		if loads := db1.totalLoads.Load(); loads != 4096 {
+			t.Fatalf("4096 1c: expected 4096 total disk loads (1x), got %d", loads)
+		}
+		if maxL := db1.maxLoadsPerMock(); maxL != 1 {
+			t.Fatalf("4096 1c: expected max 1 disk load per mock, got %d", maxL)
+		}
+		if elapsed1c > 2*time.Second {
+			t.Fatalf("4096 1c took %v, expected well under 2s", elapsed1c)
+		}
+
+		// 200 concurrent callers cold on 4,096 recordings.
+		db200, own200, lk200 := buildOwnIDSet(4090)
+		var fresh200, own200Got atomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < 200; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				live := liveFresh
+				if idx < 5 {
+					live = liveOwn
+				}
+				for {
+					got, ok := SelectOwnMaskedShapeFallbackWithLookup(db200, live, filterUnused(db200, own200), lk200, extract)
+					if !ok || got == nil {
+						return
+					}
+					db200.mu.Lock()
+					if !db200.usedMock[got.Name] {
+						db200.usedMock[got.Name] = true
+						db200.mu.Unlock()
+						if idx < 5 {
+							own200Got.Add(1)
+						} else {
+							fresh200.Add(1)
+						}
+						return
+					}
+					db200.mu.Unlock()
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if fresh200.Load() != 0 || own200Got.Load() != 5 {
+			t.Fatalf("4096 200c: fresh=%d own=%d, want 0 and 5", fresh200.Load(), own200Got.Load())
+		}
+		if got := db200.rangeCalls.Load(); got != 1 {
+			t.Fatalf("4096 200c: expected singleflight 1 recorded-set scan, got %d", got)
+		}
+		if loads := db200.totalLoads.Load(); loads != 4096 {
+			t.Fatalf("4096 200c: expected 4096 total disk loads (1x), got %d", loads)
+		}
+		if maxL := db200.maxLoadsPerMock(); maxL != 1 {
+			t.Fatalf("4096 200c: expected max 1 disk load per mock, got %d", maxL)
+		}
+	})
+
+	// 4. Incomplete recorded-set scan MUST NEVER refuse (as today).
+	t.Run("incomplete_set_never_refuses", func(t *testing.T) {
+		cases := []struct {
+			name string
+			mut  func(db *recordedSetTestStore)
+		}{
+			{name: "range_whole_false", mut: func(db *recordedSetTestStore) { db.rangeWhole = false }},
+			{name: "range_error", mut: func(db *recordedSetTestStore) { db.rangeErr = errors.New("disk I/O error") }},
+			{name: "load_error_mid_scan", mut: func(db *recordedSetTestStore) { db.loadErrAt = "other-cust-0010" }},
+			{name: "elsewhere_generation", mut: func(db *recordedSetTestStore) { db.setGen = ElsewhereGeneration }},
+		}
+		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				db, ownMocks, lookup := buildOwnIDSet(20)
+				tc.mut(db)
+				got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, ownMocks, lookup, extract)
+				if !ok || got == nil || got.Name != "own-m-1" {
+					t.Fatalf("%s: incomplete whole-shape scan must never refuse, got (%v, %v)", tc.name, got, ok)
+				}
+			})
+		}
+	})
+
+	// 5. Restaging clears cache and re-arms WhenRestaged across multiple sets reusing mock names.
+	t.Run("restage_clears_and_rearms_across_sets_reusing_mock_names", func(t *testing.T) {
+		db, ownMocks, lookup := buildOwnIDSet(20)
+		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+
+		// Set 1 (gen=1): repeating own-m + 20 others -> refuse.
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, ownMocks, lookup, extract); ok || got != nil {
+			t.Fatalf("set 1: fresh-m must refuse, got (%v, %v)", got, ok)
+		}
+
+		// Set 2 (gen=2): REUSES exact same mock names "own-m-1..5" and "other-cust-0001..0020",
+		// but every mock now has a DISTINCT customer (no repeats) -> allow!
+		own2 := make([]*models.Mock, 0, 5)
+		ownMap2 := make(map[string]bool, 5)
+		all2 := make([]*models.Mock, 0, 25)
+		for i := 1; i <= 5; i++ {
+			m := makeSMS(fmt.Sprintf("own-m-%d", i), fmt.Sprintf("uniq-own-%d", i), "6760")
+			own2 = append(own2, m)
+			ownMap2[m.Name] = true
+			all2 = append(all2, m)
+		}
+		mapped2 := make(map[string]bool, 20)
+		for i := 1; i <= 20; i++ {
+			name := fmt.Sprintf("other-cust-%04d", i)
+			mapped2[name] = true
+			all2 = append(all2, makeSMS(name, fmt.Sprintf("uniq-other-%04d", i), "6760"))
+		}
+		db.triggerRestage(2, all2, own2, ownMap2, mapped2)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, own2, buildLookup(all2), extract); !ok || got != own2[0] {
+			t.Fatalf("set 2 (all distinct after restage): must allow own-m-1, got (%v, %v)", got, ok)
+		}
+
+		// Set 3 (gen=3): restaged a SECOND time (verifying WhenRestaged re-armed!) back to repeating own-m -> refuse!
+		db3, own3, lk3 := buildOwnIDSet(20)
+		db.triggerRestage(3, db3.allMocks, db3.owned, db3.ownMock, db3.mapped)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, own3, lk3, extract); ok || got != nil {
+			t.Fatalf("set 3 (repeating again after 2nd restage): fresh-m must refuse, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+func TestSelectOwnMaskedShapeFallback_ShapeIsolation(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("fake.alice@example.com")
+
+	// 1. MySQL: two spent SELECTs (lit.0="1") must NOT mix with INSERT INTO otp_log
+	// whose positional field is also lit.0 (new UUID).
+	t.Run("mysql_different_statements_do_not_mix", func(t *testing.T) {
+		mkMySQL := func(name, q string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					MySQLRequests: []mysql.Request{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.QueryPacket{Query: q},
+						},
+					}},
+				},
+			}
+		}
+		mSel1 := mkMySQL("sel-1", "SELECT email FROM users WHERE id=1")
+		mSel2 := mkMySQL("sel-2", "SELECT role FROM users WHERE id=1")
+		mIns1 := mkMySQL("ins-1", "INSERT INTO otp_log(otp_id, username) VALUES ('11111111-1111-4111-8111-111111111111', 'realalice')")
+		entriesByMock := map[*models.Mock][]ClearIDEntry{
+			mSel1: {{Field: "lit.0", Value: "1"}},
+			mSel2: {{Field: "lit.0", Value: "1"}},
+			mIns1: {{Field: "lit.0", Value: "11111111-1111-4111-8111-111111111111"}, {Field: "lit.1", Value: "realalice"}},
+		}
+		extract := func(m *models.Mock) []ClearIDEntry { return entriesByMock[m] }
+		all := []*models.Mock{mSel1, mSel2, mIns1}
+		lkIns := func(field, val string) bool {
+			return field == "lit.0" && val == "11111111-1111-4111-8111-111111111111"
+		}
+		live := []ClearIDEntry{
+			{Field: "lit.0", Value: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
+			{Field: "lit.1", Value: "fake.alice"},
+		}
+
+		// Both via OwnedRecordings fallback (no RecordedSetRanger) and via whole-set RecordedSetRanger.
+		var mu sync.Mutex
+		dbOwned := &caseDOwnedStore{
+			fakes:    df,
+			mu:       &mu,
+			owned:    all,
+			ownMock:  map[string]bool{mSel1.Name: true, mSel2.Name: true, mIns1.Name: true},
+			usedMock: map[string]bool{mSel1.Name: true, mSel2.Name: true},
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbOwned, live, []*models.Mock{mIns1}, lkIns, extract); !ok || got != mIns1 {
+			t.Fatalf("OwnedRecordings path: different MySQL SELECTs must not pollute INSERT, got (%v, %v)", got, ok)
+		}
+
+		dbSet := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     1,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{mSel1.Name: true, mSel2.Name: true, mIns1.Name: true},
+			usedMock:   map[string]bool{mSel1.Name: true, mSel2.Name: true},
+			rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbSet, live, []*models.Mock{mIns1}, lkIns, extract); !ok || got != mIns1 {
+			t.Fatalf("RecordedSet path: different MySQL SELECTs must not pollute INSERT, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 2. HTTP: two distinct POST routes (POST /audit vs POST /orders) with identical
+	// body field names must NOT mix.
+	t.Run("http_different_post_routes_do_not_mix", func(t *testing.T) {
+		mkHTTP := func(name, rawURL, cust string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: models.Method("POST"), URL: rawURL},
+					Metadata: map[string]string{"customer": cust},
+				},
+			}
+		}
+		mAud1 := mkHTTP("audit-1", "http://svc/audit", "cust-a")
+		mAud2 := mkHTTP("audit-2", "http://svc/audit", "cust-a")
+		mOrd1 := mkHTTP("ord-1", "http://svc/orders", "cust-a")
+		mOrd2 := mkHTTP("ord-2", "http://svc/orders", "cust-b")
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "customer", Value: m.Spec.Metadata["customer"]}}
+		}
+		lkOrd := func(field, val string) bool {
+			return field == "customer" && (val == "cust-a" || val == "cust-b")
+		}
+		all := []*models.Mock{mAud1, mAud2, mOrd1, mOrd2}
+		dbSet := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     1,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{mAud1.Name: true, mAud2.Name: true, mOrd1.Name: true, mOrd2.Name: true},
+			usedMock:   map[string]bool{mAud1.Name: true, mAud2.Name: true},
+			rangeWhole: true,
+		}
+		// POST /orders has distinct [cust-a, cust-b] -> new value allowed; POST /audit repeats must NOT pollute it.
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbSet, []ClearIDEntry{{Field: "customer", Value: "cust-new"}}, []*models.Mock{mOrd1, mOrd2}, lkOrd, extract); !ok || got != mOrd1 {
+			t.Fatalf("POST /audit repeats must not pollute distinct POST /orders, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 3. Unknown binary Generic payload (not TDS, not RESP, no structural metadata)
+	// returns unknown shape and never mixes across statements.
+	t.Run("unknown_binary_generic_never_mixes", func(t *testing.T) {
+		mkBin := func(name, b64, val string) *models.Mock {
+			return &models.Mock{
+				Name: name,
+				Kind: models.GENERIC,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "base64", Data: b64}},
+					}},
+					Metadata: map[string]string{"v": val},
+				},
+			}
+		}
+		// Non-TDS, non-RESP opaque binary frames.
+		m1 := mkBin("bin-1", "////AAAA", "v1")
+		m2 := mkBin("bin-2", "////AAAA", "v1")
+		m3 := mkBin("bin-3", "////BBBB", "v2")
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "tok.0", Value: m.Spec.Metadata["v"]}}
+		}
+		lk := func(field, val string) bool { return field == "tok.0" && (val == "v1" || val == "v2") }
+		all := []*models.Mock{m1, m2, m3}
+		dbSet := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     1,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{m1.Name: true, m2.Name: true, m3.Name: true},
+			usedMock:   map[string]bool{m1.Name: true, m2.Name: true},
+			rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbSet, []ClearIDEntry{{Field: "tok.0", Value: "v-new"}}, []*models.Mock{m3}, lk, extract); !ok || got != m3 {
+			t.Fatalf("unknown binary Generic shape must not mix and must fall back as today, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+type clockMockStore struct {
+	*fakeDeliveredStore
+	now time.Time
+}
+
+func (c *clockMockStore) AppClockNow(_ time.Time) (time.Time, bool) { return c.now, true }
+
+func TestSelectOwnMaskedShapeFallback_ClockAndMeasured(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("fake.alice@example.com")
+
+	recAt := time.Date(2026, 12, 29, 10, 0, 41, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 10, 5, 12, 0, time.UTC)
+
+	makeTimedPOST := func(name string, at time.Time, meta map[string]string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/events"},
+				Metadata:         meta,
+			},
+		}
+	}
+	extractMeta := func(m *models.Mock) []ClearIDEntry {
+		out := make([]ClearIDEntry, 0, len(m.Spec.Metadata))
+		for k, v := range m.Spec.Metadata {
+			if k != "" && v != "" {
+				out = append(out, ClearIDEntry{Field: k, Value: v})
+			}
+		}
+		return out
+	}
+	buildLookup := func(all []*models.Mock) func(string, string) bool {
+		set := make(map[ClearIDEntry]struct{}, len(all)*3)
+		for _, m := range all {
+			for _, e := range extractMeta(m) {
+				set[e] = struct{}{}
+			}
+		}
+		return func(field, val string) bool {
+			_, ok := set[ClearIDEntry{Field: field, Value: val}]
+			return ok
+		}
+	}
+
+	// 1. Whole-second RFC3339 timestamps [s1, s1, s2]: recorded customer A with
+	// live moved timestamp s3 is ALLOWED; never-recorded customer C is STILL REFUSED.
+	t.Run("rfc3339_whole_second_timestamps_allowed_customer_C_still_refused", func(t *testing.T) {
+		m1 := makeTimedPOST("ts-1", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "sent_at": "2026-12-29T10:00:41Z"})
+		m2 := makeTimedPOST("ts-2", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "sent_at": "2026-12-29T10:00:41Z"})
+		m3 := makeTimedPOST("ts-3", recAt.Add(time.Second), map[string]string{"customer_id": "cust-b", "username": "realbob", "sent_at": "2026-12-29T10:00:42Z"})
+		all := []*models.Mock{m1, m2, m3}
+		db := &clockMockStore{
+			fakeDeliveredStore: &fakeDeliveredStore{
+				fakes:    df,
+				ownMock:  map[string]bool{"ts-1": true, "ts-2": true, "ts-3": true},
+				usedMock: map[string]bool{},
+			},
+			now: liveNow,
+		}
+		lk := buildLookup(all)
+
+		liveA := []ClearIDEntry{
+			{Field: "customer_id", Value: "cust-a"},
+			{Field: "username", Value: "fake.alice"},
+			{Field: "sent_at", Value: "2026-12-29T10:05:12Z"},
+		}
+		got1, ok1 := SelectOwnMaskedShapeFallbackWithLookup(db, liveA, all, lk, extractMeta)
+		if !ok1 || got1 != m1 {
+			t.Fatalf("moved whole-second RFC3339 timestamp for cust-a must serve ts-1, got (%v, %v)", got1, ok1)
+		}
+		db.usedMock[got1.Name] = true
+		got2, ok2 := SelectOwnMaskedShapeFallbackWithLookup(db, liveA, all, lk, extractMeta)
+		if !ok2 || got2 != m2 {
+			t.Fatalf("second cust-a call with moved timestamp must serve ts-2, got (%v, %v)", got2, ok2)
+		}
+
+		// Never-recorded customer C beside moved timestamp MUST STILL REFUSE.
+		liveC := []ClearIDEntry{
+			{Field: "customer_id", Value: "cust-c"},
+			{Field: "username", Value: "fake.alice"},
+			{Field: "sent_at", Value: "2026-12-29T10:05:12Z"},
+		}
+		if gotC, okC := SelectOwnMaskedShapeFallbackWithLookup(db, liveC, all, lk, extractMeta); okC || gotC != nil {
+			t.Fatalf("never-recorded cust-c beside moved timestamp must still refuse, got (%v, %v)", gotC, okC)
+		}
+	})
+
+	// 2. Measured runtime value latency_ms [1, 1, 2] -> live 3 ALLOWED for A,
+	// while never-recorded customer C beside latency_ms=3 is STILL REFUSED.
+	t.Run("measured_latency_ms_allowed_customer_C_still_refused", func(t *testing.T) {
+		m1 := makeTimedPOST("lat-1", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "latency_ms": "1"})
+		m2 := makeTimedPOST("lat-2", recAt, map[string]string{"customer_id": "cust-a", "username": "realalice", "latency_ms": "1"})
+		m3 := makeTimedPOST("lat-3", recAt, map[string]string{"customer_id": "cust-b", "username": "realbob", "latency_ms": "2"})
+		all := []*models.Mock{m1, m2, m3}
+		db := &clockMockStore{
+			fakeDeliveredStore: &fakeDeliveredStore{
+				fakes:    df,
+				ownMock:  map[string]bool{"lat-1": true, "lat-2": true, "lat-3": true},
+				usedMock: map[string]bool{},
+			},
+			now: liveNow,
+		}
+		lk := buildLookup(all)
+
+		liveA := []ClearIDEntry{
+			{Field: "customer_id", Value: "cust-a"},
+			{Field: "username", Value: "fake.alice"},
+			{Field: "latency_ms", Value: "3"},
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveA, all, lk, extractMeta); !ok || got != m1 {
+			t.Fatalf("measured latency_ms=3 for cust-a must serve lat-1, got (%v, %v)", got, ok)
+		}
+
+		liveC := []ClearIDEntry{
+			{Field: "customer_id", Value: "cust-c"},
+			{Field: "username", Value: "fake.alice"},
+			{Field: "latency_ms", Value: "3"},
+		}
+		if gotC, okC := SelectOwnMaskedShapeFallbackWithLookup(db, liveC, all, lk, extractMeta); okC || gotC != nil {
+			t.Fatalf("never-recorded cust-c beside latency_ms=3 must still refuse, got (%v, %v)", gotC, okC)
+		}
+	})
+
+	// 3. Repeating customer UUIDs [uuidA, uuidA, uuidB] -> never-recorded uuidC
+	// MUST STILL REFUSE (UUIDs are never exempted by clock/measured skip).
+	t.Run("repeating_customer_uuid_still_refused", func(t *testing.T) {
+		const uuidA = "11111111-1111-4111-8111-111111111111"
+		const uuidB = "22222222-2222-4222-8222-222222222222"
+		const uuidC = "33333333-3333-4333-8333-333333333333"
+		m1 := makeTimedPOST("u-1", recAt, map[string]string{"customer_id": uuidA, "username": "realalice"})
+		m2 := makeTimedPOST("u-2", recAt, map[string]string{"customer_id": uuidA, "username": "realalice"})
+		m3 := makeTimedPOST("u-3", recAt, map[string]string{"customer_id": uuidB, "username": "realbob"})
+		all := []*models.Mock{m1, m2, m3}
+		db := &clockMockStore{
+			fakeDeliveredStore: &fakeDeliveredStore{
+				fakes:    df,
+				ownMock:  map[string]bool{"u-1": true, "u-2": true, "u-3": true},
+				usedMock: map[string]bool{},
+			},
+			now: liveNow,
+		}
+		lk := buildLookup(all)
+
+		liveC := []ClearIDEntry{
+			{Field: "customer_id", Value: uuidC},
+			{Field: "username", Value: "fake.alice"},
+		}
+		if gotC, okC := SelectOwnMaskedShapeFallbackWithLookup(db, liveC, all, lk, extractMeta); okC || gotC != nil {
+			t.Fatalf("never-recorded customer UUID on repeating [uuidA,uuidA,uuidB] must still refuse, got (%v, %v)", gotC, okC)
 		}
 	})
 }

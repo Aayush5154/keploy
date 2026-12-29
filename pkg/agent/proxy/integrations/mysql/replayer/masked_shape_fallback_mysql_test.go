@@ -196,3 +196,47 @@ func TestMySQL_MaskedAnswer_CutLast4UUIDAndCOMQuery(t *testing.T) {
 		t.Fatalf("COM_STMT_EXECUTE SQL NULL before own id=101 call 2 must refuse, got ok=%v id=%v err=%v", ok, okLastIDOf(resp), err)
 	}
 }
+
+// TestMySQL_MaskedAnswer_SpentSelectsDoNotPolluteInsertFallback reproduces the
+// 3-call sequence where two spent SELECTs (lit.0=1) precede an INSERT with a
+// new UUID at lit.0 and a username derived from the masked email at lit.1: the
+// INSERT must be served from its own recording and never refused by cross-statement
+// positional literal mixing.
+func TestMySQL_MaskedAnswer_SpentSelectsDoNotPolluteInsertFallback(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	mEmail := mkPauseQueryMock("mysql-masked-email", "SELECT email FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(1*time.Second), nil)
+	mEmail.TestModeInfo.Lifetime = models.LifetimePerTest
+	mEmail.TestModeInfo.IsFiltered = true
+	mEmail.Spec.Metadata[models.PIIMetadataKey] = "v1:deadcafe"
+	mEmail.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.email"
+	mEmail.Noise = []string{`^fake\.alice@example\.com$`}
+	mEmail.Spec.MySQLResponses[0].Payload = "fake.alice@example.com"
+
+	mRole := mkPauseQueryMock("mysql-select-role", "SELECT role FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(2*time.Second), nil)
+	mRole.TestModeInfo.Lifetime = models.LifetimePerTest
+	mRole.TestModeInfo.IsFiltered = true
+
+	mIns := mkPauseQueryMock("mysql-otp-ins", "INSERT INTO otp_log(otp_id, username) VALUES ('11111111-1111-4111-8111-111111111111', 'realalice')", 991, 1, 0x0002, recBase.Add(3*time.Second), nil)
+	mIns.TestModeInfo.Lifetime = models.LifetimePerTest
+	mIns.TestModeInfo.IsFiltered = true
+
+	ownMocks := []*models.Mock{mEmail, mRole, mIns}
+	mm, _, _ := setupPauseManager(t, true, recBase, nil)
+	mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, recBase.Add(time.Hour))
+	mm.ServeExactTest("test-mysql-shape-isolation", ownMocks)
+
+	req1, dc1 := mkPauseQueryLive("SELECT email FROM users WHERE id=1")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1); err != nil || !ok {
+		t.Fatalf("call 1 SELECT email failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	req2, dc2 := mkPauseQueryLive("SELECT role FROM users WHERE id=1")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err != nil || !ok {
+		t.Fatalf("call 2 SELECT role failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	req3, dc3 := mkPauseQueryLive("INSERT INTO otp_log(otp_id, username) VALUES ('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'fake.alice')")
+	if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3); err != nil || !ok || okLastIDOf(resp) != 991 {
+		t.Fatalf("call 3 INSERT with new UUID + derived username must serve mysql-otp-ins (991), got ok=%v id=%v err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
+	}
+}

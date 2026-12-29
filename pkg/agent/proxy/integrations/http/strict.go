@@ -357,7 +357,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if !hasOwnExact {
 						for _, fm := range fits {
-							if own(fm) && !fm.TestModeInfo.Concurrent {
+							if own(fm) && !fm.TestModeInfo.Concurrent && !httpMockNeedsNonDateLearnedBodyMark(fm, input.body, n.userBodyNoiseRaw) {
 								ownMarkedFits = append(ownMarkedFits, fm)
 							}
 						}
@@ -895,6 +895,12 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 	if len(fits) == 0 {
 		return nil, nil, false, nil
 	}
+	if !isDryMatch(ctx) && len(fits) > 1 && (own == nil || !own(fits[0])) {
+		isReadLookup := isReadOnlyOrLookupHTTPInput(input)
+		if isReadLookup || fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+			fits = preferHTTPPresentPauseExactReads(mockDb, fits, !isReadLookup)
+		}
+	}
 	var rollbackHeader func()
 	var emitHeaderNotice func(*models.Mock)
 	if uniformPlain && len(fits) > 1 {
@@ -1394,7 +1400,12 @@ func (h *HTTP) strictTryRepeat(
 			(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
 			models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
 			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
-		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
+		isReusableBareClockWrite := prevEntry.rec != nil && prevEntry.answered != nil &&
+			!isReadOnlyHTTPInput(input) &&
+			(httpInputIsLockRenewal(input) || requestHasClockDateOrTime(input)) &&
+			isHTTPDataFreeWrite(input, prevEntry.rec) &&
+			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
+		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup || isReusableBareClockWrite {
 			hydrated, err := withResponse(prevEntry.answered)
 			if err != nil {
 				return true, nil, nil, false, err

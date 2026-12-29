@@ -1039,7 +1039,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				}
 				if !hasOwnExact {
 					for _, fm := range fits {
-						if own(fm) && !fm.TestModeInfo.Concurrent {
+						if own(fm) && !fm.TestModeInfo.Concurrent && !httpMockNeedsNonDateLearnedBodyMark(fm, input.body, n.userBodyNoiseRaw) {
 							ownMarkedFits = append(ownMarkedFits, fm)
 						}
 					}

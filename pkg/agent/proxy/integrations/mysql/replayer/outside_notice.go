@@ -376,7 +376,27 @@ func mysqlTablePairMayBeDynamic(a, b string) bool {
 		sa--
 		sb--
 	}
-	da, db := la[p:sa], lb[p:sb]
+	rawDA, rawDB := la[p:sa], lb[p:sb]
+	// Expand p backward and sa/sb forward to identifier token delimiters
+	// ('_', '-', '.') so shared leading/trailing letters in weekday, month, or
+	// hex tokens are never sliced mid-word (e.g. events_tuesday vs
+	// events_thursday -> "tuesday"/"thursday", events_january vs
+	// events_february -> "january"/"february"), while static sibling words
+	// (list2357_flat_r vs list2357_nested_r -> "flat"/"nested") stay isolated.
+	isTableDelim := func(c byte) bool {
+		return c == '_' || c == '-' || c == '.'
+	}
+	tp, tsa, tsb := p, sa, sb
+	for tp > 0 && !isTableDelim(la[tp-1]) {
+		tp--
+	}
+	for tsa < len(la) && !isTableDelim(la[tsa]) {
+		tsa++
+	}
+	for tsb < len(lb) && !isTableDelim(lb[tsb]) {
+		tsb++
+	}
+	da, db := la[tp:tsa], lb[tp:tsb]
 	// Any digit in the differing part (dates, partitions, UUIDs, hex, counters)
 	// stays eligible for full dynamic table evaluation.
 	hasDigit := func(s string) bool {
@@ -408,7 +428,8 @@ func mysqlTablePairMayBeDynamic(a, b string) bool {
 	if !isPlainLowerWord(da) || !isPlainLowerWord(db) {
 		return true
 	}
-	if mysqlIsCalendarWordToken(da) && mysqlIsCalendarWordToken(db) {
+	if (mysqlIsCalendarWordToken(da) && mysqlIsCalendarWordToken(db)) ||
+		(mysqlIsCalendarWordToken(rawDA) && mysqlIsCalendarWordToken(rawDB)) {
 		return true
 	}
 	// Pure hex tokens of length >= 6 (e.g. random hex suffix without digits)
@@ -424,7 +445,7 @@ func mysqlTablePairMayBeDynamic(a, b string) bool {
 		}
 		return true
 	}
-	return isAllHex(da) || isAllHex(db)
+	return isAllHex(da) || isAllHex(db) || isAllHex(rawDA) || isAllHex(rawDB)
 }
 
 func mysqlIsCalendarWordToken(s string) bool {

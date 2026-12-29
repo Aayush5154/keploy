@@ -1004,7 +1004,26 @@ func mysqlWriteUUIDRepeatLocalAndWholeRefuse(
 	liveSlots []integrations.ShapeBucketSlot,
 ) bool {
 	localMeta := buildMySQLWriteUUIDRepeatMetaLocal(localCands, scope)
-	if !mysqlWriteUUIDRepeatRefusesSlots(localMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+	return mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
+		ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope,
+		localMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{},
+	)
+}
+
+func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	decodeCtx *wire.DecodeContext,
+	sbShapeKey string,
+	scope mysqlShapeBucketScope,
+	localMeta *mysqlWriteUUIDRepeatMeta,
+	idx *integrations.ShapeBucketIndex,
+	liveSlots []integrations.ShapeBucketSlot,
+	qOpts integrations.ShapeBucketQueryOpts,
+) bool {
+	if !mysqlWriteUUIDRepeatRefusesSlots(localMeta, idx, liveSlots, qOpts) {
 		return false
 	}
 	wholeMeta := getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope)
@@ -1023,13 +1042,35 @@ func mysqlWriteUUIDRepeatLocalAndWholeRefuse(
 		return true
 	}
 	if localMeta.recCount >= 2 {
+		hasSlotRepeat := false
 		for p, rep := range localMeta.slotRepeats {
 			if !rep || p >= len(liveSlots) || liveSlots[p].IsNullOrAbsent {
 				continue
 			}
 			if liveSlots[p].Class == integrations.ShapeBucketSlotUUID || looksLikeMySQLUUID36(liveSlots[p].Value) {
+				hasSlotRepeat = true
 				if p < len(localMeta.slotVals) && !localMeta.slotValsCapped[p] && len(localMeta.slotVals[p]) >= 2 {
 					if _, ok := localMeta.slotVals[p][mysqlWriteUUIDHash(liveSlots[p].Value)]; !ok {
+						var singles, multi map[uint64]struct{}
+						if p < len(localMeta.slotSingletons) {
+							singles = localMeta.slotSingletons[p]
+						}
+						if p < len(wholeMeta.slotMulti) {
+							multi = wholeMeta.slotMulti[p]
+						}
+						if !allSingletonsMulti(singles, multi) {
+							return true
+						}
+					}
+				}
+			}
+		}
+		if hasSlotRepeat && idx != nil {
+			if pres := idx.ProbeSlotValuePresence(liveSlots, qOpts); pres.Usable {
+				for p, st := range pres.States {
+					if st == integrations.ShapeBucketSlotPresenceAbsent &&
+						p < len(localMeta.slotRepeats) && localMeta.slotRepeats[p] &&
+						p < len(liveSlots) && !liveSlots[p].IsNullOrAbsent {
 						var singles, multi map[uint64]struct{}
 						if p < len(localMeta.slotSingletons) {
 							singles = localMeta.slotSingletons[p]

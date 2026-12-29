@@ -256,13 +256,10 @@ func sampleStringBytes(s string) [64]byte {
 	return out
 }
 
-type rootMockMemDbUnwrapper interface {
-	RootMockMemDb() integrations.MockMemDb
-}
-
 // cacheKeyBase unwraps per-call wrappers (such as heldScope) to the underlying
-// store pointer so caches never key on ephemeral per-call scopes or unhashable
-// value-typed MockMemDb wrappers (such as answeredOnly).
+// store pointer via unwrapHTTPRootMockDb (BaseMockDb + RootMockMemDb) so caches
+// never key on ephemeral per-call scopes or unhashable value-typed MockMemDb
+// wrappers (such as answeredOnly).
 func cacheKeyBase(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 	if db == nil {
 		return nil, false
@@ -270,22 +267,14 @@ func cacheKeyBase(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 	if _, isAO := db.(answeredOnly); isAO {
 		return nil, false
 	}
-	cur := db
-	for i := 0; i < 8 && cur != nil; i++ {
-		if _, isAO := cur.(answeredOnly); isAO {
-			return nil, false
-		}
-		u, ok := cur.(rootMockMemDbUnwrapper)
-		if !ok {
-			break
-		}
-		next := u.RootMockMemDb()
-		if next == nil || next == cur {
-			break
-		}
-		cur = next
+	cur := unwrapHTTPRootMockDb(db)
+	if cur == nil {
+		return nil, false
 	}
-	if cur == nil || reflect.ValueOf(cur).Kind() != reflect.Pointer {
+	if _, isAO := cur.(answeredOnly); isAO {
+		return nil, false
+	}
+	if reflect.ValueOf(cur).Kind() != reflect.Pointer {
 		return nil, false
 	}
 	return cur, true

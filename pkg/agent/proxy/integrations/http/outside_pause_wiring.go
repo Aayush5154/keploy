@@ -48,27 +48,9 @@ func outsidePauseClaimsFor(db integrations.MockMemDb) *httpOutsidePauseClaims {
 	if db == nil {
 		return nil
 	}
-	root := db
-	type rootUnwrapper interface {
-		RootMockMemDb() integrations.MockMemDb
-	}
-	type baseProvider interface {
-		BaseMockDb() integrations.MockMemDb
-	}
-	for depth := 0; depth < 16 && root != nil; depth++ {
-		var next integrations.MockMemDb
-		if u, ok := root.(rootUnwrapper); ok {
-			next = u.RootMockMemDb()
-		}
-		if next == nil || next == root {
-			if b, ok := root.(baseProvider); ok {
-				next = b.BaseMockDb()
-			}
-		}
-		if next == nil || next == root {
-			break
-		}
-		root = next
+	root := unwrapHTTPRootMockDb(db)
+	if root == nil {
+		root = db
 	}
 	raw, ok := integrations.Keep(root, httpOutsidePauseClaimSlot{}, func() any {
 		return &httpOutsidePauseClaims{root: root}

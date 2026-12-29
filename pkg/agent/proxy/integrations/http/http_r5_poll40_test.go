@@ -280,3 +280,73 @@ func TestHTTP_R5_Poll40_PresentPauseFirst(t *testing.T) {
 		}
 	})
 }
+
+// TestHTTP_R5_Poll4500_PresentPauseFirst_BothStates verifies the giant (>4,096)
+// 4,500-equal-poll cell: 2,250 x A recorded in pauses 1-2 (1,125 each) and
+// 2,250 x B recorded in pauses 3-4 (1,125 each), first asked 5 times in pause 3
+// (between tests) AND with test 4 open. Right = B five times in BOTH states,
+// across scalar GET, scalar POST lookup, and array/list POST lookup.
+func TestHTTP_R5_Poll4500_PresentPauseFirst_BothStates(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+
+	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	const (
+		ansA = `{"value":"own-3000001"}`
+		ansB = `{"value":"own-3002225"}`
+	)
+
+	makePoll4500 := func(method, url, body string) []*models.Mock {
+		outside := make([]*models.Mock, 0, 4500)
+		for p := 1; p <= 4; p++ {
+			pStart := base.Add(time.Duration((p-1)*60+45) * time.Second)
+			ans := ansA
+			if p >= 3 {
+				ans = ansB
+			}
+			for j := 0; j < 1125; j++ {
+				ts := pStart.Add(time.Duration(j) * 10 * time.Millisecond)
+				outside = append(outside, makeR5ProdMock(
+					fmt.Sprintf("poll4500-p%d-%04d", p, j),
+					method, url, "", body, ans, ts, false,
+				))
+			}
+		}
+		return outside
+	}
+
+	cases := []struct {
+		name   string
+		method string
+		url    string
+		body   string
+	}{
+		{"giant_4500_get", http.MethodGet, "http://127.0.0.1:8097/v1/poll?id=3000001", ""},
+		{"giant_4500_post_scalar", http.MethodPost, "http://127.0.0.1:8097/own/find", `{"id":"550e8400-e29b-41d4-a716-446655440001","op":"poll"}`},
+		{"giant_4500_post_list", http.MethodPost, "http://127.0.0.1:8097/own/find", `{"ids":["550e8400-e29b-41d4-a716-446655440001"],"op":"poll"}`},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		outside := makePoll4500(tc.method, tc.url, tc.body)
+		for _, openTest := range []bool{false, true} {
+			stateName := "gap_pause3"
+			targetGap := 3
+			if openTest {
+				stateName = "open_test4"
+				targetGap = 4
+			}
+			t.Run(tc.name+"/"+stateName, func(t *testing.T) {
+				mm := buildR5MultiPauseEnv(t, base, base.Add(time.Hour), 4, outside, nil, targetGap, openTest)
+				h := httpparser.New(zap.NewNop())
+				for call := 0; call < 5; call++ {
+					code, mk, rb := sendR5HTTP(t, h, mm, tc.method, tc.url, "", tc.body)
+					if code != http.StatusOK || rb != ansB {
+						t.Fatalf("[%s %s call %d] want 200 %s (pause 3), got code=%d mock=%q body=%q",
+							tc.name, stateName, call, ansB, code, mk, rb)
+					}
+				}
+			})
+		}
+	}
+}

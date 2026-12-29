@@ -885,7 +885,7 @@ func TestHTTP_1903_M1_MarkedOtherID_DoesNotHideOtherWeekday(t *testing.T) {
 		pool := make([]*models.Mock, 0, giant1903Count)
 		// 16 recordings for acct-target on another weekday (2026-12-20).
 		for i := 0; i < 16; i++ {
-			body := fmt.Sprintf(`{"account":"acct-target","date":"2026-12-20","tags":["a","b"]}`)
+			body := `{"account":"acct-target","date":"2026-12-20","tags":["a","b"]}`
 			pool = append(pool, make1903Mock(fmt.Sprintf("m1-wk-%02d", i), http.MethodPost, "http://127.0.0.1:8097/reports/_search", body, `{"report":"target-ok"}`, 200, base.Add(45*time.Second+time.Duration(i)*time.Millisecond), nil))
 		}
 		// 1 recording of ANOTHER account with a learned noise mark on body.date.

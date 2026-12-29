@@ -1070,8 +1070,12 @@ func TestGenericAndTDS_OneCustomer3000DiffAnswers_200OtherCallers(t *testing.T) 
 				if e, w := errs.Load(), wrong.Load(); e != 0 || w != 0 {
 					t.Fatalf("%s/%s 3k-hot+200-other: errs=%d wrong=%d elapsed=%v", proto, state, e, w, elapsed)
 				}
-				if elapsed > 3*time.Second {
-					t.Fatalf("%s/%s 3k-hot+200-other took %v > 3s bar", proto, state, elapsed)
+				barHot := 3 * time.Second
+				if genericTestRaceEnabled {
+					barHot = 10 * time.Second
+				}
+				if elapsed > barHot {
+					t.Fatalf("%s/%s 3k-hot+200-other took %v > %v bar", proto, state, elapsed, barHot)
 				}
 				// Also verify 200 concurrent callers with a never-recorded customer
 				// refuse fast (<=3s) with 0 foreign rows and no walk over 3,000.

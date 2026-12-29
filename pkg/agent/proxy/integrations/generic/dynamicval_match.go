@@ -1182,7 +1182,7 @@ func (snap *genericStagedSnapshot) findNormalizedReadMatch(reqBuff [][]byte, fa 
 			}
 			m := sl.mock
 			if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 ||
-				len(m.Noise) > 0 || models.IsMessageDelivery(m) ||
+				genericMockHasRequestMask(m) || models.IsMessageDelivery(m) ||
 				snap.isGone(m) || isRefusedMock(refused, m) {
 				continue
 			}
@@ -1740,6 +1740,7 @@ type genericDynamicEchoState struct {
 	poolNameMu          sync.Mutex
 	poolNameCache       map[sharedRuleAPoolMetaKey]map[string]int
 	poolNameOrder       []sharedRuleAPoolMetaKey
+	poolNameInFlight    map[sharedRuleAPoolMetaKey]*sharedPoolNameCall
 	notOwnedMu          sync.Mutex
 	notOwnedCache       map[notOwnedPerTestIndexKey]*notOwnedPerTestIndex
 	notOwnedOrder       []notOwnedPerTestIndexKey
@@ -3683,7 +3684,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 			if k, valid := recordedKey(m); valid {
 				insertLiteralSlot(snap.filteredSingle, &snap.filteredMulti, k, genericStagedSlot{mock: m, slot: slot})
 			}
-			if len(m.Noise) > 0 {
+			if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 				snap.hasNoiseFiltered = true
 				nc := s.getNoiseChecker(m.Noise)
 				if !hasRedactedRequestNoiseWithNC(m, nc) {
@@ -3705,7 +3706,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 			if k, valid := recordedKey(m); valid {
 				insertLiteralSlot(snap.bgUnfSingle, &snap.bgUnfMulti, k, genericStagedSlot{mock: m, slot: slot})
 			}
-			if len(m.Noise) > 0 {
+			if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 				snap.hasNoiseBgUnf = true
 				nc := s.getNoiseChecker(m.Noise)
 				indexMaskedMockEntry(m, ord, nc, snap.maskedBgUnfByPiece, &snap.maskedBgUnfFall, &snap.maskedBgUnfAll, &snap.maskedBgPieceMask)
@@ -3719,7 +3720,7 @@ func (s *genericDynamicEchoState) getOrBuildStagedSnapshot(ctx context.Context, 
 			if k, valid := recordedKey(m); valid {
 				insertLiteralSlot(snap.ownUnfSingle, &snap.ownUnfMulti, k, genericStagedSlot{mock: m, slot: slot})
 			}
-			if len(m.Noise) > 0 {
+			if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 				snap.hasNoiseOwnUnf = true
 				nc := s.getNoiseChecker(m.Noise)
 				if !hasRedactedRequestNoiseWithNC(m, nc) {
@@ -5214,7 +5215,7 @@ func findRepeatAnsweredOwnAppMinted(
 	// repeats first (matching 3.13.23 order).
 	for i := len(orig) - 1; i >= 0; i-- {
 		m := orig[i]
-		if m == nil || len(m.Noise) > 0 {
+		if m == nil || genericMockHasRequestMask(m) {
 			continue
 		}
 		recPrep := st.getOrPrepareCandidate(m, echoEpoch)
@@ -6154,7 +6155,7 @@ func findDynamicValMatchOutcomeInternalMode(ctx context.Context, tcsMocks []*mod
 		var refuseKey dynRefuseSigKey
 		var clockRefuseKey dynRefuseSigKey
 		hasRefuseKey := false
-		if useRefuseSigDedup && len(mock.Noise) == 0 {
+		if useRefuseSigDedup && !genericMockHasRequestMask(mock) {
 			if sig, okSig := genericSingleReqSig(mock); okSig {
 				var recBucket, recSec int64
 				if !mock.Spec.ReqTimestampMock.IsZero() {

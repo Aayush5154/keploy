@@ -15,7 +15,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -132,7 +131,7 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	answerHasData := len(canonResp) > 0 && !integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, canonResp)
 	answerHash := genericShapeBucketAnswerHash(canonResp)
 
-	if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) || len(m.Spec.GenericRequests) != 1 {
+	if genericMockHasRequestMask(m) || len(m.Spec.GenericRequests) != 1 {
 		if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
 			flags |= integrations.ShapeBucketRecEchoesID
 		}

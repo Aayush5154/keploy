@@ -573,7 +573,7 @@ func buildGenericOutsideSnapshot(pool, ahead []*models.Mock, sortBuckets bool, i
 				continue
 			}
 			snap.pool = append(snap.pool, m)
-			hasNoise := len(m.Noise) > 0
+			hasNoise := genericMockHasRequestMask(m)
 			if m.TestModeInfo.IsFiltered {
 				snap.filtered = append(snap.filtered, m)
 				if !hasNoise {
@@ -1002,7 +1002,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]
-			if !eligible(m) || len(m.Noise) > 0 || !isBeforeAppStartCutoff(m, appStartCutoff) {
+			if !eligible(m) || genericMockHasRequestMask(m) || !isBeforeAppStartCutoff(m, appStartCutoff) {
 				continue
 			}
 			if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -1019,7 +1019,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]
-			if !eligible(m) || len(m.Noise) > 0 || isBeforeAppStartCutoff(m, appStartCutoff) {
+			if !eligible(m) || genericMockHasRequestMask(m) || isBeforeAppStartCutoff(m, appStartCutoff) {
 				continue
 			}
 			if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -1070,7 +1070,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 	// return the latest used literal match (O(1) when all entries are identical).
 	for i := len(bucket) - 1; i >= 0; i-- {
 		m := bucket[i]
-		if !eligible(m) || len(m.Noise) > 0 {
+		if !eligible(m) || genericMockHasRequestMask(m) {
 			continue
 		}
 		if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -1096,7 +1096,7 @@ func pickOutsideGenericExactWithCursorKey(snap *genericOutsideSnapshot, bucket [
 		return nil
 	}
 	matchExact := func(m *models.Mock) bool {
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 			nc := util.NewNoiseChecker(m.Noise)
 			return req.isRecorded(m.Spec.GenericRequests, nc, false) || req.isRecordedMasked(m.Spec.GenericRequests, nc)
 		}

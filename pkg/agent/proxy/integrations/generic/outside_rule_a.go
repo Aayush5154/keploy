@@ -41,7 +41,7 @@ type genericReqPayloadSig struct {
 }
 
 func genericSingleReqSig(m *models.Mock) (genericReqPayloadSig, bool) {
-	if m == nil || len(m.Noise) > 0 || len(m.Spec.GenericRequests) != 1 || len(m.Spec.GenericRequests[0].Message) != 1 {
+	if m == nil || genericMockHasRequestMask(m) || len(m.Spec.GenericRequests) != 1 || len(m.Spec.GenericRequests[0].Message) != 1 {
 		return genericReqPayloadSig{}, false
 	}
 	msg := m.Spec.GenericRequests[0].Message[0]
@@ -246,7 +246,7 @@ func findGenericRecordedSetExactOutside(
 		if len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
 			return true
 		}
-		if len(m.Noise) > 0 || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
+		if genericMockHasRequestMask(m) || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
 			return true
 		}
 		if refused != nil && isRefusedMock(refused, m) {
@@ -377,7 +377,7 @@ func genericMarkedRowBlockedByRecordedElsewhere(
 	liveRaw []byte,
 	baseOpts dynamicval.Options,
 ) bool {
-	if mockDb == nil || cand == nil || len(cand.Noise) == 0 {
+	if mockDb == nil || cand == nil || !genericMockHasRequestMask(cand) {
 		return false
 	}
 	if len(liveRaw) == 0 {
@@ -406,7 +406,7 @@ func genericMarkedRowBlockedByRecordedElsewhere(
 			if err != nil || m == nil || m.Kind != models.GENERIC || m.Name == cand.Name {
 				return true
 			}
-			if len(m.Noise) > 0 || len(m.Spec.GenericRequests) == 0 {
+			if genericMockHasRequestMask(m) || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
 			mRaw, okM := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
@@ -501,7 +501,7 @@ func genericMarkedRowBlockedByRecordedElsewhere(
 		if err != nil || m == nil || m.Kind != models.GENERIC || m.Name == cand.Name {
 			return true
 		}
-		if len(m.Noise) > 0 || len(m.Spec.GenericRequests) == 0 {
+		if genericMockHasRequestMask(m) || len(m.Spec.GenericRequests) == 0 {
 			return true
 		}
 		sh, ext, parsed := extractGenericShapeBucketMockWithShape(m)
@@ -652,7 +652,7 @@ func outsideRuleASecondLookWithMeta(
 		}
 		recRaw, okRec := mockRecordedRawBounded(cand)
 		isEqualOrMasked := okRec && len(liveRaw) > 0 && bytes.Equal(recRaw, liveRaw)
-		if !isEqualOrMasked && len(cand.Noise) > 0 {
+		if !isEqualOrMasked && genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
 			nc := util.NewNoiseChecker(cand.Noise)
 			isEqualOrMasked = sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) ||
 				sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)
@@ -1797,7 +1797,7 @@ func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *m
 	if bytes.Equal(recRaw, liveRaw) {
 		return true
 	}
-	if len(cand.Noise) > 0 && sentReq != nil {
+	if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 && sentReq != nil {
 		if genericMarkedRowBlockedByRecordedElsewhere(context.Background(), mockDb, cand, nil, liveRaw, baseOpts) {
 			return false
 		}
@@ -3706,8 +3706,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	if len(recSlots) == 0 {
 		return false
 	}
+	reqMasked := cand != nil && genericMockHasRequestMask(cand)
 	var nc *util.NoiseChecker
-	if cand != nil && len(cand.Noise) > 0 {
+	if reqMasked && len(cand.Noise) > 0 {
 		nc = util.NewNoiseChecker(cand.Noise)
 	}
 	recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
@@ -3776,10 +3777,11 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		// On a marked row (INBOX 21:57 #2), a mark frees ONLY its own field:
 		// unmarked numbers must still be equal.
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
-			if nc != nil {
+			if reqMasked {
 				return true
 			}
-			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
+			isStructuredSlot := isTDSSlot || strings.HasPrefix(liveSlots[i].key, "json:") || strings.HasPrefix(liveSlots[i].key, "txtjson:")
+			if !isStructuredSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
 				continue
 			}
 		}
@@ -3792,7 +3794,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			if tdsInEqual[liveSlots[i].key] {
 				continue
 			}
-			if nc != nil {
+			if reqMasked {
 				return true
 			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
@@ -3808,7 +3810,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		// value and known-recorded-value checks below. On a marked row
 		// (INBOX 21:57 #2), unmarked non-date fields (e.g. UUIDs) must still
 		// be equal.
-		if nc != nil && k != dynamicval.KindTimestamp {
+		if reqMasked && k != dynamicval.KindTimestamp {
 			return true
 		}
 		shortEntityDiff := false

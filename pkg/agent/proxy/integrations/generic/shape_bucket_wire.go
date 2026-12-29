@@ -17,7 +17,6 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -342,7 +341,7 @@ func getOrBuildGenericShapeBucketIndexMode(
 			if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
-			if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+			if genericMockHasRequestMask(m) {
 				return true
 			}
 			if genericMockIsFixedTestWindowRow(m, sched) {
@@ -445,7 +444,7 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 			if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
 				return true
 			}
-			if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+			if genericMockHasRequestMask(m) {
 				return true
 			}
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
@@ -470,7 +469,7 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 // ATTENTION 0x06, TM 0x0e, etc.) that cannot match a TDS SQL Batch (0x01) or
 // RPC Request (0x03) query.
 func isTDSNonQueryProtocolMock(m *models.Mock) bool {
-	if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+	if m == nil || len(m.Spec.GenericRequests) == 0 || genericMockHasRequestMask(m) {
 		return false
 	}
 	raw, ok := mockRecordedRawBounded(m)
@@ -550,6 +549,11 @@ func genericStructuralStagingGen(db integrations.MockMemDb) uint64 {
 	return 0
 }
 
+type sharedPoolNameCall struct {
+	done chan struct{}
+	m    map[string]int
+}
+
 func (s *genericDynamicEchoState) getOrBuildPoolNameMap(
 	db integrations.MockMemDb,
 	echoEpoch uint64,
@@ -575,34 +579,53 @@ func (s *genericDynamicEchoState) getOrBuildPoolNameMap(
 			return m
 		}
 	}
+	if s.poolNameInFlight != nil {
+		if call, running := s.poolNameInFlight[key]; running {
+			s.poolNameMu.Unlock()
+			<-call.done
+			return call.m
+		}
+	}
+	call := &sharedPoolNameCall{done: make(chan struct{})}
+	if s.poolNameInFlight == nil {
+		s.poolNameInFlight = make(map[sharedRuleAPoolMetaKey]*sharedPoolNameCall)
+	}
+	s.poolNameInFlight[key] = call
 	s.poolNameMu.Unlock()
 
-	m := make(map[string]int, len(pool))
+	var m map[string]int
+	defer func() {
+		s.mu.Lock()
+		sameEpoch := s.epoch == echoEpoch
+		s.mu.Unlock()
+		s.poolNameMu.Lock()
+		call.m = m
+		if m != nil && sameEpoch {
+			if s.poolNameCache == nil {
+				s.poolNameCache = make(map[sharedRuleAPoolMetaKey]map[string]int, 4)
+			}
+			if _, exists := s.poolNameCache[key]; !exists {
+				if len(s.poolNameOrder) >= 4 {
+					evict := s.poolNameOrder[0]
+					s.poolNameOrder = s.poolNameOrder[1:]
+					delete(s.poolNameCache, evict)
+				}
+				s.poolNameOrder = append(s.poolNameOrder, key)
+			}
+			s.poolNameCache[key] = m
+		}
+		delete(s.poolNameInFlight, key)
+		close(call.done)
+		s.poolNameMu.Unlock()
+	}()
+
+	m = make(map[string]int, len(pool))
 	for i, mk := range pool {
 		if mk != nil && mk.Name != "" {
 			if _, exists := m[mk.Name]; !exists {
 				m[mk.Name] = i
 			}
 		}
-	}
-	s.mu.Lock()
-	sameEpoch := s.epoch == echoEpoch
-	s.mu.Unlock()
-	if sameEpoch {
-		s.poolNameMu.Lock()
-		if s.poolNameCache == nil {
-			s.poolNameCache = make(map[sharedRuleAPoolMetaKey]map[string]int, 4)
-		}
-		if _, exists := s.poolNameCache[key]; !exists {
-			if len(s.poolNameOrder) >= 4 {
-				evict := s.poolNameOrder[0]
-				s.poolNameOrder = s.poolNameOrder[1:]
-				delete(s.poolNameCache, evict)
-			}
-			s.poolNameOrder = append(s.poolNameOrder, key)
-		}
-		s.poolNameCache[key] = m
-		s.poolNameMu.Unlock()
 	}
 	return m
 }
@@ -785,8 +808,10 @@ func tryGenericShapeBucketOutsideWrite(
 	// Noise-marked writes are hidden from the unmarked ShapeBucketIndex and
 	// checked once per call via tryMarkedWrite (same INBOX 19:28 rule as reads).
 	markedWrites := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, pool)
+	hasSpentMarked := false
 	if len(spentBg) > 0 {
 		if sm := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, spentBg); len(sm) > 0 {
+			hasSpentMarked = true
 			markedWrites = append(markedWrites, sm...)
 		}
 	}
@@ -812,7 +837,7 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		return matchGenericMarkedWrites(
 			ctx, mockDb, reqBuff, liveRaw, livePrep, sentReqEarly, live,
-			markedWrites, inOpenTest, atAppStart, enforceBareEarly, allowReuse,
+			markedWrites, pool, hasSpentMarked, inOpenTest, atAppStart, enforceBareEarly, allowReuse,
 			echo, echoEpoch, scopeKey, hasScope, baseOpts, refused,
 			eligible, isGloballySpent,
 		)
@@ -1018,7 +1043,7 @@ func tryGenericShapeBucketOutsideWrite(
 					continue
 				}
 				var candNoise *util.NoiseChecker
-				if len(cand.Noise) > 0 {
+				if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
 					candNoise = util.NewNoiseChecker(cand.Noise)
 					if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 						if ctx != nil && ctx.Err() != nil {
@@ -1154,7 +1179,7 @@ func tryGenericShapeBucketOutsideWrite(
 						continue
 					}
 					var candNoise *util.NoiseChecker
-					if len(cand.Noise) > 0 {
+					if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
 						candNoise = util.NewNoiseChecker(cand.Noise)
 						if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 							sc := genericShapeBucketStoreClaimOf(ctx)
@@ -1247,7 +1272,7 @@ func tryGenericShapeBucketOutsideWrite(
 		}
 		if len(absentIdx) > 0 && hasRep {
 			repCand := resolveWriteMock(repRecIdx, idx.RecName(repRecIdx))
-			if repCand != nil && len(repCand.Noise) == 0 {
+			if repCand != nil && !genericMockHasRequestMask(repCand) {
 				if _, repExt, okRep := extractGenericShapeBucketMockWithShape(repCand); okRep && len(repExt.Slots) == len(live.Slots) {
 					repIsBare := !idx.AllAnswersHaveData && genericMockIsBareReceipt(repCand)
 					tableCtx := extractGenericWriteTableContext(liveRaw)
@@ -1346,7 +1371,7 @@ func tryGenericShapeBucketOutsideWrite(
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			var candNoise *util.NoiseChecker
-			if len(cand.Noise) > 0 {
+			if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
 				candNoise = util.NewNoiseChecker(cand.Noise)
 				if sentReq.isRecorded(cand.Spec.GenericRequests, candNoise, false) {
 					if ctx != nil && ctx.Err() != nil {
@@ -1501,6 +1526,8 @@ func matchGenericMarkedWrites(
 	sentReq *sentRequest,
 	live GenericShapeBucketLive,
 	marked []sharedMarkedReadEntry,
+	pool []*models.Mock,
+	hasSpentMarked bool,
 	inOpenTest bool,
 	atAppStart bool,
 	enforceBareReceiptAdmit bool,
@@ -1600,10 +1627,18 @@ func matchGenericMarkedWrites(
 		}
 		return nil, nil
 	}
-	entryByMock := make(map[*models.Mock]sharedMarkedReadEntry, len(marked))
-	for _, e := range marked {
-		if e.mock != nil {
-			entryByMock[e.mock] = e
+	var entryByMock map[*models.Mock]sharedMarkedReadEntry
+	if !hasSpentMarked && echo != nil && len(pool) > 0 {
+		if mp := echo.getOrBuildSharedMarkedReads(ctx, mockDb, echoEpoch, pool); mp != nil && len(mp.byMock) >= len(marked) {
+			entryByMock = mp.byMock
+		}
+	}
+	if entryByMock == nil {
+		entryByMock = make(map[*models.Mock]sharedMarkedReadEntry, len(marked))
+		for _, e := range marked {
+			if e.mock != nil {
+				entryByMock[e.mock] = e
+			}
 		}
 	}
 	nowAt := baseOpts.Now
@@ -2543,7 +2578,7 @@ func genericOutsideWriteNonClockDateRefused(
 		qOpts.AppZone = integrations.AppZoneOf(ctx)
 	}
 	for _, c := range shapeCands {
-		if c != nil && len(c.Noise) > 0 {
+		if c != nil && genericMockHasRequestMask(c) {
 			return false
 		}
 	}
@@ -2776,7 +2811,7 @@ func genericLiveHasDateSlot(slots []integrations.ShapeBucketSlot) bool {
 // a 64-bit hash collision or an Undecided recording can never be served without
 // matching the safe slots.
 func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand *models.Mock, live GenericShapeBucketLive, requireExactUUID bool, provenWeekday []bool) bool {
-	if cand == nil || len(cand.Noise) > 0 || mocknoise.HasProvenMasks(cand) {
+	if cand == nil || genericMockHasRequestMask(cand) {
 		return false
 	}
 	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
@@ -3271,6 +3306,7 @@ type sharedMarkedReadEntry struct {
 type sharedMarkedReadPool struct {
 	byShape  map[string][]sharedMarkedReadEntry
 	unparsed []sharedMarkedReadEntry
+	byMock   map[*models.Mock]sharedMarkedReadEntry
 	hasAny   bool
 }
 
@@ -3317,7 +3353,7 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 		if m == nil || len(m.Spec.GenericResponses) == 0 {
 			continue
 		}
-		if len(m.Noise) == 0 && !mocknoise.HasProvenMasks(m) {
+		if !genericMockHasRequestMask(m) {
 			continue
 		}
 		marked = append(marked, m)
@@ -3330,6 +3366,7 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 	})
 	out := &sharedMarkedReadPool{
 		byShape: make(map[string][]sharedMarkedReadEntry, 4),
+		byMock:  make(map[*models.Mock]sharedMarkedReadEntry, len(marked)),
 		hasAny:  true,
 	}
 	for _, m := range marked {
@@ -3338,9 +3375,13 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 			nc = util.NewNoiseChecker(m.Noise)
 		}
 		if sh, slots, ok := extractGenericMarkedReadShapeAndSlots(m); ok && sh != "" {
-			out.byShape[sh] = append(out.byShape[sh], sharedMarkedReadEntry{mock: m, slots: slots, nc: nc})
+			e := sharedMarkedReadEntry{mock: m, slots: slots, nc: nc}
+			out.byShape[sh] = append(out.byShape[sh], e)
+			out.byMock[m] = e
 		} else {
-			out.unparsed = append(out.unparsed, sharedMarkedReadEntry{mock: m, nc: nc})
+			e := sharedMarkedReadEntry{mock: m, nc: nc}
+			out.unparsed = append(out.unparsed, e)
+			out.byMock[m] = e
 		}
 	}
 	return out
@@ -3352,10 +3393,10 @@ func (p *sharedMarkedReadPool) forShape(shapeKey string) []sharedMarkedReadEntry
 	}
 	bySh := p.byShape[shapeKey]
 	if len(p.unparsed) == 0 {
-		return bySh
+		return bySh[:len(bySh):len(bySh)]
 	}
 	if len(bySh) == 0 {
-		return p.unparsed
+		return p.unparsed[:len(p.unparsed):len(p.unparsed)]
 	}
 	merged := make([]sharedMarkedReadEntry, 0, len(bySh)+len(p.unparsed))
 	i, j := 0, 0
@@ -3477,11 +3518,6 @@ func markedEntryFastRejectsLive(entry sharedMarkedReadEntry, live GenericShapeBu
 	if len(entry.slots) == 0 || len(entry.slots) != len(live.Slots) {
 		return false
 	}
-	// Legacy keployPII stamps with no explicit Mock.Noise patterns skip fast
-	// rejection so the full matcher inspects them directly.
-	if entry.nc == nil && entry.mock != nil && mocknoise.HasProvenMasks(entry.mock) {
-		return false
-	}
 	for i, lsl := range live.Slots {
 		rsl := entry.slots[i]
 		if lsl.IsNullOrAbsent && rsl.IsNullOrAbsent {
@@ -3522,7 +3558,7 @@ func genericMarkedRowUnmarkedSlotsAllowed(
 	recSlots, liveSlots []integrations.ShapeBucketSlot,
 	baseOpts dynamicval.Options,
 ) bool {
-	if cand == nil || len(cand.Noise) == 0 || nc == nil {
+	if cand == nil {
 		return true
 	}
 	if len(recSlots) == 0 || len(recSlots) != len(liveSlots) {
@@ -3540,7 +3576,7 @@ func genericMarkedRowUnmarkedSlotsAllowed(
 		if rv == lv {
 			continue
 		}
-		if nc.IsNoisy(rv) || nc.IsNoisyWithin(rv) {
+		if nc != nil && (nc.IsNoisy(rv) || nc.IsNoisyWithin(rv)) {
 			continue
 		}
 		if rsl.Class == integrations.ShapeBucketSlotDate && lsl.Class == integrations.ShapeBucketSlotDate {
@@ -3570,6 +3606,7 @@ func matchOneGenericMarkedRead(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
 	echo *genericDynamicEchoState,
+	echoEpoch uint64,
 	entry sharedMarkedReadEntry,
 	sentReq *sentRequest,
 	liveRaw []byte,
@@ -3624,7 +3661,7 @@ func matchOneGenericMarkedRead(
 			nc = util.NewNoiseChecker(cand.Noise)
 		}
 	}
-	if nc != nil && !genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
+	if !genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
 		return false
 	}
 	if nc != nil && sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
@@ -3634,6 +3671,9 @@ func matchOneGenericMarkedRead(
 		return false
 	}
 	recPrep := recPrepOverride
+	if recPrep == nil && echo != nil {
+		recPrep = echo.getOrPrepareCandidate(cand, echoEpoch)
+	}
 	if recPrep == nil {
 		recPrep = prepareGenericPayload(recRaw, false)
 	}
@@ -3704,17 +3744,25 @@ func matchGenericMarkedReads(
 			if i&31 == 0 && ctx != nil && ctx.Err() != nil {
 				return nil
 			}
-			if matchOneGenericMarkedRead(ctx, mockDb, echo, entry, sentReq, liveRaw, live, liveFilterSlots, livePrep, nil, qOpts, allMocks, &poolCache, baseOpts, candEligible, inOpenTest) {
+			if matchOneGenericMarkedRead(ctx, mockDb, echo, echoEp, entry, sentReq, liveRaw, live, liveFilterSlots, livePrep, nil, qOpts, allMocks, &poolCache, baseOpts, candEligible, inOpenTest) {
 				return entry.mock
 			}
 		}
 		return nil
 	}
 
-	entryByMock := make(map[*models.Mock]sharedMarkedReadEntry, len(marked))
-	for _, e := range marked {
-		if e.mock != nil {
-			entryByMock[e.mock] = e
+	var entryByMock map[*models.Mock]sharedMarkedReadEntry
+	if echo != nil && len(allMocks) > 0 {
+		if mp := echo.getOrBuildSharedMarkedReads(ctx, mockDb, echoEp, allMocks); mp != nil && len(mp.byMock) > 0 {
+			entryByMock = mp.byMock
+		}
+	}
+	if entryByMock == nil {
+		entryByMock = make(map[*models.Mock]sharedMarkedReadEntry, len(marked))
+		for _, e := range marked {
+			if e.mock != nil {
+				entryByMock[e.mock] = e
+			}
 		}
 	}
 	var exactKey [32]byte
@@ -3746,7 +3794,7 @@ func matchGenericMarkedReads(
 		if !ok {
 			entry = sharedMarkedReadEntry{mock: m}
 		}
-		if matchOneGenericMarkedRead(ctx, mockDb, echo, entry, sentReq, liveRaw, live, liveFilterSlots, livePrep, nil, qOpts, allMocks, &poolCache, baseOpts, candEligible, inOpenTest) {
+		if matchOneGenericMarkedRead(ctx, mockDb, echo, echoEp, entry, sentReq, liveRaw, live, liveFilterSlots, livePrep, nil, qOpts, allMocks, &poolCache, baseOpts, candEligible, inOpenTest) {
 			firstFit.CompareAndSwap(nil, m)
 			return true
 		}
@@ -3826,7 +3874,7 @@ func tryGenericShapeBucketSharedReadFallback(
 				if cand == nil || len(cand.Spec.GenericResponses) == 0 {
 					continue
 				}
-				if len(cand.Noise) > 0 || mocknoise.HasProvenMasks(cand) {
+				if genericMockHasRequestMask(cand) {
 					continue
 				}
 				if recRaw, okR := mockRecordedRawBounded(cand); okR && len(liveRaw) > 0 && len(recRaw) == len(liveRaw) && string(recRaw) == string(liveRaw) {
@@ -4281,14 +4329,26 @@ func tryGenericShapeBucketOpenRead(
 		}
 		return integrations.InBackground(mockDb, cand.Name) || genericOutsideMockBelongsToNoTest(mockDb, cand)
 	}
-	marked := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, bgUnf)
+	var marked []sharedMarkedReadEntry
+	markedLoaded := false
+	getMarked := func() []sharedMarkedReadEntry {
+		if !markedLoaded {
+			markedLoaded = true
+			marked = getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, bgUnf)
+		}
+		return marked
+	}
 	markedChecked := false
 	tryMarked := func(tag string, qOptsUse integrations.ShapeBucketQueryOpts) *models.Mock {
-		if markedChecked || len(marked) == 0 {
+		if markedChecked {
+			return nil
+		}
+		mList := getMarked()
+		if len(mList) == 0 {
 			return nil
 		}
 		markedChecked = true
-		return matchGenericMarkedReads(ctx, mockDb, reqBuff, liveRaw, live, qOptsUse, marked, allMocks, baseOpts, tag, openEligible, true, refused)
+		return matchGenericMarkedReads(ctx, mockDb, reqBuff, liveRaw, live, qOptsUse, mList, allMocks, baseOpts, tag, openEligible, true, refused)
 	}
 	copyResp := func(m *models.Mock) []models.Payload {
 		out := make([]models.Payload, len(m.Spec.GenericResponses))
@@ -4351,11 +4411,12 @@ func tryGenericShapeBucketOpenRead(
 					return true, copyResp(won), won, live.ShapeKey
 				}
 			}
-			if sawFuturePauseOnly && len(presentCands) == 0 && len(earlierCands) == 0 && len(marked) == 0 {
+			if sawFuturePauseOnly && len(presentCands) == 0 && len(earlierCands) == 0 && len(getMarked()) == 0 {
 				return true, nil, nil, live.ShapeKey
 			}
 		}
 	}
+	marked = getMarked()
 
 	pickSmallBucketRead := func(
 		idxUse *integrations.ShapeBucketIndex,
@@ -4999,7 +5060,7 @@ func (s *genericDynamicEchoState) getOrBuildTDSRecordedWriteByUUID(
 				if m == nil || m.Kind != models.GENERIC || m.Name == "" || len(m.Spec.GenericRequests) == 0 {
 					return
 				}
-				if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+				if genericMockHasRequestMask(m) {
 					return
 				}
 				raw, ok := mockRecordedRawBounded(m)

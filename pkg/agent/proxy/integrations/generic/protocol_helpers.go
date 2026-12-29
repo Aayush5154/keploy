@@ -516,7 +516,7 @@ func tryMatchColdCacheRead(
 		}
 		// Masked/redacted login recordings count as unknown credentials and
 		// must never cross between tests/users via ColdCacheReadPool.
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) {
 			return true
 		}
 		recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
@@ -3583,7 +3583,7 @@ func findNormalizedBgReadPollWithDB(
 					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
 						continue
 					}
-					if isRefusedMock(refused, m) || len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+					if isRefusedMock(refused, m) || genericMockHasRequestMask(m) || models.IsMessageDelivery(m) {
 						continue
 					}
 					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
@@ -3651,7 +3651,7 @@ func findNormalizedBgReadPollWithDB(
 					if !allowPoll && skipFn != nil && skipFn(m) {
 						return false
 					}
-					if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+					if genericMockHasRequestMask(m) || models.IsMessageDelivery(m) {
 						return false
 					}
 					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
@@ -3696,7 +3696,7 @@ func findNormalizedBgReadPollWithDB(
 		if !allowPoll && skipFn != nil && skipFn(m) {
 			continue
 		}
-		if len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+		if genericMockHasRequestMask(m) || models.IsMessageDelivery(m) {
 			continue
 		}
 		var mk normMissKey
@@ -3775,7 +3775,7 @@ func findExactSpentBackgroundRead(mockDb integrations.MockMemDb, reqBuff [][]byt
 		if models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
 			continue
 		}
-		if isRefusedMock(refused, m) || len(m.Noise) > 0 {
+		if isRefusedMock(refused, m) || genericMockHasRequestMask(m) {
 			continue
 		}
 		var mk spentMissKey

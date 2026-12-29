@@ -3244,7 +3244,7 @@ func openTestTDSOutsideReadAllowed(
 		return false, nil
 	}
 	var nc *util.NoiseChecker
-	if len(cand.Noise) > 0 {
+	if genericMockHasRequestMask(cand) && len(cand.Noise) > 0 {
 		if genericMarkedRowBlockedByRecordedElsewhere(context.Background(), mockDb, cand, nil, liveRaw, baseOpts) {
 			return false, nil
 		}

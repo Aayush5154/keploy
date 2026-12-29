@@ -287,7 +287,7 @@ func buildGenericBucketLeafIndex(ctx context.Context, bucket []*models.Mock, ech
 		if mock == nil || len(mock.Spec.GenericRequests) == 0 {
 			continue
 		}
-		if len(mock.Noise) > 0 {
+		if genericMockHasRequestMask(mock) {
 			idx.hasNoise = true
 		}
 		prep := echo.getOrPrepareCandidate(mock, echoEpoch)

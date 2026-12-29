@@ -129,7 +129,7 @@ func (s *genericDynamicEchoState) getOrBuildNotOwnedPerTestIndex(
 		if mk == nil || mk.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimePerTest {
 			return false
 		}
-		if len(mk.Noise) > 0 {
+		if genericMockHasRequestMask(mk) && len(mk.Noise) > 0 {
 			idx.noisyMocks = append(idx.noisyMocks, notOwnedNoisyEntry{
 				mock: mk,
 				nc:   util.NewNoiseChecker(mk.Noise),
@@ -248,7 +248,7 @@ func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call int
 		if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
 			return true
 		}
-		if len(mk.Noise) > 0 && req.isRecordedMasked(mk.Spec.GenericRequests, util.NewNoiseChecker(mk.Noise)) {
+		if genericMockHasRequestMask(mk) && len(mk.Noise) > 0 && req.isRecordedMasked(mk.Spec.GenericRequests, util.NewNoiseChecker(mk.Noise)) {
 			return true
 		}
 		if hasSig {

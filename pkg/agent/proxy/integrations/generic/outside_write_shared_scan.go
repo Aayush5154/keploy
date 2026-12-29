@@ -330,7 +330,7 @@ func runSharedOutsideWriteShapeScan(
 		if !genericOutsideMockBelongsToNoTest(mockDb, m) && (!inOpenTest || !integrations.InBackground(mockDb, m.Name)) {
 			return outsideWriteScanItem{}, 0, false
 		}
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) {
 			approx := int64(256)
 			if raw, okR := mockRecordedRawBounded(m); okR {
 				approx += int64(len(raw)) * 2
@@ -831,7 +831,7 @@ func pointerTag(m *models.Mock) string {
 // or RESP call differs from the candidate on an unnamed numeric ID or command
 // verb (such as "READ own 8900150\n" vs "READ own 1500001\n").
 func m0OpenTestBinaryFallbackBlocked(mockDb integrations.MockMemDb, cand *models.Mock, liveRaw []byte, reqBuff [][]byte) bool {
-	if cand == nil || len(liveRaw) == 0 || len(cand.Noise) > 0 {
+	if cand == nil || len(liveRaw) == 0 || genericMockHasRequestMask(cand) {
 		return false
 	}
 	if isGenericOutsideWriteRequest(mockDb, reqBuff) || isGenericOutsideHandshakeOrLogin(liveRaw) {
@@ -997,13 +997,13 @@ func runOutsideWriteBatchedFallback(
 		// bytes do not contain all live UUIDs (nanoseconds per mock instead of
 		// full JSON/TDS matching), preserving exact-ID matching for recorded
 		// writes (including UTF-16LE TDS list writes) while capping scan work.
-		if len(liveWriteUUIDs) > 0 && len(out.fits) >= 2 && len(m.Noise) == 0 {
+		if len(liveWriteUUIDs) > 0 && len(out.fits) >= 2 && !genericMockHasRequestMask(m) {
 			if rawCheck, okRC := mockRecordedRawBounded(m); okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
 				return false
 			}
 		}
 		var candNoise *util.NoiseChecker
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 			candNoise = util.NewNoiseChecker(m.Noise)
 			if sentReq.isRecorded(m.Spec.GenericRequests, candNoise, false) {
 				if len(out.fits) < maxBatchedFitsPerWaiter {
@@ -1169,7 +1169,7 @@ func runOutsideWriteBatchedFallback(
 					}
 				}
 				var rp *preparedGenericPayload
-				if len(m.Noise) == 0 {
+				if !genericMockHasRequestMask(m) {
 					raw, okR := mockRecordedRawBounded(m)
 					if !okR {
 						continue

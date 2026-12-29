@@ -19,7 +19,7 @@ var ownExchanges = integrations.NewOwnIndex(models.GENERIC, recordedKey)
 // still recognizes a live masked exchange whose raw bytes differ from the
 // obfuscated bytes hashed by recordedKey.
 var ownMaskedExchanges = integrations.NewOwnIndex(models.GENERIC, func(mk *models.Mock) (uint64, bool) {
-	if mk == nil || len(mk.Noise) == 0 {
+	if mk == nil || !genericMockHasRequestMask(mk) {
 		return 0, false
 	}
 	return 1, true

@@ -576,7 +576,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								if m == nil || cache.isDeleted(m.Name) {
 									continue
 								}
-								if unmarkedOnly && len(m.Noise) > 0 {
+								if unmarkedOnly && genericMockHasRequestMask(m) {
 									continue
 								}
 								if !useSnapNonOwned && skipOwnedInPause != nil && skipOwnedInPause(m) {
@@ -595,7 +595,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									continue
 								}
 								matchedCur := false
-								if len(m.Noise) > 0 {
+								if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
 									nc := util.NewNoiseChecker(m.Noise)
 									matchedCur = sentReq.isRecorded(m.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(m.Spec.GenericRequests, nc)
 									if matchedCur {
@@ -625,7 +625,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					if unmarkedOnly {
 						return pickOutsideGenericExact(snap, srcBucket, sentReq, refused, cache, promMode, appStartCutoff, func(m *models.Mock) bool {
-							if m != nil && len(m.Noise) > 0 {
+							if m != nil && genericMockHasRequestMask(m) {
 								return true
 							}
 							if !useSnapNonOwned && skipOwnedInPause != nil {
@@ -638,7 +638,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if !useSnapNonOwned && skipOwnedInPause != nil && skipOwnedInPause(m) {
 							return true
 						}
-						if m != nil && len(m.Noise) > 0 {
+						if m != nil && genericMockHasRequestMask(m) {
 							if !dynBaseOptsReady {
 								dynBaseOpts = integrations.DynamicValOptions(mockDb, time.Time{})
 								dynBaseOptsReady = true
@@ -3238,7 +3238,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						return false
 					}
 					if isExactOrMaskedMatch(cand, reqBuff) {
-						if len(cand.Noise) > 0 && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRawLD, dynBaseOpts) {
+						if genericMockHasRequestMask(cand) && genericMarkedRowBlockedByRecordedElsewhere(ctx, mockDb, cand, reqBuff, liveRawLD, dynBaseOpts) {
 							return false
 						}
 						return true
@@ -4850,7 +4850,7 @@ func findExactMatchOutcome(tcsMocks []*models.Mock, reqBuffs [][]byte, exact boo
 	// Pass 1: literal byte-for-byte match across all pieces.
 	hasNoise := false
 	for idx, mock := range tcsMocks {
-		if len(mock.Noise) > 0 {
+		if genericMockHasRequestMask(mock) && len(mock.Noise) > 0 {
 			hasNoise = true
 		}
 		if req.isRecorded(mock.Spec.GenericRequests, nil, true) {
@@ -4877,7 +4877,7 @@ func findExactMatchOutcome(tcsMocks []*models.Mock, reqBuffs [][]byte, exact boo
 	maskedCandTotal := 0
 	matchIdx := -1
 	for idx, mock := range tcsMocks {
-		if len(mock.Noise) == 0 {
+		if !genericMockHasRequestMask(mock) || len(mock.Noise) == 0 {
 			continue
 		}
 		nc := util.NewNoiseChecker(mock.Noise)

@@ -15,6 +15,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -353,6 +354,38 @@ func extractGenericBodyKeyParts(raw []byte) (genericBodyKeyParts, bool) {
 	return out, true
 }
 
+// genericMockHasRequestMask reports whether m carries a request-side mask or
+// noise rule, delegating to mocknoise.HasMaskedRequestValues and also checking
+// decoded binary MS-TDS RPC parameter values when m.Noise is non-empty (so a
+// binary int/bigint RPC parameter matched by m.Noise stays treated as masked
+// while response-only masks remain false).
+func genericMockHasRequestMask(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if mocknoise.HasMaskedRequestValues(m) {
+		return true
+	}
+	if len(m.Noise) == 0 || len(m.Spec.GenericRequests) == 0 {
+		return false
+	}
+	raw, ok := mockRecordedRawBounded(m)
+	if !ok || len(raw) < 8 || raw[0] != 0x03 {
+		return false
+	}
+	info := buildPreparedTDSInfo(raw)
+	if info == nil || !info.rpcOK || len(info.rpc.params) == 0 {
+		return false
+	}
+	nc := util.NewNoiseChecker(m.Noise)
+	for _, p := range info.rpc.params {
+		if p.val != "" && (nc.IsNoisy(p.val) || nc.IsNoisyWithin(p.val)) {
+			return true
+		}
+	}
+	return false
+}
+
 func extractGenericMockBodyKey(m *models.Mock, coarseAsPrimary bool) integrations.BodyKeyExtracted {
 	if m == nil || m.Name == "" || len(m.Spec.GenericRequests) == 0 {
 		return integrations.BodyKeyExtracted{Skip: true}
@@ -361,7 +394,7 @@ func extractGenericMockBodyKey(m *models.Mock, coarseAsPrimary bool) integration
 	if !m.Spec.ReqTimestampMock.IsZero() {
 		recUnix = m.Spec.ReqTimestampMock.UnixNano()
 	}
-	if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+	if genericMockHasRequestMask(m) {
 		return integrations.BodyKeyExtracted{
 			Marked:  true,
 			RecUnix: recUnix,
@@ -571,12 +604,15 @@ func lookupGenericBodyKeyCandidates(
 	}
 
 	const maxLimit = integrations.MaxBodyKeyLoadLimit
+	if len(res.MarkedPositions) >= maxLimit && (!res.HitPrimary || len(res.ExactCandidatePositions)+len(res.CandidatePositions)+len(res.MarkedPositions) > maxLimit) {
+		return nil, false
+	}
 	seen := make(map[uint32]struct{}, maxLimit)
 	positions := make([]uint32, 0, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.ExactCandidatePositions, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.CandidatePositions, maxLimit)
-	positions = appendUniqueBodyKeyPositions(positions, seen, res.MarkedPositions, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.UnindexedPositions, maxLimit)
+	positions = appendUniqueBodyKeyPositions(positions, seen, res.MarkedPositions, maxLimit)
 
 	// When PrimaryKey missed on a live call carrying a new UUID/non-opaque ID
 	// and CoarseKey exists in the index, query the coarse-keyed BodyKeyIndex
@@ -691,18 +727,24 @@ func narrowGenericCandidatesByBodyKey(
 		return pool, false
 	}
 	var byName map[string]int
-	if echoSt, echoEp, _, _ := getGenericDynamicEcho(db); echoSt != nil {
-		byName = echoSt.getOrBuildPoolNameMap(db, echoEp, pool)
-	}
-	if byName == nil {
-		byName = make(map[string]int, len(pool))
-		for i, m := range pool {
-			if m != nil && m.Name != "" {
-				if _, exists := byName[m.Name]; !exists {
-					byName[m.Name] = i
+	getByName := func() map[string]int {
+		if byName != nil {
+			return byName
+		}
+		if echoSt, echoEp, _, _ := getGenericDynamicEcho(db); echoSt != nil {
+			byName = echoSt.getOrBuildPoolNameMap(db, echoEp, pool)
+		}
+		if byName == nil {
+			byName = make(map[string]int, len(pool))
+			for i, m := range pool {
+				if m != nil && m.Name != "" {
+					if _, exists := byName[m.Name]; !exists {
+						byName[m.Name] = i
+					}
 				}
 			}
 		}
+		return byName
 	}
 	stream := func(sctx context.Context, visit func(m *models.Mock) bool) error {
 		for _, m := range pool {
@@ -719,7 +761,8 @@ func narrowGenericCandidatesByBodyKey(
 		return nil
 	}
 	lookupMock := func(name string) *models.Mock {
-		if idx, ok := byName[name]; ok && idx >= 0 && idx < len(pool) {
+		bn := getByName()
+		if idx, ok := bn[name]; ok && idx >= 0 && idx < len(pool) {
 			return pool[idx]
 		}
 		return nil
@@ -829,18 +872,24 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 	}
 
 	var byName map[string]int
-	if echoSt, echoEp, _, _ := getGenericDynamicEcho(db); echoSt != nil {
-		byName = echoSt.getOrBuildPoolNameMap(db, echoEp, pool)
-	}
-	if byName == nil {
-		byName = make(map[string]int, len(pool))
-		for i, m := range pool {
-			if m != nil && m.Name != "" {
-				if _, exists := byName[m.Name]; !exists {
-					byName[m.Name] = i
+	getByName := func() map[string]int {
+		if byName != nil {
+			return byName
+		}
+		if echoSt, echoEp, _, _ := getGenericDynamicEcho(db); echoSt != nil {
+			byName = echoSt.getOrBuildPoolNameMap(db, echoEp, pool)
+		}
+		if byName == nil {
+			byName = make(map[string]int, len(pool))
+			for i, m := range pool {
+				if m != nil && m.Name != "" {
+					if _, exists := byName[m.Name]; !exists {
+						byName[m.Name] = i
+					}
 				}
 			}
 		}
+		return byName
 	}
 	stream := func(sctx context.Context, visit func(m *models.Mock) bool) error {
 		for _, m := range pool {
@@ -857,13 +906,11 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 		return nil
 	}
 	lookupMock := func(name string) *models.Mock {
-		if idx, ok := byName[name]; ok && idx >= 0 && idx < len(pool) {
+		bn := getByName()
+		if idx, ok := bn[name]; ok && idx >= 0 && idx < len(pool) {
 			return pool[idx]
 		}
 		return nil
-	}
-	hydrate := func(name string) (*models.Mock, error) {
-		return lookupMock(name), nil
 	}
 	idx, okIdx := loadGenericBodyKeyPoolIndex(ctx, logger, db, viewTag, "primary", false, stream)
 	if !okIdx {
@@ -881,12 +928,31 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 		return nil, false
 	}
 	const maxLimit = integrations.MaxBodyKeyLoadLimit
+	if len(res.MarkedPositions) >= maxLimit && (!res.HitPrimary || len(res.ExactCandidatePositions)+len(res.CandidatePositions)+len(res.MarkedPositions) > maxLimit) {
+		return nil, false
+	}
 	seen := make(map[uint32]struct{}, maxLimit)
 	positions := make([]uint32, 0, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.ExactCandidatePositions, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.CandidatePositions, maxLimit)
-	positions = appendUniqueBodyKeyPositions(positions, seen, res.MarkedPositions, maxLimit)
 	positions = appendUniqueBodyKeyPositions(positions, seen, res.UnindexedPositions, maxLimit)
+	positions = appendUniqueBodyKeyPositions(positions, seen, res.MarkedPositions, maxLimit)
+	directByName := make(map[string]*models.Mock, len(positions))
+	for _, pos := range positions {
+		name := idx.RecName(pos)
+		if name == "" {
+			continue
+		}
+		if int(pos) < len(pool) && pool[pos] != nil && pool[pos].Name == name {
+			directByName[name] = pool[pos]
+		}
+	}
+	hydrate := func(name string) (*models.Mock, error) {
+		if m, ok := directByName[name]; ok {
+			return m, nil
+		}
+		return lookupMock(name), nil
+	}
 	loaded, truncated, err := integrations.LoadBodyKeyCandidates(ctx, db, idx, positions, integrations.BodyKeyLoadOpts{
 		Limit:             maxLimit,
 		PresentPauseFirst: true,

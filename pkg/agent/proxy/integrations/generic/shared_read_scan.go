@@ -926,7 +926,7 @@ func buildSharedOutsideReadIndex(
 			buckets[bKey] = b
 		}
 		b := bb.b
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) {
 			b.anyNoisy = true
 		}
 		if b.allSameTargets && !tdsStringSlicesEqual(b.commonTargets, e.target.targets) {
@@ -1005,7 +1005,7 @@ func buildSharedOutsideReadIndex(
 
 		respSig, okRespSig := genericSingleRespSig(m)
 		addToGroups := func(groupMap map[sharedOutsideReadGroupKey]*sharedOutsideReadGroup, list *[]*sharedOutsideReadGroup) {
-			if okSig && len(m.Noise) == 0 {
+			if okSig && !genericMockHasRequestMask(m) {
 				gk := sharedOutsideReadGroupKey{
 					sig:          rSig,
 					respSig:      respSig,
@@ -1402,7 +1402,7 @@ func (s *genericDynamicEchoState) buildSharedTDSDynIndex(
 		if m == nil || len(m.Spec.GenericRequests) == 0 {
 			continue
 		}
-		if len(m.Noise) > 0 {
+		if genericMockHasRequestMask(m) {
 			idx.otherIndices = append(idx.otherIndices, i)
 			continue
 		}
@@ -1656,7 +1656,7 @@ func buildSharedBgFastIndex(
 		if m == nil {
 			continue
 		}
-		hasNoise := len(m.Noise) > 0
+		hasNoise := genericMockHasRequestMask(m)
 		if hasNoise {
 			idx.hasAnyNoise = true
 			idx.noisyCount++

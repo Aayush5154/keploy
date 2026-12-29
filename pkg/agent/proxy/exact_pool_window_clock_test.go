@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"fmt"
+	"math/rand"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
 )
 
@@ -229,4 +231,231 @@ func TestExactPoolWindow_StreamOffHeapChunkByteBound(t *testing.T) {
 	require.False(t, stopped2)
 	require.Equal(t, poolNames, p2Names, "phase 2 stream must yield every deferred mock in exact order")
 	require.LessOrEqual(t, maxP2Chunk, 6, "phase 2 chunk length must be byte-bounded (<= 4 MiB est), got %d", maxP2Chunk)
+}
+
+// TestExactPoolWindow_ByteCap32MiB_RandomParity_HTTPMySQLMongo proves INBOX
+// 01:59 #3 (d) / Claude Blocker 2: for HTTP, MySQL, and MongoDB cohorts of
+// 50 x 200 KiB recordings (~45 MiB estimated > 32 MiB cap, count <= 4,096),
+// running the exact same seeded random call sequence (hits, repeats, misses,
+// gap + open test) with the 32 MiB byte cap ON (disk streaming) vs OFF
+// (resident in memory) produces 100% identical served recording name, refusal,
+// and used marks on every call, and reports time per call for both paths.
+func TestExactPoolWindow_ByteCap32MiB_RandomParity_HTTPMySQLMongo(t *testing.T) {
+	t.Cleanup(func() { SetCohortAdmitBytesCapForTest(0) })
+
+	const (
+		cohortN = 50
+		padSize = 200 << 10 // 200 KiB payload -> ~900 KiB est each -> ~45 MiB > 32 MiB cap
+		numOps  = 40
+	)
+	pad := strings.Repeat("p", padSize)
+	base := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+
+	type kindSpec struct {
+		name      string
+		kind      models.Kind
+		cohortKey string
+		makeMock  func(name, tag string, ts time.Time) *models.Mock
+		matchTag  func(m *models.Mock, tag string) bool
+	}
+
+	makeHTTP := func(name, tag string, ts time.Time) *models.Mock {
+		return makeTestPoolHTTPMock(name, "POST", "/parity-big", tag+"|"+pad, ts)
+	}
+	makeMySQL := func(name, tag string, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.QueryPacket{Query: "SELECT * FROM items WHERE tag='" + tag + "' /*" + pad + "*/"},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.OKPacket{AffectedRows: 1},
+					},
+				}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+	}
+	makeMongo := func(name, tag string, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.Mongo,
+			Name:    name,
+			Spec: models.MockSpec{
+				MongoRequests: []models.MongoRequest{{
+					Header: &models.MongoHeader{Opcode: 2013},
+					Message: &models.MongoOpMessage{
+						Sections: []string{fmt.Sprintf(`{ SectionSingle msg: {"find":"big_items","filter":{"tag":"%s","pad":"%s"},"$db":"prod"} }`, tag, pad)},
+					},
+				}},
+				MongoResponses: []models.MongoResponse{{
+					Header:  &models.MongoHeader{Opcode: 2013},
+					Message: &models.MongoOpMessage{Sections: []string{`{ SectionSingle msg: {"ok":1} }`}},
+				}},
+				ReqTimestampMock: ts,
+				ResTimestampMock: ts.Add(time.Millisecond),
+			},
+		}
+	}
+
+	specs := []kindSpec{
+		{
+			name:      "HTTP",
+			kind:      models.HTTP,
+			cohortKey: "http:POST:/parity-big",
+			makeMock:  makeHTTP,
+			matchTag: func(m *models.Mock, tag string) bool {
+				return m.Spec.HTTPReq != nil && strings.HasPrefix(m.Spec.HTTPReq.Body, tag+"|")
+			},
+		},
+		{
+			name:      "MySQL",
+			kind:      models.MySQL,
+			cohortKey: "mysql:SELECT:items",
+			makeMock:  makeMySQL,
+			matchTag: func(m *models.Mock, tag string) bool {
+				if len(m.Spec.MySQLRequests) == 0 {
+					return false
+				}
+				q, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
+				return ok && q != nil && strings.Contains(q.Query, "tag='"+tag+"'")
+			},
+		},
+		{
+			name:      "MongoDB",
+			kind:      models.Mongo,
+			cohortKey: "#n:2013",
+			makeMock:  makeMongo,
+			matchTag: func(m *models.Mock, tag string) bool {
+				if len(m.Spec.MongoRequests) == 0 {
+					return false
+				}
+				msg, ok := m.Spec.MongoRequests[0].Message.(*models.MongoOpMessage)
+				return ok && msg != nil && len(msg.Sections) > 0 && strings.Contains(msg.Sections[0], `"tag":"`+tag+`"`)
+			},
+		},
+	}
+
+	type callOp struct {
+		openTest bool
+		tag      string
+		consume  bool
+	}
+	type callOutcome struct {
+		served  string
+		refused bool
+	}
+
+	for specIdx, sp := range specs {
+		sp := sp
+		t.Run(sp.name, func(t *testing.T) {
+			if ExactPoolWindowKeyKind(sp.kind) {
+				unreg := integrations.RegisterWindowKeyExtractor(sp.kind, func(m *models.Mock) ([]string, bool, uint8) {
+					if m == nil || m.Kind != sp.kind {
+						return nil, false, 0
+					}
+					return []string{sp.cohortKey}, false, 0
+				})
+				t.Cleanup(unreg)
+			} else {
+				// Request-key-paged kind (MongoDB): register request key + exact-pool request-key kind.
+				t.Cleanup(models.RegisterRequestKeys(sp.kind, func(m *models.Mock) []string {
+					if m == nil || m.Kind != sp.kind {
+						return nil
+					}
+					return []string{sp.cohortKey}
+				}))
+				t.Cleanup(integrations.RegisterExactPoolRequestKeyKind(sp.kind))
+			}
+
+			// Build deterministic 40-op random sequence (tags 0..24 repeated + unknown miss tags).
+			rng := rand.New(rand.NewSource(int64(20261229 + specIdx*1009)))
+			ops := make([]callOp, numOps)
+			for i := 0; i < numOps; i++ {
+				var tag string
+				if rng.Intn(5) == 0 {
+					tag = fmt.Sprintf("missing-%03d", rng.Intn(10))
+				} else {
+					tag = fmt.Sprintf("tag-%02d", rng.Intn(25))
+				}
+				ops[i] = callOp{
+					openTest: i >= numOps/2,
+					tag:      tag,
+					consume:  rng.Intn(2) == 0,
+				}
+			}
+
+			runMode := func(capBytes int64) ([]callOutcome, map[string]bool, bool, int64, time.Duration) {
+				SetCohortAdmitBytesCapForTest(capBytes)
+				disk, err := NewDiskMocksWithBudget(zap.NewNop(), 1)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(8 << 20)
+				if ExactPoolWindowKeyKind(sp.kind) {
+					disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				}
+
+				boot := sp.makeMock("boot-0", "boot", base.Add(-time.Second))
+				require.NoError(t, disk.Add(boot))
+				poolNames := make([]string, 0, cohortN)
+				for i := 0; i < cohortN; i++ {
+					nm := fmt.Sprintf("big-%03d", i)
+					// Two recordings per tag (0..24) so repeats consume distinct recordings in order.
+					tag := fmt.Sprintf("tag-%02d", i%25)
+					require.NoError(t, disk.Add(sp.makeMock(nm, tag, base.Add(time.Duration(i+2)*time.Second))))
+					poolNames = append(poolNames, nm)
+				}
+				require.NoError(t, disk.Flush())
+				disk.Finalize()
+
+				mm := NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				pw, err := NewExactPoolWindow(disk, 256<<20, poolNames, false, base, zap.NewNop())
+				require.NoError(t, err)
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedDiskStores([]*DiskMocks{disk}, nil)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetMocksWithWindow([]*models.Mock{boot}, nil, models.BaseTime, base.Add(time.Hour))
+				mm.ServeExactPool("gap-0", poolNames)
+
+				used := make(map[string]bool)
+				outcomes := make([]callOutcome, len(ops))
+				tStart := time.Now()
+				for i, op := range ops {
+					nm, ok := wayBServeCall(t, mm, sp.kind, sp.cohortKey, func(m *models.Mock) bool {
+						return m.Name != boot.Name && sp.matchTag(m, op.tag)
+					}, op.consume)
+					outcomes[i] = callOutcome{served: nm, refused: !ok}
+					if ok && nm != "" {
+						used[nm] = mm.IsOutsidePoolUsed(nm)
+					}
+				}
+				elapsed := time.Since(tStart)
+				deferred := integrations.HasDeferredGiantCohort(mm, sp.kind, sp.cohortKey)
+				resBytes := pw.residentBytesAtom.Load()
+				return outcomes, used, deferred, resBytes, elapsed
+			}
+
+			outOn, usedOn, defOn, resOn, durOn := runMode(0)       // production 32 MiB cap ON
+			outOff, usedOff, defOff, resOff, durOff := runMode(-1) // byte cap OFF (resident)
+
+			require.True(t, defOn, "%s: cap ON must defer 50x200KiB cohort as giant", sp.name)
+			require.Equal(t, int64(0), resOn, "%s: cap ON must keep residentBytes == 0", sp.name)
+			require.False(t, defOff, "%s: cap OFF must admit 50x200KiB cohort resident", sp.name)
+			require.Greater(t, resOff, int64(32<<20), "%s: cap OFF must show >32 MiB resident", sp.name)
+
+			require.Equal(t, outOff, outOn, "%s: cap ON vs cap OFF outcomes diverged", sp.name)
+			require.Equal(t, usedOff, usedOn, "%s: cap ON vs cap OFF used marks diverged", sp.name)
+			t.Logf("%s parity OK (%d calls, %d used): capON(stream)=%v/call (res=%dB) vs capOFF(resident)=%v/call (res=%dMiB)",
+				sp.name, numOps, len(usedOn), durOn/numOps, resOn, durOff/numOps, resOff>>20)
+		})
+	}
 }

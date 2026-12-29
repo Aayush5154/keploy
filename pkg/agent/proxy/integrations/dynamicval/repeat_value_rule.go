@@ -65,10 +65,11 @@ func (k RepeatValueKind) String() string {
 type RepeatValueAction uint8
 
 const (
-	// RepeatValueActionAsBefore means the repeat-value rule does not intervene:
-	// the live value was already recorded, no value repeated across recordings,
-	// or the slot was unclassified. Callers continue with their existing
-	// matching and bare-receipt write rules.
+	// RepeatValueActionAsBefore means the repeat-value rule does not intervene
+	// for this differing/unclassified place (for example, an all-distinct place
+	// with a new live value, a data-bearing answer, or an unclassified slot).
+	// Callers continue with their existing matching and bare-receipt write
+	// rules.
 	RepeatValueActionAsBefore RepeatValueAction = iota
 
 	// RepeatValueActionConfirmAppMade means the bare-receipt slot carried only
@@ -77,10 +78,15 @@ const (
 	// per start and may be confirmed where bare-receipt write rules confirm.
 	RepeatValueActionConfirmAppMade
 
-	// RepeatValueActionRefuse means the live value was never recorded and must
-	// be refused (either mixed repeating+singleton customer/reference values or
-	// a data-bearing answer).
+	// RepeatValueActionRefuse means the live value was never recorded at a
+	// customer/reference slot (mixed repeating + singleton values) and must be
+	// refused.
 	RepeatValueActionRefuse
+
+	// RepeatValueActionRecorded means the live value was already recorded at
+	// this slot. It behaves as today on its own and does not count against
+	// confirming other differing app-made places in CombineRepeatValueActions.
+	RepeatValueActionRecorded
 )
 
 // String returns a short ASCII name for a.
@@ -92,6 +98,8 @@ func (a RepeatValueAction) String() string {
 		return "confirm_app_made"
 	case RepeatValueActionRefuse:
 		return "refuse"
+	case RepeatValueActionRecorded:
+		return "recorded"
 	default:
 		return "unknown"
 	}
@@ -138,14 +146,21 @@ func ClassifyRepeatValueSummary(totalRecordings, distinctValues, repeatedDistinc
 
 // DecideRepeatValueFromKind maps a slot's RepeatValueKind and whether the live
 // value appeared in the shape's recordings to a RepeatValueAction.
+//
+// An answer with data (RepeatValueAnswerHasData) is never confirmed via this
+// rule and returns RepeatValueActionAsBefore so existing read/data-answer
+// matching continues unchanged.
 func DecideRepeatValueFromKind(kind RepeatValueKind, liveInRecorded bool) RepeatValueAction {
-	if liveInRecorded {
+	if kind == RepeatValueAnswerHasData {
 		return RepeatValueActionAsBefore
+	}
+	if liveInRecorded {
+		return RepeatValueActionRecorded
 	}
 	switch kind {
 	case RepeatValueAppMadePerStart:
 		return RepeatValueActionConfirmAppMade
-	case RepeatValueCustomerRef, RepeatValueAnswerHasData:
+	case RepeatValueCustomerRef:
 		return RepeatValueActionRefuse
 	default:
 		return RepeatValueActionAsBefore
@@ -153,24 +168,36 @@ func DecideRepeatValueFromKind(kind RepeatValueKind, liveInRecorded bool) Repeat
 }
 
 // CombineRepeatValueActions combines per-slot RepeatValueAction results for a
-// single multi-field write (for example, a write carrying both a boot ID and a
-// fresh request_id, or a customer ID and a fresh request_id).
+// single multi-field write.
 //
 // Precedence:
 //  1. Any RepeatValueActionRefuse refuses the write.
-//  2. Otherwise, any RepeatValueActionConfirmAppMade confirms the app-made slot(s).
-//  3. Otherwise, RepeatValueActionAsBefore.
+//  2. Otherwise, RepeatValueActionConfirmAppMade is returned ONLY when at least
+//     one place is RepeatValueActionConfirmAppMade AND no differing place is
+//     RepeatValueActionAsBefore (a place whose live value was already recorded,
+//     RepeatValueActionRecorded, does not count against confirming).
+//  3. Otherwise, RepeatValueActionAsBefore (for example, a new pod ID beside a
+//     new unrecorded order ID or request ID stays AsBefore so existing per-call
+//     write rules decide).
 func CombineRepeatValueActions(actions ...RepeatValueAction) RepeatValueAction {
-	out := RepeatValueActionAsBefore
+	hasConfirm := false
+	hasAsBefore := false
 	for _, a := range actions {
-		if a == RepeatValueActionRefuse {
+		switch a {
+		case RepeatValueActionRefuse:
 			return RepeatValueActionRefuse
-		}
-		if a == RepeatValueActionConfirmAppMade {
-			out = RepeatValueActionConfirmAppMade
+		case RepeatValueActionConfirmAppMade:
+			hasConfirm = true
+		case RepeatValueActionAsBefore:
+			hasAsBefore = true
+		case RepeatValueActionRecorded:
+			// Already-recorded slot value does not count against confirming.
 		}
 	}
-	return out
+	if hasConfirm && !hasAsBefore {
+		return RepeatValueActionConfirmAppMade
+	}
+	return RepeatValueActionAsBefore
 }
 
 // ClassifyRepeatValues classifies a write-shape slot from the slice of values
@@ -458,7 +485,7 @@ func (t *RepeatValueTracker) Classify(answerHasData bool) RepeatValueKind {
 
 // Summary freezes the tracker's current classification into an immutable
 // RepeatValueSummary safe for concurrent read-only replay queries. Scratch maps
-// for all-distinct shapes are not retained.
+// for data-bearing or unclassified shapes are not retained.
 func (t *RepeatValueTracker) Summary(answerHasData bool) RepeatValueSummary {
 	if t == nil {
 		return RepeatValueSummary{
@@ -473,18 +500,15 @@ func (t *RepeatValueTracker) Summary(answerHasData bool) RepeatValueSummary {
 		RepeatedDistinct:   t.repeatedDistinct,
 		KnownSetIncomplete: t.overflow,
 	}
-	if !t.hasFirst {
+	if !t.hasFirst || kind == RepeatValueAnswerHasData || kind == RepeatValueUnclassified {
+		if t.counts != nil {
+			s.KnownSetIncomplete = true
+		}
 		return s
 	}
 	if t.counts == nil {
 		s.hasKnownFirst = true
 		s.knownFirst = t.firstKey
-		return s
-	}
-	if kind == RepeatValueAllDistinct || kind == RepeatValueUnclassified {
-		// All-distinct shapes never refuse via the repeat guard, so retaining
-		// the distinct-key map in memory is unnecessary.
-		s.KnownSetIncomplete = true
 		return s
 	}
 	known := make(map[repeatValueKey]struct{}, len(t.counts))
@@ -546,11 +570,11 @@ func (s RepeatValueSummary) DecideLiveKnown(liveInRecorded bool) RepeatValueActi
 
 // DecideLive returns the replay action for live using the summary's retained
 // recorded keys. If KnownSetIncomplete is true and live is not in the retained
-// set, customer-ref and data-bearing summaries fail closed (refuse); callers
-// with a full disk/index lookup may check KnownSetIncomplete and call
-// DecideLiveKnown instead.
+// set, customer-ref summaries fail closed (refuse); callers with a full
+// disk/index lookup may check KnownSetIncomplete and call DecideLiveKnown
+// instead.
 func (s RepeatValueSummary) DecideLive(live string) RepeatValueAction {
-	if s.Kind == RepeatValueAllDistinct || s.Kind == RepeatValueUnclassified {
+	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueUnclassified {
 		return RepeatValueActionAsBefore
 	}
 	known, _ := s.Known(live)
@@ -559,7 +583,7 @@ func (s RepeatValueSummary) DecideLive(live string) RepeatValueAction {
 
 // DecideLiveHash is the pre-hashed equivalent of DecideLive.
 func (s RepeatValueSummary) DecideLiveHash(h uint64) RepeatValueAction {
-	if s.Kind == RepeatValueAllDistinct || s.Kind == RepeatValueUnclassified {
+	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueUnclassified {
 		return RepeatValueActionAsBefore
 	}
 	known, _ := s.KnownHash(h)

@@ -108,7 +108,7 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			answerHasData: false,
 			live:          bootUUID,
 			wantKind:      RepeatValueAppMadePerStart,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  1,
 			wantRepeated:  1,
 			wantTotal:     7,
@@ -138,12 +138,12 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			wantTotal:     20,
 		},
 		{
-			name:          "row2_two_ids_alternating_recorded_live_as_before",
+			name:          "row2_two_ids_alternating_recorded_live_recorded",
 			recorded:      alternating(bootUUID, bootUUID2, 20),
 			answerHasData: false,
 			live:          bootUUID2,
 			wantKind:      RepeatValueAppMadePerStart,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  2,
 			wantRepeated:  2,
 			wantTotal:     20,
@@ -189,7 +189,7 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			answerHasData: false,
 			live:          bootUUID,
 			wantKind:      RepeatValueCustomerRef,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  10,
 			wantRepeated:  1,
 			wantTotal:     910,
@@ -200,7 +200,7 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			answerHasData: false,
 			live:          "10000000-0001-4000-8000-000000000005",
 			wantKind:      RepeatValueCustomerRef,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  10,
 			wantRepeated:  1,
 			wantTotal:     910,
@@ -224,7 +224,7 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			answerHasData: false,
 			live:          bootUUID,
 			wantKind:      RepeatValueCustomerRef,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  11,
 			wantRepeated:  1,
 			wantTotal:     20,
@@ -311,31 +311,32 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			wantTotal:     20,
 		},
 
-		// Bare receipts only: an answer with data NEVER confirms a new live value.
+		// Bare receipts only: an answer with data NEVER confirms via this rule
+		// and returns AsBefore so existing read/data-answer matching runs unchanged.
 		{
-			name:          "data_answer_single_uuid_new_live_refused",
+			name:          "data_answer_single_uuid_new_live_as_before",
 			recorded:      repeatN(bootUUID, 20),
 			answerHasData: true,
 			live:          newUUID,
 			wantKind:      RepeatValueAnswerHasData,
-			wantAction:    RepeatValueActionRefuse,
+			wantAction:    RepeatValueActionAsBefore,
 			wantDistinct:  1,
 			wantRepeated:  1,
 			wantTotal:     20,
 		},
 		{
-			name:          "data_answer_two_repeating_uuids_new_live_refused",
+			name:          "data_answer_two_repeating_uuids_new_live_as_before",
 			recorded:      alternating(bootUUID, bootUUID2, 20),
 			answerHasData: true,
 			live:          newUUID,
 			wantKind:      RepeatValueAnswerHasData,
-			wantAction:    RepeatValueActionRefuse,
+			wantAction:    RepeatValueActionAsBefore,
 			wantDistinct:  2,
 			wantRepeated:  2,
 			wantTotal:     20,
 		},
 		{
-			name:          "data_answer_single_uuid_recorded_live_allowed",
+			name:          "data_answer_single_uuid_recorded_live_as_before",
 			recorded:      repeatN(bootUUID, 20),
 			answerHasData: true,
 			live:          bootUUID,
@@ -346,23 +347,23 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			wantTotal:     20,
 		},
 		{
-			name:          "data_answer_mixed_repeating_new_live_refused",
+			name:          "data_answer_mixed_repeating_new_live_as_before",
 			recorded:      appendAll(repeatN(bootUUID, 10), seqUUIDs("40000000-0004", 5)),
 			answerHasData: true,
 			live:          newUUID,
 			wantKind:      RepeatValueAnswerHasData,
-			wantAction:    RepeatValueActionRefuse,
+			wantAction:    RepeatValueActionAsBefore,
 			wantDistinct:  6,
 			wantRepeated:  1,
 			wantTotal:     15,
 		},
 		{
-			name:          "data_answer_all_distinct_new_live_refused",
+			name:          "data_answer_all_distinct_new_live_as_before",
 			recorded:      seqUUIDs("50000000-0005", 20),
 			answerHasData: true,
 			live:          newUUID,
 			wantKind:      RepeatValueAnswerHasData,
-			wantAction:    RepeatValueActionRefuse,
+			wantAction:    RepeatValueActionAsBefore,
 			wantDistinct:  20,
 			wantRepeated:  0,
 			wantTotal:     20,
@@ -386,7 +387,7 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			answerHasData: false,
 			live:          bootUUID,
 			wantKind:      RepeatValueAppMadePerStart,
-			wantAction:    RepeatValueActionAsBefore,
+			wantAction:    RepeatValueActionRecorded,
 			wantDistinct:  1,
 			wantRepeated:  0,
 			wantTotal:     1,
@@ -403,12 +404,12 @@ func TestClassifyAndDecideRepeatValue_Table(t *testing.T) {
 			wantTotal:     1,
 		},
 		{
-			name:          "row6_single_distinct_value_once_data_answer_refused",
+			name:          "row6_single_distinct_value_once_data_answer_as_before",
 			recorded:      []string{bootUUID},
 			answerHasData: true,
 			live:          newUUID,
 			wantKind:      RepeatValueAnswerHasData,
-			wantAction:    RepeatValueActionRefuse,
+			wantAction:    RepeatValueActionAsBefore,
 			wantDistinct:  1,
 			wantRepeated:  0,
 			wantTotal:     1,
@@ -545,28 +546,40 @@ func TestRepeatValue_ListFormAndMultiSlotWithRequestID(t *testing.T) {
 		if sum.Kind != RepeatValueCustomerRef || sum.DecideLive(newUUID) != RepeatValueActionRefuse {
 			t.Fatalf("got %+v action=%v, want CustomerRef/Refuse", sum, sum.DecideLive(newUUID))
 		}
-		if sum.DecideLive(bootUUID) != RepeatValueActionAsBefore {
-			t.Fatalf("recorded list member should not be refused")
+		if sum.DecideLive(bootUUID) != RepeatValueActionRecorded {
+			t.Fatalf("recorded list member should return Recorded, got %v", sum.DecideLive(bootUUID))
 		}
 	})
 
 	t.Run("multi_slot_with_new_request_id_and_second_fixed_id", func(t *testing.T) {
 		reqIDs := seqUUIDs("90000000-0009", 20)
 		reqAct := DecideRepeatValue(reqIDs, "90000000-0009-4000-8000-000000000999", false)
+		recOrderAct := DecideRepeatValue(seqNumbers(1000, 20), "1005", false)
 		bootAct := DecideRepeatValue(repeatN(bootUUID, 20), newUUID, false)
 		twoPodAct := DecideRepeatValue(alternating(bootUUID, fixedUUID, 20), newUUID, false)
 		fixed2Act := DecideRepeatValue(repeatN(fixedUUID, 20), "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff", false)
 		custAct := DecideRepeatValue(appendAll(repeatN(bootUUID, 15), seqUUIDs("91000000-0001", 5)), newUUID, false)
 		newwAct := DecideRepeatValue(seqUUIDs("92000000-0002", 20), newUUID, false)
 
-		if got := CombineRepeatValueActions(bootAct, reqAct); got != RepeatValueActionConfirmAppMade {
-			t.Fatalf("boot + fresh request_id = %v, want ConfirmAppMade", got)
+		// Every differing place app-made (with optional recorded place): ConfirmAppMade.
+		if got := CombineRepeatValueActions(bootAct, recOrderAct); got != RepeatValueActionConfirmAppMade {
+			t.Fatalf("boot + recorded order_id = %v, want ConfirmAppMade", got)
 		}
-		if got := CombineRepeatValueActions(twoPodAct, reqAct); got != RepeatValueActionConfirmAppMade {
-			t.Fatalf("two-pod + fresh request_id = %v, want ConfirmAppMade", got)
+		if got := CombineRepeatValueActions(bootAct, fixed2Act); got != RepeatValueActionConfirmAppMade {
+			t.Fatalf("boot + second fixed id = %v, want ConfirmAppMade", got)
 		}
-		if got := CombineRepeatValueActions(bootAct, fixed2Act, reqAct); got != RepeatValueActionConfirmAppMade {
-			t.Fatalf("boot + second fixed id + fresh request_id = %v, want ConfirmAppMade", got)
+		if got := CombineRepeatValueActions(twoPodAct, recOrderAct); got != RepeatValueActionConfirmAppMade {
+			t.Fatalf("two-pod + recorded order_id = %v, want ConfirmAppMade", got)
+		}
+		// Any differing never-recorded AsBefore place keeps the whole call AsBefore.
+		if got := CombineRepeatValueActions(bootAct, reqAct); got != RepeatValueActionAsBefore {
+			t.Fatalf("boot + fresh request_id = %v, want AsBefore", got)
+		}
+		if got := CombineRepeatValueActions(twoPodAct, reqAct); got != RepeatValueActionAsBefore {
+			t.Fatalf("two-pod + fresh request_id = %v, want AsBefore", got)
+		}
+		if got := CombineRepeatValueActions(bootAct, fixed2Act, reqAct); got != RepeatValueActionAsBefore {
+			t.Fatalf("boot + second fixed id + fresh request_id = %v, want AsBefore", got)
 		}
 		if got := CombineRepeatValueActions(custAct, reqAct); got != RepeatValueActionRefuse {
 			t.Fatalf("customer + fresh request_id = %v, want Refuse", got)
@@ -598,8 +611,8 @@ func TestRepeatValueTracker_CapOverflowAndAllocsAndConcurrency(t *testing.T) {
 		if known, complete := sum.Known("cust-1"); !known || !complete {
 			t.Fatalf("Known(cust-1) = (%v,%v), want (true,true)", known, complete)
 		}
-		if sum.DecideLive("cust-1") != RepeatValueActionAsBefore {
-			t.Fatalf("DecideLive(cust-1) = %v, want AsBefore", sum.DecideLive("cust-1"))
+		if sum.DecideLive("cust-1") != RepeatValueActionRecorded {
+			t.Fatalf("DecideLive(cust-1) = %v, want Recorded", sum.DecideLive("cust-1"))
 		}
 		if known, complete := sum.Known("never-seen"); known || complete {
 			t.Fatalf("Known(never-seen) = (%v,%v), want (false,false)", known, complete)
@@ -608,8 +621,8 @@ func TestRepeatValueTracker_CapOverflowAndAllocsAndConcurrency(t *testing.T) {
 			t.Fatalf("DecideLive(never-seen) = %v, want Refuse", sum.DecideLive("never-seen"))
 		}
 		// Caller with authoritative external index can supply liveInRecorded=true.
-		if sum.DecideLiveKnown(true) != RepeatValueActionAsBefore {
-			t.Fatalf("DecideLiveKnown(true) = %v, want AsBefore", sum.DecideLiveKnown(true))
+		if sum.DecideLiveKnown(true) != RepeatValueActionRecorded {
+			t.Fatalf("DecideLiveKnown(true) = %v, want Recorded", sum.DecideLiveKnown(true))
 		}
 	})
 
@@ -665,7 +678,7 @@ func TestRepeatValueTracker_CapOverflowAndAllocsAndConcurrency(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for i := 0; i < 200; i++ {
-					if sum.DecideLive("cust-a") != RepeatValueActionAsBefore {
+					if sum.DecideLive("cust-a") != RepeatValueActionRecorded {
 						t.Errorf("cust-a refused")
 						return
 					}
@@ -677,5 +690,65 @@ func TestRepeatValueTracker_CapOverflowAndAllocsAndConcurrency(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	})
+}
+
+func TestRepeatValue_AnswerHasDataAndCombineRules(t *testing.T) {
+	const (
+		podUUID    = "11111111-2222-4333-8444-555555555555"
+		newPodUUID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	)
+
+	t.Run("a_read_with_data_single_recorded_value_new_live_is_as_before", func(t *testing.T) {
+		rec := repeatN(podUUID, 20)
+		if got := DecideRepeatValue(rec, newPodUUID, true); got != RepeatValueActionAsBefore {
+			t.Fatalf("DecideRepeatValue(data, new) = %v, want AsBefore", got)
+		}
+		if got := DecideRepeatValueFromKind(RepeatValueAnswerHasData, false); got != RepeatValueActionAsBefore {
+			t.Fatalf("DecideRepeatValueFromKind(AnswerHasData, false) = %v, want AsBefore", got)
+		}
+		var tr RepeatValueTracker
+		for _, v := range rec {
+			tr.Observe(v)
+		}
+		if got := tr.Summary(true).DecideLive(newPodUUID); got != RepeatValueActionAsBefore {
+			t.Fatalf("Summary(true).DecideLive(new) = %v, want AsBefore", got)
+		}
+	})
+
+	t.Run("b1_pod_id_plus_new_order_id_stays_as_before", func(t *testing.T) {
+		podAct := DecideRepeatValue(repeatN(podUUID, 20), newPodUUID, false)
+		orderAct := DecideRepeatValue(seqNumbers(1000, 20), "9999", false)
+		if got := CombineRepeatValueActions(podAct, orderAct); got != RepeatValueActionAsBefore {
+			t.Fatalf("Combine(new pod_id, new order_id) = %v, want AsBefore", got)
+		}
+	})
+
+	t.Run("b2_pod_id_plus_recorded_order_id_confirms", func(t *testing.T) {
+		podAct := DecideRepeatValue(repeatN(podUUID, 20), newPodUUID, false)
+		orderAct := DecideRepeatValue(seqNumbers(1000, 20), "1005", false)
+		if got := CombineRepeatValueActions(podAct, orderAct); got != RepeatValueActionConfirmAppMade {
+			t.Fatalf("Combine(new pod_id, recorded order_id) = %v, want ConfirmAppMade", got)
+		}
+		// Streaming tracker must agree with slice helper.
+		var podTr, ordTr RepeatValueTracker
+		for _, v := range repeatN(podUUID, 20) {
+			podTr.Observe(v)
+		}
+		for _, v := range seqNumbers(1000, 20) {
+			ordTr.Observe(v)
+		}
+		if got := CombineRepeatValueActions(podTr.Summary(false).DecideLive(newPodUUID), ordTr.Summary(false).DecideLive("1005")); got != RepeatValueActionConfirmAppMade {
+			t.Fatalf("streaming Combine(new pod_id, recorded order_id) = %v, want ConfirmAppMade", got)
+		}
+	})
+
+	t.Run("b3_pod_id_plus_timestamp_and_request_id_in_heartbeat_is_as_before", func(t *testing.T) {
+		podAct := DecideRepeatValue(repeatN(podUUID, 20), newPodUUID, false)
+		tsAct := DecideRepeatValue(seqNumbers(1700000000, 20), "1700009999", false)
+		reqAct := DecideRepeatValue(seqUUIDs("90000000-0009", 20), "90000000-0009-4000-8000-000000000999", false)
+		if got := CombineRepeatValueActions(podAct, tsAct, reqAct); got != RepeatValueActionAsBefore {
+			t.Fatalf("Combine(new pod_id, new ts, new request_id) = %v, want AsBefore (falls through to bare-receipt write rules)", got)
+		}
 	})
 }

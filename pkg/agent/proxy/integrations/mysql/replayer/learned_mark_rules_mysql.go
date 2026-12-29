@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -23,22 +25,37 @@ import (
 // pickMySQLMaskedOwnFallbackQuery in masked_shape_fallback_mysql.go) so whole-
 // shape statistics cached per (store, setGen, models.MySQL) stay consistent
 // regardless of which path runs first.
+type mysqlLearnedMarkOpenCacheSlot struct{}
+
+type mysqlLearnedMarkOpenShapeIdx struct {
+	mocks               []*models.Mock
+	fieldsByMock        map[*models.Mock]map[string][]string
+	maskedNCByMock      map[*models.Mock]*util.NoiseChecker
+	byFieldVal          map[string]map[string][]*models.Mock
+	rule5               *integrations.LearnedMarkRule5Lookup
+	rule5FieldMayRefuse map[string]bool
+	rule5Prewarmed      bool
+}
+
+type mysqlLearnedMarkOpenCache struct {
+	mu      sync.RWMutex
+	epoch   uint64
+	setGen  uint64
+	armed   bool
+	byShape map[string]*mysqlLearnedMarkOpenShapeIdx
+}
+
 type mysqlLearnedMarkContext struct {
 	mockDb        integrations.MockMemDb
-	req           mysql.Request
 	reqType       string
 	liveSQL       string
-	decodeCtx     *wire.DecodeContext
 	userBodyNoise map[string][]string
 
 	liveByField map[string][]string
 	fakes       *mocknoise.DeliveredFakes
 	rule5       *integrations.LearnedMarkRule5Lookup
-	allOpen     []*models.Mock
-	openByMock  map[*models.Mock]map[string][]string
-
-	anyExactChecked bool
-	anyExactVal     bool
+	openIdx     *mysqlLearnedMarkOpenShapeIdx
+	extraFields map[*models.Mock]map[string][]string
 }
 
 func mysqlMaskedNoiseChecker(m *models.Mock) *util.NoiseChecker {
@@ -87,27 +104,169 @@ func newMySQLLearnedMarkContext(
 	}
 	liveByField := mysqlClearEntriesByField(liveEntries)
 	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
-	allOpen := mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL)
-	isUserExcused := func(field string) bool {
-		return mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field)
-	}
-	// Shared single reader: extractMySQLClearEntriesFromMock (same reader
-	// passed by masked_shape_fallback_mysql.go).
-	rule5 := integrations.NewLearnedMarkRule5Lookup(
-		mockDb, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, isUserExcused,
-	)
+	openIdx := getOrBuildMySQLLearnedMarkOpenIdx(mockDb, reqType, liveSQL, fakes)
 	return &mysqlLearnedMarkContext{
 		mockDb:        mockDb,
-		req:           req,
 		reqType:       reqType,
 		liveSQL:       liveSQL,
-		decodeCtx:     decodeCtx,
 		userBodyNoise: userBodyNoise,
 		liveByField:   liveByField,
 		fakes:         fakes,
-		rule5:         rule5,
-		allOpen:       allOpen,
+		rule5:         openIdx.rule5,
+		openIdx:       openIdx,
 	}
+}
+
+func buildMySQLLearnedMarkOpenShapeIdx(
+	mockDb integrations.MockMemDb,
+	reqType string,
+	liveSQL string,
+	fakes *mocknoise.DeliveredFakes,
+) *mysqlLearnedMarkOpenShapeIdx {
+	allOpen := mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL)
+	// Shared single reader: extractMySQLClearEntriesFromMock (same reader
+	// passed by masked_shape_fallback_mysql.go).
+	rule5 := integrations.NewLearnedMarkRule5Lookup(
+		mockDb, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
+	)
+	fieldsByMock := make(map[*models.Mock]map[string][]string, len(allOpen))
+	maskedNCByMock := make(map[*models.Mock]*util.NoiseChecker, len(allOpen))
+	byFieldVal := make(map[string]map[string][]*models.Mock, 8)
+	for _, m := range allOpen {
+		if m == nil {
+			continue
+		}
+		f := mysqlClearEntriesByField(extractMySQLClearEntriesFromMock(m))
+		fieldsByMock[m] = f
+		if nc := mysqlMaskedNoiseChecker(m); nc != nil {
+			maskedNCByMock[m] = nc
+		}
+		for field, vals := range f {
+			vm := byFieldVal[field]
+			if vm == nil {
+				vm = make(map[string][]*models.Mock, len(allOpen))
+				byFieldVal[field] = vm
+			}
+			if len(vals) == 1 {
+				vm[vals[0]] = append(vm[vals[0]], m)
+				continue
+			}
+			seenV := make(map[string]struct{}, len(vals))
+			for _, v := range vals {
+				if _, dup := seenV[v]; dup {
+					continue
+				}
+				seenV[v] = struct{}{}
+				vm[v] = append(vm[v], m)
+			}
+		}
+	}
+	// Pre-warm rule5 and cache per-field whole-shape summary refusal bits
+	// BEFORE publishing idx to concurrent callers so rule5's in-memory summary
+	// map is never lazily mutated across goroutines and non-refusing fields
+	// (all-distinct request IDs, single-value constants) skip per-call work.
+	rule5FieldMayRefuse := make(map[string]bool, len(byFieldVal))
+	var sampleMock *models.Mock
+	for _, m := range allOpen {
+		if m != nil && len(fieldsByMock[m]) > 0 {
+			sampleMock = m
+			break
+		}
+	}
+	rule5Prewarmed := false
+	if sampleMock != nil {
+		rule5Prewarmed = true
+		for field := range byFieldVal {
+			// Sentinel non-exempt values ("__r5a__", "__r5b__") probe the
+			// shape-level summary shouldRefuse() bit without triggering any
+			// value-class exemption (not <=4-digit, not flag, not clock/fake).
+			if rule5.RefusesField(sampleMock, field, "__r5a__", "__r5b__") {
+				rule5FieldMayRefuse[field] = true
+			}
+		}
+	}
+	return &mysqlLearnedMarkOpenShapeIdx{
+		mocks:               allOpen,
+		fieldsByMock:        fieldsByMock,
+		maskedNCByMock:      maskedNCByMock,
+		byFieldVal:          byFieldVal,
+		rule5:               rule5,
+		rule5FieldMayRefuse: rule5FieldMayRefuse,
+		rule5Prewarmed:      rule5Prewarmed,
+	}
+}
+
+func getOrBuildMySQLLearnedMarkOpenIdx(
+	mockDb integrations.MockMemDb,
+	reqType string,
+	liveSQL string,
+	fakes *mocknoise.DeliveredFakes,
+) *mysqlLearnedMarkOpenShapeIdx {
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	epoch, hasEpoch := integrations.StagingEpochOf(rootDb)
+	setGen, hasGen := integrations.RecordedSetGenOf(rootDb)
+	if (!hasEpoch && !hasGen) || liveSQL == "" {
+		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+	}
+	liveNorm := sqlStatementIdentity(liveSQL)
+	shapeKey := ""
+	switch reqType {
+	case comStmtExecute:
+		shapeKey = "E:" + foldKey(liveNorm)
+	case comQuery:
+		shapeKey = "Q:" + maskSQLLiteralsIgnoringNull(liveNorm)
+	}
+	if shapeKey == "" {
+		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+	}
+	v, kept := integrations.Keep(rootDb, mysqlLearnedMarkOpenCacheSlot{}, func() any {
+		return &mysqlLearnedMarkOpenCache{}
+	})
+	if !kept {
+		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+	}
+	cache, _ := v.(*mysqlLearnedMarkOpenCache)
+	if cache == nil {
+		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+	}
+	cache.mu.RLock()
+	if cache.epoch == epoch && cache.setGen == setGen && cache.byShape != nil {
+		if idx := cache.byShape[shapeKey]; idx != nil {
+			cache.mu.RUnlock()
+			return idx
+		}
+	}
+	cache.mu.RUnlock()
+
+	idx := buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+	cache.mu.Lock()
+	if cache.epoch != epoch || cache.setGen != setGen || cache.byShape == nil {
+		cache.epoch = epoch
+		cache.setGen = setGen
+		cache.byShape = make(map[string]*mysqlLearnedMarkOpenShapeIdx, 8)
+	}
+	if len(cache.byShape) >= 256 {
+		clear(cache.byShape)
+	}
+	cache.byShape[shapeKey] = idx
+	shouldArm := !cache.armed
+	if shouldArm {
+		cache.armed = true
+	}
+	cache.mu.Unlock()
+	if shouldArm {
+		integrations.WhenRestaged(rootDb, mysqlLearnedMarkOpenCacheSlot{}, func() {
+			cache.mu.Lock()
+			cache.byShape = nil
+			cache.epoch = 0
+			cache.armed = false
+			cache.mu.Unlock()
+		})
+	}
+	return idx
 }
 
 func mysqlClearEntriesByField(entries []integrations.ClearIDEntry) map[string][]string {
@@ -128,26 +287,20 @@ func (c *mysqlLearnedMarkContext) fieldsOf(m *models.Mock) map[string][]string {
 	if m == nil {
 		return nil
 	}
-	if c.openByMock == nil {
-		c.openByMock = make(map[*models.Mock]map[string][]string, len(c.allOpen))
+	if c.openIdx != nil {
+		if f, ok := c.openIdx.fieldsByMock[m]; ok {
+			return f
+		}
 	}
-	if f, ok := c.openByMock[m]; ok {
+	if c.extraFields == nil {
+		c.extraFields = make(map[*models.Mock]map[string][]string, 4)
+	}
+	if f, ok := c.extraFields[m]; ok {
 		return f
 	}
 	f := mysqlClearEntriesByField(extractMySQLClearEntriesFromMock(m))
-	c.openByMock[m] = f
+	c.extraFields[m] = f
 	return f
-}
-
-func (c *mysqlLearnedMarkContext) anyExactInSet() bool {
-	if !c.anyExactChecked {
-		c.anyExactChecked = true
-		if c.mockDb != nil && !mysqlReqHasClockDateOrTime(c.req, c.liveSQL) {
-			anyExact, _ := mysqlSetExactRecordedMatchForDB(c.mockDb, c.req, c.decodeCtx)
-			c.anyExactVal = anyExact
-		}
-	}
-	return c.anyExactVal
 }
 
 // mysqlAllOpenTestRecordingsSameShape gathers all recordings of the open test
@@ -481,30 +634,63 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		// Rule 5: repeating multi-distinct customer field at a learned mark is
 		// refused (exemptions for masked/fake/<=4-digit/flag/clock/measured are
 		// handled centrally inside rule5.RefusesField without inspecting column
-		// names).
-		for _, lv := range liveVals {
-			if recSample != "" && lv == recSample {
-				continue
+		// names). When openIdx pre-warmed the shape summary and proved this
+		// field cannot refuse (all-distinct or single-value), skip per-call work.
+		checkRule5 := c.openIdx == nil || !c.openIdx.rule5Prewarmed || c.openIdx.rule5FieldMayRefuse[field]
+		if checkRule5 {
+			for _, lv := range liveVals {
+				if recSample != "" && lv == recSample {
+					continue
+				}
+				if c.rule5.RefusesField(m, field, recSample, lv) {
+					return true
+				}
 			}
-			if c.rule5.RefusesField(m, field, recSample, lv) {
-				return true
-			}
-		}
-		if len(liveVals) == 0 && recSample != "" {
-			if c.rule5.RefusesField(m, field, recSample, "") {
-				return true
+			if len(liveVals) == 0 && recSample != "" {
+				if c.rule5.RefusesField(m, field, recSample, "") {
+					return true
+				}
 			}
 		}
 
 		// Rule 1 & Rule 2: if ANY recording of the open test (unused or spent)
-		// matches live on field literally with a strict subset of m's differing
-		// clear fields, OR any unmarked exact recording of this live call exists
-		// anywhere in the set, m may not use a learned mark on field.
-		if c.anyExactInSet() {
-			return true
+		// equals live without relying on a learned mark (len(otherDiffs)==0),
+		// OR matches live literally on a non-exempt field with a strict subset
+		// of m's differing clear fields, m may not use a learned mark on field.
+		// Recordings belonging to other tests never block the open test's own
+		// marked recording.
+		var candidates []*models.Mock
+		if c.openIdx != nil {
+			if len(liveVals) > 0 {
+				if vm := c.openIdx.byFieldVal[field]; vm != nil {
+					candidates = vm[liveVals[0]]
+				}
+			} else {
+				candidates = c.openIdx.mocks
+			}
+		}
+		if len(candidates) == 0 {
+			return false
 		}
 		mDiffs := getCandDiffs()
-		for _, other := range c.allOpen {
+		fieldExempt := true
+		for _, lv := range liveVals {
+			if recSample != "" && lv == recSample {
+				continue
+			}
+			if !integrations.IsLearnedMarkRule5Exempt(
+				field, recSample, lv, c.fakes, nil, m.Spec.ReqTimestampMock,
+				integrations.AppClockNow(c.mockDb, time.Now()),
+				integrations.MockReplaySession(c.mockDb), nil,
+			) {
+				fieldExempt = false
+				break
+			}
+		}
+		if len(liveVals) == 0 && recSample != "" {
+			fieldExempt = false
+		}
+		for _, other := range candidates {
 			if other == nil || other == m {
 				continue
 			}
@@ -512,9 +698,17 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 			if !mysqlStringSliceEqualBag(liveVals, otherFields[field]) {
 				continue
 			}
-			otherNC := mysqlMaskedNoiseChecker(other)
+			var otherNC *util.NoiseChecker
+			if c.openIdx != nil {
+				otherNC = c.openIdx.maskedNCByMock[other]
+			} else {
+				otherNC = mysqlMaskedNoiseChecker(other)
+			}
 			otherDiffs := mysqlDiffClearFields(c.liveByField, otherFields, c.fakes, c.reqType, c.userBodyNoise, otherNC)
-			if mysqlStrictSortedSubset(otherDiffs, mDiffs) {
+			if len(otherDiffs) == 0 {
+				return true
+			}
+			if !fieldExempt && mysqlStrictSortedSubset(otherDiffs, mDiffs) {
 				return true
 			}
 		}

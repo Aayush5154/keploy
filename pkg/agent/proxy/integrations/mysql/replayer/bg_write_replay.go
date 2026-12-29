@@ -1548,25 +1548,10 @@ func pickMySQLInTestBackgroundWrite(
 		}
 		scope := mysqlShapeBucketScope{inOpenTest: true}
 		if wMeta == nil {
-			wrb := newMySQLWriteUUIDRepeatBuilder()
-			observeList := func(list []*models.Mock) {
-				for _, om := range list {
-					if om == nil {
-						continue
-					}
-					ex := extractMySQLShapeBucketRec(om, scope)
-					if ex.Undecided || len(ex.Slots) == 0 {
-						wrb.MarkIncomplete()
-					} else {
-						wrb.Observe(om, ex.Slots)
-					}
-				}
-			}
-			observeList(outside)
-			observeList(ownSameShape)
-			if wrb.recCount >= 1 {
-				wMeta = wrb.Finalize()
-			}
+			combined := make([]*models.Mock, 0, len(outside)+len(ownSameShape))
+			combined = append(combined, outside...)
+			combined = append(combined, ownSameShape...)
+			wMeta = getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, combined)
 		}
 		if wMeta != nil && wMeta.hasAnyGuard() {
 			if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&

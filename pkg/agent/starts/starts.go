@@ -446,35 +446,48 @@ func (r *Registry) Scope(pid uint32) string {
 // ScopeKeep returns the per-scope ParserKeep holder for pid when View narrows
 // pid to a worker/test scope (narrowed=true, refused=false), creating it via
 // mk on first access so all connections and concurrent callers in the same
-// scope share one holder while distinct scopes never share. It is closed and
-// released automatically when the scope ends (End or Reset). When View shows
-// the whole store, narrowed is false; when View refuses (Unattributed), both
-// narrowed and refused are true.
+// scope share one holder while distinct scopes never share. A caller in a
+// registered worker's process tree binds only to that worker's own open test
+// frame (len(w.frames) > 1) or that worker's own boot/suite scope (frames[0] /
+// w.keep), never to a sibling worker's open test via currentFrame->openTest,
+// so ending a sibling worker's test never clears this worker's boot scope. It
+// is closed and released automatically when the scope ends (End or Reset). When
+// View shows the whole store, narrowed is false; when View refuses
+// (Unattributed), both narrowed and refused are true.
 func (r *Registry) ScopeKeep(pid uint32, mk func() interface{ Close() }) (kept interface{ Close() }, narrowed bool, refused bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sets == nil {
 		return nil, false, false
 	}
-	a, err := r.attribute(pid)
-	if err != nil {
-		return nil, true, true
+	w := r.findWorker(pid)
+	var f *frame
+	if w != nil {
+		if len(w.frames) > 1 {
+			f = w.frames[len(w.frames)-1]
+		}
+	} else {
+		ow, of, n := r.openTest()
+		if n > 1 {
+			return nil, true, true
+		}
+		w, f = ow, of
 	}
-	if a.w == nil {
+	if w == nil {
 		return nil, false, false
 	}
-	set := r.setOf(a.w.dir)
+	set := r.setOf(w.dir)
 	if _, ok := r.sets[set]; !ok {
 		return nil, false, false
 	}
 	var slot *interface{ Close() }
 	switch {
-	case a.f != nil:
-		slot = &a.f.keep
-	case len(a.w.frames) > 0 && a.w.frames[0] != nil:
-		slot = &a.w.frames[0].keep
+	case f != nil:
+		slot = &f.keep
+	case len(w.frames) > 0 && w.frames[0] != nil:
+		slot = &w.frames[0].keep
 	default:
-		slot = &a.w.keep
+		slot = &w.keep
 	}
 	if *slot == nil && mk != nil {
 		*slot = mk()

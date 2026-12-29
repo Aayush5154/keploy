@@ -174,6 +174,12 @@ func SetShapeBucketBypassForTest(bypass bool) bool {
 	return shapeBucketBypassForTest.Swap(bypass)
 }
 
+// SetGenericBodyKeyBypassForTest toggles the BodyKeyIndex fast path so Q17
+// parity tests can compare BodyKeyIndex ON vs OFF directly.
+func SetGenericBodyKeyBypassForTest(bypass bool) bool {
+	return genericBodyKeyBypassToggle.Swap(bypass)
+}
+
 // GenericMismatchReportScanCountForTest returns the cumulative number of full
 // mismatch-report scans executed by scanGenericMismatchBest.
 func GenericMismatchReportScanCountForTest() int64 {

@@ -2,8 +2,6 @@ package integrations
 
 import (
 	"context"
-	"crypto/tls"
-	"errors"
 	"net"
 	"sync"
 	"time"
@@ -191,34 +189,18 @@ func RegisterIdleWait(ctx context.Context, clientConn net.Conn, deadline time.Ti
 	return func() {}
 }
 
-func hasTLSLayer(c net.Conn) bool {
-	cur := c
-	for i := 0; i < 8 && cur != nil; i++ {
-		if _, ok := cur.(*tls.Conn); ok {
-			return true
-		}
-		switch u := cur.(type) {
-		case interface{ NetConn() net.Conn }:
-			cur = u.NetConn()
-		case interface{ Unwrap() net.Conn }:
-			cur = u.Unwrap()
-		default:
-			cur = nil
-		}
-	}
-	return false
-}
-
 // WaitIdle waits d for an idle dependency-side delay (SQS ReceiveMessage
 // WaitTimeSeconds, Redis XREAD BLOCK, HTTP FaultDelay, etc.) while marking the
 // connection idle (MarkIdle), honoring teardown drain (HoldPastFIN), watching
-// for client peer close (TLS 1.3 close_notify / TCP FIN / RST), and waking
-// immediately with endedEarly=false when a monotonic clock jump advances
-// virtual time past deadline (RegisterIdleWait) so the caller writes its
-// recorded empty/delayed response right before the jump.
+// for client peer reset via non-consuming WatchPeerEnd (TCP RST only — plain
+// FIN from a half-closed client such as socket.end(req) still receives its
+// full delayed answer as in v3.13.23, and no byte is ever consumed over TLS),
+// and waking immediately with endedEarly=false when a monotonic clock jump
+// advances virtual time past deadline (RegisterIdleWait) so the caller writes
+// its recorded empty/delayed response right before the jump.
 //
 // Returns endedEarly=true only when ctx ended, teardown drained the hold, or
-// the peer closed the connection (caller should stop without writing).
+// the peer reset the connection (caller should stop without writing).
 func WaitIdle(ctx context.Context, clientConn net.Conn, d time.Duration) (endedEarly bool) {
 	return WaitIdleWithTimer(ctx, clientConn, d, nil)
 }
@@ -244,23 +226,16 @@ func WaitIdleWithTimer(ctx context.Context, clientConn net.Conn, d time.Duration
 	defer unregJump()
 
 	var stopPeerWatch func() bool
-	var tlsWatchDone chan struct{}
 	if clientConn != nil {
-		if hasTLSLayer(clientConn) {
-			tlsWatchDone = make(chan struct{})
-			go func() {
-				defer close(tlsWatchDone)
-				var one [1]byte
-				_, rerr := clientConn.Read(one[:])
-				if rerr != nil {
-					var ne net.Error
-					if errors.As(rerr, &ne) && ne.Timeout() {
-						return
-					}
-					cancelWait()
-				}
-			}()
-		} else if stop, watched := pUtil.WatchPeerEnd(clientConn, func(bool) { cancelWait() }); watched {
+		// WatchPeerEnd unwraps tls.Conn (via NetConn) and peeks the underlying
+		// TCP socket with MSG_PEEK without ever consuming a byte. Only cancel
+		// on an actual reset (reset==true); a half-closed client's plain FIN
+		// (reset==false) must still receive its delayed response.
+		if stop, watched := pUtil.WatchPeerEnd(clientConn, func(reset bool) {
+			if reset {
+				cancelWait()
+			}
+		}); watched {
 			stopPeerWatch = stop
 		}
 	}
@@ -287,13 +262,6 @@ func WaitIdleWithTimer(ctx context.Context, clientConn net.Conn, d time.Duration
 
 	if stopPeerWatch != nil {
 		_ = stopPeerWatch()
-	}
-	if tlsWatchDone != nil {
-		_ = clientConn.SetReadDeadline(time.Unix(1, 0))
-		<-tlsWatchDone
-		if !early {
-			_ = clientConn.SetReadDeadline(time.Time{})
-		}
 	}
 	return early
 }

@@ -2,8 +2,17 @@ package proxy
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"io"
+	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -723,17 +732,20 @@ func TestWaitIdle_PreJumpWakeCumulativeAndPeerClose(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 
 		start := time.Now()
+		if tc, ok := cli.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
 		_ = cli.Close()
 		select {
 		case early := <-resCh:
 			if !early {
-				t.Fatal("TCP peer close returned endedEarly=false, want true")
+				t.Fatal("TCP peer reset returned endedEarly=false, want true")
 			}
 			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-				t.Fatalf("TCP peer close took %v, want <500ms", elapsed)
+				t.Fatalf("TCP peer reset took %v, want <500ms", elapsed)
 			}
 		case <-time.After(1 * time.Second):
-			t.Fatal("WaitIdle did not exit promptly after TCP peer close")
+			t.Fatal("WaitIdle did not exit promptly after TCP peer reset")
 		}
 	})
 }
@@ -909,4 +921,226 @@ func TestWaitProxyInFlightForJump_LongPollStartedDuringWaitGetsEmptyAnswerBefore
 			t.Fatal("jump 2 returned endedEarly=true, want false")
 		}
 	})
+}
+
+func makeSelfSignedTLSConfig(t *testing.T) (*tls.Config, *tls.Config) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	return &tls.Config{Certificates: []tls.Certificate{cert}}, &tls.Config{InsecureSkipVerify: true}
+}
+
+// TestWaitIdle_HalfClosedFIN_StillDeliversFullAnswer proves INBOX 01:59 #3 (e)
+// Fix-along 1: a half-closed client (CloseWrite / plain TCP FIN, e.g. Node
+// socket.end(req)) waiting on a delay fault MUST NOT cancel WaitIdle early;
+// WaitIdle completes (endedEarly=false) and delivers the full response as in
+// v3.13.23, while a TCP RST (SetLinger(0)+Close) still cancels promptly.
+func TestWaitIdle_HalfClosedFIN_StillDeliversFullAnswer(t *testing.T) {
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srvCh := make(chan net.Conn, 1)
+	go func() {
+		if c, aerr := ln.Accept(); aerr == nil {
+			srvCh <- c
+		}
+	}()
+	cliRaw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	cli := cliRaw.(*net.TCPConn)
+	defer func() { _ = cli.Close() }()
+	srv := <-srvCh
+	defer func() { _ = srv.Close() }()
+
+	_, tracked := p.acceptedConn(context.Background(), srv)
+	defer tracked.forget()
+	ctx := integrations.WithRequestHolder(context.Background(), tracked)
+
+	// Client sends request and half-closes its write side (plain TCP FIN).
+	if _, err := cli.Write([]byte("REQ")); err != nil {
+		t.Fatalf("cli.Write: %v", err)
+	}
+	if err := cli.CloseWrite(); err != nil {
+		t.Fatalf("cli.CloseWrite: %v", err)
+	}
+	reqBuf := make([]byte, 3)
+	if _, err := io.ReadFull(tracked, reqBuf); err != nil {
+		t.Fatalf("read REQ: %v", err)
+	}
+
+	const delay = 120 * time.Millisecond
+	start := time.Now()
+	early := integrations.WaitIdle(ctx, tracked, delay)
+	elapsed := time.Since(start)
+	if early {
+		t.Fatalf("half-closed client (plain FIN) wrongly cancelled WaitIdle early after %v", elapsed)
+	}
+	if elapsed < 80*time.Millisecond {
+		t.Fatalf("WaitIdle returned too fast (%v < 80ms) for half-closed client", elapsed)
+	}
+	const wantResp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+	if _, err := tracked.Write([]byte(wantResp)); err != nil {
+		t.Fatalf("tracked.Write: %v", err)
+	}
+	_ = srv.Close()
+	got, err := io.ReadAll(cli)
+	if err != nil {
+		t.Fatalf("cli ReadAll: %v", err)
+	}
+	if string(got) != wantResp {
+		t.Fatalf("half-closed client got %q, want %q", string(got), wantResp)
+	}
+}
+
+// TestWaitIdle_TLS_DoesNotConsumePipelinedByte proves INBOX 01:59 #3 (e)
+// Fix-along 2: WaitIdle over a *tls.Conn MUST NOT read and discard a byte
+// from the TLS stream when the client pipelines a subsequent request during
+// the delay.
+func TestWaitIdle_TLS_DoesNotConsumePipelinedByte(t *testing.T) {
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+	srvTLS, cliTLS := makeSelfSignedTLSConfig(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	srvCh := make(chan *tls.Conn, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		_, tracked := p.acceptedConn(context.Background(), c)
+		tc := tls.Server(tracked, srvTLS)
+		if herr := tc.Handshake(); herr == nil {
+			srvCh <- tc
+		}
+	}()
+
+	cliRaw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	cli := tls.Client(cliRaw, cliTLS)
+	defer func() { _ = cli.Close() }()
+	if err := cli.Handshake(); err != nil {
+		t.Fatalf("client TLS handshake: %v", err)
+	}
+	srv := <-srvCh
+	defer func() { _ = srv.Close() }()
+
+	const pipelined = "PIPELINED_NEXT_REQUEST_PAYLOAD"
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		_, _ = cli.Write([]byte(pipelined))
+	}()
+
+	early := integrations.WaitIdle(context.Background(), srv, 90*time.Millisecond)
+	if early {
+		t.Fatal("WaitIdle over TLS returned endedEarly=true on pipelined client write, want false")
+	}
+
+	_ = srv.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, len(pipelined))
+	if _, err := io.ReadFull(srv, buf); err != nil {
+		t.Fatalf("read pipelined TLS payload after WaitIdle: %v", err)
+	}
+	if string(buf) != pipelined {
+		t.Fatalf("TLS pipelined payload corrupted/truncated: got %q, want %q", string(buf), pipelined)
+	}
+}
+
+// TestWaitProxyInFlightForJump_TenIdlePollingConns_NoQuiesceStall proves
+// INBOX 01:59 #3 (e) Fix-along 3: 10 idle generic/SQL Server connections
+// polling Read every 10ms with pending==0 MUST NOT continuously reset the 5ms
+// quiesce window and stall WaitProxyInFlightForJump to its maxWait cap.
+func TestWaitProxyInFlightForJump_TenIdlePollingConns_NoQuiesceStall(t *testing.T) {
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+	stopPoll := make(chan struct{})
+	var wg sync.WaitGroup
+	// 10 idle connections polling Read with 10ms read deadlines (staggered 1ms
+	// apart, matching generic/SQL Server decode.go:26 poll loops).
+	for i := 0; i < 10; i++ {
+		c, s := net.Pipe()
+		_, tr := p.acceptedConn(context.Background(), s)
+		defer tr.forget()
+		defer func() { _ = c.Close(); _ = s.Close() }()
+		relIdle := tr.MarkIdle()
+		defer relIdle()
+		wg.Add(1)
+		go func(idx int, conn *trackedConn) {
+			defer wg.Done()
+			time.Sleep(time.Duration(idx) * time.Millisecond)
+			var buf [16]byte
+			for {
+				select {
+				case <-stopPoll:
+					return
+				default:
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+				_, _ = conn.Read(buf[:])
+			}
+		}(i, tr)
+	}
+	defer func() {
+		close(stopPoll)
+		wg.Wait()
+	}()
+
+	// 1 active call in flight that completes in 20ms, forcing WaitProxyInFlight
+	// to enter the post-pending=0 handshakeQuiesce loop.
+	cAct, sAct := net.Pipe()
+	_, trAct := p.acceptedConn(context.Background(), sAct)
+	defer trAct.forget()
+	defer func() { _ = cAct.Close(); _ = sAct.Close() }()
+	go func() {
+		var sink [8]byte
+		_, _ = cAct.Read(sink[:])
+	}()
+	rel := trAct.Hold()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_, _ = trAct.Write([]byte("OK"))
+		rel()
+	}()
+
+	start := time.Now()
+	n, timedOut := p.WaitProxyInFlightForJump(context.Background(), 500*time.Millisecond, 5*time.Second)
+	elapsed := time.Since(start)
+	if n != 0 || timedOut {
+		t.Fatalf("got (n=%d timedOut=%v elapsed=%v), want (0, false, <200ms)", n, timedOut, elapsed)
+	}
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("10 idle polling conns stalled pre-jump quiesce wait: elapsed=%v (>200ms)", elapsed)
+	}
 }

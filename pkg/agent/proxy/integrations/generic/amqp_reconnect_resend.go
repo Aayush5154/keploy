@@ -18,6 +18,7 @@ type amqpServedPublish struct {
 	testName   string
 	reqSample  [][]byte
 	responses  []models.Payload
+	sizeBytes  int64
 	usedResend bool
 }
 
@@ -25,6 +26,7 @@ type amqpConnResendState struct {
 	mu          sync.Mutex
 	curEpoch    uint64
 	curTest     string
+	totalBytes  int64
 	servedConns map[string]bool
 	closed      map[string]bool
 	served      map[string]*amqpServedPublish
@@ -35,6 +37,7 @@ func (st *amqpConnResendState) resetIfTestChangedLocked(epoch uint64, testName s
 		clear(st.served)
 		clear(st.servedConns)
 		clear(st.closed)
+		st.totalBytes = 0
 		st.curEpoch = epoch
 		st.curTest = testName
 	}
@@ -65,6 +68,7 @@ func ClearAMQPConnResendState(db integrations.MockMemDb) {
 	clear(st.served)
 	clear(st.servedConns)
 	clear(st.closed)
+	st.totalBytes = 0
 	st.mu.Unlock()
 }
 
@@ -180,7 +184,23 @@ func cloneByteSlices(in [][]byte) [][]byte {
 	return out
 }
 
-const maxAMQPResendEntries = 256
+const (
+	maxAMQPResendEntries       = 256
+	maxAMQPResendBytes   int64 = 16 << 20
+)
+
+func amqpResendEntryBytes(key string, reqBuff [][]byte, resps []models.Payload) int64 {
+	n := int64(len(key))
+	for _, b := range reqBuff {
+		n += int64(len(b))
+	}
+	for _, p := range resps {
+		for _, m := range p.Message {
+			n += int64(len(m.Data))
+		}
+	}
+	return n
+}
 
 func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call integrations.CallRound, reqBuff [][]byte, resps []models.Payload) {
 	if connID == "" {
@@ -190,16 +210,27 @@ func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call inte
 	if key == "" || !isEligibleAMQPPublishResendResponse(resps) {
 		return
 	}
+	entryBytes := amqpResendEntryBytes(key, reqBuff, resps)
+	if entryBytes > maxAMQPResendBytes {
+		return
+	}
 	st := getAMQPConnResendState(db)
 	if st == nil {
 		return
 	}
 	st.mu.Lock()
 	st.resetIfTestChangedLocked(call.Epoch(), call.Test())
-	if _, exists := st.served[key]; !exists && len(st.served) >= maxAMQPResendEntries {
+	prev, exists := st.served[key]
+	prevBytes := int64(0)
+	if exists && prev != nil {
+		prevBytes = prev.sizeBytes
+	}
+	if (!exists && len(st.served) >= maxAMQPResendEntries) || (st.totalBytes-prevBytes+entryBytes > maxAMQPResendBytes) {
 		clear(st.served)
 		clear(st.servedConns)
 		clear(st.closed)
+		st.totalBytes = 0
+		prevBytes = 0
 	}
 	if st.served == nil {
 		st.served = make(map[string]*amqpServedPublish)
@@ -213,7 +244,9 @@ func recordAMQPPublishServed(db integrations.MockMemDb, connID string, call inte
 		testName:  call.Test(),
 		reqSample: cloneByteSlices(reqBuff),
 		responses: cloneGenericPayloads(resps),
+		sizeBytes: entryBytes,
 	}
+	st.totalBytes = st.totalBytes - prevBytes + entryBytes
 	st.servedConns[connID] = true
 	delete(st.closed, connID)
 	st.mu.Unlock()

@@ -1783,32 +1783,44 @@ func (p *Proxy) WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta
 		if rem < q {
 			q = rem
 		}
-		ch1 := p.inflight.Changed()
-		ch2 := p.clockInFlight.Changed()
-		pending = p.clockInFlightPending()
-		if pending > 0 {
-			continue
-		}
-		timer := time.NewTimer(q)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		// Anchor quiesceEnd so idle polling Reads (e.g. generic/SQL Server
+		// 10ms read deadlines that call c.t.wake() while pending stays 0) do
+		// not continuously reset the 5ms silence window to maxWait.
+		quiesceEnd := time.Now().Add(q)
+		for {
+			ch1 := p.inflight.Changed()
+			ch2 := p.clockInFlight.Changed()
 			pending = p.clockInFlightPending()
-			return logWait(pending, pending > 0)
-		case <-ch1:
-			timer.Stop()
-			continue
-		case <-ch2:
-			timer.Stop()
-			continue
-		case <-timer.C:
-			pending = p.clockInFlightPending()
-			if pending == 0 {
+			if pending > 0 {
+				break
+			}
+			qrem := time.Until(quiesceEnd)
+			if qrem <= 0 {
+				if jumpDelta > 0 && p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
+					break
+				}
+				return logWait(0, false)
+			}
+			timer := time.NewTimer(qrem)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				pending = p.clockInFlightPending()
+				return logWait(pending, pending > 0)
+			case <-ch1:
+				timer.Stop()
+			case <-ch2:
+				timer.Stop()
+			case <-timer.C:
+				pending = p.clockInFlightPending()
+				if pending > 0 {
+					break
+				}
 				// Re-check for any idle wait (e.g. a fresh SQS ReceiveMessage)
 				// that started during the wait after the entry wake ran; if one
 				// wakes now, loop once more to wait for its answer Write.
 				if jumpDelta > 0 && p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
-					continue
+					break
 				}
 				return logWait(0, false)
 			}

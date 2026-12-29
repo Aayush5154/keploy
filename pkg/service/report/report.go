@@ -268,7 +268,7 @@ func (r *Report) printTests(ctx context.Context, tests []models.TestResult) erro
 		// report without answers prints nothing more.
 		fmt.Fprint(r.out, uncheckedLines(t))
 		// Uncertain answers served during this test (even when PASSED).
-		fmt.Fprint(r.out, uncertainAnswerLines(t))
+		_, _ = fmt.Fprint(r.out, uncertainAnswerLines(t))
 		fmt.Fprintln(r.out, "\n--------------------------------------------------------------------")
 	}
 	err := r.out.Flush()
@@ -404,7 +404,7 @@ func (r *Report) printSummary(reports map[string]*models.TestReport) error {
 		fmt.Fprintf(r.out, "\tTotal test obsolete: %d\n", obsolete)
 	}
 	if uncertainAnswers > 0 {
-		fmt.Fprintf(r.out, "\tUncertain answers: %s\n", models.FormatUncertainAnswersCount(uncertainAnswers))
+		_, _ = fmt.Fprintf(r.out, "\tUncertain answers: %s\n", models.FormatUncertainAnswersCount(uncertainAnswers))
 	}
 	// Tests keploy skipped for a reason, counted by kind of skip
 	// (TestResult.SkipKind: a quarantine, a skip for that run only, or one

@@ -3837,8 +3837,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			if ctx != nil && ctx.Err() != nil {
 				return nil, false, nil, ctx.Err()
 			}
-			if len(mysqlWinKeys) > 0 {
-				_ = integrations.AdmitWindowMock(mockDb, fast.mock)
+			if len(mysqlWinKeys) > 0 && fast.mock != nil {
+				admitCopy := *fast.mock
+				_ = integrations.AdmitWindowMock(mockDb, &admitCopy)
 			}
 			if integrations.RefusesAnswer(mockDb, fast.mock) {
 				return nil, false, nil, &refusedConsume{mock: fast.mock}
@@ -8285,7 +8286,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
 			if !mysqlCommandIsWrite(req, decodeCtx) && !outsideWriteClaimed && !mysqlOutsideAuthDiffers(mockDb, matchedMock, decodeCtx) {
 				if len(mysqlWinKeys) > 0 {
-					_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+					admitCopy := *matchedMock
+					_ = integrations.AdmitWindowMock(mockDb, &admitCopy)
 				}
 				if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
 					_ = dbUsed.MarkMockAsUsed(*matchedMock)
@@ -8317,8 +8319,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 			return nil, false, nil, ctx.Err()
 		}
-		if len(mysqlWinKeys) > 0 {
-			_ = integrations.AdmitWindowMock(mockDb, matchedMock)
+		if len(mysqlWinKeys) > 0 && matchedMock != nil {
+			admitCopy := *matchedMock
+			_ = integrations.AdmitWindowMock(mockDb, &admitCopy)
 		}
 		var oc *mysqlOutsideCache
 		if useOutsidePool {

@@ -383,6 +383,15 @@ func hydrateMySQLShapeMarkedShared(
 		outside:  outside,
 		name:     name,
 	}
+	st.mu.RLock()
+	if st.builtKey == curKey && st.markedHydrateRev == viewRev && st.markedHydrated != nil {
+		if cached, ok := st.markedHydrated[key]; ok {
+			st.mu.RUnlock()
+			return cached, nil
+		}
+	}
+	st.mu.RUnlock()
+
 	st.mu.Lock()
 	if st.builtKey != curKey {
 		st.byShapeTuple = nil

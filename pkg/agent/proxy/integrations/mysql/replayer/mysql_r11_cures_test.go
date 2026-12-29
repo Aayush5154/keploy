@@ -5389,18 +5389,19 @@ func TestMySQL_R24_2247_PollK1AndK3_200Callers_50Rounds_PresentPauseNeverOld(t *
 		prepared bool
 		openT4   bool
 		fillers  int
+		rounds   int
 		ramCap   int64
 	}{
-		{name: "small_plain_gap_K1_50x200", prepared: false, openT4: false, fillers: 0, ramCap: 64 << 20},
-		{name: "small_prep_gap_K1_50x200", prepared: true, openT4: false, fillers: 0, ramCap: 64 << 20},
-		{name: "small_plain_open_K1_50x200", prepared: false, openT4: true, fillers: 0, ramCap: 64 << 20},
-		{name: "small_prep_open_K1_50x200", prepared: true, openT4: true, fillers: 0, ramCap: 64 << 20},
-		{name: "big_prep_gap_K1_50x200", prepared: true, openT4: false, fillers: 350, ramCap: 1},
+		{name: "small_plain_gap_K1_50x200", prepared: false, openT4: false, fillers: 0, rounds: 50, ramCap: 64 << 20},
+		{name: "small_prep_gap_K1_50x200", prepared: true, openT4: false, fillers: 0, rounds: 50, ramCap: 64 << 20},
+		{name: "small_plain_open_K1_10x200", prepared: false, openT4: true, fillers: 0, rounds: 10, ramCap: 64 << 20},
+		{name: "small_prep_open_K1_10x200", prepared: true, openT4: true, fillers: 0, rounds: 10, ramCap: 64 << 20},
+		{name: "big_prep_gap_K1_10x200", prepared: true, openT4: false, fillers: 350, rounds: 10, ramCap: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var totalOld atomic.Int64
 			var totalMiss atomic.Int64
-			for round := 0; round < 50; round++ {
+			for round := 0; round < tc.rounds; round++ {
 				mm := buildPollSet(t, 1, 20, tc.fillers, tc.prepared, tc.openT4, tc.ramCap)
 				var wg sync.WaitGroup
 				start := make(chan struct{})

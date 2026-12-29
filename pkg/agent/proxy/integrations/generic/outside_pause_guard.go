@@ -1150,7 +1150,8 @@ func matchOutsideChangedWritePool(
 			return true
 		}
 		res := f.res
-		if !res.matched || res.unclearCount > 0 || res.anyUnclear || res.mostlyDiffTextCount > 0 {
+		if !res.matched || res.unclearCount > 0 || res.anyUnclear || res.mostlyDiffTextCount > 0 ||
+			res.usedArrayReorder || res.usedUnorderedList {
 			return false
 		}
 		hasNonDate := res.nonDateAppMadeInt || res.nonTimestampAppMadeInt ||
@@ -3409,7 +3410,7 @@ func openTestTDSOutsideReadAllowed(
 			continue
 		}
 		if looksLikeJSONContainerStr(recSlots[i].val) && looksLikeJSONContainerStr(liveSlots[i].val) &&
-			jsonContainerOnlyClockOrMeasuredDiff(recSlots[i].val, liveSlots[i].val, sdOpts) {
+			jsonContainerOnlyClockMeasuredOrRequestIDDiff(recSlots[i].val, liveSlots[i].val, sdOpts) {
 			diffs = append(diffs, integrations.OutsideWriteDiff{
 				Verdict: dynamicval.VerdictAppMinted,
 				Kind:    dynamicval.KindTimestamp,
@@ -3618,6 +3619,18 @@ func matchOpenTestOutsideChangedReadWithRefuse(
 	sentReq := newSentRequest(reqBuff)
 
 	useShared := !outsideRuleABypassFastPathForTest.Load()
+	if useShared && len(bgUnf) > 0 {
+		bkHandled, bkResp, bkChosen, bkShape, bkDefer := tryGenericBodyKeyOpenTDSRead(ctx, logger, mockDb, reqBuff, liveRaw, liveSlots, bgUnf, ownUnf, refused, baseOpts, presentOnly, curPause, sched, hasSched)
+		if bkDefer {
+			return nil, nil, "", false, false, false
+		}
+		if bkHandled {
+			if bkChosen == nil {
+				return nil, nil, "", false, false, false
+			}
+			return bkResp, bkChosen, bkShape, false, false, true
+		}
+	}
 	if useShared {
 		if sbeHandled, sbeResp, sbeChosen, sbeShape := tryGenericShapeBucketOpenRead(ctx, mockDb, reqBuff, liveRaw, bgUnf, ownUnf, refused, baseOpts, presentOnly); sbeHandled {
 			if sbeChosen == nil {

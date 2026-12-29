@@ -532,6 +532,24 @@ func makeGenericShapeBucketQueryOpts(
 	}
 }
 
+func genericStructuralStagingGen(db integrations.MockMemDb) uint64 {
+	if db == nil {
+		return 0
+	}
+	if r, ok := db.(integrations.StructuralStagingGenerationReader); ok {
+		return r.StructuralStagingGeneration()
+	}
+	if root := unwrapGenericBaseDB(db); root != nil && root != db {
+		if r, ok := root.(integrations.StructuralStagingGenerationReader); ok {
+			return r.StructuralStagingGeneration()
+		}
+	}
+	if ep, ok := integrations.StagingEpochOf(db); ok {
+		return ep
+	}
+	return 0
+}
+
 func (s *genericDynamicEchoState) getOrBuildPoolNameMap(
 	db integrations.MockMemDb,
 	echoEpoch uint64,
@@ -540,14 +558,11 @@ func (s *genericDynamicEchoState) getOrBuildPoolNameMap(
 	if s == nil || db == nil || len(pool) < 64 {
 		return nil
 	}
-	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
-	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
+	structGen := genericStructuralStagingGen(db)
 	n, first, mid, last := sliceEdges(pool)
 	key := sharedRuleAPoolMetaKey{
 		epoch:    echoEpoch,
-		hasRev:   hasRev,
-		rev:      rev,
-		stageGen: stageGen,
+		stageGen: structGen,
 		n:        n,
 		first:    first,
 		mid:      mid,
@@ -1091,20 +1106,18 @@ func tryGenericShapeBucketOutsideWrite(
 				if cand2, binds2, _ := trySmallBucket(resAll.Candidates, false); cand2 != nil {
 					return true, cand2, false, binds2
 				}
-				if !sawRef {
-					if cand3, binds3, _ := trySmallBucket(resAll.Candidates, true); cand3 != nil {
-						return true, cand3, false, binds3
-					}
+				if cand3, binds3, _ := trySmallBucket(resAll.Candidates, true); cand3 != nil {
+					return true, cand3, false, binds3
 				}
 				if bigShape || sawRef {
 					return refuseOrMarkedWrite()
 				}
 				return false, nil, false, nil
-			} else if !sawRef && len(resAll.Candidates) > 0 {
+			} else if len(resAll.Candidates) > 0 {
 				if cand3, binds3, _ := trySmallBucket(resAll.Candidates, true); cand3 != nil {
 					return true, cand3, false, binds3
 				}
-				if bigShape {
+				if bigShape || sawRef {
 					return refuseOrMarkedWrite()
 				}
 				return false, nil, false, nil
@@ -2828,7 +2841,12 @@ func sameGenericPollReadRequests(a, b []models.Payload) bool {
 	}
 	normA, okNA := normalizeTDSForColdCache(rawA)
 	normB, okNB := normalizeTDSForColdCache(rawB)
-	return okNA && okNB && bytes.Equal(normA, normB)
+	if okNA && okNB && bytes.Equal(normA, normB) {
+		return true
+	}
+	partsA, okPA := extractGenericBodyKeyParts(rawA)
+	partsB, okPB := extractGenericBodyKeyParts(rawB)
+	return okPA && okPB && partsA.primaryKey == partsB.primaryKey
 }
 
 func pickGenericPollReadCandidate(
@@ -3364,14 +3382,11 @@ func (s *genericDynamicEchoState) getOrBuildSharedMarkedReads(
 	if s == nil || db == nil || len(allMocks) == 0 || (ctx != nil && ctx.Err() != nil) {
 		return nil
 	}
-	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
-	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
+	structGen := genericStructuralStagingGen(db)
 	n, first, mid, last := sliceEdges(allMocks)
 	key := sharedRuleAPoolMetaKey{
 		epoch:    echoEpoch,
-		hasRev:   hasRev,
-		rev:      rev,
-		stageGen: stageGen,
+		stageGen: structGen,
 		n:        n,
 		first:    first,
 		mid:      mid,
@@ -3903,8 +3918,79 @@ func tryGenericShapeBucketGapRead(
 	}
 
 	beforeFirst := genericBeforeFirstTest(mockDb)
+	knownRecUUID, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
+	if len(allMocks) > 0 && !beforeFirst {
+		bkCands, hitPrimary, provedMiss := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, sitePrefix+":bk", allMocks, reqBuff, cache, nil)
+		if hitPrimary && len(bkCands) > 0 {
+			allowLaterPause := live.IsTDS && !beforeFirst && sitePrefix != "gap_filt" && !integrations.MockReplaySession(mockDb)
+			liveHasDate := genericLiveHasDateSlot(live.Slots)
+			var poolCache *outsideRuleAPoolMetaCache
+			var presentCands []*models.Mock
+			var earlierCands []*models.Mock
+			var laterCands []*models.Mock
+			sawFuturePauseOnly := false
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(unwrapGenericBaseDB(mockDb))
+			for _, cand := range bkCands {
+				if !candEligible(cand) {
+					continue
+				}
+				if allowLaterPause && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
+					continue
+				}
+				if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
+					continue
+				}
+				candOpts := baseOpts
+				candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+				if candOpts.AppZone == nil {
+					candOpts.AppZone = qOpts.AppZone
+				}
+				if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, bkCands, &poolCache, candOpts, true) {
+					continue
+				}
+				if isMockInPresentPause(cand, curPause, sched, hasSched) {
+					presentCands = append(presentCands, cand)
+				} else if genericMockInFuturePause(mockDb, cand) {
+					if allowLaterPause {
+						laterCands = append(laterCands, cand)
+					} else {
+						sawFuturePauseOnly = true
+					}
+				} else {
+					earlierCands = append(earlierCands, cand)
+				}
+			}
+			for _, tier := range [][]*models.Mock{presentCands, earlierCands, laterCands} {
+				if len(tier) == 0 {
+					continue
+				}
+				isUsed := func(m *models.Mock) bool {
+					return m != nil && cache != nil && cache.isUsed(m.Name)
+				}
+				won, claimed := pickGenericPollReadCandidate(mockDb, tier, isUsed)
+				if won != nil {
+					if claimed && (!live.IsTDS || !genericMockInFuturePause(mockDb, won)) {
+						markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, won)
+						if cache != nil {
+							cache.markUsed(won.Name)
+						}
+					}
+					return true, won
+				}
+			}
+			if !live.IsTDS && sawFuturePauseOnly && len(presentCands) == 0 && len(earlierCands) == 0 && len(laterCands) == 0 {
+				if len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
+					return true, nil
+				}
+			}
+		} else if !live.IsTDS && provedMiss && len(allMocks) > genericShapeBucketBigShapeThreshold &&
+			hasUUID && exactRefusable && !knownRecUUID {
+			if len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
+				return true, nil
+			}
+		}
+	}
 	bigExact := false
-	_, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
 	marked := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)
 	markedChecked := false
 	tryMarked := func(tag string) *models.Mock {
@@ -4214,6 +4300,71 @@ func tryGenericShapeBucketOpenRead(
 		out := make([]models.Payload, len(m.Spec.GenericResponses))
 		copy(out, m.Spec.GenericResponses)
 		return out
+	}
+
+	if !live.IsTDS && len(bgUnf) > 0 {
+		bkCands, hitPrimary, provedMiss := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, "open_gen_bk", bgUnf, reqBuff, nil, nil)
+		if hitPrimary && len(bkCands) > 0 {
+			sentReq := newSentRequest(reqBuff)
+			liveHasDate := genericLiveHasDateSlot(live.Slots)
+			var poolCache *outsideRuleAPoolMetaCache
+			var presentCands []*models.Mock
+			var earlierCands []*models.Mock
+			sawFuturePauseOnly := false
+			curPause, sched, hasSched := integrations.CurrentPauseIndex(unwrapGenericBaseDB(mockDb))
+			for _, cand := range bkCands {
+				if !openEligible(cand) {
+					if cand != nil && len(cand.Spec.GenericResponses) > 0 && !isRefusedMock(refused, cand) &&
+						!outsideMockOwnedByTest(mockDb, cand) && genericMockInFuturePause(mockDb, cand) &&
+						(integrations.InBackground(mockDb, cand.Name) || genericOutsideMockBelongsToNoTest(mockDb, cand)) {
+						candOpts := baseOpts
+						candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+						if candOpts.AppZone == nil {
+							candOpts.AppZone = qOptsAll.AppZone
+						}
+						if (!liveHasDate || !genericCandidateDateMismatchesClock(ctx, cand, live, qOptsAll, baseOpts)) &&
+							outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, bkCands, &poolCache, candOpts, true) {
+							sawFuturePauseOnly = true
+						}
+					}
+					continue
+				}
+				if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOptsAll, baseOpts) {
+					continue
+				}
+				candOpts := baseOpts
+				candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+				if candOpts.AppZone == nil {
+					candOpts.AppZone = qOptsAll.AppZone
+				}
+				if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, bkCands, &poolCache, candOpts, true) {
+					continue
+				}
+				if isMockInPresentPause(cand, curPause, sched, hasSched) {
+					presentCands = append(presentCands, cand)
+				} else {
+					earlierCands = append(earlierCands, cand)
+				}
+			}
+			for _, tier := range [][]*models.Mock{presentCands, earlierCands} {
+				if len(tier) == 0 {
+					continue
+				}
+				won, claimed := pickGenericPollReadCandidate(mockDb, tier, nil)
+				if won != nil {
+					if claimed {
+						markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, won)
+					}
+					return true, copyResp(won), won, live.ShapeKey
+				}
+			}
+			if sawFuturePauseOnly && len(presentCands) == 0 && len(earlierCands) == 0 && len(marked) == 0 {
+				return true, nil, nil, live.ShapeKey
+			}
+		} else if provedMiss && len(bgUnf) > genericShapeBucketBigShapeThreshold &&
+			hasUUID && exactRefusable && !knownRecUUID && len(marked) == 0 {
+			return true, nil, nil, live.ShapeKey
+		}
 	}
 
 	pickSmallBucketRead := func(

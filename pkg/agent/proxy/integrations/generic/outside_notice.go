@@ -50,6 +50,8 @@ type genericOutsideSnapshot struct {
 
 	prefixOnce          sync.Once
 	prefixSpecs         []recordedSpec
+	poolByNameOnce      sync.Once
+	poolByName          map[string]*models.Mock
 	ruleAPoolMetaOnce   sync.Once
 	ruleAPoolMeta       *outsideRuleAPoolMetaCache
 	rootOwnedOnce       sync.Once
@@ -112,6 +114,13 @@ func (s *genericOutsideSnapshot) getRootOwned(mockDb integrations.MockMemDb) map
 	return s.rootOwned
 }
 
+func (s *genericOutsideSnapshot) allMocksOwnedByTest(mockDb integrations.MockMemDb) bool {
+	if s == nil || mockDb == nil || len(s.pool) == 0 || mockDb != unwrapGenericRootDB(mockDb) || genericBeforeFirstTest(mockDb) {
+		return false
+	}
+	return len(s.getRootOwned(mockDb)) >= len(s.pool)
+}
+
 func (s *genericOutsideSnapshot) getRootConfigFilteredOutside(mockDb integrations.MockMemDb) []*models.Mock {
 	if s == nil || mockDb == nil {
 		return nil
@@ -171,6 +180,32 @@ func (s *genericOutsideSnapshot) filterNonOwnedBucket(mockDb integrations.MockMe
 	actual, _ := s.rootNonOwnedBuckets.LoadOrStore(key, nonOwnedBucketEntry{list: out, filtered: filtered})
 	ent := actual.(nonOwnedBucketEntry)
 	return ent.list, ent.filtered
+}
+
+func (s *genericOutsideSnapshot) getPoolByName() map[string]*models.Mock {
+	if s == nil {
+		return nil
+	}
+	s.poolByNameOnce.Do(func() {
+		total := len(s.unfiltered) + len(s.filtered)
+		m := make(map[string]*models.Mock, total)
+		for _, mk := range s.unfiltered {
+			if mk != nil && mk.Name != "" {
+				if _, exists := m[mk.Name]; !exists {
+					m[mk.Name] = mk
+				}
+			}
+		}
+		for _, mk := range s.filtered {
+			if mk != nil && mk.Name != "" {
+				if _, exists := m[mk.Name]; !exists {
+					m[mk.Name] = mk
+				}
+			}
+		}
+		s.poolByName = m
+	})
+	return s.poolByName
 }
 
 func (s *genericOutsideSnapshot) getRuleAPoolMeta() *outsideRuleAPoolMetaCache {

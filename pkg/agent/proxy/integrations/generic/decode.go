@@ -258,6 +258,14 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 							continue
 						}
 					}
+					if timeout && !first.IsZero() && nowFn().Sub(first) < tdsIncompleteFrameTimeout && isIncompleteTDSFramedRequest(genericRequests) {
+						deadline = nowFn().Add(quietWindow)
+						if err := clientConn.SetReadDeadline(deadline); err != nil {
+							utils.LogError(logger, err, "failed to set the read deadline for the client conn")
+							return
+						}
+						continue
+					}
 					if timeout {
 						logger.Debug("the timeout for the client read in generic")
 						break
@@ -432,6 +440,84 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	}(errCh, genericRequests)
 
 	return pUtil.JoinParser(ctx, errCh)
+}
+
+const tdsIncompleteFrameTimeout = 2 * time.Second
+
+func looksLikeAMQP091Frame(raw []byte) bool {
+	if len(raw) < 8 {
+		return false
+	}
+	off := 0
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return false
+		}
+		ft := raw[off]
+		if ft != 1 && ft != 2 && ft != 3 && ft != 8 {
+			return false
+		}
+		sz := int(raw[off+3])<<24 | int(raw[off+4])<<16 | int(raw[off+5])<<8 | int(raw[off+6])
+		if sz < 0 || off+7+sz+1 > len(raw) || raw[off+7+sz] != 0xce {
+			return false
+		}
+		off += 7 + sz + 1
+	}
+	return off == len(raw)
+}
+
+// isIncompleteTDSFramedRequest reports whether chunks begin with a valid SQL
+// Server TDS client packet header whose declared packet length or EOM marker
+// has not yet finished arriving on the socket. When quietWindow (10 ms) fires
+// between the 8-byte TDS header write and the body write under CPU scheduling
+// jitter, decodeGeneric reads on up to tdsIncompleteFrameTimeout instead of
+// cutting the packet at 8 bytes and closing the connection.
+func isIncompleteTDSFramedRequest(chunks [][]byte) bool {
+	total := totalBytes(chunks)
+	if total < 8 || total > maxGenericDynamicValBytes {
+		return false
+	}
+	first := chunks[0][0]
+	switch first {
+	case 0x01, 0x03, 0x10, 0x11, 0x12:
+	default:
+		return false
+	}
+	raw := joinChunksBounded(chunks, total)
+	if looksLikeAMQP091Frame(raw) {
+		return false
+	}
+	off := 0
+	for off < len(raw) {
+		if off+8 > len(raw) {
+			return off > 0
+		}
+		if raw[off] != first {
+			return false
+		}
+		status := raw[off+1]
+		if status&^0x09 != 0 {
+			return false
+		}
+		if raw[off+4] != 0 || raw[off+5] != 0 || raw[off+7] != 0 {
+			return false
+		}
+		pktLen := int(raw[off+2])<<8 | int(raw[off+3])
+		if pktLen < 8 || pktLen > 32768 {
+			return false
+		}
+		if off+pktLen > len(raw) {
+			return true
+		}
+		if (status & 0x01) != 0 {
+			return false
+		}
+		off += pktLen
+		if off == len(raw) {
+			return true
+		}
+	}
+	return false
 }
 
 // isCompleteTDSFramedRequest reports whether chunks form one complete

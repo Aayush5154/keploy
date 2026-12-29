@@ -1280,17 +1280,118 @@ func jsonContainerListHasNonDateDiff(recVal, liveVal string, opts dynamicval.Opt
 	return diff
 }
 
-// jsonContainerOnlyClockOrMeasuredDiff reports whether two valid JSON
-// containers match structurally with every differing scalar (both top-level
-// and inside lists) being strictly a clock/date or measured runtime value.
-func jsonContainerOnlyClockOrMeasuredDiff(recVal, liveVal string, opts dynamicval.Options) bool {
+// isGenericRequestIDFieldName reports whether fieldName is a top-level per-call
+// request-tracking identifier (never a business entity ID such as customer_id
+// or id). Used by jsonContainerOnlyClockMeasuredOrRequestIDDiff so a recorded
+// customer query with a fresh request_id beside an unchanged filter list is
+// served cleanly in open tests while differing business IDs stay refused.
+func isGenericRequestIDFieldName(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	if idx := strings.LastIndexByte(fieldName, '.'); idx >= 0 {
+		fieldName = fieldName[idx+1:]
+	}
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	switch low {
+	case "request_id", "requestid", "req_id", "reqid",
+		"correlation_id", "correlationid", "trace_id", "traceid",
+		"span_id", "spanid", "x-request-id", "x-correlation-id",
+		"nonce", "idempotency_key", "idempotencykey":
+		return true
+	}
+	return false
+}
+
+func compareGenericJSONContainerStrict(prefix string, recNode, liveNode any, inList bool, allowTopReqID bool, opts dynamicval.Options, depth int, nodes *int) (diff bool, decided bool) {
+	if depth > 32 || *nodes >= maxGenericDynamicJSONNodes {
+		return false, false
+	}
+	*nodes++
+	switch r := recNode.(type) {
+	case map[string]any:
+		l, ok := liveNode.(map[string]any)
+		if !ok || len(r) != len(l) {
+			return true, true
+		}
+		for k, rv := range r {
+			lv, exists := l[k]
+			if !exists {
+				return true, true
+			}
+			sub := k
+			if prefix != "" {
+				sub = prefix + "." + k
+			}
+			d, dec := compareGenericJSONContainerStrict(sub, rv, lv, inList, allowTopReqID, opts, depth+1, nodes)
+			if !dec {
+				return false, false
+			}
+			if d {
+				return true, true
+			}
+		}
+		return false, true
+	case []any:
+		l, ok := liveNode.([]any)
+		if !ok || len(r) != len(l) {
+			return true, true
+		}
+		for i := range r {
+			sub := prefix + "[" + strconv.Itoa(i) + "]"
+			d, dec := compareGenericJSONContainerStrict(sub, r[i], l[i], true, allowTopReqID, opts, depth+1, nodes)
+			if !dec {
+				return false, false
+			}
+			if d {
+				return true, true
+			}
+		}
+		return false, true
+	default:
+		if rNum, okR := recNode.(json.Number); okR {
+			if lNum, okL := liveNode.(json.Number); okL && rNum.String() != lNum.String() {
+				v, k, _ := dynamicval.MatchFieldValueVerdict(prefix, rNum.String(), lNum.String(), opts)
+				if (k == dynamicval.KindTimestamp || k == dynamicval.KindMeasured) && v != dynamicval.VerdictDifferent {
+					return false, true
+				}
+				return true, true
+			}
+		}
+		rVal, rNull, rOK := extractGenericJSONScalar(recNode)
+		lVal, lNull, lOK := extractGenericJSONScalar(liveNode)
+		if !rOK || !lOK {
+			return false, false
+		}
+		if rNull != lNull {
+			return true, true
+		}
+		if rNull || rVal == lVal {
+			return false, true
+		}
+		v, k, _ := dynamicval.MatchFieldValueVerdict(prefix, rVal, lVal, opts)
+		if (k == dynamicval.KindTimestamp || k == dynamicval.KindMeasured) && v != dynamicval.VerdictDifferent {
+			return false, true
+		}
+		if !inList && allowTopReqID && isGenericRequestIDFieldName(prefix) && (isTDSReadUUIDPair(k, rVal, lVal) || v == dynamicval.VerdictAppMinted) {
+			return false, true
+		}
+		return true, true
+	}
+}
+
+// jsonContainerOnlyClockMeasuredOrRequestIDDiff reports whether two valid JSON
+// containers match structurally with every differing scalar being strictly a
+// clock/date, a measured runtime value, or (outside any JSON list) a per-call
+// request_id UUID/token while all business fields and list items match.
+func jsonContainerOnlyClockMeasuredOrRequestIDDiff(recVal, liveVal string, opts dynamicval.Options) bool {
 	decR, okR := decodeJSONUseNumber([]byte(strings.TrimSpace(recVal)))
 	decL, okL := decodeJSONUseNumber([]byte(strings.TrimSpace(liveVal)))
 	if !okR || !okL {
 		return false
 	}
 	nodes := 0
-	diff, decided := compareGenericJSONContainerDiff("", decR, decL, true, false, opts, 0, &nodes)
+	diff, decided := compareGenericJSONContainerStrict("", decR, decL, false, true, opts, 0, &nodes)
 	return decided && !diff
 }
 

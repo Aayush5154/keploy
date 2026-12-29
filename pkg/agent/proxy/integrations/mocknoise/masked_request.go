@@ -79,7 +79,7 @@ func HasMaskedRequestValues(m *models.Mock) bool {
 		return true
 	}
 
-	hasComparedReqField, allNonCompared := classifyPIIFieldsDirection(md[PIIFieldsMetadataKey])
+	hasComparedReqField, allNonCompared := classifyPIIFieldsDirection(m.Kind, md[PIIFieldsMetadataKey])
 	if hasComparedReqField {
 		return true
 	}
@@ -146,14 +146,20 @@ func hasDroppedRequestUnmasked(raw string) bool {
 	return false
 }
 
-// classifyPIIFieldsDirection inspects comma-separated Spec.Metadata[keployPIIFields].
-// hasComparedReq is true if any entry explicitly names a compared request field.
-// allNonCompared is true if there is at least one entry and EVERY entry names
-// either a response field or an uncompared request header (such as Authorization).
-func classifyPIIFieldsDirection(raw string) (hasComparedReq, allNonCompared bool) {
+// classifyPIIFieldsDirection inspects comma-separated Spec.Metadata[keployPIIFields]
+// with recording kind awareness (only Kind == models.HTTP writes side-prefixed
+// "response.*" and "request.header.*" labels).
+// hasComparedReq is true if any entry explicitly names a compared HTTP/1.1 request field.
+// allNonCompared is true ONLY when kind is HTTP/1.1, there is at least one entry,
+// and EVERY entry is an unprefixed "response.<path>" or uncompared
+// "request.header.<hdr>". For every other kind (and empty/missing kind ""),
+// allNonCompared is always false so entries like "email: response.email" on a
+// non-HTTP/1.1 request JSON body {"response":{"email":...}} fail closed.
+func classifyPIIFieldsDirection(kind models.Kind, raw string) (hasComparedReq, allNonCompared bool) {
 	if strings.TrimSpace(raw) == "" {
 		return false, false
 	}
+	isHTTP1 := isHTTP1SideKind(kind)
 	count := 0
 	allNonCompared = true
 	for _, part := range strings.Split(raw, ",") {
@@ -171,18 +177,13 @@ func classifyPIIFieldsDirection(raw string) (hasComparedReq, allNonCompared bool
 		}
 		lp := strings.ToLower(p)
 		switch {
-		case hasAnyPrefix(lp, "request.", "req.", "httpreq.", "http_req.", "http2req.", "http2_req.", "grpcreq.", "grpc_req."):
-			if hdr, isHdr := extractRequestHeaderFieldName(lp); isHdr {
-				if hdr == "" || isComparedRequestHeader(hdr) {
-					hasComparedReq = true
-					allNonCompared = false
-				}
-				continue
-			}
+		case isHTTP1 && isUncomparedHeaderPlacePath(p):
+			// Uncompared HTTP/1.1 request header (e.g. request.header.authorization).
+		case isHTTP1 && isResponseSidePlacePath(p):
+			// Explicitly HTTP/1.1 response-side ("response.<path>").
+		case isHTTP1 && hasAnyPrefix(lp, "request.", "req.", "httpreq.", "http_req."):
 			hasComparedReq = true
 			allNonCompared = false
-		case hasAnyPrefix(lp, "response.", "resp.", "httpresp.", "http_resp.", "http2resp.", "http2_resp.", "grpcresp.", "grpc_resp."):
-			// Explicitly response-side.
 		default:
 			allNonCompared = false
 		}
@@ -200,41 +201,6 @@ func hasAnyPrefix(s string, prefixes ...string) bool {
 		}
 	}
 	return false
-}
-
-// extractRequestHeaderFieldName checks whether a lowercased keployPIIFields
-// path refers to a request header (e.g. "request.header.authorization",
-// "req.headers.x-api-key") and returns the header name ("" if unspecified).
-func extractRequestHeaderFieldName(lp string) (string, bool) {
-	for _, p := range []string{
-		"request.header.", "request.headers.",
-		"req.header.", "req.headers.",
-		"httpreq.header.", "httpreq.headers.",
-		"http_req.header.", "http_req.headers.",
-		"http2req.header.", "http2req.headers.",
-		"http2_req.header.", "http2_req.headers.",
-		"grpcreq.header.", "grpcreq.headers.",
-		"grpc_req.header.", "grpc_req.headers.",
-	} {
-		if strings.HasPrefix(lp, p) {
-			return strings.TrimSpace(lp[len(p):]), true
-		}
-	}
-	for _, exact := range []string{
-		"request.header", "request.headers",
-		"req.header", "req.headers",
-		"httpreq.header", "httpreq.headers",
-		"http_req.header", "http_req.headers",
-		"http2req.header", "http2req.headers",
-		"http2_req.header", "http2_req.headers",
-		"grpcreq.header", "grpcreq.headers",
-		"grpc_req.header", "grpc_req.headers",
-	} {
-		if lp == exact {
-			return "", true
-		}
-	}
-	return "", false
 }
 
 // requestNoiseMatcher tests whether any Mock.Noise pattern appears inside a

@@ -193,27 +193,28 @@ type compoundSpan struct {
 // across callers: it is immutable after construction, holds no locks, and
 // retains no request or response bodies from *models.Mock.
 type RequestPlaceMatcher struct {
-	metaMock          *models.Mock // metadata-only shallow stub (0 bodies); nil when unnecessary
-	matcher           *MaskedValueMatcher
-	ncRegexOnly       *util.NoiseChecker // non-nil only when non-literal regex patterns exist
-	remask            MaskedValueRemasker
-	detector          MaskedValueDetector
-	clearJudge        ClearPlaceJudge
-	piiFields         []placePIIEntry
-	piiTruncated      bool
-	noiseExactSet     map[string]struct{} // O(1) exact literal noise lookup (no regex cache thrash)
-	noiseLiterals     []string            // sorted longest-first for boundary-checked compound spans
-	noiseUnanchored   []*regexp.Regexp    // non-literal unanchored regexes for compound spans
-	hasAnyMaskMeta    bool
-	hasPIINoiseProof  bool
-	hasNonEmptyNoise  bool
-	hasRedaction      bool
-	hasReqBodyNoise   bool
-	wholeReqUnclear   bool
-	wholeReqReason    string
-	allowPerPlaceIdx  bool
-	allowDetectorFall bool
-	isLegacyMasked    bool
+	metaMock           *models.Mock // metadata-only shallow stub (0 bodies); nil when unnecessary
+	matcher            *MaskedValueMatcher
+	ncRegexOnly        *util.NoiseChecker // non-nil only when non-literal regex patterns exist
+	remask             MaskedValueRemasker
+	detector           MaskedValueDetector
+	clearJudge         ClearPlaceJudge
+	piiFields          []placePIIEntry
+	piiTruncated       bool
+	noiseExactSet      map[string]struct{} // O(1) exact literal noise lookup (no regex cache thrash)
+	noiseLiterals      []string            // sorted longest-first for boundary-checked compound spans
+	noiseUnanchored    []*regexp.Regexp    // non-literal unanchored regexes for compound spans
+	hasAnyMaskMeta     bool
+	hasPIINoiseProof   bool
+	hasNonEmptyNoise   bool
+	hasRedaction       bool
+	hasReqBodyNoise    bool
+	wholeReqUnclear    bool
+	wholeReqReason     string
+	allowPerPlaceIdx   bool
+	allowNamedPlaceIdx bool
+	allowDetectorFall  bool
+	isLegacyMasked     bool
 }
 
 // NewRequestPlaceMatcher constructs an immutable per-recording place matcher
@@ -252,6 +253,7 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 	}
 
 	md := m.Spec.Metadata
+	piiResponseOnly := false
 	if len(md) > 0 {
 		if hasDroppedRequestUnmasked(md[piiUnmaskedMetadataKey]) {
 			rpm.wholeReqUnclear = true
@@ -261,7 +263,7 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 			rpm.wholeReqReason = "blanked"
 		}
 		rpm.hasPIINoiseProof = strings.TrimSpace(md[PIINoiseMetadataKey]) != ""
-		rpm.piiFields, rpm.piiTruncated = parsePlacePIIFields(md[PIIFieldsMetadataKey])
+		rpm.piiFields, rpm.piiTruncated, piiResponseOnly = parsePlacePIIFields(m.Kind, md[PIIFieldsMetadataKey])
 		rpm.hasRedaction = hasRedactionStamp(md)
 	}
 
@@ -291,14 +293,22 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 		}
 	}
 
-	rpm.isLegacyMasked = IsLegacyMaskedRecording(m)
+	// When keployPIIFields proves every masked PII entry is strictly on the
+	// response side (or an uncompared request header) with no redaction stamp
+	// and no truncation, no compared request place was masked by PII: never
+	// treat clear request fields as legacy-masked or detector-masked.
+	provenAnswerOnlyPII := piiResponseOnly && !rpm.hasRedaction && !rpm.piiTruncated && !rpm.wholeReqUnclear
+	if !provenAnswerOnlyPII {
+		rpm.isLegacyMasked = IsLegacyMaskedRecording(m)
+	}
 
 	// Detector fallback applies on older recordings without Mock.Noise
 	// (v3.13.23 keployPIIFields-only or unnoised keployRedaction) and on
-	// PII-masked recordings without the keployPIINoise proof key. The detector
-	// never excuses clear-text IDs such as customer UUIDs.
-	unaccountedPIIFields := hasPIIMasked && !rpm.hasPIINoiseProof
-	if !rpm.wholeReqUnclear && rpm.hasAnyMaskMeta {
+	// PII-masked recordings without the keployPIINoise proof key (unless every
+	// PII entry is proven response-only). The detector never excuses
+	// clear-text IDs such as customer UUIDs.
+	unaccountedPIIFields := hasPIIMasked && !rpm.hasPIINoiseProof && !provenAnswerOnlyPII
+	if !rpm.wholeReqUnclear && rpm.hasAnyMaskMeta && !provenAnswerOnlyPII {
 		if (!rpm.hasNonEmptyNoise && (hasPIIMasked || rpm.hasRedaction)) || unaccountedPIIFields {
 			rpm.allowDetectorFall = true
 		}
@@ -313,27 +323,53 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 		}
 	}
 
-	// Per-place indexing (allowing both positional value-based indexers and
-	// named-field indexers to mark ONLY masked slots unsafe while keeping clear
-	// sibling IDs O(1)-indexed) is safe when:
-	//   - the recording carries no mask metadata at all (plain or bare stamp), OR
-	//   - the request is neither blanked nor dropped, has no ReqBodyNoise, AND:
-	//     * keployPIINoise proof is present (every PII-masked value is in
-	//       Mock.Noise) with no unnoised keployRedaction, OR
-	//     * keployPIIFields is not truncated ("and more", ellipsis, "a field")
-	//       and Mock.Noise gives 1-to-1 unambiguous kind-compatible literal
-	//       coverage for every keployPIIFields entry (and leaves room for
-	//       keployRedaction when present).
+	// Per-place indexing splits cleanly into two contracts:
+	//   - AllowsPerPlaceIndexing() is sound for ALL callers, including
+	//     positional indexers (bind.N, arg.N, wire indices) that have no field
+	//     names: without keployPIINoise it allows indexing only when the mask
+	//     is proven strictly answer-only/uncompared-header (zero compared
+	//     request places masked), or Mock.Noise unambiguously covers every
+	//     keployPIIFields entry (and never when keployRedaction competes with
+	//     keployPIIFields without keployPIINoise).
+	//   - AllowsNamedPlaceIndexing() is for callers that pass real field names
+	//     (JSON keys, BSON fields, named columns, query/form keys, bin names):
+	//     it additionally allows complete, non-truncated, non-envelope named
+	//     keployPIIFields without keployPIINoise or Mock.Noise (so IsPlaceMasked
+	//     flags named places while clear sibling IDs stay O(1)-indexed).
+	// Truncated, unreadable, bare protocol/envelope/kind-only entries, blanked,
+	// dropped, ReqBodyNoise, and unnoised/mixed keployRedaction without
+	// keployPIINoise fail closed (false) on BOTH methods.
 	if !rpm.hasAnyMaskMeta {
 		rpm.allowPerPlaceIdx = true
+		rpm.allowNamedPlaceIdx = true
 	} else if !rpm.wholeReqUnclear && !rpm.hasReqBodyNoise {
 		if rpm.hasPIINoiseProof {
 			if !rpm.hasRedaction || rpm.hasNonEmptyNoise {
 				rpm.allowPerPlaceIdx = true
+				rpm.allowNamedPlaceIdx = true
 			}
-		} else if rpm.hasNonEmptyNoise && !rpm.piiTruncated {
-			if !hasPIIMasked || piiEntriesCoveredByNoisePatterns(rpm.piiFields, nonEmptyNoise, rpm.hasRedaction) {
+		} else if rpm.hasRedaction {
+			// Secret redaction never writes keployPIIFields. Without
+			// keployPIINoise, allow indexing only when no PII mask competes
+			// for Mock.Noise and Mock.Noise is non-empty.
+			if !hasPIIMasked && !rpm.piiTruncated && rpm.hasNonEmptyNoise {
 				rpm.allowPerPlaceIdx = true
+				rpm.allowNamedPlaceIdx = true
+			}
+		} else if !hasPIIMasked {
+			if !rpm.piiTruncated && rpm.hasNonEmptyNoise {
+				rpm.allowPerPlaceIdx = true
+				rpm.allowNamedPlaceIdx = true
+			}
+		} else if !rpm.piiTruncated {
+			if piiResponseOnly {
+				rpm.allowPerPlaceIdx = true
+				rpm.allowNamedPlaceIdx = true
+			} else if len(rpm.piiFields) > 0 {
+				rpm.allowNamedPlaceIdx = true
+				if rpm.hasNonEmptyNoise && piiEntriesCoveredByNoisePatterns(rpm.piiFields, nonEmptyNoise, false) {
+					rpm.allowPerPlaceIdx = true
+				}
 			}
 		}
 	}
@@ -393,16 +429,30 @@ func (rpm *RequestPlaceMatcher) IsWholeRequestUnclear() bool {
 	return rpm != nil && rpm.wholeReqUnclear
 }
 
-// AllowsPerPlaceIndexing reports whether positional and named-field index
-// builders (ShapeBucketIndex, BodyKeyIndex, repeat-UUID write guards) may
-// safely classify individual places via IsPlaceMasked and keep clear sibling
-// places O(1)-indexed. When false (blanked, dropped, ReqBodyNoise, truncated
-// keployPIIFields without keployPIINoise, or legacy v3.13.23 unnoised/mixed
-// recordings), positional index builders must fail closed for the recording
-// and let the shared batched pass evaluate places; named-field EvalPlace still
-// limits doubt strictly to places named in keployPIIFields.
+// AllowsPerPlaceIndexing reports whether positional and value-based index
+// builders (ShapeBucketIndex on unnamed bind.N/arg.N slots, BodyKeyIndex
+// without field names, repeat-UUID write guards) may safely classify individual
+// places via IsPlaceMasked and keep clear sibling places O(1)-indexed.
+// Returns true for plain/bare-stamp recordings, recordings with keployPIINoise
+// proof (without unnoised keployRedaction), recordings proven answer-only
+// (strictly response-side/uncompared-header keployPIIFields without
+// keployRedaction or truncation), and recordings with unambiguous Mock.Noise
+// coverage. Positional callers must fail closed when false.
 func (rpm *RequestPlaceMatcher) AllowsPerPlaceIndexing() bool {
 	return rpm != nil && rpm.allowPerPlaceIdx
+}
+
+// AllowsNamedPlaceIndexing reports whether named-field index builders (JSON
+// keys, BSON fields, named SQL columns, query/form keys, bin names) that pass
+// real field names to IsPlaceMasked(fieldName, val) may safely index clear
+// sibling places while marking masked places unsafe. In addition to every case
+// where AllowsPerPlaceIndexing() is true, this returns true for recordings
+// without keployPIINoise that carry a complete, non-truncated, non-envelope
+// list of named places in keployPIIFields (and no competing keployRedaction).
+// Truncated, unreadable, bare protocol/envelope/kind-only entries, blanked,
+// dropped, ReqBodyNoise, and mixed/unnoised keployRedaction fail closed (false).
+func (rpm *RequestPlaceMatcher) AllowsNamedPlaceIndexing() bool {
+	return rpm != nil && rpm.allowNamedPlaceIdx
 }
 
 func (rpm *RequestPlaceMatcher) isExactNoiseMatch(val string) bool {
@@ -1157,48 +1207,196 @@ func (rpm *RequestPlaceMatcher) CompareCommandArgsWithJudge(cmdPrefix string, re
 	return rpm.ComparePlacesIntoWithJudge(places, nil, judge)
 }
 
+// isHTTP1SideKind reports whether kind is explicitly HTTP/1.1 ("Http").
+// Only Keploy's HTTP/1.1 recorder writes side-prefixed labels ("response.*"
+// and "request.header.*"); every other kind (and an empty/missing kind) omits
+// side prefixes or writes "<kind>.<jsonPath>", so no answer-only or
+// uncompared-header shortcut may fire for any other kind.
+func isHTTP1SideKind(kind models.Kind) bool {
+	return strings.EqualFold(strings.TrimSpace(string(kind)), string(models.HTTP))
+}
+
+// isResponseSidePlacePath reports whether rawPath begins with an unprefixed
+// "response." label (HTTP/1.1 answer-side proof, checked ONLY when
+// isHTTP1SideKind(m.Kind) is true). Protocol-prefixed labels like
+// "http2.response.email" or "redis.response.email", as well as "resp." / bare
+// "response", are NOT treated as proven answer-only.
+func isResponseSidePlacePath(rawPath string) bool {
+	lp := strings.ToLower(strings.TrimSpace(rawPath))
+	return strings.HasPrefix(lp, "response.") && len(lp) > len("response.")
+}
+
+// isUncomparedHeaderPlacePath reports whether rawPath begins with the
+// unprefixed HTTP/1.1 "request.header.<hdr>" label for an uncompared header
+// (checked ONLY when isHTTP1SideKind(m.Kind) is true).
+func isUncomparedHeaderPlacePath(rawPath string) bool {
+	lp := strings.ToLower(strings.TrimSpace(rawPath))
+	const pfx = "request.header."
+	if !strings.HasPrefix(lp, pfx) {
+		return false
+	}
+	hdr := lp[len(pfx):]
+	if hdr == "" || strings.Contains(hdr, ".") {
+		return false
+	}
+	return !isComparedRequestHeader(hdr)
+}
+
+func isBarePIIKindOnly(token string) bool {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "email", "e-mail", "phone", "ssn", "name", "custom", "card", "pan",
+		"credit_card", "ip", "ipv4", "ipv6", "uuid", "bank_account",
+		"passport", "password", "token", "secret", "address", "dob",
+		"pii", "iban", "cvv", "tin", "tax_id":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBareProtocolOrEnvelopeToken(norm string) bool {
+	switch strings.ToLower(strings.TrimSpace(norm)) {
+	case "", "generic", "redis", "mongo", "mysql", "postgres", "postgresv3",
+		"http", "http2", "grpc", "kafka", "pulsar", "sqs", "memcached",
+		"couchbase", "aerospike", "zk", "zookeeper",
+		"request", "req", "httpreq", "http_req", "http2req", "http2_req",
+		"grpcreq", "grpc_req", "response", "resp", "httpresp", "http_resp",
+		"http2resp", "http2_resp", "grpcresp", "grpc_resp",
+		"body", "payload", "value", "data", "bins", "url", "query", "form",
+		"header", "headers", "metadata", "meta", "params", "param",
+		"args", "arg", "bind", "binds", "fields", "field",
+		"document", "doc", "message", "msg", "key", "keys", "path":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasReadablePlaceFieldName(leaf string) bool {
+	if leaf == "" {
+		return false
+	}
+	if strings.EqualFold(leaf, "a field") || strings.EqualFold(leaf, "unknown") ||
+		strings.EqualFold(leaf, "other") || strings.EqualFold(leaf, "redacted") {
+		return false
+	}
+	for i := 0; i < len(leaf); i++ {
+		c := leaf[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
 // parsePlacePIIFields parses Spec.Metadata[keployPIIFields] into normalized
-// side-agnostic field entries and reports whether any entry was truncated or
-// dropped ("and more", ellipsis, empty path, or generic "a field").
-func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
+// side-agnostic field entries, reports whether any entry was truncated or
+// ambiguous ("and more", ellipsis, empty path, generic "a field", or bare
+// protocol/envelope tokens), and reports whether all entries are proven
+// strictly HTTP/1.1 answer-side / uncompared-header (only when kind is HTTP).
+func parsePlacePIIFields(kind models.Kind, raw string) ([]placePIIEntry, bool, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, false
+		return nil, false, false
 	}
+	isHTTP1 := isHTTP1SideKind(kind)
 	parts := strings.Split(raw, ",")
 	out := make([]placePIIEntry, 0, len(parts))
 	truncated := false
+	respOrUncomparedCount := 0
+	reqOrUnsidedCount := 0
+	count := 0
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
+		count++
 		if strings.EqualFold(p, "and more") {
 			truncated = true
 			continue
 		}
-		kind := "pii"
+		fieldKind := "pii"
 		path := p
+		hasColon := false
 		if k, rest, ok := strings.Cut(p, ":"); ok {
-			kind = strings.TrimSpace(k)
+			hasColon = true
+			fieldKind = strings.TrimSpace(k)
 			path = strings.TrimSpace(rest)
 		}
-		if path == "" || path == "a field" || strings.Contains(path, "...") || strings.Contains(path, "\u2026") {
+		if path == "" ||
+			strings.HasSuffix(path, ".") ||
+			strings.EqualFold(path, "a field") ||
+			strings.EqualFold(path, "unknown") ||
+			strings.EqualFold(path, "other") ||
+			strings.EqualFold(path, "redacted") ||
+			strings.Contains(path, "...") ||
+			strings.Contains(path, "\u2026") ||
+			strings.ContainsAny(path, "*?<> \t\r\n") {
+			truncated = true
+			continue
+		}
+		// Strictly unprefixed response-side entries (response.*) prove the
+		// mask is on the answer side ONLY for HTTP/1.1 recordings; every other
+		// kind (and missing/empty kind) keeps them in piiFields as possible
+		// request JSON keys (e.g. {"response":{"email":...}}).
+		if isHTTP1 && isResponseSidePlacePath(path) {
+			respOrUncomparedCount++
+			continue
+		}
+		// Uncompared request headers (e.g. request.header.authorization) prove
+		// header-only masking ONLY for HTTP/1.1 recordings.
+		if isHTTP1 && isUncomparedHeaderPlacePath(path) {
+			respOrUncomparedCount++
+			norm := normalizePlaceFieldPath(path)
+			leaf := lastPathSegment(norm)
+			if norm != "" && hasReadablePlaceFieldName(leaf) {
+				out = append(out, placePIIEntry{
+					kind: strings.ToLower(fieldKind),
+					path: norm,
+					leaf: leaf,
+				})
+			}
+			continue
+		}
+		reqOrUnsidedCount++
+		if !hasColon && !strings.Contains(path, ".") && isBarePIIKindOnly(path) {
 			truncated = true
 			continue
 		}
 		norm := normalizePlaceFieldPath(path)
-		if norm == "" {
+		leaf := lastPathSegment(norm)
+		if norm == "" || !hasReadablePlaceFieldName(leaf) {
 			truncated = true
 			continue
 		}
+		if isBareProtocolOrEnvelopeToken(norm) {
+			truncated = true
+			// When the label carried an explicit field segment after a
+			// protocol prefix (e.g. "custom: http2.message" or "email: mysql.data"),
+			// keep the entry in piiFields so IsPlaceMasked still recognizes
+			// that common field name while truncated=true keeps both indexing
+			// methods fail-closed.
+			if strings.Contains(path, ".") && !isBareProtocolOrEnvelopeToken(strings.TrimSpace(path)) {
+				out = append(out, placePIIEntry{
+					kind: strings.ToLower(fieldKind),
+					path: norm,
+					leaf: leaf,
+				})
+			}
+			continue
+		}
 		out = append(out, placePIIEntry{
-			kind: strings.ToLower(kind),
+			kind: strings.ToLower(fieldKind),
 			path: norm,
-			leaf: lastPathSegment(norm),
+			leaf: leaf,
 		})
 	}
-	return out, truncated
+	if count == 0 {
+		return nil, true, false
+	}
+	responseOnly := respOrUncomparedCount > 0 && reqOrUnsidedCount == 0 && !truncated
+	return out, truncated, responseOnly
 }
 
 // normalizePlaceFieldPath strips side (request/response) and protocol envelope

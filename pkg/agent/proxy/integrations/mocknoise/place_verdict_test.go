@@ -2,6 +2,7 @@ package mocknoise
 
 import (
 	"fmt"
+	"math/rand"
 	"strings"
 	"sync"
 	"testing"
@@ -493,6 +494,7 @@ func TestRequestPlaceMatcher_AllProtocolsTable(t *testing.T) {
 				Metadata: map[string]string{
 					PIIMetadataKey:       "v1:deadbeef",
 					PIIFieldsMetadataKey: piiField,
+					PIINoiseMetadataKey:  "1",
 				},
 				GenericRequests: []models.Payload{{
 					Message: []models.OutputBinary{{Type: "text", Data: reqBody}},
@@ -1272,6 +1274,7 @@ func TestRequestPlaceMatcher_KeyAndVersionRuleTable(t *testing.T) {
 
 	type ruleRow struct {
 		name              string
+		kind              models.Kind
 		meta              map[string]string
 		noise             []string
 		recEmail          string
@@ -1312,6 +1315,7 @@ func TestRequestPlaceMatcher_KeyAndVersionRuleTable(t *testing.T) {
 		},
 		{
 			name: "without_key_response_side_field_named",
+			kind: models.HTTP,
 			meta: map[string]string{
 				PIIMetadataKey:       "v1:deadbeef",
 				PIIFieldsMetadataKey: "email: response.body.email",
@@ -1319,9 +1323,9 @@ func TestRequestPlaceMatcher_KeyAndVersionRuleTable(t *testing.T) {
 			noise:             []string{`^qwert@example\.com$`},
 			recEmail:          realEmail,
 			wantEmailEqual:    PlaceEqual,
-			wantEmailDiff:     PlaceMasked,
+			wantEmailDiff:     PlaceDifferent,
 			wantCustMasked:    false,
-			wantEmailIsMasked: true,
+			wantEmailIsMasked: false,
 		},
 		{
 			name: "without_key_ambiguous_side_no_noise",
@@ -1380,6 +1384,9 @@ func TestRequestPlaceMatcher_KeyAndVersionRuleTable(t *testing.T) {
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
 			m := mkPlaceTestMock("rule-"+row.name, row.meta, row.noise, nil, recCust, row.recEmail)
+			if row.kind != "" {
+				m.Kind = row.kind
+			}
 			rpm := NewRequestPlaceMatcher(m)
 
 			if got := rpm.IsPlaceMasked("customer", recCust); got != row.wantCustMasked {
@@ -2141,4 +2148,895 @@ func TestDecideMaskedRequestCandidates_SixRowContractAndStartup3000(t *testing.T
 				servedOwn, refused, ownTotal, totalCallers-ownTotal)
 		}
 	})
+}
+
+func allowsNamedIndexingCheck(rpm *RequestPlaceMatcher) (bool, bool) {
+	type namedIndexer interface {
+		AllowsNamedPlaceIndexing() bool
+	}
+	ni, ok := any(rpm).(namedIndexer)
+	if !ok {
+		return false, false
+	}
+	return ni.AllowsNamedPlaceIndexing(), true
+}
+
+func TestRequestPlaceMatcher_AllowsIndexing_SplitNamedAndPositional_B1ToB4(t *testing.T) {
+	t.Run("B1_bare_protocol_envelope_and_kind_only_refuse_both", func(t *testing.T) {
+		badFields := []struct {
+			name   string
+			fields string
+			noise  []string
+		}{
+			{"bare_generic", "email: generic", nil},
+			{"bare_redis", "email: redis", nil},
+			{"bare_grpc", "email: grpc", nil},
+			{"bare_postgresv3", "email: postgresv3", nil},
+			{"bare_mysql", "email: mysql", nil},
+			{"bare_mongo", "email: mongo", nil},
+			{"bare_request_body", "email: request.body", nil},
+			{"bare_request_url", "email: request.url", nil},
+			{"bare_request_header", "email: request.header", nil},
+			{"bare_request_body_dot", "email: request.body.", nil},
+			{"bare_kind_email", "email", nil},
+			{"bare_kind_phone", "phone", nil},
+			{"bare_kind_ssn", "ssn", nil},
+			{"bare_kind_name", "name", nil},
+			{"bare_kind_custom", "custom", nil},
+			{"bare_kind_with_noise", "email", []string{`^zqxkw@example\.com$`}},
+			{"truncated_and_more", "email: mongo.email, and more", []string{`^zqxkw@example\.com$`}},
+			{"response_plus_and_more", "email: response.email, and more", []string{`^zqxkw@example\.com$`}},
+			{"ellipsis_ascii", "email: ...deep.email", []string{`^zqxkw@example\.com$`}},
+			{"ellipsis_unicode", "email: \u2026deep.email", []string{`^zqxkw@example\.com$`}},
+			{"generic_a_field", "email: a field", []string{`^zqxkw@example\.com$`}},
+			{"wildcard_path", "email: body.*", nil},
+			{"positional_only", "email: [0]", nil},
+			{"comma_only_with_noise", ", ,", []string{`^zqxkw@example\.com$`}},
+			{"empty_path", "email: ", nil},
+			{"unknown_path", "email: unknown", nil},
+			{"whitespace_path", "email: some field name", nil},
+		}
+		for _, tc := range badFields {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("b1-"+tc.name, map[string]string{
+					PIIMetadataKey:       "v1:deadbeef",
+					PIIFieldsMetadataKey: tc.fields,
+				}, tc.noise, nil, "cust-1001", "zqxkw@example.com")
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s (%q): AllowsPerPlaceIndexing()=true, want false", tc.name, tc.fields)
+				}
+				named, hasMethod := allowsNamedIndexingCheck(rpm)
+				if !hasMethod {
+					t.Fatalf("RequestPlaceMatcher missing AllowsNamedPlaceIndexing()")
+				}
+				if named {
+					t.Fatalf("%s (%q): AllowsNamedPlaceIndexing()=true, want false", tc.name, tc.fields)
+				}
+			})
+		}
+	})
+
+	t.Run("B2_redaction_plus_pii_without_pii_noise_key_refuses_both", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			meta  map[string]string
+			noise []string
+		}{
+			{
+				name: "redaction_and_named_pii_with_pii_only_noise",
+				meta: map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: "email: mongo.email",
+					RedactionMetadataKey: "v1",
+				},
+				noise: []string{`^zqxkw@example\.com$`},
+			},
+			{
+				name: "redaction_and_named_pii_with_two_noise_entries_no_key",
+				meta: map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: "email: mongo.email",
+					RedactionMetadataKey: "v1",
+				},
+				noise: []string{`^zqxkw@example\.com$`, `^resp-secret-tok-999$`},
+			},
+			{
+				name: "redaction_and_response_pii_with_pii_only_noise",
+				meta: map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: "email: response.email",
+					RedactionMetadataKey: "v1",
+				},
+				noise: []string{`^zqxkw@example\.com$`},
+			},
+			{
+				name: "unnoised_redaction_only",
+				meta: map[string]string{
+					RedactionMetadataKey: "v1",
+				},
+				noise: nil,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("b2-"+tc.name, tc.meta, tc.noise, nil, "cust-1001", "zqxkw@example.com")
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: AllowsPerPlaceIndexing()=true, want false", tc.name)
+				}
+				named, hasMethod := allowsNamedIndexingCheck(rpm)
+				if !hasMethod {
+					t.Fatalf("RequestPlaceMatcher missing AllowsNamedPlaceIndexing()")
+				}
+				if named {
+					t.Fatalf("%s: AllowsNamedPlaceIndexing()=true, want false", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("B3_answer_only_keeps_clear_request_fields_strict", func(t *testing.T) {
+		prevDet := registeredDetector.Load()
+		RegisterMaskedValueDetector(func(_ *models.Mock, _, recVal, _ string) (string, bool) {
+			if strings.Contains(recVal, "@") {
+				return "email", true
+			}
+			return "", false
+		})
+		defer func() {
+			if prevDet == nil {
+				RegisterMaskedValueDetector(nil)
+			} else {
+				RegisterMaskedValueDetector(*prevDet)
+			}
+		}()
+
+		answerOnlyCases := []struct {
+			name   string
+			fields string
+			noise  []string
+		}{
+			{"response_email_no_noise", "email: response.email", nil},
+			{"response_body_email_with_resp_noise", "email: response.body.email", []string{`^fake-resp@example\.invalid$`}},
+			{"response_body_multiple_fields", "email: response.body.email, phone: response.body.phone", nil},
+			{"response_envelope_only", "email: response.body", nil},
+		}
+		for _, tc := range answerOnlyCases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("b3-"+tc.name, map[string]string{
+					PIIMetadataKey:       "v1:deadbeef",
+					PIIFieldsMetadataKey: tc.fields,
+				}, tc.noise, nil, "cust-1001", "alice@acme.com")
+				m.Kind = models.HTTP
+				rpm := NewRequestPlaceMatcher(m)
+				if !rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: expected AllowsPerPlaceIndexing()=true for proven answer-only mask", tc.name)
+				}
+				named, hasMethod := allowsNamedIndexingCheck(rpm)
+				if !hasMethod || !named {
+					t.Fatalf("%s: expected AllowsNamedPlaceIndexing()=true (hasMethod=%v named=%v)", tc.name, hasMethod, named)
+				}
+				if rpm.IsPlaceMasked("email", "alice@acme.com") {
+					t.Fatalf("%s: clear request email must NOT be marked masked when only response was masked", tc.name)
+				}
+				if rpm.IsPlaceMasked("customer_id", "cust-1001") {
+					t.Fatalf("%s: clear request customer_id must NOT be marked masked", tc.name)
+				}
+				evDiff := rpm.EvalPlace("email", "alice@acme.com", "bob@acme.com")
+				if evDiff.Verdict != PlaceDifferent {
+					t.Fatalf("%s: clear request email diff must return PlaceDifferent, got %+v", tc.name, evDiff)
+				}
+				evEq := rpm.EvalPlace("email", "alice@acme.com", "alice@acme.com")
+				if evEq.Verdict != PlaceEqual {
+					t.Fatalf("%s: clear request email equal must return PlaceEqual, got %+v", tc.name, evEq)
+				}
+			})
+		}
+
+		// Protocol-prefixed "<proto>.response.<field>" / "<proto>.resp.<field>"
+		// labels are emitted for request JSON keys named "response"/"resp" on
+		// non-HTTP/1 protocols: they MUST NOT be declared answer-only.
+		protoResponseKeyCases := []struct {
+			name      string
+			fields    string
+			placePath string
+			recVal    string
+			liveVal   string
+		}{
+			{"http2_response_email", "email: http2.response.email", "response.email", "fake-a@example.invalid", "real-a@corp.org"},
+			{"redis_response_user_email", "email: redis.response.user.email", "response.user.email", "fake-b@example.invalid", "real-b@corp.org"},
+			{"kafka_resp_phone", "phone: kafka.resp.phone", "resp.phone", "555-019-8841", "555-019-1234"},
+		}
+		for _, tc := range protoResponseKeyCases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("b3-proto-"+tc.name, map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: tc.fields,
+				}, nil, nil, "cust-1001", tc.recVal)
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: positional AllowsPerPlaceIndexing() must stay false without Noise coverage", tc.name)
+				}
+				named, hasMethod := allowsNamedIndexingCheck(rpm)
+				if !hasMethod || !named {
+					t.Fatalf("%s: named-place AllowsNamedPlaceIndexing() must be true (hasMethod=%v named=%v)", tc.name, hasMethod, named)
+				}
+				if !rpm.IsPlaceMasked(tc.placePath, tc.recVal) {
+					t.Fatalf("%s: request place %q must be masked (not declared answer-only)", tc.name, tc.placePath)
+				}
+				if ev := rpm.EvalPlace(tc.placePath, tc.recVal, tc.liveVal); ev.Verdict != PlaceMasked {
+					t.Fatalf("%s: changed value on %q must return PlaceMasked, got %+v", tc.name, tc.placePath, ev)
+				}
+				if evClear := rpm.EvalPlace("customer_id", "cust-1001", "cust-2002"); evClear.Verdict != PlaceDifferent {
+					t.Fatalf("%s: clear sibling mismatch must stay PlaceDifferent, got %+v", tc.name, evClear)
+				}
+			})
+		}
+
+		// Protocol-prefixed common-word fields (e.g. "custom: http2.message",
+		// "email: mysql.data") stay fail-closed on BOTH indexing methods while
+		// still keeping the entry in piiFields so IsPlaceMasked recognizes them.
+		for _, tc := range []struct {
+			name   string
+			fields string
+			place  string
+		}{
+			{"http2_message_kept_for_place_match", "custom: http2.message", "message"},
+			{"mysql_data_kept_for_place_match", "email: mysql.data", "data"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("fa3-"+tc.name, map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: tc.fields,
+				}, nil, nil, "cust-1001", "opaque-fake-val")
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: expected AllowsPerPlaceIndexing()=false", tc.name)
+				}
+				if named, _ := allowsNamedIndexingCheck(rpm); named {
+					t.Fatalf("%s: expected AllowsNamedPlaceIndexing()=false", tc.name)
+				}
+				if !rpm.IsPlaceMasked(tc.place, "opaque-fake-val") {
+					t.Fatalf("%s: expected IsPlaceMasked(%q)=true", tc.name, tc.place)
+				}
+			})
+		}
+	})
+
+	t.Run("B4_positional_v31323_stays_out_while_named_indexer_allows_clear_siblings", func(t *testing.T) {
+		namedOnlyCases := []struct {
+			name   string
+			fields string
+			noise  []string
+			maskK  string
+		}{
+			{"v31323_name_no_noise", "name: postgresv3.full_name", nil, "full_name"},
+			{"v31323_email_no_noise", "email: mongo.email", nil, "email"},
+			{"multi_kinds_with_non_email_noise", "phone: sqs.phone, name: sqs.full_name, custom: sqs.merchant_name", []string{`^redacted-val$`}, "phone"},
+		}
+		for _, tc := range namedOnlyCases {
+			t.Run(tc.name, func(t *testing.T) {
+				m := mkPlaceTestMock("b4-"+tc.name, map[string]string{
+					PIIMetadataKey:       "v1:legacy",
+					PIIFieldsMetadataKey: tc.fields,
+				}, tc.noise, nil, "cust-1001", "Jane Fake")
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: positional AllowsPerPlaceIndexing() must stay false without Noise coverage", tc.name)
+				}
+				named, hasMethod := allowsNamedIndexingCheck(rpm)
+				if !hasMethod || !named {
+					t.Fatalf("%s: named-place AllowsNamedPlaceIndexing() must be true (hasMethod=%v named=%v)", tc.name, hasMethod, named)
+				}
+				if rpm.IsPlaceMasked("customer_id", "cust-1001") {
+					t.Fatalf("%s: clear sibling customer_id must stay unmasked", tc.name)
+				}
+				if !rpm.IsPlaceMasked(tc.maskK, "Jane Fake") {
+					t.Fatalf("%s: named masked field %q must be flagged masked", tc.name, tc.maskK)
+				}
+			})
+		}
+	})
+}
+
+// TestRequestPlaceMatcher_RandomGenerator_IndexVsFullComparisonZeroDiffs
+// generates 1,000+ randomized recordings with masks at every place across all
+// metadata styles and verifies that whenever AllowsNamedPlaceIndexing() or
+// AllowsPerPlaceIndexing() returns true, the index's per-slot accept/reject
+// verdict has ZERO differences against full ComparePlaces (and never exposes
+// an uncovered masked place as a clear indexed slot).
+func TestRequestPlaceMatcher_RandomGenerator_IndexVsFullComparisonZeroDiffs(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261229))
+	fieldNames := []string{"customer_id", "email", "phone", "full_name", "tenant_id", "user.handle"}
+	fakeEmails := []string{"zqxkw@example.invalid", "mnbvc@example.invalid", "plmok@example.invalid"}
+	fakePhones := []string{"555-019-8841", "555-019-7732", "555-019-6623"}
+	fakeNames := []string{"Zed Masked", "Qux Redacted", "Vex Alias"}
+	badEntries := []string{
+		"email: generic", "email: redis", "email: grpc", "email: postgresv3",
+		"email: mysql", "email: request.body", "email: request.url", "email: request.header",
+		"email", "phone", "email: mongo.email, and more", "email: response.email, and more",
+		"email: ...deep.email", "email: \u2026deep.email", "email: a field",
+		"email: body.*", "email: [0]", "email: unknown", ", ,",
+	}
+
+	// simulateIndexAccepts models a ShapeBucketIndex / BodyKeyIndex: every
+	// non-masked slot (IsPlaceMasked == false) is indexed and requires exact
+	// equality; masked slots are skipped by the index and verified by
+	// ComparePlaces on the narrowed candidate.
+	simulateIndexMatches := func(rpm *RequestPlaceMatcher, places []RequestPlace) bool {
+		for _, p := range places {
+			if rpm.IsPlaceMasked(p.Path, p.Recorded) {
+				continue
+			}
+			if p.Recorded != p.Live {
+				return false
+			}
+		}
+		sum := rpm.ComparePlaces(places)
+		return !sum.HasClearMismatch && (sum.HasClearDecision || sum.AllMaskedOrEmpty)
+	}
+
+	fullMatches := func(rpm *RequestPlaceMatcher, places []RequestPlace) bool {
+		sum := rpm.ComparePlaces(places)
+		return !sum.HasClearMismatch && (sum.HasClearDecision || sum.AllMaskedOrEmpty)
+	}
+
+	const iterations = 1200
+	checkedNamed := 0
+	checkedPositional := 0
+	for iter := 0; iter < iterations; iter++ {
+		numSlots := 2 + rng.Intn(4) // 2..5 slots
+		perm := rng.Perm(len(fieldNames))[:numSlots]
+		recVals := make([]string, numSlots)
+		names := make([]string, numSlots)
+		for i := 0; i < numSlots; i++ {
+			names[i] = fieldNames[perm[i]]
+			recVals[i] = fmt.Sprintf("clear-%d-%d", iter, i)
+		}
+		maskSlot := rng.Intn(numSlots)
+		maskField := names[maskSlot]
+		mode := iter % 11
+
+		meta := map[string]string{}
+		var noise []string
+		var reqBodyNoise map[string][]string
+		hasActualReqMask := false
+		compoundMask := false
+
+		switch mode {
+		case 0: // Plain or bare keployPII stamp
+			if rng.Intn(2) == 0 {
+				meta[PIIMetadataKey] = "v1:deadbeef"
+			}
+		case 1: // Modern keployPIINoise=1 with exact Noise (with or without "and more")
+			hasActualReqMask = true
+			fk := fakeEmails[rng.Intn(len(fakeEmails))]
+			recVals[maskSlot] = fk
+			meta[PIIMetadataKey] = "v1:deadbeef"
+			meta[PIINoiseMetadataKey] = "1"
+			meta[PIIFieldsMetadataKey] = "email: mongo." + maskField
+			if rng.Intn(2) == 0 {
+				meta[PIIFieldsMetadataKey] += ", and more"
+			}
+			noise = []string{"^" + strings.ReplaceAll(fk, ".", `\.`) + "$"}
+		case 2: // Modern keployPIINoise=1 with compound masked value
+			hasActualReqMask = true
+			compoundMask = true
+			fk := fakeEmails[rng.Intn(len(fakeEmails))]
+			recVals[maskSlot] = "user:" + fk + ":v1"
+			meta[PIIMetadataKey] = "v1:deadbeef"
+			meta[PIINoiseMetadataKey] = "1"
+			meta[PIIFieldsMetadataKey] = "email: request.body." + maskField
+			noise = []string{"^" + strings.ReplaceAll(fk, ".", `\.`) + "$"}
+		case 3: // v3.13.25 email with 1-to-1 Noise (no keployPIINoise)
+			hasActualReqMask = true
+			fk := fakeEmails[rng.Intn(len(fakeEmails))]
+			recVals[maskSlot] = fk
+			meta[PIIMetadataKey] = "v1:deadbeef"
+			meta[PIIFieldsMetadataKey] = "email: mysql." + maskField
+			noise = []string{"^" + strings.ReplaceAll(fk, ".", `\.`) + "$"}
+		case 4: // Named non-email / unnoised complete keployPIIFields (no keployPIINoise)
+			hasActualReqMask = true
+			kind := "name"
+			fk := fakeNames[rng.Intn(len(fakeNames))]
+			if rng.Intn(2) == 0 {
+				kind = "phone"
+				fk = fakePhones[rng.Intn(len(fakePhones))]
+			}
+			recVals[maskSlot] = fk
+			meta[PIIMetadataKey] = "v1:legacy"
+			meta[PIIFieldsMetadataKey] = kind + ": mongo." + maskField
+		case 5: // Proven HTTP/1.1 answer-only mask (kind==Http + unprefixed response.*) while request has same field name with clear real value!
+			recVals[maskSlot] = "real-" + fmt.Sprintf("%d", iter) + "@acme.com"
+			meta[PIIMetadataKey] = "v1:deadbeef"
+			if rng.Intn(2) == 0 {
+				meta[PIIFieldsMetadataKey] = "email: response.body." + maskField
+			} else {
+				meta[PIIFieldsMetadataKey] = "email: response." + maskField
+			}
+			if rng.Intn(2) == 0 {
+				noise = []string{`^resp-only-fake@example\.invalid$`}
+			}
+		case 6: // B1: bare protocol / envelope / kind-only / truncated / unreadable -> MUST refuse BOTH
+			hasActualReqMask = true
+			recVals[maskSlot] = fakeEmails[rng.Intn(len(fakeEmails))]
+			meta[PIIMetadataKey] = "v1:legacy"
+			meta[PIIFieldsMetadataKey] = badEntries[rng.Intn(len(badEntries))]
+		case 7: // B2: keployRedaction + keployPIIFields + PII-only Noise (no keployPIINoise) -> MUST refuse BOTH
+			hasActualReqMask = true
+			fk := fakeEmails[rng.Intn(len(fakeEmails))]
+			recVals[maskSlot] = fk
+			meta[PIIMetadataKey] = "v1:legacy"
+			meta[PIIFieldsMetadataKey] = "email: mongo." + maskField
+			meta[RedactionMetadataKey] = "v1"
+			noise = []string{"^" + strings.ReplaceAll(fk, ".", `\.`) + "$"}
+		case 8: // Whole-request unclear (blanked / dropped / ReqBodyNoise) -> MUST refuse BOTH
+			hasActualReqMask = true
+			switch rng.Intn(3) {
+			case 0:
+				meta[PIIMetadataKey] = PIIBlankedStamp
+			case 1:
+				meta[PIIMetadataKey] = "v1:deadbeef"
+				meta[piiUnmaskedMetadataKey] = "body-unreadable-dropped"
+			default:
+				meta[PIIMetadataKey] = "v1:deadbeef"
+				meta[PIIFieldsMetadataKey] = "email: mongo." + maskField
+				reqBodyNoise = map[string][]string{"body." + maskField: {}}
+			}
+		case 9: // Secret-only keployRedaction with Noise (no PII)
+			hasActualReqMask = true
+			fk := "tok-redacted-999111"
+			recVals[maskSlot] = fk
+			meta[RedactionMetadataKey] = "v1"
+			noise = []string{"^" + fk + "$"}
+		case 10: // Non-HTTP/1.1 bare "response.<field>" OR protocol-prefixed "<proto>.response.<field>" request JSON key -> MUST stay masked on request, positional=false, named=true
+			hasActualReqMask = true
+			fk := fakeEmails[rng.Intn(len(fakeEmails))]
+			recVals[maskSlot] = fk
+			protoPrefixes := []string{"http2", "grpc", "redis", "kafka", "mongo", "mysql", "postgresv3", "pulsar", "sqs", "generic"}
+			pfx := protoPrefixes[rng.Intn(len(protoPrefixes))]
+			switch rng.Intn(3) {
+			case 0:
+				names[maskSlot] = "response." + maskField
+				meta[PIIFieldsMetadataKey] = "email: " + pfx + ".response." + maskField
+			case 1:
+				names[maskSlot] = "resp." + maskField
+				meta[PIIFieldsMetadataKey] = "email: " + pfx + ".resp." + maskField
+			default:
+				// Bare response.<field> on a non-HTTP/1.1 (MySQL) mock must NOT take the HTTP/1.1 shortcut.
+				names[maskSlot] = "response." + maskField
+				meta[PIIFieldsMetadataKey] = "email: response." + maskField
+			}
+			meta[PIIMetadataKey] = "v1:legacy"
+		}
+
+		m := mkPlaceTestMock(fmt.Sprintf("rnd-%d", iter), meta, noise, reqBodyNoise, recVals[0], recVals[maskSlot])
+		if mode == 5 {
+			m.Kind = models.HTTP
+		}
+		rpm := NewRequestPlaceMatcher(m)
+		allowPos := rpm.AllowsPerPlaceIndexing()
+		allowNamed, hasNamed := allowsNamedIndexingCheck(rpm)
+		if !hasNamed {
+			t.Fatalf("iter %d: RequestPlaceMatcher missing AllowsNamedPlaceIndexing()", iter)
+		}
+
+		// Modes 6, 7, 8 MUST fail closed on BOTH positional and named indexers.
+		if mode == 6 || mode == 7 || mode == 8 {
+			if allowPos || allowNamed {
+				t.Fatalf("iter %d mode %d (meta=%v): must fail closed, got pos=%v named=%v", iter, mode, meta, allowPos, allowNamed)
+			}
+			continue
+		}
+		// Mode 10 (protocol-prefixed "<proto>.response.<field>" without Noise)
+		// MUST keep positional indexing off and named indexing on.
+		if mode == 10 {
+			if allowPos || !allowNamed {
+				t.Fatalf("iter %d mode 10 (meta=%v): want pos=false named=true, got pos=%v named=%v", iter, meta, allowPos, allowNamed)
+			}
+		}
+
+		// Build 3 live probes: (a) own call (masked slot changed if masked),
+		// (b) foreign call (a clear slot changed), (c) masked-slot-changed on
+		// answer-only (must be REJECTED because request slot is clear!).
+		clearSlot := (maskSlot + 1) % numSlots
+		buildPlaces := func(positional bool, mutateSlot int, newVal string) []RequestPlace {
+			ps := make([]RequestPlace, numSlots)
+			for i := 0; i < numSlots; i++ {
+				path := names[i]
+				if positional {
+					path = fmt.Sprintf("bind.%d", i)
+				}
+				lv := recVals[i]
+				if i == mutateSlot {
+					lv = newVal
+				}
+				ps[i] = RequestPlace{Path: path, Recorded: recVals[i], Live: lv}
+			}
+			return ps
+		}
+
+		liveMaskedVal := "live-other@corp.org"
+		if compoundMask {
+			liveMaskedVal = "user:live-other@corp.org:v1"
+		}
+		liveForeignVal := fmt.Sprintf("foreign-cust-%d", iter)
+
+		if allowNamed {
+			checkedNamed++
+			if hasActualReqMask && !rpm.IsPlaceMasked(names[maskSlot], recVals[maskSlot]) {
+				t.Fatalf("iter %d mode %d: AllowsNamedPlaceIndexing=true but IsPlaceMasked(%q, %q)=false!",
+					iter, mode, names[maskSlot], recVals[maskSlot])
+			}
+			if rpm.IsPlaceMasked(names[clearSlot], recVals[clearSlot]) {
+				t.Fatalf("iter %d mode %d: clear slot %q falsely marked masked!", iter, mode, names[clearSlot])
+			}
+			probes := []struct {
+				label     string
+				places    []RequestPlace
+				wantMatch bool
+			}{
+				{"mask_slot_changed", buildPlaces(false, maskSlot, liveMaskedVal), hasActualReqMask},
+				{"clear_slot_changed", buildPlaces(false, clearSlot, liveForeignVal), false},
+				{"exact_same", buildPlaces(false, -1, ""), true},
+			}
+			for _, pr := range probes {
+				gotIdx := simulateIndexMatches(rpm, pr.places)
+				gotFull := fullMatches(rpm, pr.places)
+				if gotIdx != gotFull || gotIdx != pr.wantMatch {
+					t.Fatalf("iter %d mode %d NAMED %s: index=%v full=%v want=%v (meta=%v places=%+v)",
+						iter, mode, pr.label, gotIdx, gotFull, pr.wantMatch, meta, pr.places)
+				}
+			}
+		}
+
+		if allowPos {
+			checkedPositional++
+			if hasActualReqMask && !rpm.IsPlaceMasked(fmt.Sprintf("bind.%d", maskSlot), recVals[maskSlot]) {
+				t.Fatalf("iter %d mode %d: AllowsPerPlaceIndexing=true but positional IsPlaceMasked(bind.%d, %q)=false!",
+					iter, mode, maskSlot, recVals[maskSlot])
+			}
+			probes := []struct {
+				label     string
+				places    []RequestPlace
+				wantMatch bool
+			}{
+				{"mask_slot_changed", buildPlaces(true, maskSlot, liveMaskedVal), hasActualReqMask},
+				{"clear_slot_changed", buildPlaces(true, clearSlot, liveForeignVal), false},
+				{"exact_same", buildPlaces(true, -1, ""), true},
+			}
+			for _, pr := range probes {
+				gotIdx := simulateIndexMatches(rpm, pr.places)
+				gotFull := fullMatches(rpm, pr.places)
+				if gotIdx != gotFull || gotIdx != pr.wantMatch {
+					t.Fatalf("iter %d mode %d POSITIONAL %s: index=%v full=%v want=%v (meta=%v places=%+v)",
+						iter, mode, pr.label, gotIdx, gotFull, pr.wantMatch, meta, pr.places)
+				}
+			}
+		}
+	}
+	if checkedNamed < 500 || checkedPositional < 400 {
+		t.Fatalf("insufficient coverage: checkedNamed=%d checkedPositional=%d", checkedNamed, checkedPositional)
+	}
+}
+
+// TestRequestPlaceMatcher_ProtocolPrefixedResponseKey_AllKinds verifies that
+// across every protocol kind, a masked request JSON body containing a
+// "response" or "resp" object (recorded as "<kind>.response.email" or
+// "<kind>.resp.email" without keployPIINoise) is NEVER declared answer-only:
+// positional indexing stays off, IsPlaceMasked and EvalPlace treat the place
+// as masked (serving changed live values for the same customer), and clear
+// sibling customer IDs stay strictly enforced.
+func TestRequestPlaceMatcher_ProtocolPrefixedResponseKey_AllKinds(t *testing.T) {
+	const (
+		recCust     = "cust-1001"
+		foreignCust = "cust-9999"
+		fakeEmail   = "zqxkw@example.invalid"
+		liveEmail   = "alice@corp.org"
+	)
+	recBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, recCust, fakeEmail)
+	liveOwnBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, recCust, liveEmail)
+	liveForeignBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, foreignCust, liveEmail)
+
+	rows := []struct {
+		name   string
+		kind   models.Kind
+		prefix string
+	}{
+		{"HTTP2", models.HTTP2, "http2"},
+		{"gRPC", models.GRPC_EXPORT, "grpc"},
+		{"Redis", models.Kind("Redis"), "redis"},
+		{"Kafka", models.Kind("Kafka"), "kafka"},
+		{"MongoDB", models.Mongo, "mongo"},
+		{"MySQL", models.MySQL, "mysql"},
+		{"PostgreSQL", models.PostgresV2, "postgres"},
+		{"PostgreSQLv3", models.PostgresV2, "postgresv3"},
+		{"Pulsar", models.Kind("Pulsar"), "pulsar"},
+		{"SQS", models.Kind("SQS"), "sqs"},
+		{"Generic", models.GENERIC, "generic"},
+		{"Memcached", models.Kind("Memcached"), "memcached"},
+		{"Couchbase", models.Kind("Couchbase"), "couchbase"},
+		{"Aerospike", models.Kind("Aerospike"), "aerospike"},
+		{"ZooKeeper_zk", models.Kind("ZooKeeper"), "zk"},
+		{"ZooKeeper_full", models.Kind("ZooKeeper"), "zookeeper"},
+	}
+
+	for _, row := range rows {
+		for _, subKey := range []string{"response", "resp"} {
+			subName := row.name + "_" + subKey
+			t.Run(subName, func(t *testing.T) {
+				bodyRec := strings.Replace(recBody, `"response":`, `"`+subKey+`":`, 1)
+				bodyOwn := strings.Replace(liveOwnBody, `"response":`, `"`+subKey+`":`, 1)
+				bodyForeign := strings.Replace(liveForeignBody, `"response":`, `"`+subKey+`":`, 1)
+
+				m := &models.Mock{
+					Kind: row.kind,
+					Name: "rec-" + subName,
+					Spec: models.MockSpec{
+						Metadata: map[string]string{
+							PIIMetadataKey:       "v1:legacy",
+							PIIFieldsMetadataKey: "email: " + row.prefix + "." + subKey + ".email",
+						},
+						GenericRequests: []models.Payload{{
+							Message: []models.OutputBinary{{Type: "text", Data: bodyRec}},
+						}},
+					},
+				}
+				rpm := NewRequestPlaceMatcher(m)
+				if rpm.AllowsPerPlaceIndexing() {
+					t.Fatalf("%s: positional AllowsPerPlaceIndexing() must be false for %s.%s.email", subName, row.prefix, subKey)
+				}
+				placePath := subKey + ".email"
+				if !rpm.IsPlaceMasked(placePath, fakeEmail) {
+					t.Fatalf("%s: IsPlaceMasked(%q) must be true", subName, placePath)
+				}
+				if ev := rpm.EvalPlace(placePath, fakeEmail, liveEmail); ev.Verdict != PlaceMasked {
+					t.Fatalf("%s: EvalPlace(%q) got %+v, want PlaceMasked", subName, placePath, ev)
+				}
+				sumOwn := rpm.ComparePlaces([]RequestPlace{{
+					Path:       "body",
+					Recorded:   bodyRec,
+					Live:       bodyOwn,
+					ExpandJSON: true,
+				}})
+				if sumOwn.HasClearMismatch || !sumOwn.HasClearDecision || sumOwn.MaskedCount == 0 {
+					t.Fatalf("%s: own call with changed %s.email must match, got %+v", subName, subKey, sumOwn)
+				}
+				sumForeign := rpm.ComparePlaces([]RequestPlace{{
+					Path:       "body",
+					Recorded:   bodyRec,
+					Live:       bodyForeign,
+					ExpandJSON: true,
+				}})
+				if !sumForeign.HasClearMismatch || sumForeign.HasClearDecision {
+					t.Fatalf("%s: foreign customer must mismatch, got %+v", subName, sumForeign)
+				}
+			})
+		}
+	}
+}
+
+// TestRequestPlaceMatcher_ProtocolPrefixedUncomparedHeader_NotAnswerOnly
+// verifies that protocol-prefixed "<kind>.request.header.<hdr>" labels (which
+// non-HTTP/1 recorders emit for request JSON bodies containing a "request"
+// object) are NEVER treated as uncompared HTTP/1 headers: positional indexing
+// stays false, the detector/legacy safety net stays enabled, and changed live
+// values evaluate to PlaceMasked, while unprefixed HTTP/1
+// "request.header.authorization" still qualifies as an uncompared header.
+func TestRequestPlaceMatcher_ProtocolPrefixedUncomparedHeader_NotAnswerOnly(t *testing.T) {
+	prevDet := registeredDetector.Load()
+	RegisterMaskedValueDetector(func(_ *models.Mock, _, recVal, _ string) (string, bool) {
+		if strings.Contains(recVal, "@example.invalid") {
+			return "email", true
+		}
+		return "", false
+	})
+	defer func() {
+		if prevDet == nil {
+			RegisterMaskedValueDetector(nil)
+		} else {
+			RegisterMaskedValueDetector(*prevDet)
+		}
+	}()
+
+	const (
+		fakeEmail = "fake-hdr@example.invalid"
+		liveEmail = "real@acme.com"
+	)
+
+	for _, tc := range []struct {
+		name   string
+		kind   models.Kind
+		fields string
+		path   string
+	}{
+		{"redis_request_header_authorization", models.Kind("Redis"), "email: redis.request.header.authorization", "request.header.authorization"},
+		{"http2_request_header_authorization", models.HTTP2, "email: http2.request.header.authorization", "request.header.authorization"},
+		{"kafka_request_header_user_agent", models.Kind("Kafka"), "email: kafka.request.header.user-agent", "request.header.user-agent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &models.Mock{
+				Kind: tc.kind,
+				Name: "rec-" + tc.name,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:legacy",
+						PIIFieldsMetadataKey: tc.fields,
+					},
+				},
+			}
+			rpm := NewRequestPlaceMatcher(m)
+			if rpm.AllowsPerPlaceIndexing() {
+				t.Fatalf("%s: positional AllowsPerPlaceIndexing() must be false", tc.name)
+			}
+			if ev := rpm.EvalPlace(tc.path, fakeEmail, liveEmail); ev.Verdict != PlaceMasked {
+				t.Fatalf("%s: EvalPlace(%q) got %+v, want PlaceMasked", tc.name, tc.path, ev)
+			}
+			// Positional fallback detector must remain active (not disabled as answer-only).
+			if evPos := rpm.EvalPlace("arg.1", fakeEmail, liveEmail); evPos.Verdict != PlaceMasked {
+				t.Fatalf("%s: positional EvalPlace(arg.1) got %+v, want PlaceMasked via detector", tc.name, evPos)
+			}
+		})
+	}
+
+	// Positive control: unprefixed HTTP/1.1 "request.header.authorization" with
+	// Kind==models.HTTP stays an uncompared header (body fields remain strict clear).
+	t.Run("http1_unprefixed_request_header_authorization", func(t *testing.T) {
+		m := mkPlaceTestMock("http1-hdr-auth", map[string]string{
+			PIIMetadataKey:       "v1:legacy",
+			PIIFieldsMetadataKey: "email: request.header.authorization",
+		}, nil, nil, "cust-1001", "alice@acme.com")
+		m.Kind = models.HTTP
+		rpm := NewRequestPlaceMatcher(m)
+		if !rpm.AllowsPerPlaceIndexing() {
+			t.Fatalf("unprefixed HTTP/1.1 request.header.authorization should allow per-place indexing")
+		}
+		if ev := rpm.EvalPlace("email", "alice@acme.com", "bob@acme.com"); ev.Verdict != PlaceDifferent {
+			t.Fatalf("clear body email must stay PlaceDifferent, got %+v", ev)
+		}
+	})
+}
+
+// TestRequestPlaceMatcher_KindPrefixSideMatrix exhaustively verifies the matrix
+// kind x {bare, own_prefix, foreign_prefix} x {request_body, answer, header}:
+// ONLY recordings whose Kind is explicitly models.HTTP ("Http") with a bare
+// unprefixed "response.*" or "request.header.<uncompared>" label qualify for
+// the answer-only / uncompared-header shortcut. Every other kind (including
+// empty/missing kind "") and every prefixed label stays request-side.
+func TestRequestPlaceMatcher_KindPrefixSideMatrix(t *testing.T) {
+	prevDet := registeredDetector.Load()
+	RegisterMaskedValueDetector(func(_ *models.Mock, _, recVal, _ string) (string, bool) {
+		if strings.Contains(recVal, "@example.invalid") {
+			return "email", true
+		}
+		return "", false
+	})
+	defer func() {
+		if prevDet == nil {
+			RegisterMaskedValueDetector(nil)
+		} else {
+			RegisterMaskedValueDetector(*prevDet)
+		}
+	}()
+
+	const (
+		recCust     = "cust-1001"
+		foreignCust = "cust-9999"
+		fakeEmail   = "fake-mx@example.invalid"
+		liveEmail   = "real-mx@corp.org"
+	)
+
+	type kindRow struct {
+		name       string
+		kind       models.Kind
+		ownPrefix  string
+		foreignPfx string
+		isHTTP1    bool
+	}
+	kinds := []kindRow{
+		{"HTTP1", models.HTTP, "http", "redis", true},
+		{"EmptyKind", "", "generic", "http2", false},
+		{"HTTP2", models.HTTP2, "http2", "redis", false},
+		{"gRPC", models.GRPC_EXPORT, "grpc", "http2", false},
+		{"MySQL", models.MySQL, "mysql", "http2", false},
+		{"MongoDB", models.Mongo, "mongo", "redis", false},
+		{"PostgreSQL", models.PostgresV2, "postgresv3", "http2", false},
+		{"Redis", models.Kind("Redis"), "redis", "http2", false},
+		{"Kafka", models.Kind("Kafka"), "kafka", "redis", false},
+		{"Generic", models.GENERIC, "generic", "http2", false},
+	}
+
+	prefixModes := []string{"bare", "own_prefix", "foreign_prefix"}
+	sideModes := []string{"request_body", "answer", "header"}
+
+	for _, kr := range kinds {
+		for _, pMode := range prefixModes {
+			for _, sMode := range sideModes {
+				sub := kr.name + "/" + pMode + "/" + sMode
+				t.Run(sub, func(t *testing.T) {
+					var pfx string
+					switch pMode {
+					case "own_prefix":
+						pfx = kr.ownPrefix + "."
+					case "foreign_prefix":
+						pfx = kr.foreignPfx + "."
+					}
+
+					var fieldSpec string
+					switch sMode {
+					case "request_body", "answer":
+						fieldSpec = "email: " + pfx + "response.email"
+					case "header":
+						fieldSpec = "email: " + pfx + "request.header.authorization"
+					}
+
+					m := &models.Mock{
+						Kind: kr.kind,
+						Name: "mx-" + sub,
+						Spec: models.MockSpec{
+							Metadata: map[string]string{
+								PIIMetadataKey:       "v1:legacy",
+								PIIFieldsMetadataKey: fieldSpec,
+							},
+						},
+					}
+					rpm := NewRequestPlaceMatcher(m)
+
+					// Shortcut fires ONLY when Kind==models.HTTP AND label is bare (unprefixed).
+					wantShortcut := kr.isHTTP1 && pMode == "bare"
+
+					if rpm.AllowsPerPlaceIndexing() != wantShortcut {
+						t.Fatalf("%s (%q): AllowsPerPlaceIndexing()=%v, want %v", sub, fieldSpec, rpm.AllowsPerPlaceIndexing(), wantShortcut)
+					}
+
+					switch sMode {
+					case "request_body":
+						// Request body {"customer":..., "response":{"email":...}}:
+						// on non-shortcut kinds/prefixes it MUST evaluate as masked (served for own, refused for foreign).
+						if !wantShortcut {
+							recBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, recCust, fakeEmail)
+							ownBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, recCust, liveEmail)
+							forBody := fmt.Sprintf(`{"customer":"%s","response":{"email":"%s"}}`, foreignCust, liveEmail)
+							sumOwn := rpm.ComparePlaces([]RequestPlace{{Path: "body", Recorded: recBody, Live: ownBody, ExpandJSON: true}})
+							if sumOwn.HasClearMismatch || !sumOwn.HasClearDecision || sumOwn.MaskedCount == 0 {
+								t.Fatalf("%s: own request_body must match via masked response.email, got %+v", sub, sumOwn)
+							}
+							sumFor := rpm.ComparePlaces([]RequestPlace{{Path: "body", Recorded: recBody, Live: forBody, ExpandJSON: true}})
+							if !sumFor.HasClearMismatch || sumFor.HasClearDecision {
+								t.Fatalf("%s: foreign request_body must mismatch, got %+v", sub, sumFor)
+							}
+						}
+					case "answer":
+						if wantShortcut {
+							// HTTP/1.1 bare response.email: clear request email stays strict PlaceDifferent.
+							if ev := rpm.EvalPlace("email", "alice@acme.com", "bob@acme.com"); ev.Verdict != PlaceDifferent {
+								t.Fatalf("%s: HTTP/1.1 answer-only must keep clear request email PlaceDifferent, got %+v", sub, ev)
+							}
+						} else {
+							// Non-HTTP/1.1 or prefixed: stays request-side (PlaceMasked).
+							if ev := rpm.EvalPlace("response.email", fakeEmail, liveEmail); ev.Verdict != PlaceMasked {
+								t.Fatalf("%s: non-shortcut response.email must return PlaceMasked, got %+v", sub, ev)
+							}
+						}
+					case "header":
+						if wantShortcut {
+							// HTTP/1.1 bare request.header.authorization: body email stays strict PlaceDifferent.
+							if ev := rpm.EvalPlace("email", "alice@acme.com", "bob@acme.com"); ev.Verdict != PlaceDifferent {
+								t.Fatalf("%s: HTTP/1.1 uncompared header must keep clear body email PlaceDifferent, got %+v", sub, ev)
+							}
+						} else {
+							// Non-HTTP/1.1 or prefixed: header path stays request-side AND positional detector stays active.
+							if ev := rpm.EvalPlace("request.header.authorization", fakeEmail, liveEmail); ev.Verdict != PlaceMasked {
+								t.Fatalf("%s: non-shortcut header path must return PlaceMasked, got %+v", sub, ev)
+							}
+							if evPos := rpm.EvalPlace("arg.1", fakeEmail, liveEmail); evPos.Verdict != PlaceMasked {
+								t.Fatalf("%s: positional detector must stay active, got %+v", sub, evPos)
+							}
+						}
+					}
+				})
+			}
+		}
+	}
 }

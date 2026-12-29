@@ -1321,3 +1321,130 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 		}
 	})
 }
+
+// TestHasMaskedRequestValues_KindAwareResponseAndHeaderShortcut verifies that
+// HasMaskedRequestValues treats "response.*" and uncompared "request.header.*"
+// in keployPIIFields as non-request-side ONLY when m.Kind is explicitly HTTP/1.1
+// ("Http"). On every other kind (and empty/missing kind ""), those labels can
+// come from a masked request JSON body such as {"response":{"email":"..."}} and
+// must fail closed (return true) unless keployPIINoise proves Mock.Noise covers
+// all PII masks and Mock.Noise is accounted for solely outside compared request
+// fields.
+func TestHasMaskedRequestValues_KindAwareResponseAndHeaderShortcut(t *testing.T) {
+	const respSecret = "resp-only-secret-9988"
+	respNoise := []string{`^resp-only-secret-9988$`}
+
+	type kindCase struct {
+		name    string
+		kind    models.Kind
+		isHTTP1 bool
+	}
+	kinds := []kindCase{
+		{"HTTP1", models.HTTP, true},
+		{"EmptyKind", "", false},
+		{"HTTP2", models.HTTP2, false},
+		{"gRPC", models.GRPC_EXPORT, false},
+		{"MySQL", models.MySQL, false},
+		{"MongoDB", models.Mongo, false},
+		{"PostgreSQL", models.PostgresV2, false},
+		{"Redis", models.Kind("Redis"), false},
+		{"Kafka", models.Kind("Kafka"), false},
+		{"Pulsar", models.Kind("Pulsar"), false},
+		{"SQS", models.Kind("SQS"), false},
+		{"Generic", models.GENERIC, false},
+		{"Memcached", models.Kind("Memcached"), false},
+		{"Couchbase", models.Kind("Couchbase"), false},
+		{"Aerospike", models.Kind("Aerospike"), false},
+		{"ZooKeeper", models.Kind("ZooKeeper"), false},
+	}
+
+	fieldCases := []struct {
+		name        string
+		fields      string
+		http1NonReq bool // true only for bare unprefixed response.* / uncompared request.header.*
+	}{
+		{"bare_response_email", "email: response.email", true},
+		{"bare_response_body_email", "email: response.body.email", true},
+		{"bare_uncompared_header", "secret: request.header.authorization", true},
+		{"bare_resp_email", "email: resp.email", false},
+		{"prefixed_http2_response", "email: http2.response.email", false},
+		{"prefixed_redis_header", "secret: redis.request.header.authorization", false},
+	}
+
+	for _, kc := range kinds {
+		for _, fc := range fieldCases {
+			for _, withRespNoise := range []bool{false, true} {
+				noiseTag := "no_noise"
+				var noise []string
+				if withRespNoise {
+					noiseTag = "resp_noise_no_key"
+					noise = respNoise
+				}
+				sub := kc.name + "/" + fc.name + "/" + noiseTag
+				t.Run(sub, func(t *testing.T) {
+					m := &models.Mock{
+						Kind:  kc.kind,
+						Name:  "hmrv-" + sub,
+						Noise: noise,
+						Spec: models.MockSpec{
+							Metadata: map[string]string{
+								PIIMetadataKey:       "v1:legacy",
+								PIIFieldsMetadataKey: fc.fields,
+							},
+							HTTPReq: &models.HTTPReq{
+								Method: "POST",
+								URL:    "https://api.example/check",
+								Body:   `{"customer":"c-1","response":{"email":"fake@example.invalid"}}`,
+							},
+							HTTPResp: &models.HTTPResp{
+								StatusCode: 200,
+								Body:       `{"secret":"` + respSecret + `"}`,
+							},
+							GenericRequests: []models.Payload{{
+								Message: []models.OutputBinary{{Type: "text", Data: `{"customer":"c-1","response":{"email":"fake@example.invalid"}}`}},
+							}},
+							GenericResponses: []models.Payload{{
+								Message: []models.OutputBinary{{Type: "text", Data: `{"secret":"` + respSecret + `"}`}},
+							}},
+						},
+					}
+					wantFalse := kc.isHTTP1 && fc.http1NonReq
+					got := HasMaskedRequestValues(m)
+					if got != !wantFalse {
+						t.Fatalf("%s: HasMaskedRequestValues()=%v, want %v", sub, got, !wantFalse)
+					}
+				})
+			}
+		}
+	}
+
+	// Positive control: non-HTTP/1 modern recording WITH keployPIINoise="1" and
+	// Mock.Noise accounted for exclusively in the response still returns false.
+	t.Run("non_http1_with_pii_noise_proof_and_response_only_noise_stays_false", func(t *testing.T) {
+		m := &models.Mock{
+			Kind:  models.MySQL,
+			Name:  "mysql-modern-resp-only",
+			Noise: []string{`^resp-only-fake@example\.invalid$`},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					PIIMetadataKey:       "v1:deadbeef",
+					PIIFieldsMetadataKey: "email: response.email",
+					PIINoiseMetadataKey:  "1",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.QueryPacket{Query: "SELECT email FROM users WHERE id = 1"},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Message: &mysql.TextResultSet{Rows: []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "email", Value: "resp-only-fake@example.invalid"}}}}},
+					},
+				}},
+			},
+		}
+		if HasMaskedRequestValues(m) {
+			t.Fatalf("modern MySQL recording with keployPIINoise=1 and response-only Noise must return false")
+		}
+	})
+}

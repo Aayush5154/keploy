@@ -446,7 +446,7 @@ func TestRunTestSet_ASetFailedOnlyOutsideEveryTestSaysSo(t *testing.T) {
 		{name: "a late in-test call and a test's own miss", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(own)}, failed: "test-3", want: true},
 		{name: "a late in-test call and a before-first call", reads: []func() ([]models.UnmatchedCall, error){read(before), read(late)}, want: false},
 		{name: "a late in-test call and a notice-only held one", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), read(held)}, want: true},
-		{name: "a late in-test call and a notice-only after-last call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), nil, afterLast}, want: true},
+		{name: "a late in-test call and an after-last call", reads: []func() ([]models.UnmatchedCall, error){nil, read(late), nil, afterLast}, want: false},
 		{name: "a test's own miss alone", reads: []func() ([]models.UnmatchedCall, error){nil, read(own)}, failed: "test-2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -7604,6 +7604,26 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 					failedBySetCalls = true
 				}
 			}
+			if len(calls) > 0 {
+				unclaimed = append(unclaimed, calls...)
+				if unclaimedReason != "" {
+					unclaimedReason += "; "
+				}
+				unclaimedReason += unclaimedWhy(calls) + r.exact.returnedWhy(calls)
+				ownWhy = joinWhy(ownWhy, unclaimedWhy(calls)+r.exact.returnedWhy(calls))
+				r.logUnclaimed(testSetID, calls)
+				switch {
+				case conf.RecordStopKilled != "":
+					notJudged = alsoNotJudged(notJudged, "not judged: "+unclaimedReason+"; the recording's stop had to kill the application ("+conf.RecordStopKilled+"), so what it did as it stopped is not in the recording")
+					r.logger.Error("test-set is not judged: its application made calls after the set's last test that no mock answered, and its recording lacks what the application did as it stopped (the recording's stop had to kill it); the run goes on to the next test-set ("+provenswitch.Env+"=1)",
+						zap.String("test-set", testSetID), zap.String("recording", conf.RecordStopKilled),
+						zap.String("next_step", "make the application exit promptly on SIGINT, then record the test-set again"))
+					testSetStatus = models.TestSetStatusInternalErr
+					r.markNotJudged(testSetID)
+				case testSetStatus == models.TestSetStatusPassed:
+					testSetStatus = models.TestSetStatusFailed
+				}
+			}
 			if _, stopped := resolveTestSetStatus(cmdType, testSetStatus, getErrStatus(), nil); unclaimedErr != nil && runTestSetCtx.Err() != nil && (stopped || stoppedByUser()) {
 				r.logger.Debug("the read of the set's end was cut short by the set's stop; the stop is its status",
 					zap.String("test-set", testSetID), zap.Error(unclaimedErr))

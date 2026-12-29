@@ -17,12 +17,13 @@ import (
 )
 
 // Calls a test set's application makes outside every test -- between two tests
-// (Between), after its last test, held by a parser across test windows (Held),
-// or started AFTER a test's response was received -- are reported as notices in
+// (Between), held by a parser across test windows (Held), or started AFTER a
+// test's response was received -- are reported as notices in
 // TestReport.OutsideTestMisses with ONE Info summary line (matching v3.13.23)
-// and never fail a set whose tests passed on their own calls. A call made
-// before the set's first test (BeforeSet, non-Held) fails the set when
-// KEPLOY_PROVEN=1 (matching v3.13.23 and main) and is notice-only otherwise.
+// and never fail a set whose tests passed on their own calls. Calls made before
+// the set's first test (BeforeSet, non-Held) or after the set's last test
+// (unclaimed_calls.go) fail the set when KEPLOY_PROVEN=1 (matching main) and
+// are notice-only in TestReport.OutsideTestMisses otherwise.
 //
 // Calls made INSIDE a test BEFORE that test's response was received that
 // keploy decided only after that test's end was read (models.UnmatchedCall.Late,
@@ -426,11 +427,11 @@ func (s *setCalls) keepAfter(calls []models.UnmatchedCall) {
 // outside is the set's calls outside every test that no mock answered and that
 // fail nothing (TestReport.OutsideTestMisses): calls made before the first
 // test (BeforeSet, when !proven or non-data-plane), between two tests
-// (Between), after the last test (keepAfter), held by a parser for a later
-// test (Held, matching v3.13.23), calls made after a test's response was
-// received, and any non-data-plane call (DNS, background). Calls that fail the
-// set via failing() (before-response Late in-test calls, and BeforeSet calls
-// when proven) are excluded.
+// (Between), after the last test (keepAfter, when !proven or non-data-plane),
+// held by a parser for a later test (Held, matching v3.13.23), calls made after
+// a test's response was received, and any non-data-plane call (DNS,
+// background). Calls that fail the set (before-response Late in-test calls,
+// and BeforeSet / after-last-test data-plane calls when proven) are excluded.
 func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -453,10 +454,7 @@ func (s *setCalls) outside(proven bool) []models.UnmatchedCall {
 		out = append(out, c)
 	}
 	for _, c := range s.after {
-		if c.Answer != "" {
-			continue
-		}
-		if c.Late && !c.Held && proven && c.CountsAgainstTest() {
+		if c.Answer != "" || (proven && c.CountsAgainstTest()) {
 			continue
 		}
 		out = append(out, c)

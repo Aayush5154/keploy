@@ -205,8 +205,10 @@ func TestRunTestSet_AHeldCallATestsReadTakesIsNoticeNotFailure(t *testing.T) {
 }
 
 // A held call the set's end read files is named in OutsideTestMisses as
-// held_for_a_later_test alongside after_last_test calls, without failing a
-// set whose tests passed (matching v3.13.23).
+// held_for_a_later_test, apart from a call made after the set's last test
+// (which fails the set under KEPLOY_PROVEN=1). It is no call made after the
+// last test: a recording whose stop had to kill the app does not leave a
+// held-only set unjudged.
 func TestRunTestSet_AHeldCallTheSetsEndFilesIsNamedHeld(t *testing.T) {
 	provenOn(t, true)
 	both := func() ([]models.UnmatchedCall, error) {
@@ -216,15 +218,15 @@ func TestRunTestSet_AHeldCallTheSetsEndFilesIsNamedHeld(t *testing.T) {
 	}
 	h := newPartialRunHarness(t, 2, 0)
 	h.instr.mockErrorsFor = misses(nil, nil, both)
-	if status := h.run(t); status != models.TestSetStatusPassed {
-		t.Fatalf("status %s, want PASSED", status)
+	if status := h.run(t); status != models.TestSetStatusFailed {
+		t.Fatalf("status %s, want FAILED", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 0 {
-		t.Fatalf("unclaimed calls %+v; want none", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 1 || rep.UnclaimedCalls[0].ActualSummary != "POST /publish" {
+		t.Fatalf("unclaimed calls %+v; want the after-last publish", rep.UnclaimedCalls)
 	}
-	if len(rep.OutsideTestMisses) != 2 || rep.OutsideTestMisses[0].When != models.OutsideHeld || rep.OutsideTestMisses[1].When != models.OutsideAfterLastTest {
-		t.Fatalf("outsideTestMisses %+v; want held_for_a_later_test and after_last_test", rep.OutsideTestMisses)
+	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].When != models.OutsideHeld {
+		t.Fatalf("outsideTestMisses %+v; want held_for_a_later_test", rep.OutsideTestMisses)
 	}
 
 	h = newPartialRunHarness(t, 2, 0)

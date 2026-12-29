@@ -59,9 +59,8 @@ func TestRunTestSet_ACallBeforeTheFirstTestThatNoMockAnsweredFailsTheSetUnderPro
 	}
 }
 
-// Made before the first test and after the last: under KEPLOY_PROVEN=1 the
-// before-first-test call fails the set in UnclaimedCalls while the
-// after-last-test call is named in OutsideTestMisses.
+// Made before the first test and after the last, both are named, and the set
+// fails once under KEPLOY_PROVEN=1.
 func TestRunTestSet_CallsBeforeTheFirstTestAndAfterTheLastAreBothNamed(t *testing.T) {
 	provenOn(t, true)
 	h := newPartialRunHarness(t, 2, 0)
@@ -71,11 +70,16 @@ func TestRunTestSet_CallsBeforeTheFirstTestAndAfterTheLastAreBothNamed(t *testin
 		t.Fatalf("status %s, want FAILED under KEPLOY_PROVEN=1", status)
 	}
 	rep := h.report.report
-	if len(rep.UnclaimedCalls) != 1 || !rep.UnclaimedCalls[0].BeforeSet || rep.UnclaimedCalls[0].ActualSummary != "insert on events" {
-		t.Fatalf("unclaimed calls %+v; want the BeforeSet insert", rep.UnclaimedCalls)
+	if len(rep.UnclaimedCalls) != 2 {
+		t.Fatalf("unclaimed calls %+v; want the insert and the publish", rep.UnclaimedCalls)
 	}
-	if len(rep.OutsideTestMisses) != 1 || rep.OutsideTestMisses[0].When != models.OutsideAfterLastTest || rep.OutsideTestMisses[0].Protocol != "HTTP" {
-		t.Fatalf("outsideTestMisses %+v; want only after_last_test HTTP publish", rep.OutsideTestMisses)
+	for _, want := range []string{"before the set's first test", "insert on events", "after the set's last test", "POST /publish"} {
+		if !strings.Contains(rep.FailureReason, want) {
+			t.Fatalf("failure reason %q does not say %q", rep.FailureReason, want)
+		}
+	}
+	if len(rep.OutsideTestMisses) != 0 {
+		t.Fatalf("outsideTestMisses %+v; want none when both calls failed the set", rep.OutsideTestMisses)
 	}
 }
 

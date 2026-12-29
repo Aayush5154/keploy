@@ -156,11 +156,11 @@ func makeStartHerdTestMock(name string, ts time.Time, lifetime models.Lifetime, 
 }
 
 // runRealStoreMatch performs a real full-path read and consume against db.
-// When ExactMatching(db) is false (for example after a PII-masked answer sets
-// piiMaskedServed on the test's exactView), calls with key "relaxed-hit" also
-// match a fallback recording "m-t0-relax" just like HTTP's released flow.
+// When DeliveredPIIMaskedFakes(db) is non-nil (after a masked answer is served
+// inside the open test while exact matching stays armed), calls with key
+// "relaxed-hit" match the open test's own unused fallback recording "m-t0-relax".
 func runRealStoreMatch(db integrations.MockMemDb, reqKey string) (mockName string, matched bool) {
-	exact := integrations.ExactMatching(db)
+	hasDeliveredFakes := integrations.DeliveredPIIMaskedFakes(db) != nil
 	if integrations.OutsideTestView(db) {
 		startup, err := db.GetStartupMocks()
 		if err != nil {
@@ -193,7 +193,7 @@ func runRealStoreMatch(db integrations.MockMemDb, reqKey string) (mockName strin
 			continue
 		}
 		mk := m.Spec.Metadata["req_key"]
-		if mk == reqKey || (!exact && reqKey == "relaxed-hit" && mk == "relaxed-target") {
+		if mk == reqKey || (hasDeliveredFakes && reqKey == "relaxed-hit" && mk == "relaxed-target") {
 			if db.DeleteFilteredMock(*m) {
 				return m.Name, true
 			}
@@ -321,23 +321,25 @@ func TestStartHerdMiss_RealMockManager_FastPathEqualsFullPath_SeededDifferential
 		t.Fatalf("expected strong coalescing in app-start phase: fastProbes=%d fullCalls=%d", fastProbes, fullCalls)
 	}
 
-	// 2) Inside test-0: PII-masked answer flips ExactMatchingSuppressed and
-	// A, A, B (d1, d1, d2).
+	// 2) Inside test-0: masked answer populates DeliveredPIIMaskedFakes while
+	// ExactMatching stays armed, and A, A, B (d1, d1, d2).
 	mmFull.ServeExactTest("test-0", t0Full)
 	mmFast.ServeExactTest("test-0", t0Fast)
 	step("t0-before-pii-miss-1", "relaxed-hit", false)
 	step("t0-before-pii-miss-2", "relaxed-hit", true)
-	if mmFast.ExactMatchingSuppressed() {
-		t.Fatalf("expected ExactMatchingSuppressed=false before masked answer")
+	if integrations.DeliveredPIIMaskedFakes(mmFast) != nil {
+		t.Fatalf("expected DeliveredPIIMaskedFakes=nil before masked answer")
 	}
 	step("t0-serve-pii-masked", "t0-pii", false)
-	if !mmFast.ExactMatchingSuppressed() || !mmFull.ExactMatchingSuppressed() {
-		t.Fatalf("expected ExactMatchingSuppressed=true after serving PII-masked mock (fast=%v full=%v)",
-			mmFast.ExactMatchingSuppressed(), mmFull.ExactMatchingSuppressed())
+	if mmFast.ExactMatchingSuppressed() || !mmFast.ExactMatchingArmed() || mmFull.ExactMatchingSuppressed() || !mmFull.ExactMatchingArmed() {
+		t.Fatalf("masked answer must keep ExactMatchingArmed=true and ExactMatchingSuppressed=false")
+	}
+	if integrations.DeliveredPIIMaskedFakes(mmFast) == nil || integrations.DeliveredPIIMaskedFakes(mmFull) == nil {
+		t.Fatalf("expected DeliveredPIIMaskedFakes!=nil after serving masked mock")
 	}
 	step("t0-after-pii-must-match-relaxed", "relaxed-hit", false)
 	if usedFast["m-t0-relax"] != 1 {
-		t.Fatalf("expected m-t0-relax to be served after ExactMatchingSuppressed flipped true, usedFast=%v", usedFast)
+		t.Fatalf("expected m-t0-relax to be served after DeliveredPIIMaskedFakes populated, usedFast=%v", usedFast)
 	}
 	step("aab-d1-first", "d1", false)
 	step("aab-d1-second-misses", "d1", false)

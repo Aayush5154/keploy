@@ -233,20 +233,17 @@ func TestShapeBucketBatchedFallback_OwnRepeatAndBypassNeitherLeadNorJoin(t *test
 		}
 	})
 
-	t.Run("suppressed_and_opted_out_bypass_batched_fallback", func(t *testing.T) {
+	t.Run("opted_out_bypasses_batched_fallback", func(t *testing.T) {
 		for _, tc := range []struct {
-			name       string
-			suppressed bool
-			optedOut   bool
+			name     string
+			optedOut bool
 		}{
-			{name: "exact_matching_suppressed", suppressed: true},
 			{name: "strict_window_opted_out", optedOut: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				db := newStagingBucketTestDB()
-				db.suppressed = tc.suppressed
 				db.optedOut = tc.optedOut
 
 				inStream := make(chan struct{})
@@ -396,20 +393,17 @@ func TestShapeBucketSharedFallback_OwnRepeatAndBypassNeitherLeadNorJoin(t *testi
 		}
 	})
 
-	t.Run("suppressed_and_opted_out_bypass_shared_fallback", func(t *testing.T) {
+	t.Run("opted_out_bypasses_shared_fallback", func(t *testing.T) {
 		for _, tc := range []struct {
-			name       string
-			suppressed bool
-			optedOut   bool
+			name     string
+			optedOut bool
 		}{
-			{name: "exact_matching_suppressed", suppressed: true},
 			{name: "strict_window_opted_out", optedOut: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				db := newStagingBucketTestDB()
-				db.suppressed = tc.suppressed
 				db.optedOut = tc.optedOut
 
 				inRun := make(chan struct{})

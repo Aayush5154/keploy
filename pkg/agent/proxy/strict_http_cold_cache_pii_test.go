@@ -71,11 +71,14 @@ func TestStrictHTTP_RealColdCacheTwoUsersAndPIIRelaxation(t *testing.T) {
 		t.Fatalf("cold cache host-c must be refused, got 200 body=%q", b)
 	}
 
-	// Real PII-masked answer relaxation through MockManager.
+	// Masked answer never disables exact matching; delivered fake values are
+	// handled via bounded delivered-fake / own-unused-same-shape matching while
+	// unrelated different values stay refused or bounded to the open test.
 	mPII := makeDynHTTPMock("pii-1", http.MethodGet, "api.local", "/v1/user", "", "", `{"email":"masked@example.com"}`, recAt)
 	mPII.Spec.Metadata["keployPII"] = "v1:hash"
 	mPII.Spec.Metadata[models.PIIFieldsMetadataKey] = "resp.body.email"
-	mNext := makeDynHTTPMock("pii-2", http.MethodPost, "api.local", "/v1/submit", "application/json", `{"email":"masked@example.com","tier":"gold"}`, `{"saved":true}`, recAt.Add(time.Second))
+	mPII.Noise = []string{`^masked@example\.com$`}
+	mNext := makeDynHTTPMock("pii-2", http.MethodPost, "api.local", "/v1/submit", "application/json", `{"email":"orig@corp.com","tier":"gold"}`, `{"saved":true}`, recAt.Add(time.Second))
 	mmPII := NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(mmPII.Close)
 	mmPII.ResetForReplaySession()
@@ -85,11 +88,11 @@ func TestStrictHTTP_RealColdCacheTwoUsersAndPIIRelaxation(t *testing.T) {
 	if st, _, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodGet, "api.local", "/v1/user", "", "", nil)); st != http.StatusOK {
 		t.Fatalf("PII mock call 1 must serve 200, got %d", st)
 	}
-	if !mmPII.ExactMatchingSuppressed() {
-		t.Fatalf("serving a keployPII mock must arm ExactMatchingSuppressed() on MockManager")
+	if mmPII.ExactMatchingSuppressed() || !mmPII.ExactMatchingArmed() {
+		t.Fatalf("serving a masked answer must keep ExactMatchingArmed=true and ExactMatchingSuppressed=false")
 	}
-	if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodPost, "api.local", "/v1/submit", "application/json", `{"email":"live@example.com","tier":"silver"}`, nil)); st != http.StatusOK || b != `{"saved":true}` {
-		t.Fatalf("follow-up call after PII-masked answer must relax to released selection: status=%d body=%q", st, b)
+	if st, b, _ := sendDynamicRawHTTP(t, h, mmPII, makeRawReq(http.MethodPost, "api.local", "/v1/submit", "application/json", `{"email":"masked@example.com","tier":"gold"}`, nil)); st != http.StatusOK || b != `{"saved":true}` {
+		t.Fatalf("follow-up call carrying delivered fake email must serve own recording: status=%d body=%q", st, b)
 	}
 }
 

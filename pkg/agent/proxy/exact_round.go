@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -1599,27 +1600,38 @@ func (h *heldScope) IsTestWindowActive() bool {
 	return h.MockManager.IsTestWindowActive()
 }
 
-// ExactMatchingSuppressed reports whether exact request matching has been
-// relaxed in the view h reads in (h.readView), rather than the live view on
-// the underlying MockManager. Once the staging moves, h fails closed (false).
+// ExactMatchingSuppressed always reports false: serving a masked dependency
+// answer never disables exact request matching.
 func (h *heldScope) ExactMatchingSuppressed() bool {
-	if h.g.at.Epoch != 0 && h.moved() {
-		return false
-	}
-	if v := h.readView(); v != nil {
-		return v.piiMaskedServed.Load()
-	}
-	return h.MockManager.ExactMatchingSuppressed()
+	return false
 }
 
 // ExactMatchingArmed reports whether exact request matching is armed in h's
-// held view (respecting h.ExactMatchingSuppressed rather than the live view).
+// held view. Serving a masked dependency answer never disables exact matching.
 func (h *heldScope) ExactMatchingArmed() bool {
-	if h.ExactMatchingSuppressed() {
-		return false
-	}
 	return h.readView() != nil || h.exact.matching.Load()
 }
+
+// DeliveredPIIMaskedFakes implements integrations.DeliveredFakesReader on
+// heldScope, reading the delivered fake values from h's held view and failing
+// closed (nil) once the staging has moved.
+func (h *heldScope) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes {
+	if h == nil {
+		return nil
+	}
+	if h.g.at.Epoch != 0 && h.moved() {
+		return nil
+	}
+	if v := h.readView(); v != nil {
+		if v.test == "" {
+			return nil
+		}
+		return v.deliveredFakes.Load()
+	}
+	return h.MockManager.DeliveredPIIMaskedFakes()
+}
+
+var _ integrations.DeliveredFakesReader = (*heldScope)(nil)
 
 // MappedToOtherTest implements integrations.MappedOwnerReader on heldScope,
 // evaluating mapping-file ownership against the call's held view rather than

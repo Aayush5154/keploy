@@ -88,7 +88,7 @@ func TestPIIMaskedAnswerRelaxesExactMatchingForTestsLaterCalls(t *testing.T) {
 	roundScoped := mm.WithinRound(snap.At)
 	heldTest1, _ := mm.HoldToRound(mm.MarkCallRound())
 
-	assertExact := func(wantMatch, wantServing bool, step string) {
+	assertState := func(wantDeliveredFakes, wantServing bool, step string) {
 		t.Helper()
 		for _, tc := range []struct {
 			name string
@@ -99,53 +99,57 @@ func TestPIIMaskedAnswerRelaxesExactMatchingForTestsLaterCalls(t *testing.T) {
 			{"roundScope", roundScoped},
 			{"heldScope", heldTest1},
 		} {
-			if got := integrations.ExactMatching(tc.db); got != wantMatch {
-				t.Fatalf("%s: ExactMatching(%s) = %v, want %v", step, tc.name, got, wantMatch)
+			if !integrations.ExactMatching(tc.db) {
+				t.Fatalf("%s: ExactMatching(%s) = false, want true (masked answer never disables exact matching)", step, tc.name)
+			}
+			if got := integrations.DeliveredPIIMaskedFakes(tc.db) != nil; got != wantDeliveredFakes {
+				t.Fatalf("%s: DeliveredPIIMaskedFakes(%s)!=nil = %v, want %v", step, tc.name, got, wantDeliveredFakes)
 			}
 			if got := integrations.ExactServing(tc.db); got != wantServing {
 				t.Fatalf("%s: ExactServing(%s) = %v, want %v", step, tc.name, got, wantServing)
 			}
 		}
-		if got := mm.ExactMatchingArmed(); got != wantMatch {
-			t.Fatalf("%s: mm.ExactMatchingArmed() = %v, want %v", step, got, wantMatch)
+		if !mm.ExactMatchingArmed() || mm.ExactMatchingSuppressed() {
+			t.Fatalf("%s: ExactMatchingArmed=%v ExactMatchingSuppressed=%v; want true/false", step, mm.ExactMatchingArmed(), mm.ExactMatchingSuppressed())
 		}
 	}
 
-	assertExact(true, true, "before any mock served")
+	assertState(false, true, "before any mock served")
 
-	// 1. Secret-redacted mock must NOT relax ExactMatching.
+	// 1. Secret-redacted mock must NOT populate DeliveredPIIMaskedFakes.
 	if !mm.DeleteFilteredMock(*secretMock) {
 		t.Fatal("expected secret-redacted mock consume to succeed")
 	}
-	assertExact(true, true, "after secret-redacted mock")
+	assertState(false, true, "after secret-redacted mock")
 
-	// 2. Unmasked mock from a PII-enabled set (keployPII without keployPIIFields) must NOT relax ExactMatching.
+	// 2. Unmasked mock from a PII-enabled set (keployPII without keployPIIFields) must NOT populate DeliveredPIIMaskedFakes.
 	if !mm.DeleteFilteredMock(*piiUnchangedMock) {
 		t.Fatal("expected unchanged PII-set mock consume to succeed")
 	}
-	assertExact(true, true, "after unchanged PII-set mock")
+	assertState(false, true, "after unchanged PII-set mock")
 
-	// 3. Refused consume of a PII-masked mock not owned by test-1 must NOT relax ExactMatching.
+	// 3. Refused consume of a PII-masked mock not owned by test-1 must NOT populate DeliveredPIIMaskedFakes.
 	if mm.DeleteFilteredMock(*otherTestPIIMock) {
 		t.Fatal("expected unowned PII-masked mock consume to be refused")
 	}
-	assertExact(true, true, "after refused PII-masked mock")
+	assertState(false, true, "after refused PII-masked mock")
 
-	// 4. Serving test-1's PII-masked mock (even via metadata-stripped Mock by name) MUST relax ExactMatching.
+	// 4. Serving test-1's PII-masked mock (even via metadata-stripped Mock by name)
+	// MUST keep ExactMatching==true and populate DeliveredPIIMaskedFakes.
 	stripped := models.Mock{Name: piiMaskedMock.Name, Kind: models.HTTP}
 	if !mm.DeleteFilteredMock(stripped) {
 		t.Fatal("expected owned PII-masked mock consume to succeed")
 	}
-	assertExact(false, true, "after PII-masked mock served in test-1")
+	assertState(true, true, "after PII-masked mock served in test-1")
 
-	// 5. Subsequent call in the same test still sees ExactMatching == false while ExactServing stays true.
+	// 5. Subsequent call in the same test still sees ExactMatching == true and DeliveredPIIMaskedFakes != nil.
 	if !mm.DeleteFilteredMock(*laterPlainMock) {
 		t.Fatal("expected later mock in test-1 to still consume cleanly under ExactServing")
 	}
-	assertExact(false, true, "after later mock in test-1")
+	assertState(true, true, "after later mock in test-1")
 
-	// 6. Returning to pool and opening test-2 MUST reset ExactMatching to true
-	// on MockManager, scopedMockDb, and roundScope, while heldTest1 keeps
+	// 6. Returning to pool and opening test-2 MUST reset DeliveredPIIMaskedFakes
+	// to nil on MockManager, scopedMockDb, and roundScope, while heldTest1 keeps
 	// reading its held test-1 view (no cross-view leak).
 	mm.ServeExactPool("set-1", nil)
 	for _, tc := range []struct {
@@ -156,12 +160,12 @@ func TestPIIMaskedAnswerRelaxesExactMatchingForTestsLaterCalls(t *testing.T) {
 		{"scopedMockDb", scoped},
 		{"roundScope", roundScoped},
 	} {
-		if !integrations.ExactMatching(tc.db) {
-			t.Fatalf("after returning to pool: ExactMatching(%s) = false, want true", tc.name)
+		if !integrations.ExactMatching(tc.db) || integrations.DeliveredPIIMaskedFakes(tc.db) != nil {
+			t.Fatalf("after returning to pool: %s must stay exact with nil DeliveredPIIMaskedFakes", tc.name)
 		}
 	}
-	if integrations.ExactMatching(heldTest1) {
-		t.Fatal("heldTest1 must keep reading relaxed test-1 view after pool transition")
+	if integrations.DeliveredPIIMaskedFakes(heldTest1) == nil || !integrations.ExactMatching(heldTest1) {
+		t.Fatal("heldTest1 must keep reading test-1 delivered fakes and stay exact after pool transition")
 	}
 
 	mm.ServeExactTest("test-2", []*models.Mock{test2Mock})
@@ -175,16 +179,16 @@ func TestPIIMaskedAnswerRelaxesExactMatchingForTestsLaterCalls(t *testing.T) {
 		{"roundScope", roundScoped},
 		{"heldTest2", heldTest2},
 	} {
-		if !integrations.ExactMatching(tc.db) {
-			t.Fatalf("after opening test-2: ExactMatching(%s) = false, want true", tc.name)
+		if !integrations.ExactMatching(tc.db) || integrations.DeliveredPIIMaskedFakes(tc.db) != nil {
+			t.Fatalf("after opening test-2: %s must stay exact with nil DeliveredPIIMaskedFakes", tc.name)
 		}
 	}
-	if integrations.ExactMatching(heldTest1) {
-		t.Fatal("heldTest1 must not snap back to strict when test-2 opens")
+	if integrations.DeliveredPIIMaskedFakes(heldTest1) == nil {
+		t.Fatal("heldTest1 must keep its held test-1 delivered fakes when test-2 opens")
 	}
 
 	// Opening test-3 and serving a PII-masked mock there must NOT leak into
-	// heldTest2 (which is pinned to unrelaxed test-2).
+	// heldTest2 (which is pinned to test-2).
 	test3PII := piiTestMock("mock-test3-pii", map[string]string{
 		models.PIIMetadataKey:       "v1:abc123",
 		models.PIIFieldsMetadataKey: "body.ssn",
@@ -193,11 +197,11 @@ func TestPIIMaskedAnswerRelaxesExactMatchingForTestsLaterCalls(t *testing.T) {
 	if !mm.DeleteFilteredMock(*test3PII) {
 		t.Fatal("expected test3PII consume to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("expected test-3 ExactMatching == false after test3PII")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("expected test-3 ExactMatching==true and DeliveredPIIMaskedFakes!=nil after test3PII")
 	}
-	if !integrations.ExactMatching(heldTest2) {
-		t.Fatal("heldTest2 (pinned to unrelaxed test-2) must not be falsely relaxed by test-3")
+	if integrations.DeliveredPIIMaskedFakes(heldTest2) != nil {
+		t.Fatal("heldTest2 (pinned to test-2) must not observe test-3 delivered fakes")
 	}
 }
 
@@ -224,35 +228,36 @@ func TestPIIMaskedPoolOutsideTestDoesNotRelaxAndCarriedAheadDoes(t *testing.T) {
 	mm.SetUnFilteredMocks([]*models.Mock{poolPIIMock})
 	mm.ServeExactPool("set-1", []string{poolPIIMock.Name}, aheadPIIMock)
 
-	// Pool mock served outside any test must not relax ExactMatching.
+	// Pool mock served outside any test must not populate DeliveredPIIMaskedFakes.
 	if !mm.MarkMockAsUsed(*poolPIIMock) {
 		t.Fatal("expected pool mock MarkMockAsUsed to succeed")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("pool mock served outside any test must not relax ExactMatching")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("pool mock served outside any test must keep ExactMatching=true and DeliveredPIIMaskedFakes=nil")
 	}
 
 	// Next test's ahead PII-masked mock answered in the gap before ServeExactTest.
 	if !mm.DeleteFilteredMock(*aheadPIIMock) {
 		t.Fatal("expected ahead PII-masked mock consume to succeed in pool view")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("ahead consume in pool view must not relax the pool view itself")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("ahead consume in pool view must not populate pool view DeliveredPIIMaskedFakes")
 	}
 
-	// Carrying the answered ahead PII-masked mock into test-1 relaxes test-1's later calls.
+	// Carrying the answered ahead PII-masked mock into test-1 records its
+	// delivered fakes on test-1 while keeping ExactMatching and ExactServing true.
 	mm.ServeExactTest("test-1", []*models.Mock{aheadPIIMock, followMock})
-	if integrations.ExactMatching(mm) {
-		t.Fatal("carried ahead PII-masked answer must relax ExactMatching for test-1's later calls")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("carried ahead PII-masked answer must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 	if !integrations.ExactServing(mm) {
-		t.Fatal("ExactServing must stay true when ExactMatching is relaxed after a PII-masked answer")
+		t.Fatal("ExactServing must stay true after a PII-masked answer")
 	}
 
-	// Next test starts strict again.
+	// Next test starts with empty delivered fakes.
 	mm.ServeExactTest("test-2", []*models.Mock{followMock})
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("test-2 must reset ExactMatching to true")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("test-2 must reset DeliveredPIIMaskedFakes to nil and keep ExactMatching=true")
 	}
 }
 
@@ -276,27 +281,26 @@ func TestPIIMaskedSetExactMatchingWithoutExactViewRelaxesAndResets(t *testing.T)
 	mm.SetExactMatching(true)
 	mm.SetScopeMocks([]*models.Mock{secretMock, piiMock}, nil, true)
 
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("expected ExactMatching == true before PII-masked mock")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("expected ExactMatching == true and DeliveredPIIMaskedFakes == nil before PII-masked mock")
 	}
 	if !mm.DeleteFilteredMock(*secretMock) {
 		t.Fatal("expected secretMock consume to succeed")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("secret-redacted mock must not relax ExactMatching")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("secret-redacted mock must not populate DeliveredPIIMaskedFakes")
 	}
 	if !mm.DeleteFilteredMock(*piiMock) {
 		t.Fatal("expected piiMock consume to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("PII-masked mock must relax ExactMatching under SetExactMatching(true)")
+	if !integrations.ExactMatching(mm) || !mm.ExactMatchingArmed() {
+		t.Fatal("PII-masked mock must NEVER disable ExactMatching under SetExactMatching(true)")
 	}
-	if mm.ExactMatchingArmed() {
-		t.Fatal("ExactMatchingArmed must be false once relaxed after a PII-masked answer")
+	if integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("PII-masked mock must populate DeliveredPIIMaskedFakes under SetExactMatching(true)")
 	}
 
-	// Outside a test (open=false), consuming a PII-masked mock must NOT relax
-	// ExactMatching.
+	// Outside a test (open=false), consuming a PII-masked mock must NOT populate DeliveredPIIMaskedFakes.
 	outsidePII := piiTestMock("mock-outside-pii-scoped", map[string]string{
 		models.PIIMetadataKey:       "v1:abc123",
 		models.PIIFieldsMetadataKey: "body.email",
@@ -305,18 +309,18 @@ func TestPIIMaskedSetExactMatchingWithoutExactViewRelaxesAndResets(t *testing.T)
 	if !mm.DeleteFilteredMock(*outsidePII) {
 		t.Fatal("expected outsidePII consume to succeed")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("consuming PII-masked mock outside an open test (open=false) must not relax ExactMatching")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("consuming PII-masked mock outside an open test (open=false) must not populate DeliveredPIIMaskedFakes")
 	}
 
-	// Opening the next scoped test resets suppression.
+	// Opening the next scoped test resets DeliveredPIIMaskedFakes.
 	mm.SetScopeMocks([]*models.Mock{nextMock}, nil, true)
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("SetScopeMocks for next test must reset ExactMatching to true")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("SetScopeMocks for next test must reset DeliveredPIIMaskedFakes to nil")
 	}
 
 	// Serving a metadata-stripped replacement via UpdateUnFilteredMock still
-	// relaxes ExactMatching, and ResetForReplaySession clears it cleanly.
+	// populates DeliveredPIIMaskedFakes, and ResetForReplaySession clears it cleanly.
 	piiUnf := piiTestMock("mock-pii-unf-stripped", map[string]string{
 		models.PIIMetadataKey:       "v1:abc123",
 		models.PIIFieldsMetadataKey: "body.phone",
@@ -326,15 +330,15 @@ func TestPIIMaskedSetExactMatchingWithoutExactViewRelaxesAndResets(t *testing.T)
 	if !mm.UpdateUnFilteredMock(piiUnf, strippedNew) {
 		t.Fatal("expected UpdateUnFilteredMock(piiUnf, strippedNew) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("expected ExactMatching == false after metadata-stripped UpdateUnFilteredMock")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("expected ExactMatching==true and DeliveredPIIMaskedFakes!=nil after metadata-stripped UpdateUnFilteredMock")
 	}
 	mm.ResetForReplaySession()
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("ResetForReplaySession must clear PII-masked suppression when exactView is nil")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("ResetForReplaySession must clear DeliveredPIIMaskedFakes when exactView is nil")
 	}
 
-	// Serving another PII-masked mock and re-arming SetExactMatching also resets.
+	// Serving another PII-masked mock and re-arming SetExactMatching also resets DeliveredPIIMaskedFakes.
 	piiMock2 := piiTestMock("mock-pii-scoped-2", map[string]string{
 		models.PIIFieldsMetadataKey: "body.phone",
 	}, true)
@@ -342,12 +346,12 @@ func TestPIIMaskedSetExactMatchingWithoutExactViewRelaxesAndResets(t *testing.T)
 	if !mm.DeleteFilteredMock(*piiMock2) {
 		t.Fatal("expected piiMock2 consume to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("expected ExactMatching == false after piiMock2")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("expected DeliveredPIIMaskedFakes!=nil after piiMock2 while ExactMatching stays true")
 	}
 	mm.SetExactMatching(true)
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("SetExactMatching(true) must reset ExactMatching to true")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("SetExactMatching(true) must reset DeliveredPIIMaskedFakes to nil")
 	}
 }
 
@@ -494,12 +498,12 @@ func TestPIIMaskedStickyORAcrossPoolReuseAndMatchReadThrough(t *testing.T) {
 		}
 	}
 
-	// 3. In-test MatchReadThrough MUST relax test-1 and set PIIMaskedRelaxed=true.
+	// 3. In-test MatchReadThrough MUST record delivered fakes for test-1 (keeping ExactMatching=true) and set PIIMaskedRelaxed=true.
 	if got, ok := mm.MatchReadThrough(liveRT); !ok || got == nil {
 		t.Fatal("expected in-test MatchReadThrough(rtPII) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("in-test MatchReadThrough of PII-masked mock must relax ExactMatching")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("in-test MatchReadThrough of PII-masked mock must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 	var rtRelaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -511,17 +515,17 @@ func TestPIIMaskedStickyORAcrossPoolReuseAndMatchReadThrough(t *testing.T) {
 		t.Fatal("expected PIIMaskedRelaxed=true for in-test MatchReadThrough(rtPII)")
 	}
 
-	// 4. Open test-2: strict again; serve reusablePII in test-2, then reuse it
+	// 4. Open test-2: fresh delivered fakes; serve reusablePII in test-2, then reuse it
 	// in the pool BEFORE GetConsumedMocks() drains -> sticky-OR preserves true!
 	mm.ServeExactTest("test-2", []*models.Mock{own2})
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("test-2 must start strict")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("test-2 must start with nil DeliveredPIIMaskedFakes and ExactMatching=true")
 	}
 	if !mm.MarkMockAsUsed(*reusablePII) {
 		t.Fatal("expected in-test MarkMockAsUsed(reusablePII) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("in-test MarkMockAsUsed(reusablePII) must relax test-2")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("in-test MarkMockAsUsed(reusablePII) must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 	mm.ServeExactPool("set-1", []string{reusablePII.Name, rtPII.Name})
 	if !mm.MarkMockAsUsed(*reusablePII) {
@@ -603,14 +607,14 @@ func TestPIIMaskedPerTierRestageClearsStaleNamesWithoutReset(t *testing.T) {
 	if !mm.MarkMockAsUsed(strippedUnf) {
 		t.Fatal("expected unfiltered PII mock consume to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("SetFilteredMocks must not clear unfiltered tier's PII-masked names")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("SetFilteredMocks must not clear unfiltered tier's PII-masked mocks (ExactMatching stays true)")
 	}
 
 	// Unscoped (SetExactMatching(true), exactView == nil) path: proves
-	// m.exact.piiMaskedFiltered itself (not exactView.owned) both (a) relaxes
-	// on a metadata-stripped filtered PII mock and (b) clears stale names when
-	// SetFilteredMocks restages without ResetForReplaySession.
+	// m.exact.piiMaskedFiltered itself (not exactView.owned) both (a) records
+	// delivered fakes on a metadata-stripped filtered PII mock and (b) clears
+	// stale names when SetFilteredMocks restages without ResetForReplaySession.
 	mmUnscoped := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	t.Cleanup(mmUnscoped.Close)
 
@@ -627,8 +631,8 @@ func TestPIIMaskedPerTierRestageClearsStaleNamesWithoutReset(t *testing.T) {
 	if !mmUnscoped.DeleteFilteredMock(strippedOldFilt) {
 		t.Fatal("expected unscoped metadata-stripped oldFiltPII consume to succeed")
 	}
-	if integrations.ExactMatching(mmUnscoped) {
-		t.Fatal("unscoped metadata-stripped filtered PII mock must relax via piiMaskedFiltered")
+	if !integrations.ExactMatching(mmUnscoped) || integrations.DeliveredPIIMaskedFakes(mmUnscoped) == nil {
+		t.Fatal("unscoped metadata-stripped filtered PII mock must populate DeliveredPIIMaskedFakes via piiMaskedFiltered while keeping ExactMatching=true")
 	}
 	var oldFiltFlagged bool
 	for _, st := range mmUnscoped.GetConsumedMocks() {
@@ -643,8 +647,8 @@ func TestPIIMaskedPerTierRestageClearsStaleNamesWithoutReset(t *testing.T) {
 	// Restage filtered tier with the same name and NO PII metadata (no ResetForReplaySession).
 	mmUnscoped.SetFilteredMocks([]*models.Mock{newFiltPlain})
 	mmUnscoped.SetExactMatching(true)
-	if !integrations.ExactMatching(mmUnscoped) {
-		t.Fatal("expected unscoped manager strict after SetExactMatching(true)")
+	if !integrations.ExactMatching(mmUnscoped) || integrations.DeliveredPIIMaskedFakes(mmUnscoped) != nil {
+		t.Fatal("expected unscoped manager exact with nil DeliveredPIIMaskedFakes after SetExactMatching(true)")
 	}
 	strippedNewFilt := models.Mock{
 		Name:         newFiltPlain.Name,
@@ -655,7 +659,7 @@ func TestPIIMaskedPerTierRestageClearsStaleNamesWithoutReset(t *testing.T) {
 	if !mmUnscoped.DeleteFilteredMock(strippedNewFilt) {
 		t.Fatal("expected unscoped restaged plain filtered mock consume to succeed")
 	}
-	if !integrations.ExactMatching(mmUnscoped) {
+	if !integrations.ExactMatching(mmUnscoped) || integrations.DeliveredPIIMaskedFakes(mmUnscoped) != nil {
 		t.Fatal("stale filtered PII name must not survive SetFilteredMocks restage in unscoped mode")
 	}
 	for _, st := range mmUnscoped.GetConsumedMocks() {
@@ -663,12 +667,12 @@ func TestPIIMaskedPerTierRestageClearsStaleNamesWithoutReset(t *testing.T) {
 			t.Fatalf("unscoped restaged plain filtered mock must have PIIMaskedRelaxed=false, got %+v", st)
 		}
 	}
-	// Unfiltered tier's PII-masked name must still relax in unscoped mode after filtered restage.
+	// Unfiltered tier's PII-masked mock must still record delivered fakes in unscoped mode after filtered restage.
 	if !mmUnscoped.MarkMockAsUsed(strippedUnf) {
 		t.Fatal("expected unscoped unfiltered PII mock consume to succeed")
 	}
-	if integrations.ExactMatching(mmUnscoped) {
-		t.Fatal("SetFilteredMocks must not clear unscoped unfiltered tier's PII-masked names")
+	if !integrations.ExactMatching(mmUnscoped) || integrations.DeliveredPIIMaskedFakes(mmUnscoped) == nil {
+		t.Fatal("SetFilteredMocks must not clear unscoped unfiltered tier's PII-masked mocks")
 	}
 }
 
@@ -694,8 +698,8 @@ func TestPIIMaskedOwnedMockSettledFromPoolHeldScopeRelaxesOpenTest(t *testing.T)
 	if !poolHeld.DeleteFilteredMock(*ownedPII) {
 		t.Fatal("expected ownedPII consume via poolHeld to settle against test-1")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("owned PII-masked mock consumed for test-1 must relax test-1 even when marked in pool")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("owned PII-masked mock consumed for test-1 must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 	var relaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -729,22 +733,22 @@ func TestPIIMaskedSpendByKindBackgroundRelaxesCurrentTest(t *testing.T) {
 	mm.ServeExactPool("set-1", []string{bgPII.Name})
 	mm.ServeExactTest("test-1", []*models.Mock{own1})
 
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("expected ExactMatching == true before SpendByKind")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("expected ExactMatching == true and DeliveredPIIMaskedFakes == nil before SpendByKind")
 	}
 	if !mm.SpendByKind(bgPII) {
 		t.Fatal("expected SpendByKind(bgPII) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("expected ExactMatching == false after SpendByKind served a PII-masked background mock")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("expected ExactMatching == true and DeliveredPIIMaskedFakes != nil after SpendByKind served a PII-masked background mock")
 	}
 	if !integrations.ExactServing(mm) {
-		t.Fatal("ExactServing must stay true after PII-masked relaxation")
+		t.Fatal("ExactServing must stay true after masked serve")
 	}
 
 	mm.ServeExactTest("test-2", []*models.Mock{own2})
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("next test must reset ExactMatching to true")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("next test must reset DeliveredPIIMaskedFakes to nil and keep ExactMatching=true")
 	}
 }
 
@@ -786,16 +790,17 @@ func TestPIIMaskedLateSettlingTest1HeldScopeDoesNotRelaxTest2(t *testing.T) {
 		t.Fatal("test-2 must start strict")
 	}
 
-	// 1. Late MarkMockAsUsed of reusablePII through held1 must relax held1
-	// (test-1's view), record PIIMaskedRelaxed=true, and NEVER relax test-2.
+	// 1. Late MarkMockAsUsed of reusablePII through held1 must record delivered
+	// fakes on held1 (test-1's view), record PIIMaskedRelaxed=true, and NEVER
+	// leak into test-2 while keeping ExactMatching=true on both.
 	if !held1.MarkMockAsUsed(*reusablePII) {
 		t.Fatal("expected held1.MarkMockAsUsed(reusablePII) to succeed")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("late test-1 heldScope MarkMockAsUsed(reusablePII) must NOT relax test-2")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("late test-1 heldScope MarkMockAsUsed(reusablePII) must NOT leak delivered fakes into test-2")
 	}
-	if integrations.ExactMatching(held1) {
-		t.Fatal("late test-1 heldScope MarkMockAsUsed(reusablePII) must relax held1 (test-1)")
+	if !integrations.ExactMatching(held1) || integrations.DeliveredPIIMaskedFakes(held1) == nil {
+		t.Fatal("late test-1 heldScope MarkMockAsUsed(reusablePII) must record delivered fakes on held1 (test-1)")
 	}
 	var reusableRelaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -912,8 +917,8 @@ func TestPIIMaskedNonSDKMockReplayRelaxes(t *testing.T) {
 	if !mm.DeleteFilteredMock(*piiMock) {
 		t.Fatal("expected DeleteFilteredMock(piiMock) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("non-SDK mock replay must relax ExactMatching after serving a PII-masked mock")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("non-SDK mock replay must keep ExactMatching=true and populate DeliveredPIIMaskedFakes after serving a PII-masked mock")
 	}
 	var relaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -958,14 +963,14 @@ func TestPIIMaskedParallelWorkerScopedMockDbIsolatedPerWorker(t *testing.T) {
 	if !w1.DeleteFilteredMock(*w1PII) {
 		t.Fatal("expected w1.DeleteFilteredMock(w1PII) to succeed")
 	}
-	if integrations.ExactMatching(w1) {
-		t.Fatal("worker 1 must relax ExactMatching after serving its PII-masked mock")
+	if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) == nil {
+		t.Fatal("worker 1 must keep ExactMatching=true and record DeliveredPIIMaskedFakes after serving its PII-masked mock")
 	}
-	if !integrations.ExactMatching(w2) {
-		t.Fatal("worker 1's PII-masked serve must NOT relax concurrent worker 2")
+	if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+		t.Fatal("worker 1's PII-masked serve must NOT leak delivered fakes into concurrent worker 2")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("worker 1's PII-masked serve must NOT flip manager-wide piiMaskedServed")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("worker 1's PII-masked serve must NOT populate manager-wide deliveredFakes")
 	}
 	var w1Relaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -977,13 +982,13 @@ func TestPIIMaskedParallelWorkerScopedMockDbIsolatedPerWorker(t *testing.T) {
 		t.Fatal("worker 1's PII-masked serve must record PIIMaskedRelaxed=true")
 	}
 
-	// Next test on worker 1 gets a fresh scope and must start strict again.
+	// Next test on worker 1 gets a fresh scope and must start with nil delivered fakes.
 	p.SetWorkerScope(101, []string{w2Plain.Name})
-	if !integrations.ExactMatching(w1) {
-		t.Fatal("worker 1 must reset to strict on next SetWorkerScope")
+	if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) != nil {
+		t.Fatal("worker 1 must reset DeliveredPIIMaskedFakes on next SetWorkerScope")
 	}
 
-	// Reverse order (worker 2 relaxes first while worker 1 stays strict).
+	// Reverse order (worker 2 serves masked mock while worker 1 stays clean).
 	w2PII := piiTestMock("mock-w2-pii-rev", map[string]string{
 		models.PIIMetadataKey:       "v1:abc123",
 		models.PIIFieldsMetadataKey: "body.phone",
@@ -1000,18 +1005,18 @@ func TestPIIMaskedParallelWorkerScopedMockDbIsolatedPerWorker(t *testing.T) {
 	if !w2.DeleteFilteredMock(*w2PII) {
 		t.Fatal("expected w2.DeleteFilteredMock(w2PII) to succeed")
 	}
-	if integrations.ExactMatching(w2) {
-		t.Fatal("worker 2 must relax after serving its PII-masked mock")
+	if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) == nil {
+		t.Fatal("worker 2 must keep ExactMatching=true and record DeliveredPIIMaskedFakes after serving its PII-masked mock")
 	}
-	if !integrations.ExactMatching(w1) {
-		t.Fatal("worker 2's PII-masked serve must NOT relax concurrent worker 1")
+	if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) != nil {
+		t.Fatal("worker 2's PII-masked serve must NOT leak delivered fakes into concurrent worker 1")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("worker 2's PII-masked serve must NOT flip manager-wide piiMaskedServed")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("worker 2's PII-masked serve must NOT populate manager-wide deliveredFakes")
 	}
 	p.SetWorkerScope(202, []string{w1Plain.Name})
-	if !integrations.ExactMatching(w2) {
-		t.Fatal("worker 2 must reset to strict on next SetWorkerScope")
+	if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+		t.Fatal("worker 2 must reset DeliveredPIIMaskedFakes on next SetWorkerScope")
 	}
 }
 
@@ -1050,19 +1055,19 @@ func TestPIIMaskedRetainedStartupSetScopeAndCloseWindow(t *testing.T) {
 	}
 	mm.SetExactMatching(true)
 
-	// Consume metadata-stripped copy of retained startupPII -> must still relax!
+	// Consume metadata-stripped copy of retained startupPII -> must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true!
 	strippedStartup := models.Mock{Name: startupPII.Name, Kind: models.HTTP}
 	if !mm.DeleteStartupMock(strippedStartup) {
 		t.Fatal("expected DeleteStartupMock(strippedStartup) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("retained startup PII mock (metadata-stripped) must relax open test")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("retained startup PII mock (metadata-stripped) must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 
-	// CloseActiveTestWindow must reset ExactMatchingSuppressed and clear filtered PII names.
+	// CloseActiveTestWindow must reset DeliveredPIIMaskedFakes and clear filtered PII names.
 	mm.CloseActiveTestWindow()
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("CloseActiveTestWindow must clear piiMaskedServed")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("CloseActiveTestWindow must clear deliveredFakes")
 	}
 
 	// SetScopeMocks replacing a PII mock with a plain mock of the same name must NOT retain stale PII name.
@@ -1090,8 +1095,8 @@ func TestPIIMaskedRetainedStartupSetScopeAndCloseWindow(t *testing.T) {
 	if !mm.DeleteFilteredMock(strippedRecycledPlain) {
 		t.Fatal("expected DeleteFilteredMock(recycledPlain) to succeed")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("recycled plain mock after SetScopeMocks + UpdateUnFilteredMock must NOT falsely relax")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("recycled plain mock after SetScopeMocks + UpdateUnFilteredMock must NOT populate DeliveredPIIMaskedFakes")
 	}
 }
 
@@ -1140,18 +1145,18 @@ func TestPIIMaskedLiveStartsWorkersIsolatedAndReset(t *testing.T) {
 				t.Fatal("both live starts.Default workers must start strict")
 			}
 
-			// Worker 1 serves unfPII via MarkMockAsUsed -> ONLY worker 1 relaxes.
+			// Worker 1 serves unfPII via MarkMockAsUsed -> ONLY worker 1 gets DeliveredPIIMaskedFakes (ExactMatching stays true).
 			if !w1.MarkMockAsUsed(*unfPII) {
 				t.Fatal("expected w1.MarkMockAsUsed(unfPII) to succeed")
 			}
-			if integrations.ExactMatching(w1) {
-				t.Fatal("live worker 1 must relax after serving PII-masked mock")
+			if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) == nil {
+				t.Fatal("live worker 1 must keep ExactMatching=true and populate DeliveredPIIMaskedFakes after serving PII-masked mock")
 			}
-			if !integrations.ExactMatching(w2) {
-				t.Fatal("live worker 1 must NOT relax concurrent worker 2")
+			if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+				t.Fatal("live worker 1 must NOT leak delivered fakes into concurrent worker 2")
 			}
-			if !integrations.ExactMatching(mm) {
-				t.Fatal("live worker 1 must NOT flip manager-wide piiMaskedServed")
+			if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+				t.Fatal("live worker 1 must NOT populate manager-wide deliveredFakes")
 			}
 			var gotRelaxed bool
 			for _, st := range mm.GetConsumedMocks() {
@@ -1163,24 +1168,24 @@ func TestPIIMaskedLiveStartsWorkersIsolatedAndReset(t *testing.T) {
 				t.Fatal("live worker 1 PII serve must record PIIMaskedRelaxed=true")
 			}
 
-			// Even if bare mm flips piiMaskedServed (unscoped connection), w2 stays strict.
-			mm.exact.piiMaskedServed.Store(true)
-			if !integrations.ExactMatching(w2) || !w2.ExactMatchingArmed() {
-				t.Fatal("bare manager piiMaskedServed must NOT leak into scoped worker 2")
+			// Even if bare mm records manager-wide delivered fakes, w2 stays isolated.
+			mm.recordDeliveredFakesOnManager(barePII)
+			if !integrations.ExactMatching(w2) || !w2.ExactMatchingArmed() || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+				t.Fatal("bare manager delivered fakes must NOT leak into scoped worker 2")
 			}
-			mm.exact.piiMaskedServed.Store(false)
+			mm.exact.deliveredFakes.Store(nil)
 
-			// Worker 1 ends test-w1 and opens a fresh test -> strict again.
+			// Worker 1 ends test-w1 and opens a fresh test -> nil delivered fakes again.
 			starts.Default.End(9101, "test-w1", false, now.Add(3*time.Millisecond))
-			if !integrations.ExactMatching(w1) {
-				t.Fatal("worker 1 outside test after End must not be suppressed")
+			if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) != nil {
+				t.Fatal("worker 1 outside test after End must have nil DeliveredPIIMaskedFakes")
 			}
 			starts.Default.Begin(9101, "test-w1", "/app", false, now.Add(4*time.Millisecond))
-			if !integrations.ExactMatching(w1) {
-				t.Fatal("worker 1 re-entering test after End must start strict")
+			if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) != nil {
+				t.Fatal("worker 1 re-entering test after End must start with nil DeliveredPIIMaskedFakes")
 			}
 
-			// Reverse order: worker 2 serves a PII-masked mock while worker 1 stays strict.
+			// Reverse order: worker 2 serves a PII-masked mock while worker 1 stays clean.
 			unfPII2 := piiTestMock("mock-live-unf-pii-w2", map[string]string{
 				models.PIIMetadataKey:       "v1:abc123",
 				models.PIIFieldsMetadataKey: "body.phone",
@@ -1189,19 +1194,19 @@ func TestPIIMaskedLiveStartsWorkersIsolatedAndReset(t *testing.T) {
 			if !w2.MarkMockAsUsed(*unfPII2) {
 				t.Fatal("expected w2.MarkMockAsUsed(unfPII2) to succeed")
 			}
-			if integrations.ExactMatching(w2) {
-				t.Fatal("live worker 2 must relax after serving PII-masked mock")
+			if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) == nil {
+				t.Fatal("live worker 2 must keep ExactMatching=true and populate DeliveredPIIMaskedFakes")
 			}
-			if !integrations.ExactMatching(w1) {
-				t.Fatal("live worker 2 must NOT relax concurrent live worker 1")
+			if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) != nil {
+				t.Fatal("live worker 2 must NOT leak delivered fakes into concurrent live worker 1")
 			}
-			if !integrations.ExactMatching(mm) {
-				t.Fatal("live worker 2 must NOT flip manager-wide piiMaskedServed")
+			if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+				t.Fatal("live worker 2 must NOT populate manager-wide deliveredFakes")
 			}
 			starts.Default.End(9102, "test-w2", false, now.Add(5*time.Millisecond))
 			starts.Default.Begin(9102, "test-w2", "/app", false, now.Add(6*time.Millisecond))
-			if !integrations.ExactMatching(w2) {
-				t.Fatal("worker 2 re-entering test after End must start strict")
+			if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+				t.Fatal("worker 2 re-entering test after End must start with nil DeliveredPIIMaskedFakes")
 			}
 		})
 	}
@@ -1232,14 +1237,14 @@ func TestPIIMaskedSetWorkerScopeWithoutUniverseIsolated(t *testing.T) {
 	if !w1.DeleteFilteredMock(*piiMock) {
 		t.Fatal("expected w1.DeleteFilteredMock(piiMock) to succeed")
 	}
-	if integrations.ExactMatching(w1) {
-		t.Fatal("w1 must relax after serving PII-masked mock without SetMappedUniverse")
+	if !integrations.ExactMatching(w1) || integrations.DeliveredPIIMaskedFakes(w1) == nil {
+		t.Fatal("w1 must keep ExactMatching=true and populate DeliveredPIIMaskedFakes after serving PII-masked mock without SetMappedUniverse")
 	}
-	if !integrations.ExactMatching(w2) {
-		t.Fatal("w1 must NOT relax concurrent w2 without SetMappedUniverse")
+	if !integrations.ExactMatching(w2) || integrations.DeliveredPIIMaskedFakes(w2) != nil {
+		t.Fatal("w1 must NOT leak delivered fakes into concurrent w2 without SetMappedUniverse")
 	}
-	if !integrations.ExactMatching(mm) {
-		t.Fatal("w1 must NOT flip manager-wide piiMaskedServed")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) != nil {
+		t.Fatal("w1 must NOT populate manager-wide deliveredFakes")
 	}
 	var relaxed bool
 	for _, st := range mm.GetConsumedMocks() {
@@ -1281,28 +1286,35 @@ func TestPIIMaskedSetExactMatchingAndInstanceMgrsClearWorkerRelaxed(t *testing.T
 		t.Fatal("expected non-empty scope for worker 401")
 	}
 
-	runMM.noteWorkerPIIRelaxed(scope)
-	instMM.noteWorkerPIIRelaxed(scope)
-	if integrations.ExactMatching(wRun) || integrations.ExactMatching(wInst) {
-		t.Fatal("expected both run and instance managers to report relaxed before clear")
+	samplePII := piiTestMock("m-1", map[string]string{
+		models.PIIMetadataKey:       "v1:abc123",
+		models.PIIFieldsMetadataKey: "body.email",
+	}, true)
+	runMM.recordWorkerDeliveredFakes(scope, samplePII)
+	instMM.recordWorkerDeliveredFakes(scope, samplePII)
+	if integrations.DeliveredPIIMaskedFakes(wRun) == nil || integrations.DeliveredPIIMaskedFakes(wInst) == nil {
+		t.Fatal("expected both run and instance managers to report delivered fakes before clear")
+	}
+	if !integrations.ExactMatching(wRun) || !integrations.ExactMatching(wInst) {
+		t.Fatal("expected ExactMatching to stay true on both managers")
 	}
 
-	// SetExactMatching(false) -> SetExactMatching(true) must clear workerPIIRelaxed.
+	// SetExactMatching(false) -> SetExactMatching(true) must clear worker delivered fakes.
 	runMM.SetExactMatching(false)
 	runMM.SetExactMatching(true)
-	if !integrations.ExactMatching(wRun) {
-		t.Fatal("SetExactMatching must clear workerPIIRelaxed")
+	if integrations.DeliveredPIIMaskedFakes(wRun) != nil {
+		t.Fatal("SetExactMatching must clear worker delivered fakes")
 	}
 
-	// Re-relax both, then ClearWorkerScope must clear BOTH runMM and instMM.
-	runMM.noteWorkerPIIRelaxed(scope)
-	instMM.noteWorkerPIIRelaxed(scope)
+	// Re-record both, then ClearWorkerScope must clear BOTH runMM and instMM.
+	runMM.recordWorkerDeliveredFakes(scope, samplePII)
+	instMM.recordWorkerDeliveredFakes(scope, samplePII)
 	p.ClearWorkerScope(401)
-	if runMM.isWorkerPIIRelaxed(scope) || instMM.isWorkerPIIRelaxed(scope) {
-		t.Fatal("ClearWorkerScope must clear workerPIIRelaxed on both run and instance managers")
+	if runMM.workerDeliveredFakesFor(scope) != nil || instMM.workerDeliveredFakesFor(scope) != nil {
+		t.Fatal("ClearWorkerScope must clear worker delivered fakes on both run and instance managers")
 	}
 
-	// Direct SetMocksWithWindow transition must reset piiMaskedServed, while a
+	// Direct SetMocksWithWindow transition must reset deliveredFakes, while a
 	// failed SetMocksWithWindowRetainingStartup (ErrStartupNotRetained) must NOT.
 	winMM := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
 	t.Cleanup(winMM.Close)
@@ -1322,21 +1334,21 @@ func TestPIIMaskedSetExactMatchingAndInstanceMgrsClearWorkerRelaxed(t *testing.T
 	if !winMM.DeleteFilteredMock(*pii1) {
 		t.Fatal("expected DeleteFilteredMock(pii1) to succeed")
 	}
-	if integrations.ExactMatching(winMM) {
-		t.Fatal("expected pii1 to relax winMM")
+	if !integrations.ExactMatching(winMM) || integrations.DeliveredPIIMaskedFakes(winMM) == nil {
+		t.Fatal("expected pii1 to populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 	// Calling retainStartup=true with a window start earlier than startupBandCutoff
-	// returns ErrStartupNotRetained and must leave piiMaskedServed intact!
+	// returns ErrStartupNotRetained and must leave deliveredFakes intact!
 	if err := winMM.SetMocksWithWindowRetainingStartup([]*models.Mock{plain2}, nil, t0.Add(-time.Hour), t0.Add(-30*time.Minute), true); err == nil {
 		t.Fatal("expected ErrStartupNotRetained when window start precedes startupBandCutoff")
 	}
-	if integrations.ExactMatching(winMM) {
-		t.Fatal("failed SetMocksWithWindowRetainingStartup must NOT clear piiMaskedServed")
+	if integrations.DeliveredPIIMaskedFakes(winMM) == nil {
+		t.Fatal("failed SetMocksWithWindowRetainingStartup must NOT clear deliveredFakes")
 	}
-	// Successful SetMocksWithWindow for test 2 must clear piiMaskedServed.
+	// Successful SetMocksWithWindow for test 2 must clear deliveredFakes.
 	winMM.SetMocksWithWindow([]*models.Mock{plain2}, nil, t0.Add(2*time.Minute), t0.Add(3*time.Minute))
-	if !integrations.ExactMatching(winMM) {
-		t.Fatal("SetMocksWithWindow for next test must clear piiMaskedServed")
+	if !integrations.ExactMatching(winMM) || integrations.DeliveredPIIMaskedFakes(winMM) != nil {
+		t.Fatal("SetMocksWithWindow for next test must clear deliveredFakes")
 	}
 }
 
@@ -1395,7 +1407,7 @@ func TestPIIMaskedUnfilteredWindowSlideAndAdmitTracksPIINames(t *testing.T) {
 		t.Fatal("AdmitServedMock must register admitted PII mock in piiMaskedUnfiltered")
 	}
 
-	// 3. Consuming metadata-stripped u-pii-0520 via MarkMockAsUsed relaxes ExactMatching.
+	// 3. Consuming metadata-stripped u-pii-0520 via MarkMockAsUsed populates DeliveredPIIMaskedFakes while keeping ExactMatching=true.
 	if !mm.MarkMockAsUsed(models.Mock{
 		Name:         "u-pii-0520",
 		Kind:         testWindowKind,
@@ -1403,8 +1415,8 @@ func TestPIIMaskedUnfilteredWindowSlideAndAdmitTracksPIINames(t *testing.T) {
 	}) {
 		t.Fatal("expected MarkMockAsUsed(u-pii-0520) to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("metadata-stripped windowed PII mock must relax ExactMatching")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("metadata-stripped windowed PII mock must populate DeliveredPIIMaskedFakes while keeping ExactMatching=true")
 	}
 
 	// 4. Sliding away to a window with no resident PII mocks clears piiMaskedUnfiltered
@@ -1427,12 +1439,16 @@ func TestPIIMaskedWorkerRelaxedRingBoundedAcrossScopeChurn(t *testing.T) {
 	t.Cleanup(mm.Close)
 	mm.SetExactMatching(true)
 
+	samplePII := piiTestMock("ring-pii", map[string]string{
+		models.PIIMetadataKey:       "v1:abc123",
+		models.PIIFieldsMetadataKey: "body.email",
+	}, true)
 	const totalScopes = maxWorkerPIIRelaxedEntries + 512
 	for i := 0; i < totalScopes; i++ {
 		scope := fmt.Sprintf("w101:%d", i+1)
-		mm.noteWorkerPIIRelaxed(scope)
-		if !mm.isWorkerPIIRelaxed(scope) {
-			t.Fatalf("iter %d: expected scope %s relaxed", i, scope)
+		mm.recordWorkerDeliveredFakes(scope, samplePII)
+		if mm.workerDeliveredFakesFor(scope) == nil {
+			t.Fatalf("iter %d: expected scope %s to hold delivered fakes", i, scope)
 		}
 		mm.clearWorkerPIIRelaxed(scope)
 	}
@@ -1447,19 +1463,19 @@ func TestPIIMaskedWorkerRelaxedRingBoundedAcrossScopeChurn(t *testing.T) {
 		t.Fatalf("expected workerPIIRelaxedRing compacted past tombstones (<=2), got %d", ringLen)
 	}
 
-	// Two-worker pinned-head case: Worker 1 stays relaxed at ring[0] while
+	// Two-worker pinned-head case: Worker 1 stays populated at ring[0] while
 	// Worker 2 churns >2*maxWorkerPIIRelaxedEntries scopes. Dead tombstones
 	// must be swept in-place so workerPIIRelaxedRing stays <= 2*maxWorkerPIIRelaxedEntries
-	// and Worker 1 remains relaxed throughout.
-	mm.noteWorkerPIIRelaxed("w101:pinned")
+	// and Worker 1 remains intact throughout.
+	mm.recordWorkerDeliveredFakes("w101:pinned", samplePII)
 	const churn = maxWorkerPIIRelaxedEntries*2 + 512
 	for i := 0; i < churn; i++ {
 		s := fmt.Sprintf("w202:%d", i+1)
-		mm.noteWorkerPIIRelaxed(s)
+		mm.recordWorkerDeliveredFakes(s, samplePII)
 		mm.clearWorkerPIIRelaxed(s)
 	}
-	if !mm.isWorkerPIIRelaxed("w101:pinned") {
-		t.Fatal("pinned live worker 1 scope must remain relaxed during worker 2 tombstone sweep")
+	if mm.workerDeliveredFakesFor("w101:pinned") == nil {
+		t.Fatal("pinned live worker 1 scope must remain intact during worker 2 tombstone sweep")
 	}
 	mm.exact.workerPIIRelaxedMu.RLock()
 	pinnedRingLen := len(mm.exact.workerPIIRelaxedRing)
@@ -1599,9 +1615,13 @@ func TestPIIMaskedScopedMockDbLiveWorkerZeroAllocations(t *testing.T) {
 		t.Fatalf("ExactMatching(inside worker) on non-PII set allocated %.1f allocs/op; want 0", allocs)
 	}
 
-	// Even when another worker has active PII relaxation, IsOutsideTest must
+	// Even when another worker has active delivered fakes, IsOutsideTest must
 	// still allocate 0 inside and outside a test.
-	mm.noteWorkerPIIRelaxed("t99999")
+	samplePII := piiTestMock("za-pii", map[string]string{
+		models.PIIMetadataKey:       "v1:abc123",
+		models.PIIFieldsMetadataKey: "body.email",
+	}, true)
+	mm.recordWorkerDeliveredFakes("t99999", samplePII)
 	if allocs := testing.AllocsPerRun(50, func() { _ = worker.IsOutsideTest() }); allocs != 0 {
 		t.Fatalf("inside worker.IsOutsideTest() with active worker relaxation allocated %.1f allocs/op; want 0", allocs)
 	}
@@ -1653,8 +1673,8 @@ func TestPIIMaskedCarryOverTierMetadataStrippedRelaxes(t *testing.T) {
 	if !mm.DeleteFilteredMock(strippedCarry) {
 		t.Fatal("expected metadata-stripped carry-over mock consume via DeleteFilteredMock to succeed")
 	}
-	if integrations.ExactMatching(mm) {
-		t.Fatal("metadata-stripped carry-over PII mock must relax ExactMatching via piiMaskedCarry")
+	if !integrations.ExactMatching(mm) || integrations.DeliveredPIIMaskedFakes(mm) == nil {
+		t.Fatal("metadata-stripped carry-over PII mock must populate DeliveredPIIMaskedFakes via piiMaskedCarry while keeping ExactMatching=true")
 	}
 	var flagged bool
 	for _, st := range mm.GetConsumedMocks() {

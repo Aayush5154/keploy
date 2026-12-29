@@ -461,12 +461,12 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		}
 	}
 
-	var suppressed bool
-	if sr, ok := db.(ExactMatchingSuppressedReader); ok {
-		suppressed = sr.ExactMatchingSuppressed()
+	var hasDeliveredFakes bool
+	if df := DeliveredPIIMaskedFakes(db); df != nil {
+		hasDeliveredFakes = true
 	} else if root != nil {
-		if sr, ok := root.(ExactMatchingSuppressedReader); ok {
-			suppressed = sr.ExactMatchingSuppressed()
+		if df := DeliveredPIIMaskedFakes(root); df != nil {
+			hasDeliveredFakes = true
 		}
 	}
 
@@ -480,7 +480,7 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		stageGen:   stageGen,
 		outsideRev: outsideRev,
 		rewinds:    rewinds,
-		suppressed: suppressed,
+		suppressed: hasDeliveredFakes,
 		invSeq:     invSeq,
 		kindInv:    kindInv,
 	}, true

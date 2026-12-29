@@ -1301,9 +1301,8 @@ func TestAllowOutsideRecordingChangedValue_StrictMockWindowOptOutBypass(t *testi
 		t.Fatal("ResetForReplaySession must clear strictMockWindowOptedOut")
 	}
 
-	// Serving a PII-masked answer relaxes exact matching for the current test
-	// (ExactMatchingSuppressed() == true) and also bypasses the entrance until
-	// the test closes.
+	// Serving a masked answer NEVER disables exact matching or bypasses the
+	// outside-recording guard for another test's recording.
 	mm.SetMocksWithWindow([]*models.Mock{mOwn, mOther}, nil, models.BaseTime, base.Add(time.Hour))
 	mm.SetColdCacheOwners(map[string]string{mOwn.Name: "test-1", mOther.Name: "test-2"}, []string{"test-1", "test-2"}, nil, false)
 	mm.ServeExactTest("test-1", []*models.Mock{mOwn})
@@ -1319,11 +1318,11 @@ func TestAllowOutsideRecordingChangedValue_StrictMockWindowOptOutBypass(t *testi
 		{"heldScope", supHeld},
 		{"scopedMockDb", supScoped},
 	} {
-		if !integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOther, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
-			t.Fatalf("%s: ExactMatchingSuppressed must bypass entrance", tc.label)
+		if integrations.AllowOutsideRecordingChangedValueWithKind(tc.db, mOther, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+			t.Fatalf("%s: masked answer must NOT bypass entrance for another test's recording", tc.label)
 		}
-		if !integrations.AllowSingleRecordedOutsideValue(tc.db, mOther) {
-			t.Fatalf("%s: ExactMatchingSuppressed must bypass AllowSingleRecordedOutsideValue", tc.label)
+		if integrations.AllowSingleRecordedOutsideValue(tc.db, mOther) {
+			t.Fatalf("%s: masked answer must NOT bypass AllowSingleRecordedOutsideValue", tc.label)
 		}
 	}
 }

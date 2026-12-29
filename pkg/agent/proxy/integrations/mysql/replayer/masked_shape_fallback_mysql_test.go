@@ -196,3 +196,108 @@ func TestMySQL_MaskedAnswer_CutLast4UUIDAndCOMQuery(t *testing.T) {
 		t.Fatalf("COM_STMT_EXECUTE SQL NULL before own id=101 call 2 must refuse, got ok=%v id=%v err=%v", ok, okLastIDOf(resp), err)
 	}
 }
+
+// TestMySQL_MaskedAnswer_SpentSelectsDoNotPolluteInsertFallback reproduces the
+// 3-call sequence where two spent SELECTs (lit.0=1) precede an INSERT with a
+// new UUID at lit.0 and a username derived from the masked email at lit.1: the
+// INSERT must be served from its own recording and never refused by cross-statement
+// positional literal mixing.
+func TestMySQL_MaskedAnswer_SpentSelectsDoNotPolluteInsertFallback(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	mEmail := mkPauseQueryMock("mysql-masked-email", "SELECT email FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(1*time.Second), nil)
+	mEmail.TestModeInfo.Lifetime = models.LifetimePerTest
+	mEmail.TestModeInfo.IsFiltered = true
+	mEmail.Spec.Metadata[models.PIIMetadataKey] = "v1:deadcafe"
+	mEmail.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.email"
+	mEmail.Noise = []string{`^fake\.alice@example\.com$`}
+	mEmail.Spec.MySQLResponses[0].Payload = "fake.alice@example.com"
+
+	mRole := mkPauseQueryMock("mysql-select-role", "SELECT role FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(2*time.Second), nil)
+	mRole.TestModeInfo.Lifetime = models.LifetimePerTest
+	mRole.TestModeInfo.IsFiltered = true
+
+	mIns := mkPauseQueryMock("mysql-otp-ins", "INSERT INTO otp_log(otp_id, username) VALUES ('11111111-1111-4111-8111-111111111111', 'realalice')", 991, 1, 0x0002, recBase.Add(3*time.Second), nil)
+	mIns.TestModeInfo.Lifetime = models.LifetimePerTest
+	mIns.TestModeInfo.IsFiltered = true
+
+	ownMocks := []*models.Mock{mEmail, mRole, mIns}
+	mm, _, _ := setupPauseManager(t, true, recBase, nil)
+	mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, recBase.Add(time.Hour))
+	mm.ServeExactTest("test-mysql-shape-isolation", ownMocks)
+
+	req1, dc1 := mkPauseQueryLive("SELECT email FROM users WHERE id=1")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1); err != nil || !ok {
+		t.Fatalf("call 1 SELECT email failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	req2, dc2 := mkPauseQueryLive("SELECT role FROM users WHERE id=1")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err != nil || !ok {
+		t.Fatalf("call 2 SELECT role failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	req3, dc3 := mkPauseQueryLive("INSERT INTO otp_log(otp_id, username) VALUES ('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'fake.alice')")
+	if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3); err != nil || !ok || okLastIDOf(resp) != 991 {
+		t.Fatalf("call 3 INSERT with new UUID + derived username must serve mysql-otp-ins (991), got ok=%v id=%v err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
+	}
+}
+
+// TestMySQL_MaskedAnswer_PreparedLeftOutTwiceWithSpentSelect verifies that two
+// prepared INSERTs carrying the same 4-digit cut value ("5649") alongside a
+// spent prepared SELECT do not mix statements when replaying a new derived
+// 4-digit value ("1063") twice (both writes served in recorded order, 3rd refused).
+func TestMySQL_MaskedAnswer_PreparedLeftOutTwiceWithSpentSelect(t *testing.T) {
+	ctx := context.Background()
+	recBase := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+
+	const selSQL = "SELECT phone FROM users WHERE id=?"
+	const insSQL = "INSERT INTO sms(last4) VALUES (?)"
+
+	mSel := mkPauseExecMock("mysql-prep-sel-phone", selSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "12"},
+	}, 0, 1, 0x0002, recBase.Add(1*time.Second), nil)
+	mSel.TestModeInfo.Lifetime = models.LifetimePerTest
+	mSel.TestModeInfo.IsFiltered = true
+	mSel.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+	mSel.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.phone"
+	mSel.Noise = []string{`^\+1-555-019-1063$`}
+	mSel.Spec.MySQLResponses[0].Payload = "+1-555-019-1063"
+
+	mIns1 := mkPauseExecMock("mysql-prep-ins-1", insSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "5649"},
+	}, 1201, 1, 0x0002, recBase.Add(2*time.Second), nil)
+	mIns1.TestModeInfo.Lifetime = models.LifetimePerTest
+	mIns1.TestModeInfo.IsFiltered = true
+
+	mIns2 := mkPauseExecMock("mysql-prep-ins-2", insSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "5649"},
+	}, 1202, 1, 0x0002, recBase.Add(3*time.Second), nil)
+	mIns2.TestModeInfo.Lifetime = models.LifetimePerTest
+	mIns2.TestModeInfo.IsFiltered = true
+
+	ownMocks := []*models.Mock{mSel, mIns1, mIns2}
+	mm, _, _ := setupPauseManager(t, true, recBase, nil)
+	mm.SetMocksWithWindow(ownMocks, nil, models.BaseTime, recBase.Add(time.Hour))
+	mm.ServeExactTest("test-mysql-left-out-twice", ownMocks)
+
+	reqSel, dcSel := mkPauseExecLive(selSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "12"},
+	})
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqSel, mm, dcSel); err != nil || !ok {
+		t.Fatalf("prepared SELECT failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+
+	for i, wantID := range []uint64{1201, 1202} {
+		reqIns, dcIns := mkPauseExecLive(insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: "1063"},
+		})
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqIns, mm, dcIns); err != nil || !ok || okLastIDOf(resp) != wantID {
+			t.Fatalf("prepared INSERT %d with derived 1063 must serve %d, got ok=%v id=%v err=%v miss=%s", i+1, wantID, ok, okLastIDOf(resp), err, miss)
+		}
+	}
+	reqExtra, dcExtra := mkPauseExecLive(insSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "1063"},
+	})
+	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqExtra, mm, dcExtra); err != nil || ok || resp != nil {
+		t.Fatalf("3rd prepared INSERT must refuse, got ok=%v id=%v err=%v", ok, okLastIDOf(resp), err)
+	}
+}

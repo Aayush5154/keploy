@@ -1059,3 +1059,194 @@ func matchMySQLColdCacheSet(
 	}
 	return matchedResp, true
 }
+
+// tryMySQLWholeSetExactBareReceiptWrite confirms a byte-equal write whose
+// recorded answer is a bare OK receipt (LastInsertID == 0, empty Info and
+// Payload) from another pause (outside a test, including app start) or another
+// test (inside an open test) without consuming the owning recording, so the
+// owning pause or test still gets its own recording intact.
+func tryMySQLWholeSetExactBareReceiptWrite(
+	ctx context.Context,
+	logger *zap.Logger,
+	req mysql.Request,
+	mockDb integrations.MockMemDb,
+	decodeCtx *wire.DecodeContext,
+	outside bool,
+	restaged func() bool,
+) (*mysql.Response, bool) {
+	if mockDb == nil || !mysqlExactMatching(mockDb) || integrations.MockReplaySession(mockDb) {
+		return nil, false
+	}
+	if restaged != nil && restaged() {
+		return nil, false
+	}
+	if decodeCtx != nil && (decodeCtx.DatabaseUnknown || decodeCtx.UsernameUnknown) {
+		return nil, false
+	}
+	if req.Header == nil || (req.Header.Type != comQuery && req.Header.Type != comStmtExecute) {
+		return nil, false
+	}
+	if !mysqlCommandIsWrite(req, decodeCtx) {
+		return nil, false
+	}
+
+	var keys []string
+	var liveQueryObj liveQuery
+	var liveExecObj liveExecStatement
+	liveStatementParams := -1
+	liveStmtQuery := ""
+	switch req.Header.Type {
+	case comQuery:
+		qp, _ := req.Message.(*mysql.QueryPacket)
+		if qp == nil {
+			return nil, false
+		}
+		liveStmtQuery = strings.TrimSpace(qp.Query)
+		liveQueryObj = liveQuery{identity: sqlStatementIdentity(qp.Query)}
+		keys, _ = mysqlColdCacheRequestKeys(req, decodeCtx)
+	case comStmtExecute:
+		ep, _ := req.Message.(*mysql.StmtExecutePacket)
+		if ep == nil {
+			return nil, false
+		}
+		if decodeCtx != nil {
+			if prep := decodeCtx.PreparedStatements[ep.StatementID]; prep != nil {
+				liveStatementParams = int(prep.NumParams)
+			}
+			liveStmtQuery = strings.TrimSpace(decodeCtx.StmtIDToQuery[ep.StatementID])
+		}
+		if liveStmtQuery == "" {
+			liveStmtQuery = strings.TrimSpace(req.StoredQuery())
+		}
+		liveExecObj = newLiveExecStatement(liveStmtQuery)
+		if liveExecObj.identity == "" {
+			return nil, false
+		}
+		keys, _, _ = mysqlColdCacheExactExecKeys(req, decodeCtx)
+	default:
+		return nil, false
+	}
+
+	// Inside an open test, only cross-confirm another test's byte-equal
+	// bare-receipt write when the open test has a learned-marked sibling on
+	// this shape (Rule 2 precedence); unmarked open-test strict write tests
+	// keep refusing calls owned by another test.
+	if !outside && !mysqlOpenTestHasLearnedMarkOnShape(mockDb, req.Header.Type, liveStmtQuery) {
+		return nil, false
+	}
+
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+
+	var matchedResp *mysql.Response
+	var matchedName string
+	loadFailed := false
+
+	visit := func(m *models.Mock) bool {
+		if (ctx != nil && ctx.Err() != nil) || (restaged != nil && restaged()) {
+			return false
+		}
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || len(m.Spec.MySQLResponses) == 0 {
+			return true
+		}
+		if skippedAtCommandPhase(m) || mysqlResponseHasIncompleteExchange(m) {
+			return true
+		}
+		if !mysqlRespIsBareOKReceipt(&m.Spec.MySQLResponses[0]) {
+			return true
+		}
+		if outside {
+			if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
+				return true
+			}
+			if !hasSched || sched == nil {
+				return true
+			}
+			rp, okRP := integrations.RecordingPauseIndex(sched, m)
+			if !okRP || rp == curPause {
+				return true
+			}
+		} else {
+			if integrations.OwnedByOpenTest(mockDb, m) || !mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb, m) {
+				return true
+			}
+		}
+		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m, &req, liveStmtQuery) {
+			return true
+		}
+		rec := m.Spec.MySQLRequests[0]
+		if rec.Header == nil || rec.Header.Type != req.Header.Type {
+			return true
+		}
+		switch req.Header.Type {
+		case comQuery:
+			exact, _, _ := matchQueryLive(logger, rec.PacketBundle, req.PacketBundle, &liveQueryObj, func(b mysql.PacketBundle) string {
+				if qp, ok := b.Message.(*mysql.QueryPacket); ok && qp != nil {
+					return qp.Query
+				}
+				return ""
+			})
+			if !exact {
+				return true
+			}
+		case comStmtExecute:
+			recQuery := strings.TrimSpace(rec.StoredQuery())
+			if recQuery == "" && mockDb != nil {
+				if ep, ok := rec.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+					recQuery = strings.TrimSpace(recordedPreparedQueryForMock(mockDb, m, ep.StatementID))
+				}
+			}
+			if recQuery == "" {
+				return true
+			}
+			exact, _, _ := matchStmtExecuteLive(logger, rec.PacketBundle, req.PacketBundle, recQuery, liveExecObj, liveStatementParams, m.Name, nil)
+			if !exact {
+				return true
+			}
+		default:
+			return true
+		}
+		respCopy := m.Spec.MySQLResponses[0]
+		matchedResp = &respCopy
+		matchedName = m.Name
+		return false
+	}
+
+	usedIdx := false
+	if len(keys) > 0 {
+		u, err := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, keys, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lErr := load()
+			if lErr != nil {
+				loadFailed = true
+				return false
+			}
+			return visit(m)
+		})
+		if err != nil {
+			loadFailed = true
+		}
+		usedIdx = u
+	}
+	if !usedIdx && !loadFailed && matchedResp == nil {
+		if _, err := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+			m, lErr := load()
+			if lErr != nil {
+				loadFailed = true
+				return false
+			}
+			return visit(m)
+		}); err != nil {
+			loadFailed = true
+		}
+	}
+	if loadFailed || matchedResp == nil || (restaged != nil && restaged()) {
+		return nil, false
+	}
+	if matchedName != "" {
+		_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedName)
+	}
+	return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, matchedResp, decodeCtx), true
+}

@@ -213,6 +213,13 @@ func pickMySQLSoleUnusedOwnCall(
 		return nil
 	}
 
+	// Never let sole-own-call fallback bypass learned-mark Rule 2 when the
+	// differing slot carries a learned mark and another test already holds an
+	// exact equal recording for the live call (knownWrite).
+	if knownWrite && mysqlMockSlotMarkedNoise(cand, req.Header.Type == comQuery, diffIdx) {
+		return nil
+	}
+
 	// When the live call itself was not recorded in another test (!knownWrite),
 	// require another recording of this exact statement shape in the set that
 	// agrees on every other slot and varies at diffIdx so single-recording

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -47,15 +48,19 @@ type mysqlLearnedMarkOpenCache struct {
 
 type mysqlLearnedMarkContext struct {
 	mockDb        integrations.MockMemDb
+	req           mysql.Request
+	decodeCtx     *wire.DecodeContext
 	reqType       string
 	liveSQL       string
 	userBodyNoise map[string][]string
 
-	liveByField map[string][]string
-	fakes       *mocknoise.DeliveredFakes
-	rule5       *integrations.LearnedMarkRule5Lookup
-	openIdx     *mysqlLearnedMarkOpenShapeIdx
-	extraFields map[*models.Mock]map[string][]string
+	liveByField         map[string][]string
+	fakes               *mocknoise.DeliveredFakes
+	rule5               *integrations.LearnedMarkRule5Lookup
+	openIdx             *mysqlLearnedMarkOpenShapeIdx
+	extraFields         map[*models.Mock]map[string][]string
+	wholeSetExactLoaded bool
+	wholeSetExactAny    bool
 }
 
 func mysqlMaskedNoiseChecker(m *models.Mock) *util.NoiseChecker {
@@ -105,16 +110,55 @@ func newMySQLLearnedMarkContext(
 	liveByField := mysqlClearEntriesByField(liveEntries)
 	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
 	openIdx := getOrBuildMySQLLearnedMarkOpenIdx(mockDb, reqType, liveSQL, fakes)
+	var rule5 *integrations.LearnedMarkRule5Lookup
+	if openIdx != nil && openIdx.rule5Prewarmed {
+		rule5 = openIdx.rule5
+	} else {
+		rootDb := unwrapMySQLRootMockDb(mockDb)
+		if rootDb == nil {
+			rootDb = mockDb
+		}
+		var fallbackMocks []*models.Mock
+		if openIdx != nil && len(openIdx.mocks) > 0 {
+			fallbackMocks = openIdx.mocks
+		} else if _, hasGen := integrations.RecordedSetGenOf(rootDb); !hasGen {
+			if f, err := rootDb.GetPerTestMocksInWindow(); err == nil {
+				fallbackMocks = append(fallbackMocks, f...)
+			}
+			if st, err := rootDb.GetStartupMocks(); err == nil {
+				fallbackMocks = append(fallbackMocks, st...)
+			}
+			if ss, err := rootDb.GetSessionScopedMocks(); err == nil {
+				fallbackMocks = append(fallbackMocks, ss...)
+			}
+		}
+		rule5 = integrations.NewLearnedMarkRule5Lookup(
+			rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, nil,
+		)
+	}
 	return &mysqlLearnedMarkContext{
 		mockDb:        mockDb,
+		req:           req,
+		decodeCtx:     decodeCtx,
 		reqType:       reqType,
 		liveSQL:       liveSQL,
 		userBodyNoise: userBodyNoise,
 		liveByField:   liveByField,
 		fakes:         fakes,
-		rule5:         openIdx.rule5,
+		rule5:         rule5,
 		openIdx:       openIdx,
 	}
+}
+
+func (c *mysqlLearnedMarkContext) hasWholeSetExactMatch() bool {
+	if c == nil || c.mockDb == nil || c.req.Header == nil {
+		return false
+	}
+	if !c.wholeSetExactLoaded {
+		c.wholeSetExactLoaded = true
+		c.wholeSetExactAny, _ = mysqlSetExactRecordedMatchForDB(c.mockDb, c.req, c.decodeCtx)
+	}
+	return c.wholeSetExactAny
 }
 
 func buildMySQLLearnedMarkOpenShapeIdx(
@@ -630,6 +674,11 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) {
 			return false
 		}
+		// Rule 6: strip structured IDs / Deployment pod suffixes via shared
+		// dynamicval.StripStructuredIDs and compare remaining identity text.
+		if applies, restEqual := mysqlLearnedMarkRestCompare(liveVals, recVals); applies {
+			return !restEqual
+		}
 
 		recSample := ""
 		if len(recVals) > 0 {
@@ -673,10 +722,6 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 				candidates = c.openIdx.mocks
 			}
 		}
-		if len(candidates) == 0 {
-			return false
-		}
-		mDiffs := getCandDiffs()
 		fieldExempt := true
 		for _, lv := range liveVals {
 			if recSample != "" && lv == recSample {
@@ -694,6 +739,13 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		if len(liveVals) == 0 && recSample != "" {
 			fieldExempt = false
 		}
+		if !fieldExempt && c.hasWholeSetExactMatch() {
+			return true
+		}
+		if len(candidates) == 0 {
+			return false
+		}
+		mDiffs := getCandDiffs()
 		for _, other := range candidates {
 			if other == nil || other == m {
 				continue
@@ -757,6 +809,72 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 	return out
 }
 
+// mysqlOpenTestHasLearnedMarkOnShape reports whether any recording of the
+// currently open test on the same MySQL statement shape carries a learned
+// ReqBodyNoise mark.
+func mysqlOpenTestHasLearnedMarkOnShape(
+	mockDb integrations.MockMemDb,
+	reqType string,
+	liveSQL string,
+) bool {
+	for _, m := range mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL) {
+		if m != nil && len(m.Spec.ReqBodyNoise) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// blocksMarkedPath reports whether path (e.g. "body.parameters.0.value" or
+// "body.query.literals.0") carries a learned ReqBodyNoise mark on m (or its
+// sibling shape noise) that Rules 1, 2, 5, or 6 explicitly refused for this
+// live call, so VerdictUnclear unique-fit cannot bypass the learned-mark rule.
+func (c *mysqlLearnedMarkContext) blocksMarkedPath(
+	m *models.Mock,
+	shapeNoise map[string][]string,
+	path string,
+) bool {
+	if c == nil || m == nil || path == "" {
+		return false
+	}
+	if mysqlUserNoiseCoversKey(c.userBodyNoise, path) {
+		return false
+	}
+	field, ok := mysqlNoiseKeyToClearField(c.reqType, path)
+	if !ok {
+		return false
+	}
+	if mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
+		return false
+	}
+	matchedKey := ""
+	findKey := func(nm map[string][]string) {
+		for k := range nm {
+			if mysqlUserNoiseCoversKey(c.userBodyNoise, k) {
+				continue
+			}
+			if kf, kOK := mysqlNoiseKeyToClearField(c.reqType, k); kOK && kf == field {
+				matchedKey = k
+				return
+			}
+			if mysqlNoiseKeyIsWholeContainer(c.reqType, k) {
+				matchedKey = k
+				return
+			}
+		}
+	}
+	findKey(m.Spec.ReqBodyNoise)
+	if matchedKey == "" && len(shapeNoise) > 0 {
+		findKey(shapeNoise)
+	}
+	if matchedKey == "" {
+		return false
+	}
+	single := map[string][]string{matchedKey: nil}
+	filtered := c.filterLearnedNoise(m, single)
+	return len(filtered) == 0
+}
+
 // mysqlLearnedMarkBlocksOutsideSlot reports whether a learned ReqBodyNoise mark
 // at slotIdx on outside/pause recording m is refused by Rule 5 (repeating
 // multi-distinct non-exempt field across the whole set) when not covered by
@@ -790,6 +908,9 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 	}
 	if mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
 		return false
+	}
+	if applies, restEqual := mysqlLearnedMarkRestCompare([]string{liveVal}, []string{recVal}); applies {
+		return !restEqual
 	}
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
@@ -837,4 +958,38 @@ func mysqlOutsideSlotMarkedAllowed(
 		return false
 	}
 	return !mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQuery, slotIdx, recVal, liveVal, userBodyNoise)
+}
+
+// mysqlLearnedMarkRestCompare implements Rule 6 for a learned-marked MySQL
+// field using the shared dynamicval.StripStructuredIDs helper: when at least
+// one value carries both a structured ID (or Kubernetes Deployment pod suffix)
+// and non-empty remaining text, applies is true and equal reports whether the
+// remaining rests match. Pure IDs (empty rest) or plain strings without a
+// structured ID return (false, false) so Rules 1 to 5 decide unchanged.
+func mysqlLearnedMarkRestCompare(liveVals, recVals []string) (applies bool, equal bool) {
+	if len(liveVals) == 0 || len(recVals) == 0 {
+		return false, false
+	}
+	hasCompound := false
+	normalize := func(vs []string) []string {
+		out := make([]string, len(vs))
+		for i, v := range vs {
+			rest, hadID := dynamicval.StripStructuredIDs(v)
+			if hadID {
+				if rest != "" {
+					hasCompound = true
+				}
+				out[i] = rest
+			} else {
+				out[i] = strings.TrimSpace(v)
+			}
+		}
+		return out
+	}
+	liveRests := normalize(liveVals)
+	recRests := normalize(recVals)
+	if !hasCompound {
+		return false, false
+	}
+	return true, mysqlStringSliceEqualBag(liveRests, recRests)
 }

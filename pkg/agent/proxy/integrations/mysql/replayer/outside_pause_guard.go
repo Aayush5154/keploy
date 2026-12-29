@@ -794,6 +794,15 @@ func mysqlAdmitBareReceiptJSONContainerDiff(
 	cOpts dynamicval.Options,
 	maskedLeaf mysqlMaskedLeafMatcher,
 ) (admitted bool, measuredOrClockOnly bool) {
+	var inListRecVals map[string]struct{}
+	for _, lf := range collectMySQLJSONUUIDLeaves(0, rv) {
+		if lf.inList {
+			if inListRecVals == nil {
+				inListRecVals = make(map[string]struct{}, 4)
+			}
+			inListRecVals[strings.ToLower(strings.TrimSpace(lf.val))] = struct{}{}
+		}
+	}
 	sawNonClockID := false
 	leafEval := func(fp, lrv, llv string) (dynamicval.Verdict, string) {
 		if lrv == llv {
@@ -813,16 +822,18 @@ func mysqlAdmitBareReceiptJSONContainerDiff(
 			return dynamicval.VerdictAppMinted, ""
 		}
 		admitOpts := leafOpts
-		if looksLikeMySQLUUID36(lrv) && looksLikeMySQLUUID36(llv) &&
+		if len(inListRecVals) > 0 && looksLikeMySQLUUID36(lrv) && looksLikeMySQLUUID36(llv) &&
 			(cOpts.IsInboundPair == nil || !cOpts.IsInboundPair(lrv, llv)) {
-			// A bare-receipt JSON UUID already passed WRB's whole-set guard
-			// before reaching here (never-recorded JSON-list UUIDs and
-			// repeating-key unknown UUIDs are already refused); clear
-			// recorded-set known-value guards so a UUID recorded in another
-			// pause confirms without blocking on itself.
-			admitOpts.IsKnownValue = nil
-			admitOpts.IsKnownRecordedValue = nil
-			admitOpts.SeenClear = nil
+			if _, isListLeaf := inListRecVals[strings.ToLower(strings.TrimSpace(lrv))]; isListLeaf {
+				// A JSON-list UUID already passed WRB's whole-set membership check
+				// (recCount >= 1) before reaching here; clear recorded-set
+				// known-value guards only for list leaves so a list UUID recorded
+				// in another pause confirms while non-list JSON keys with
+				// recCount == 1 keep full recorded-set guards.
+				admitOpts.IsKnownValue = nil
+				admitOpts.IsKnownRecordedValue = nil
+				admitOpts.SeenClear = nil
+			}
 		}
 		if dynamicval.AdmitBareReceiptWriteDiffWithOptions(leafKey, lrv, llv, admitOpts) {
 			if cOpts.RecordedAt.IsZero() || !dynamicval.MatchTimestamp(lrv, llv, leafOpts) {
@@ -1173,6 +1184,7 @@ func decideMySQLOutsidePauseMock(
 	}
 
 	atAppStart := isMySQLAtAppStart(mockDb)
+	_, startSched, hasStartSched := integrations.CurrentPauseIndex(mockDb)
 	var userBodyNoise map[string][]string
 	if gate != nil {
 		userBodyNoise = gate.userBodyNoise
@@ -1881,7 +1893,10 @@ func decideMySQLOutsidePauseMock(
 			continue
 		}
 		if gate != nil && gate.engine != nil && gate.engine.StrictEnabled() {
-			if !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) {
+			allowStartWrite := !inOpenTest && atAppStart && isWrite && !isLockTable &&
+				mysqlAllNoDataOutsideDiffsAllowed(diffs) &&
+				isMySQLStartPhaseRecording(mockDb, startSched, hasStartSched, m, len(cands))
+			if !allowStartWrite && !gate.allows(m) && !gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m) {
 				onlyExempt := true
 				for _, d := range diffs {
 					if !d.MarkedOrMasked && !d.ListOrderOnly {

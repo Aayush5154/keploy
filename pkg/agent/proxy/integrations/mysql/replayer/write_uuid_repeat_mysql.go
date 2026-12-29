@@ -926,13 +926,13 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	decodeCtx *wire.DecodeContext,
 	sbShapeKey string,
 	scope mysqlShapeBucketScope,
-) *mysqlWriteUUIDRepeatMeta {
+) (*mysqlWriteUUIDRepeatMeta, bool) {
 	if mockDb == nil || sbShapeKey == "" {
-		return nil
+		return nil, false
 	}
 	const allTag = "all|shape"
 	if cached := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag); cached != nil {
-		return cached
+		return cached, false
 	}
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
@@ -978,12 +978,15 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 		}
 		usedIdx = uIdx
 	}
-	if !usedIdx || aborted || wrb.recCount < 1 {
-		return nil
+	if aborted {
+		return nil, true
+	}
+	if !usedIdx || wrb.recCount < 1 {
+		return nil, false
 	}
 	meta := wrb.FinalizeWholeSet()
 	storeMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag, meta)
-	return meta
+	return meta, false
 }
 
 // mysqlWriteUUIDRepeatLocalAndWholeRefuse checks the local candidate repeat
@@ -1026,7 +1029,10 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 	if !mysqlWriteUUIDRepeatRefusesSlots(localMeta, idx, liveSlots, qOpts) {
 		return false
 	}
-	wholeMeta := getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope)
+	wholeMeta, aborted := getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope)
+	if aborted {
+		return false
+	}
 	if wholeMeta == nil {
 		return true
 	}

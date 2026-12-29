@@ -98,6 +98,15 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 		mm.SetRecordingSource(disk.RangeKeys)
 		mm.SetAppStartRecordingSource(disk.RangeKeys)
 		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetColdCacheSource(disk.RangeKeysMeta)
+		owners := make(map[string]string, len(openMocks)+len(otherTestMocks))
+		for _, m := range openMocks {
+			owners[m.Name] = "T1"
+		}
+		for _, m := range otherTestMocks {
+			owners[m.Name] = "T2"
+		}
+		mm.SetColdCacheOwners(owners, []string{"T1", "T2"}, nil, true)
 		mm.SetMocksWithWindow(openMocks, nil, models.BaseTime, t0.Add(2*time.Hour))
 		mm.ServeExactTest("T1", openMocks)
 		ks := dynamicval.NewKnownSet()
@@ -740,6 +749,193 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			dcDB.Database = "shop"
 			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDB, mm, dcDB); err != nil || !ok || resp == nil || resp.Payload != "id-722" {
 				t.Fatalf("pause data write cust-b: want id-722, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+		})
+
+		t.Run("other_test_unmarked_equal_keeps_owner_intact", func(t *testing.T) {
+			// T1 holds only a learned-marked sibling (cust-b); T2 holds unmarked
+			// equal recordings for cust-c (read, bare-OK write, data write).
+			// Calling cust-c inside T1 must return T2's equal read/bare-OK
+			// without consuming T2's recordings, refuse the data write, and
+			// leave all of T2's own recordings intact when T2 opens.
+			openMocks := []*models.Mock{
+				mkRead("ot1-r-b", "cust-b", "t1", "ans-b", t0.Add(12*time.Second), 1, mark0),
+				mkBare("ot1-b-b", "cust-b", "t1", t0.Add(13*time.Second), 2, mark0),
+				mkData("ot1-d-b", "cust-b", "t1", 741, t0.Add(14*time.Second), 3, mark0),
+			}
+			otherMocks := []*models.Mock{
+				mkRead("ot2-r-c", "cust-c", "t1", "ans-c", t0.Add(31*time.Second), 10, nil),
+				mkBare("ot2-b-c", "cust-c", "t1", t0.Add(32*time.Second), 11, nil),
+				mkData("ot2-d-c", "cust-c", "t1", 751, t0.Add(33*time.Second), 12, nil),
+			}
+			mm := setupOpenTest(t, openMocks, otherMocks)
+
+			reqR, dcR := mkMySQLExecLive(1, readSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-c"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcR.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqR, mm, dcR); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-c" {
+				t.Fatalf("T1 read cust-c (owned by T2): want ans-c, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+			}
+
+			reqB, dcB := mkMySQLExecLive(2, bareSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-c"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcB.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqB, mm, dcB); err != nil || !ok || resp == nil {
+				t.Fatalf("T1 bare write cust-c (owned by T2): want confirmed, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+
+			reqD, dcD := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-c"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcD.Database = "shop"
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqD, mm, dcD); err != nil || ok || resp != nil {
+				t.Fatalf("T1 data write cust-c (owned by T2): must REFUSE, got ok=%v resp=%v err=%v", ok, resp, err)
+			}
+
+			// Verify T2's own recordings were NOT consumed and answer cleanly when T2 opens.
+			for _, name := range []string{"ot2-r-c", "ot2-b-c", "ot2-d-c"} {
+				if mm.MockSpent(name) {
+					t.Fatalf("T2 recording %s must stay unspent after T1 cross-test read/bare-write", name)
+				}
+			}
+			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ServeExactTest("T2", otherMocks)
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqR, mm, dcR); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-c" {
+				t.Fatalf("T2 own read cust-c afterward: want ans-c, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+			}
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqB, mm, dcB); err != nil || !ok || resp == nil {
+				t.Fatalf("T2 own bare write cust-c afterward: want confirmed, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqD, mm, dcD); err != nil || !ok || resp == nil || resp.Payload != "id-751" {
+				t.Fatalf("T2 own data write cust-c afterward: want id-751, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+		})
+	})
+
+	t.Run("rule6_compound_request_id_and_deployment_pod", func(t *testing.T) {
+		const sqlText = "SELECT payload FROM compound_r6 WHERE tag = ? AND kind = ?"
+		mkRow := func(name, tag, payload string, ts time.Time, sortOrd int64, learned map[string][]string) *models.Mock {
+			m := mkCountedSelectExecMock(name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			}, payload, ts, sortOrd)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.ReqBodyNoise = learned
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+		mark0 := map[string][]string{"parameters.0.value": {}}
+		u1 := "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+		u2 := "a81bc81b-dead-4e5d-abff-90865d1e13b1"
+		u3 := "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+
+		t.Run("compound_id_rest", func(t *testing.T) {
+			openMocks := []*models.Mock{
+				mkRow("r6-custa", "cust-a:"+u1, "ans-custa", t0.Add(11*time.Second), 1, mark0),
+			}
+			mm := setupOpenTest(t, openMocks, nil)
+			strict := replayer.StrictEngineForTest()
+
+			// Compound request ID with DIFFERENT customer rest -> REFUSED by Rule 6.
+			reqDiff, dcDiff := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b:" + u2},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcDiff.Database = "shop"
+			if resp, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqDiff, mm, dcDiff, strict); err != nil || ok || resp != nil {
+				t.Fatalf("Rule 6 compound cust-b:<uuid> must REFUSE cust-a:<uuid>, got ok=%v row=%q err=%v", ok, firstRowString(resp), err)
+			}
+
+			// Compound request ID with EQUAL customer rest + fresh UUID -> ANSWERED.
+			reqSame, dcSame := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a:" + u3},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcSame.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqSame, mm, dcSame, strict); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-custa" {
+				t.Fatalf("Rule 6 compound cust-a:<fresh uuid> must answer ans-custa, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+			}
+		})
+
+		t.Run("deployment_pod_suffix_and_customer_suffix_negatives", func(t *testing.T) {
+			strict := replayer.StrictEngineForTest()
+
+			// 1. Deployment pod name (-HASH-SUFFIX) with two repeating pods in
+			//    set + third pod live -> ANSWERED via Rule 6.
+			depOpen := []*models.Mock{
+				mkRow("r6-pod1", "api-7d4b9c8f6d-bcd2f", "ans-pod", t0.Add(12*time.Second), 2, mark0),
+			}
+			depOther := []*models.Mock{
+				mkRow("r6-t2-pod1", "api-7d4b9c8f6d-bcd2f", "ans-pod", t0.Add(31*time.Second), 10, nil),
+				mkRow("r6-t2-pod2", "api-7d4b9c8f6d-fghjk", "ans-pod", t0.Add(32*time.Second), 11, nil),
+				mkRow("r6-t2-pod2b", "api-7d4b9c8f6d-fghjk", "ans-pod", t0.Add(33*time.Second), 12, nil),
+			}
+			mmDep := setupOpenTest(t, depOpen, depOther)
+			reqPod, dcPod := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "api-7d4b9c8f6d-mnpqr"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcPod.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqPod, mmDep, dcPod, strict); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-pod" {
+				t.Fatalf("Rule 6 Deployment pod api-7d4b9c8f6d-mnpqr must answer ans-pod, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+			}
+
+			// 2. Single-suffix customer codes (cust-24567/cust-88888,
+			//    cust-xk4f7/cust-zz2b9, req-99999) MUST NEVER be excused as
+			//    pod names and MUST be refused when repeating in the set.
+			for _, tc := range []struct {
+				name string
+				recA string
+				recB string
+				live string
+			}{
+				{name: "numeric_suffix_customer", recA: "cust-24567", recB: "cust-88888", live: "cust-66666"},
+				{name: "alnum_suffix_customer", recA: "cust-xk4f7", recB: "cust-zz2b9", live: "cust-m7r2d"},
+				{name: "req_numeric_suffix_repeating", recA: "req-24567", recB: "req-88888", live: "req-99999"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					openC := []*models.Mock{
+						mkRow("r6-neg-a", tc.recA, "ans-a", t0.Add(11*time.Second), 1, mark0),
+					}
+					otherC := []*models.Mock{
+						mkRow("r6-neg-a2", tc.recA, "ans-a", t0.Add(31*time.Second), 10, nil),
+						mkRow("r6-neg-b1", tc.recB, "ans-b", t0.Add(32*time.Second), 11, nil),
+						mkRow("r6-neg-b2", tc.recB, "ans-b", t0.Add(33*time.Second), 12, nil),
+					}
+					mmC := setupOpenTest(t, openC, otherC)
+					reqC, dcC := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: tc.live},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+					})
+					dcC.Database = "shop"
+					if resp, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqC, mmC, dcC, strict); err != nil || ok || resp != nil {
+						t.Fatalf("%s (%s against %s/%s): must REFUSE, got ok=%v row=%q err=%v", tc.name, tc.live, tc.recA, tc.recB, ok, firstRowString(resp), err)
+					}
+				})
+			}
+
+			// 3. Single DaemonSet pod name across the whole set + new pod live
+			//    is still answered through Rule 5 (only one distinct value recorded).
+			dsOpen := []*models.Mock{
+				mkRow("r6-ds-1", "agent-x2x9k", "ans-ds", t0.Add(11*time.Second), 1, mark0),
+			}
+			dsOther := []*models.Mock{
+				mkRow("r6-ds-2", "agent-x2x9k", "ans-ds", t0.Add(31*time.Second), 10, nil),
+			}
+			mmDS := setupOpenTest(t, dsOpen, dsOther)
+			reqDS, dcDS := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "agent-q4zmt"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcDS.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqDS, mmDS, dcDS, strict); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-ds" {
+				t.Fatalf("single DaemonSet pod in set + new live agent-q4zmt must answer via Rule 5, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
 			}
 		})
 	})

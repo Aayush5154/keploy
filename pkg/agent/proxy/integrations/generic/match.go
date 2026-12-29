@@ -67,6 +67,15 @@ func tryRepeatAnsweredOwnReadBeforeBg(
 	if !okRead || dynRead == nil {
 		return nil, false
 	}
+	// INBOX 00:37 #1: own UNUSED recordings precede the list guard, but an
+	// already-answered own recording must not repeat for a call carrying a
+	// brand-new UUID inside a JSON list (let the list guard judge it).
+	if total := totalBytes(reqBuff); total > 0 && total <= maxGenericDynamicValBytes {
+		liveRaw := joinChunksBounded(reqBuff, total)
+		if genericWriteListHasNewNonDateID(dynRead, liveRaw, dynBaseOpts) {
+			return nil, false
+		}
+	}
 	responseMock := make([]models.Payload, len(dynRead.Spec.GenericResponses))
 	copy(responseMock, dynRead.Spec.GenericResponses)
 	responseMock = rewriteAMQP091ResponseChannel(dynRead.Spec.GenericRequests, reqBuff, responseMock)
@@ -466,6 +475,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						if err := ctx.Err(); err != nil {
 							return false, nil, err
 						}
+						if !outsideExhausted && len(reqBuff) > 0 && len(reqBuff[0]) >= 8 && (reqBuff[0][0] == 0x01 || reqBuff[0][0] == 0x03) && genericMockInFuturePause(mockDb, matched) {
+							outsideExhausted = true
+						}
 						var claimEcho *genericDynamicEchoState
 						var claimEp uint64
 						if !outsideExhausted {
@@ -722,7 +734,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					repeatableOutsideRead := isGenericRepeatableBgRead(matched, isReadReq(), true)
-					if repeatableOutsideRead && isOutsideServedOnDB(mockDb, matched) {
+					laterPauseTDSRead := isReadReq() && isTDSReadPacketBuf(reqBuff) && genericMockInFuturePause(mockDb, matched)
+					if laterPauseTDSRead || (repeatableOutsideRead && isOutsideServedOnDB(mockDb, matched)) {
 						stateServed(ctx, matched, reqBuff)
 						if outside && !isExactOrMaskedMatch(matched, reqBuff) {
 							noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
@@ -815,7 +828,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 						responseMock := make([]models.Payload, len(gapChosen.Spec.GenericResponses))
 						copy(responseMock, gapChosen.Spec.GenericResponses)
-						markGenericAnswerUsedOnStore(serving, mockDb, gapChosen)
+						if !(isTDSReadPacketBuf(reqBuff) && genericMockInFuturePause(mockDb, gapChosen)) {
+							markGenericAnswerUsedOnStore(serving, mockDb, gapChosen)
+						}
 						stateServed(ctx, gapChosen, reqBuff)
 						if outside && !isExactOrMaskedMatch(gapChosen, reqBuff) {
 							noteGenericOutsideServe(logger, mockDb, gapChosen.Name)
@@ -878,7 +893,8 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					updatedMock.TestModeInfo.IsFiltered = false
 					updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
 					repeatableOutsideRead := isGenericRepeatableBgRead(matched, isReadReq(), true)
-					if repeatableOutsideRead && isOutsideServedOnDB(mockDb, matched) {
+					laterPauseTDSRead := isReadReq() && isTDSReadPacketBuf(reqBuff) && genericMockInFuturePause(mockDb, matched)
+					if laterPauseTDSRead || (repeatableOutsideRead && isOutsideServedOnDB(mockDb, matched)) {
 						stateServed(ctx, matched, reqBuff)
 						if outside && !isExactOrMaskedMatch(matched, reqBuff) {
 							noteGenericOutsideServe(logger, mockDb, updatedMock.Name)
@@ -1664,6 +1680,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 										} else if bgMatched != nil {
 											if err := ctx.Err(); err != nil {
 												return false, nil, err
+											}
+											if !bgExhausted && len(reqBuff) > 0 && len(reqBuff[0]) >= 8 && (reqBuff[0][0] == 0x01 || reqBuff[0][0] == 0x03) && genericMockInFuturePause(mockDb, bgMatched) {
+												bgExhausted = true
 											}
 											var claimEcho *genericDynamicEchoState
 											var claimEp uint64
@@ -2743,6 +2762,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							} else if bgMatched != nil {
 								if err := ctx.Err(); err != nil {
 									return false, nil, err
+								}
+								if !bgExhausted && len(reqBuff) > 0 && len(reqBuff[0]) >= 8 && (reqBuff[0][0] == 0x01 || reqBuff[0][0] == 0x03) && genericMockInFuturePause(mockDb, bgMatched) {
+									bgExhausted = true
 								}
 								var claimEcho *genericDynamicEchoState
 								var claimEp uint64

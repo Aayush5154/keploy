@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"hash/fnv"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -806,6 +807,14 @@ func tryGenericShapeBucketOutsideWrite(
 			return true, wonM, false, bindsM
 		}
 		return true, nil, true, nil
+	}
+	if live.IsTDS && live.IsWrite && !atAppStart {
+		if handledW, wonW, bindsW := tryGenericTDSRecordedWriteByOwnID(
+			ctx, mockDb, liveRaw, livePrep, live, pool,
+			echo, echoEpoch, scopeKey, hasScope, baseOpts, refused, isGloballySpent,
+		); handledW {
+			return true, wonW, false, bindsW
+		}
 	}
 	tag := "ow:" + scopeTag + ":" + extraTag
 	viewTag := formatGenericShapeBucketViewTag(tag, false, pool, spentBg)
@@ -3102,7 +3111,7 @@ func tryGenericShapeBucketClaimTDSRead(
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
-		if checkBgMembership && (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand)) {
+		if checkBgMembership && (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) || (!live.IsTDS && genericMockInFuturePause(mockDb, cand))) {
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
@@ -3187,7 +3196,7 @@ func tryGenericShapeBucketClaimTDSRead(
 				if candEligible != nil && !candEligible(cand) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
-				if checkBgMembership && (outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand)) {
+				if checkBgMembership && (outsideMockOwnedByTest(mockDb, cand) || (!live.IsTDS && genericMockInFuturePause(mockDb, cand))) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if checkBgMembership && !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
@@ -3971,40 +3980,63 @@ func tryGenericShapeBucketGapRead(
 					liveHasDate := genericLiveHasDateSlot(live.Slots)
 					sawRuleAFail := false
 					sawOtherSkip := false
+					allowLaterPause := live.IsTDS && !beforeFirst && sitePrefix != "gap_filt" && !integrations.MockReplaySession(mockDb)
+					tierCands := genericPartitionCandsByPauseTier(mockDb, idxExact, resExact.Candidates, allowLaterPause)
 					var pollEligible []*models.Mock
-					for _, ri := range resExact.Candidates {
-						pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idxExact.RecName(ri))
-						if pos < 0 {
-							sawOtherSkip = true
+					for tierIdx, tier := range tierCands {
+						if len(tier) == 0 {
 							continue
 						}
-						cand := allMocks[pos]
-						if !candEligible(cand) {
-							sawOtherSkip = true
-							continue
+						var diskByName map[string]*models.Mock
+						if allowLaterPause {
+							diskByName = genericResolveMissingCandsByName(ctx, mockDb, allMocks, &byName, idxExact, tier)
 						}
-						noteGenericCandidateVisitForTest()
-						if !genericReadCandidateSafeSlotsMatch(idxExact, cand, live, hasUUID, provenWD) {
-							sawOtherSkip = true
-							continue
+						for _, ri := range tier {
+							name := idxExact.RecName(ri)
+							var cand *models.Mock
+							if pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, name); pos >= 0 {
+								cand = allMocks[pos]
+							} else if diskByName != nil {
+								cand = diskByName[name]
+							}
+							if cand == nil {
+								sawOtherSkip = true
+								continue
+							}
+							if !candEligible(cand) {
+								sawOtherSkip = true
+								continue
+							}
+							if allowLaterPause && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
+								sawOtherSkip = true
+								continue
+							}
+							noteGenericCandidateVisitForTest()
+							if !genericReadCandidateSafeSlotsMatch(idxExact, cand, live, hasUUID, provenWD) {
+								sawOtherSkip = true
+								continue
+							}
+							if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
+								sawRuleAFail = true
+								continue
+							}
+							candOpts := baseOpts
+							candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+							if candOpts.AppZone == nil {
+								candOpts.AppZone = qOpts.AppZone
+							}
+							if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, &poolCache, candOpts, true) {
+								sawRuleAFail = true
+								continue
+							}
+							if idxExact.AllAnswersEqual || tierIdx == 2 {
+								return true, cand
+							}
+							pollEligible = append(pollEligible, cand)
 						}
-						if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
-							sawRuleAFail = true
-							continue
+						if len(pollEligible) > 0 {
+							break
 						}
-						candOpts := baseOpts
-						candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-						if candOpts.AppZone == nil {
-							candOpts.AppZone = qOpts.AppZone
-						}
-						if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, &poolCache, candOpts, true) {
-							sawRuleAFail = true
-							continue
-						}
-						if idxExact.AllAnswersEqual {
-							return true, cand
-						}
-						pollEligible = append(pollEligible, cand)
 					}
 					if len(pollEligible) > 0 {
 						isUsed := func(m *models.Mock) bool {
@@ -4012,7 +4044,7 @@ func tryGenericShapeBucketGapRead(
 						}
 						won, claimed := pickGenericPollReadCandidate(mockDb, pollEligible, isUsed)
 						if won != nil {
-							if claimed {
+							if claimed && !(live.IsTDS && genericMockInFuturePause(mockDb, won)) {
 								markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, won)
 								if cache != nil {
 									cache.markUsed(won.Name)
@@ -4158,7 +4190,7 @@ func tryGenericShapeBucketOpenRead(
 		if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
 			return false
 		}
-		if outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand) {
+		if outsideMockOwnedByTest(mockDb, cand) || (!live.IsTDS && genericMockInFuturePause(mockDb, cand)) {
 			return false
 		}
 		return integrations.InBackground(mockDb, cand.Name) || genericOutsideMockBelongsToNoTest(mockDb, cand)
@@ -4194,50 +4226,65 @@ func tryGenericShapeBucketOpenRead(
 		liveHasDate := genericLiveHasDateSlot(live.Slots)
 		sawRuleAFail := false
 		sawOtherSkip := false
+		allowLaterPause := live.IsTDS && requireExactUUID && !integrations.MockReplaySession(mockDb)
+		tierCands := genericPartitionCandsByPauseTier(mockDb, idxUse, resUse.Candidates, allowLaterPause)
 		var pollEligible []*models.Mock
-		for _, ri := range resUse.Candidates {
-			pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, idxUse.RecName(ri))
-			if pos < 0 {
-				sawOtherSkip = true
+		for tierIdx, tier := range tierCands {
+			if len(tier) == 0 {
 				continue
 			}
-			cand := allMocks[pos]
-			if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
-				sawOtherSkip = true
-				continue
+			var diskByName map[string]*models.Mock
+			if allowLaterPause {
+				diskByName = genericResolveMissingCandsByName(ctx, mockDb, allMocks, &byName, idxUse, tier)
 			}
-			if outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand) || (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand)) {
-				sawOtherSkip = true
-				continue
-			}
-			noteGenericCandidateVisitForTest()
-			if !genericReadCandidateSafeSlotsMatch(idxUse, cand, live, requireExactUUID, provenWD) {
-				sawOtherSkip = true
-				continue
-			}
-			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOptsUse, baseOpts) {
-				sawRuleAFail = true
-				continue
-			}
-			candOpts := baseOpts
-			candOpts.RecordedAt = cand.Spec.ReqTimestampMock
-			if candOpts.AppZone == nil {
-				candOpts.AppZone = qOptsUse.AppZone
-			}
-			if live.IsTDS {
-				liveFilterSlots := extractOutsideReadFilterSlots(liveRaw)
-				if okOpen, _ := openTestTDSOutsideReadAllowed(mockDb, cand, sentReq, liveRaw, liveFilterSlots, allMocks, &poolCache, candOpts); !okOpen {
+			for _, ri := range tier {
+				name := idxUse.RecName(ri)
+				var cand *models.Mock
+				if pos := resolveGenericPoolIdxByName(allMocks, &byName, ri, name); pos >= 0 {
+					cand = allMocks[pos]
+				} else if diskByName != nil {
+					cand = diskByName[name]
+				}
+				if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
+					sawOtherSkip = true
+					continue
+				}
+				if outsideMockOwnedByTest(mockDb, cand) || (!live.IsTDS && genericMockInFuturePause(mockDb, cand)) || (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand)) {
+					sawOtherSkip = true
+					continue
+				}
+				noteGenericCandidateVisitForTest()
+				if !genericReadCandidateSafeSlotsMatch(idxUse, cand, live, requireExactUUID, provenWD) {
+					sawOtherSkip = true
+					continue
+				}
+				if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOptsUse, baseOpts) {
 					sawRuleAFail = true
 					continue
 				}
-			} else if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, &poolCache, candOpts, true) {
-				sawRuleAFail = true
-				continue
+				candOpts := baseOpts
+				candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+				if candOpts.AppZone == nil {
+					candOpts.AppZone = qOptsUse.AppZone
+				}
+				if live.IsTDS {
+					liveFilterSlots := extractOutsideReadFilterSlots(liveRaw)
+					if okOpen, _ := openTestTDSOutsideReadAllowed(mockDb, cand, sentReq, liveRaw, liveFilterSlots, allMocks, &poolCache, candOpts); !okOpen {
+						sawRuleAFail = true
+						continue
+					}
+				} else if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, &poolCache, candOpts, true) {
+					sawRuleAFail = true
+					continue
+				}
+				if idxUse.AllAnswersEqual || tierIdx == 2 {
+					return cand, false
+				}
+				pollEligible = append(pollEligible, cand)
 			}
-			if idxUse.AllAnswersEqual {
-				return cand, false
+			if len(pollEligible) > 0 {
+				break
 			}
-			pollEligible = append(pollEligible, cand)
 		}
 		if len(pollEligible) > 0 {
 			won, _ := pickGenericPollReadCandidate(mockDb, pollEligible, nil)
@@ -4513,6 +4560,465 @@ func genericMockInFuturePause(mockDb integrations.MockMemDb, cand *models.Mock) 
 	}
 	rp, placed := integrations.RecordingPauseIndex(schedP, cand)
 	return placed && rp > curP
+}
+
+// genericLaterPauseLookupBatch coalesces concurrent by-name RecordedSet
+// lookups into a single pass without retaining any full *models.Mock after
+// the batch finishes.
+type genericLaterPauseLookupBatch struct {
+	done chan struct{}
+	want map[string]*models.Mock
+}
+
+func (s *genericDynamicEchoState) lookupRecordedMocksByNameBatched(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	names []string,
+) map[string]*models.Mock {
+	if len(names) == 0 || db == nil || (ctx != nil && ctx.Err() != nil) {
+		return nil
+	}
+	root := unwrapGenericRootDB(db)
+	if root == nil {
+		root = db
+	}
+	out := make(map[string]*models.Mock, len(names))
+	var missing []string
+	for _, n := range names {
+		if n == "" {
+			continue
+		}
+		if _, dup := out[n]; dup {
+			continue
+		}
+		if mk, okL, err := integrations.LoadWindowMockByName(db, models.GENERIC, n); err == nil && okL && mk != nil {
+			out[n] = mk
+			continue
+		}
+		out[n] = nil
+		missing = append(missing, n)
+	}
+	if len(missing) == 0 {
+		return out
+	}
+	if s == nil {
+		want := make(map[string]*models.Mock, len(missing))
+		for _, n := range missing {
+			want[n] = nil
+		}
+		rem := len(want)
+		_, _ = integrations.RangeAllRecordedSet(root, func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			if _, ok := want[name]; !ok || want[name] != nil {
+				return true
+			}
+			if mk, err := load(); err == nil && mk != nil && mk.Kind == models.GENERIC {
+				want[name] = mk
+				rem--
+				if rem == 0 {
+					return false
+				}
+			}
+			return true
+		})
+		for _, n := range missing {
+			if mk := want[n]; mk != nil {
+				out[n] = mk
+			}
+		}
+		return out
+	}
+
+	s.laterPauseMu.Lock()
+	batch := s.laterPauseBatch
+	leader := false
+	if batch == nil {
+		batch = &genericLaterPauseLookupBatch{
+			done: make(chan struct{}),
+			want: make(map[string]*models.Mock, len(missing)+8),
+		}
+		s.laterPauseBatch = batch
+		leader = true
+	}
+	for _, n := range missing {
+		if _, exists := batch.want[n]; !exists {
+			batch.want[n] = nil
+		}
+	}
+	s.laterPauseMu.Unlock()
+
+	if leader {
+		// Brief yield so concurrent callers in a 200-conn wave coalesce into
+		// this single pass before detaching the batch.
+		runtime.Gosched()
+		s.laterPauseMu.Lock()
+		if s.laterPauseBatch == batch {
+			s.laterPauseBatch = nil
+		}
+		wantSnap := make(map[string]*models.Mock, len(batch.want))
+		for n := range batch.want {
+			wantSnap[n] = nil
+		}
+		s.laterPauseMu.Unlock()
+
+		rem := len(wantSnap)
+		if rem > 0 {
+			_, _ = integrations.RangeAllRecordedSet(root, func(name string, load func() (*models.Mock, error)) bool {
+				if _, ok := wantSnap[name]; !ok || wantSnap[name] != nil {
+					return true
+				}
+				if mk, err := load(); err == nil && mk != nil && mk.Kind == models.GENERIC {
+					wantSnap[name] = mk
+					rem--
+					if rem == 0 {
+						return false
+					}
+				}
+				return true
+			})
+		}
+		s.laterPauseMu.Lock()
+		batch.want = wantSnap
+		close(batch.done)
+		s.laterPauseMu.Unlock()
+	} else {
+		if ctx != nil {
+			select {
+			case <-batch.done:
+			case <-ctx.Done():
+				return out
+			}
+		} else {
+			<-batch.done
+		}
+	}
+
+	s.laterPauseMu.Lock()
+	for _, n := range missing {
+		if mk := batch.want[n]; mk != nil {
+			out[n] = mk
+		}
+	}
+	s.laterPauseMu.Unlock()
+	return out
+}
+
+// genericPartitionCandsByPauseTier splits candidate recIdxs into strict pause
+// tiers: [0] present pause, [1] earlier/unplaced pauses, [2] later pauses
+// (populated only when allowLaterPause is true, for MS-TDS reads per INBOX
+// 00:19 #2 + 00:23 #1).
+func genericPartitionCandsByPauseTier(
+	mockDb integrations.MockMemDb,
+	idx *integrations.ShapeBucketIndex,
+	cands []uint32,
+	allowLaterPause bool,
+) [3][]uint32 {
+	var tiers [3][]uint32
+	if len(cands) == 0 {
+		return tiers
+	}
+	if !allowLaterPause || mockDb == nil || idx == nil {
+		tiers[0] = cands
+		return tiers
+	}
+	curP, schedP, hasP := integrations.CurrentPauseIndex(unwrapGenericRootDB(mockDb))
+	if !hasP || schedP == nil || curP < 0 {
+		tiers[0] = cands
+		return tiers
+	}
+	for _, ri := range cands {
+		rp := idx.RecPauseIdx(ri)
+		switch {
+		case rp == curP:
+			tiers[0] = append(tiers[0], ri)
+		case rp > curP:
+			tiers[2] = append(tiers[2], ri)
+		default:
+			tiers[1] = append(tiers[1], ri)
+		}
+	}
+	return tiers
+}
+
+func genericResolveMissingCandsByName(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	allMocks []*models.Mock,
+	byName *map[string]int,
+	idx *integrations.ShapeBucketIndex,
+	tier []uint32,
+) map[string]*models.Mock {
+	var missing []string
+	for _, ri := range tier {
+		name := idx.RecName(ri)
+		if name == "" {
+			continue
+		}
+		if resolveGenericPoolIdxByName(allMocks, byName, ri, name) < 0 {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	echo, _, _, _ := getGenericDynamicEcho(mockDb)
+	return echo.lookupRecordedMocksByNameBatched(ctx, mockDb, missing)
+}
+
+// getOrBuildTDSRecordedWriteByUUID builds a compact per-recSetGen map from
+// normalized lowercase UUID -> recorded MS-TDS write mock names (zero full
+// *models.Mock retained) via one single-flight RangeAllRecordedSetRequestsOnly
+// pass. Used by INBOX 00:25 #1 so recorded MS-TDS writes with today's date
+// resolve their own recording by exact ID across pauses.
+func (s *genericDynamicEchoState) getOrBuildTDSRecordedWriteByUUID(
+	ctx context.Context,
+	db integrations.MockMemDb,
+) map[string][]string {
+	if s == nil || db == nil {
+		return nil
+	}
+	root := unwrapGenericRootDB(db)
+	if root == nil {
+		root = db
+	}
+	gen, hasGen := integrations.RecordedSetGenOf(root)
+	s.tdsWriteUUIDMu.Lock()
+	defer s.tdsWriteUUIDMu.Unlock()
+	if s.tdsWriteUUIDScanned && (!hasGen || (s.tdsWriteUUIDHasGen && s.tdsWriteUUIDGen == gen)) {
+		return s.tdsWriteUUIDIdx
+	}
+	idx := make(map[string][]string, 64)
+	addMock := func(m *models.Mock) {
+		if m == nil || m.Kind != models.GENERIC || m.Name == "" || len(m.Spec.GenericRequests) == 0 {
+			return
+		}
+		if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+			return
+		}
+		raw, ok := mockRecordedRawBounded(m)
+		if !ok || len(raw) < 8 || (raw[0] != 0x01 && raw[0] != 0x03) {
+			return
+		}
+		if !isTDSOutsideWritePacket(raw) {
+			return
+		}
+		uuids := collectGenericRawUUIDs(raw)
+		for _, u := range uuids {
+			lu := strings.ToLower(u)
+			names := idx[lu]
+			if len(names) == 0 || names[len(names)-1] != m.Name {
+				idx[lu] = append(names, m.Name)
+			}
+		}
+	}
+	whole, err := integrations.RangeAllRecordedSetRequestsOnly(root, func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		m, lerr := load()
+		if lerr != nil || m == nil {
+			return true
+		}
+		addMock(m)
+		return true
+	})
+	if err == nil && whole {
+		s.tdsWriteUUIDIdx = idx
+		s.tdsWriteUUIDScanned = true
+		s.tdsWriteUUIDGen = gen
+		s.tdsWriteUUIDHasGen = hasGen
+		return idx
+	}
+	return nil
+}
+
+// tryGenericTDSRecordedWriteByOwnID implements INBOX 00:25 #1 + 00:34 #1 for
+// SQL Server recorded writes carrying known recorded UUID(s) with today's date
+// in BOTH between-tests and open-test states:
+//   - Present pause -> earlier pauses -> later pause (only when no present or
+//     earlier recording holds this ID; a later-pause recording is never used
+//     up).
+//   - Full comparison of everything except calendar date; never another write's
+//     ID or answer.
+func tryGenericTDSRecordedWriteByOwnID(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	liveRaw []byte,
+	livePrep *preparedGenericPayload,
+	live GenericShapeBucketLive,
+	pool []*models.Mock,
+	echo *genericDynamicEchoState,
+	echoEpoch uint64,
+	scopeKey genericDynamicScopeKey,
+	hasScope bool,
+	baseOpts dynamicval.Options,
+	refused map[any]struct{},
+	isGloballySpent func(*models.Mock) bool,
+) (handled bool, won *models.Mock, bindings []genericDynamicBinding) {
+	if mockDb == nil || echo == nil || len(liveRaw) == 0 || integrations.MockReplaySession(mockDb) {
+		return false, nil, nil
+	}
+	liveUUIDs := collectGenericRawUUIDs(liveRaw)
+	if len(liveUUIDs) == 0 {
+		return false, nil, nil
+	}
+	idx := echo.getOrBuildTDSRecordedWriteByUUID(ctx, mockDb)
+	if len(idx) == 0 {
+		return false, nil, nil
+	}
+	// Intersect mock names containing ALL live UUIDs.
+	var candNames []string
+	for i, u := range liveUUIDs {
+		list := idx[strings.ToLower(u)]
+		if len(list) == 0 {
+			return false, nil, nil
+		}
+		if i == 0 {
+			candNames = list
+			continue
+		}
+		set := make(map[string]struct{}, len(list))
+		for _, n := range list {
+			set[n] = struct{}{}
+		}
+		var next []string
+		for _, n := range candNames {
+			if _, ok := set[n]; ok {
+				next = append(next, n)
+			}
+		}
+		if len(next) == 0 {
+			return false, nil, nil
+		}
+		candNames = next
+	}
+	var poolByName map[string]int
+	if len(pool) >= 64 {
+		poolByName = echo.getOrBuildPoolNameMap(mockDb, echoEpoch, pool)
+	}
+	resolved := make([]*models.Mock, 0, len(candNames))
+	var missing []string
+	for _, n := range candNames {
+		var mk *models.Mock
+		if poolByName != nil {
+			if pos, ok := poolByName[n]; ok && pos < len(pool) {
+				mk = pool[pos]
+			}
+		} else {
+			for _, p := range pool {
+				if p != nil && p.Name == n {
+					mk = p
+					break
+				}
+			}
+		}
+		if mk != nil {
+			resolved = append(resolved, mk)
+		} else {
+			missing = append(missing, n)
+		}
+	}
+	if len(missing) > 0 {
+		byName := echo.lookupRecordedMocksByNameBatched(ctx, mockDb, missing)
+		for _, n := range missing {
+			if mk := byName[n]; mk != nil {
+				resolved = append(resolved, mk)
+			}
+		}
+	}
+	if len(resolved) == 0 {
+		return false, nil, nil
+	}
+	sort.SliceStable(resolved, func(i, j int) bool {
+		return earlierRecordedGeneric(resolved[i], resolved[j])
+	})
+	root := unwrapGenericRootDB(mockDb)
+	if root == nil {
+		root = mockDb
+	}
+	curP, schedP, hasP := integrations.CurrentPauseIndex(root)
+	var tiers [3][]*models.Mock
+	for _, mk := range resolved {
+		if mk == nil || len(mk.Spec.GenericResponses) == 0 || isRefusedMock(refused, mk) {
+			continue
+		}
+		if outsideMockOwnedByTest(mockDb, mk) || !genericOutsideMockBelongsToNoTest(mockDb, mk) {
+			continue
+		}
+		if !hasP || schedP == nil || curP < 0 {
+			tiers[0] = append(tiers[0], mk)
+			continue
+		}
+		rp, placed := integrations.RecordingPauseIndex(schedP, mk)
+		switch {
+		case placed && rp == curP:
+			tiers[0] = append(tiers[0], mk)
+		case placed && rp > curP:
+			tiers[2] = append(tiers[2], mk)
+		default:
+			tiers[1] = append(tiers[1], mk)
+		}
+	}
+	if livePrep == nil {
+		livePrep = prepareGenericPayload(liveRaw, true)
+	}
+	if livePrep == nil {
+		return false, nil, nil
+	}
+	qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
+	liveHasDate := genericLiveHasDateSlot(live.Slots)
+	storeClaim := genericShapeBucketStoreClaimOf(ctx)
+	sawMatchedInEarlierOrCur := false
+	for tierIdx, tier := range tiers {
+		if len(tier) == 0 {
+			continue
+		}
+		if tierIdx == 2 && sawMatchedInEarlierOrCur {
+			break
+		}
+		for _, cand := range tier {
+			recRaw, okR := mockRecordedRawBounded(cand)
+			if !okR || len(recRaw) == 0 {
+				continue
+			}
+			if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
+				continue
+			}
+			candOpts := baseOpts
+			candOpts.RecordedAt = cand.Spec.ReqTimestampMock
+			if candOpts.AppZone == nil {
+				candOpts.AppZone = qOpts.AppZone
+			}
+			if genericWriteListHasNewNonDateID(cand, liveRaw, candOpts) {
+				continue
+			}
+			recPrep := prepareGenericPayload(recRaw, false)
+			if recPrep == nil {
+				continue
+			}
+			work := 0
+			res := matchGenericDynamicPreparedWithWriteLookup(ctx, recPrep, livePrep, candOpts, echo, scopeKey, hasScope, true, nil, nil, &work)
+			if !res.matched || res.aborted || res.opaqueBinaryDiff || res.unclearCount > 0 || res.anyUnclear || genericLiveHasNonDateDynamicDiff(res) {
+				continue
+			}
+			if tierIdx != 2 {
+				sawMatchedInEarlierOrCur = true
+				if isGloballySpent != nil && isGloballySpent(cand) {
+					continue
+				}
+				if storeClaim != nil && storeClaim.claim != nil {
+					if !storeClaim.claim(cand) {
+						continue
+					}
+					storeClaim.claimed = cand
+				}
+			}
+			return true, cand, res.bindings
+		}
+	}
+	return false, nil, nil
 }
 
 func genericOpenTestAnsweredOwnShape(mockDb integrations.MockMemDb, shapeKey string) bool {

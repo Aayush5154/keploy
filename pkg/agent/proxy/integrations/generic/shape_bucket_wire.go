@@ -256,17 +256,19 @@ func getOrBuildGenericShapeBucketIndexMode(
 		return nil, false
 	}
 	var (
-		memoMock   *models.Mock
-		memoShape  string
-		memoExt    integrations.ShapeBucketExtracted
-		memoParsed bool
+		memoMock      *models.Mock
+		memoShape     string
+		memoExt       integrations.ShapeBucketExtracted
+		memoParsed    bool
+		memoReqMasked bool
 	)
-	evalMemo := func(m *models.Mock) (string, integrations.ShapeBucketExtracted, bool) {
+	evalMemo := func(m *models.Mock) (string, integrations.ShapeBucketExtracted, bool, bool) {
 		if m != memoMock {
 			memoMock = m
+			memoReqMasked = genericMockHasRequestMask(m)
 			memoShape, memoExt, memoParsed = extractGenericShapeBucketMockWithShape(m)
 		}
-		return memoShape, memoExt, memoParsed
+		return memoShape, memoExt, memoParsed, memoReqMasked
 	}
 
 	_, hasWholeSet := rootDb.(integrations.AllRecordedSetRanger)
@@ -347,8 +349,8 @@ func getOrBuildGenericShapeBucketIndexMode(
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
 				return true
 			}
-			sh, ext, parsed := evalMemo(m)
-			if genericMockHasRequestMask(m) && (!parsed || ext.Undecided) {
+			sh, ext, parsed, reqMasked := evalMemo(m)
+			if reqMasked && (!parsed || ext.Undecided) {
 				return true
 			}
 			// Skip recordings that cleanly parsed to a provably different shape.
@@ -356,7 +358,7 @@ func getOrBuildGenericShapeBucketIndexMode(
 			return parsed && sh != live.ShapeKey
 		},
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
-			_, ext, _ := evalMemo(m)
+			_, ext, _, _ := evalMemo(m)
 			return ext
 		},
 	})
@@ -393,17 +395,19 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 		return nil, false
 	}
 	var (
-		memoMock   *models.Mock
-		memoShape  string
-		memoExt    integrations.ShapeBucketExtracted
-		memoParsed bool
+		memoMock      *models.Mock
+		memoShape     string
+		memoExt       integrations.ShapeBucketExtracted
+		memoParsed    bool
+		memoReqMasked bool
 	)
-	evalMemo := func(m *models.Mock) (string, integrations.ShapeBucketExtracted, bool) {
+	evalMemo := func(m *models.Mock) (string, integrations.ShapeBucketExtracted, bool, bool) {
 		if m != memoMock {
 			memoMock = m
+			memoReqMasked = genericMockHasRequestMask(m)
 			memoShape, memoExt, memoParsed = extractGenericShapeBucketMockWithShape(m)
 		}
-		return memoShape, memoExt, memoParsed
+		return memoShape, memoExt, memoParsed, memoReqMasked
 	}
 	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, db, integrations.ShapeBucketConfig{
 		Kind:    models.GENERIC,
@@ -450,11 +454,11 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
 				return true
 			}
-			sh, _, parsed := evalMemo(m)
+			sh, _, parsed, _ := evalMemo(m)
 			return parsed && sh != live.ShapeKey
 		},
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
-			_, ext, _ := evalMemo(m)
+			_, ext, _, _ := evalMemo(m)
 			return ext
 		},
 	})
@@ -1604,13 +1608,13 @@ func matchGenericMarkedWrites(
 				if lsl.Class == integrations.ShapeBucketSlotDate && rsl.Class == integrations.ShapeBucketSlotDate {
 					continue
 				}
-				if lsl.Class == integrations.ShapeBucketSlotUUID && rsl.Class == integrations.ShapeBucketSlotUUID && e.nc != nil {
+				if candIsBare && lsl.Class == integrations.ShapeBucketSlotUUID && rsl.Class == integrations.ShapeBucketSlotUUID && e.nc != nil {
 					continue
 				}
 				if isTDSWeekdayFieldName(lsl.FieldName) || (isSingleDigitWeekdayVal(rv) && isSingleDigitWeekdayVal(lv)) {
 					continue
 				}
-				if e.nc == nil || (!candIsBare && rsl.Class != integrations.ShapeBucketSlotUnsafe) {
+				if e.nc == nil || rsl.Class != integrations.ShapeBucketSlotUnsafe {
 					return nil, nil
 				}
 			}
@@ -2862,7 +2866,7 @@ func genericLiveHasDateSlot(slots []integrations.ShapeBucketSlot) bool {
 // slot (and UUID slots when requireExactUUID is true) of cand against live so
 // a 64-bit hash collision or an Undecided recording can never be served without
 // matching the safe slots.
-func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand *models.Mock, live GenericShapeBucketLive, requireExactUUID bool, provenWeekday []bool) bool {
+func genericReadCandidateSafeSlotsMatch(mockDb integrations.MockMemDb, idx *integrations.ShapeBucketIndex, cand *models.Mock, live GenericShapeBucketLive, requireExactUUID bool, provenWeekday []bool) bool {
 	if cand == nil {
 		return false
 	}
@@ -2871,7 +2875,11 @@ func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand
 		if len(cand.Noise) == 0 {
 			return false
 		}
-		candNC = util.NewNoiseChecker(cand.Noise)
+		if echo, _, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
+			candNC = echo.getNoiseChecker(cand.Noise)
+		} else {
+			candNC = util.NewNoiseChecker(cand.Noise)
+		}
 	}
 	ext := ExtractGenericShapeBucketMock(cand, live.ShapeKey)
 	if ext.Undecided || len(ext.Slots) != len(live.Slots) {
@@ -3240,7 +3248,7 @@ func tryGenericShapeBucketClaimTDSRead(
 		// Verify candidate safe slots (and UUID when requireExactUUID) directly
 		// before checking clock distance and serving.
 		noteGenericCandidateVisitForTest()
-		if !genericReadCandidateSafeSlotsMatch(idx, cand, live, requireExactUUID, provenWeekday) {
+		if !genericReadCandidateSafeSlotsMatch(mockDb, idx, cand, live, requireExactUUID, provenWeekday) {
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
@@ -3328,7 +3336,7 @@ func tryGenericShapeBucketClaimTDSRead(
 				if checkBgMembership && !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
-				if !genericReadCandidateSafeSlotsMatch(idx, cand, live, requireExactUUID, provenWeekday) {
+				if !genericReadCandidateSafeSlotsMatch(mockDb, idx, cand, live, requireExactUUID, provenWeekday) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if liveHasDate && genericCandidateDateMismatchesClock(ctx, cand, live, qOpts, baseOpts) {
@@ -4237,7 +4245,7 @@ func tryGenericShapeBucketGapRead(
 								continue
 							}
 							noteGenericCandidateVisitForTest()
-							if !genericReadCandidateSafeSlotsMatch(idxExact, cand, live, hasUUID, provenWD) {
+							if !genericReadCandidateSafeSlotsMatch(mockDb, idxExact, cand, live, hasUUID, provenWD) {
 								sawOtherSkip = true
 								continue
 							}
@@ -4557,7 +4565,7 @@ func tryGenericShapeBucketOpenRead(
 					continue
 				}
 				noteGenericCandidateVisitForTest()
-				if !genericReadCandidateSafeSlotsMatch(idxUse, cand, live, requireExactUUID, provenWD) {
+				if !genericReadCandidateSafeSlotsMatch(mockDb, idxUse, cand, live, requireExactUUID, provenWD) {
 					sawOtherSkip = true
 					continue
 				}

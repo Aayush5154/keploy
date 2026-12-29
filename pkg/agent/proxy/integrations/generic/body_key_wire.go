@@ -8,6 +8,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -354,15 +355,96 @@ func extractGenericBodyKeyParts(raw []byte) (genericBodyKeyParts, bool) {
 	return out, true
 }
 
+type genericReqMaskMemoKey struct {
+	name      string
+	pii       string
+	piiFields string
+	piiNoise  string
+	redact    string
+	noiseLen  int
+	noise0    string
+	noiseLast string
+	reqLen    int
+	req0Len   int
+	req0Type  string
+	req0Head  byte
+	respLen   int
+	resp0Len  int
+}
+
+const genericReqMaskMemoCap = 65536
+
+var (
+	genericReqMaskMemoMu sync.RWMutex
+	genericReqMaskMemo   = make(map[genericReqMaskMemoKey]bool, 256)
+)
+
+func makeGenericReqMaskMemoKey(m *models.Mock) (genericReqMaskMemoKey, bool) {
+	if m == nil || m.Name == "" {
+		return genericReqMaskMemoKey{}, false
+	}
+	k := genericReqMaskMemoKey{
+		name:     m.Name,
+		noiseLen: len(m.Noise),
+		reqLen:   len(m.Spec.GenericRequests),
+		respLen:  len(m.Spec.GenericResponses),
+	}
+	if md := m.Spec.Metadata; md != nil {
+		k.pii = md[mocknoise.PIIMetadataKey]
+		k.piiFields = md[mocknoise.PIIFieldsMetadataKey]
+		k.piiNoise = md[mocknoise.PIINoiseMetadataKey]
+		k.redact = md[mocknoise.RedactionMetadataKey]
+	}
+	if k.noiseLen > 0 {
+		k.noise0 = m.Noise[0]
+		k.noiseLast = m.Noise[k.noiseLen-1]
+	}
+	if k.reqLen > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+		msg0 := m.Spec.GenericRequests[0].Message[0]
+		k.req0Len = len(msg0.Data)
+		k.req0Type = msg0.Type
+		if len(msg0.Data) > 0 {
+			k.req0Head = msg0.Data[0]
+		}
+	}
+	if k.respLen > 0 && len(m.Spec.GenericResponses[0].Message) > 0 {
+		k.resp0Len = len(m.Spec.GenericResponses[0].Message[0].Data)
+	}
+	return k, true
+}
+
 // genericMockHasRequestMask reports whether m carries a request-side mask or
 // noise rule, delegating to mocknoise.HasMaskedRequestValues and also checking
 // decoded binary MS-TDS RPC parameter values when m.Noise is non-empty (so a
 // binary int/bigint RPC parameter matched by m.Noise stays treated as masked
-// while response-only masks remain false).
+// while response-only masks remain false). Results for masked/noised recordings
+// are memoized per recording key with bounded memory and zero Mock retention.
 func genericMockHasRequestMask(m *models.Mock) bool {
-	if m == nil {
+	if m == nil || !mocknoise.HasMaskedValues(m) {
 		return false
 	}
+	key, canCache := makeGenericReqMaskMemoKey(m)
+	if canCache {
+		genericReqMaskMemoMu.RLock()
+		v, ok := genericReqMaskMemo[key]
+		genericReqMaskMemoMu.RUnlock()
+		if ok {
+			return v
+		}
+	}
+	res := computeGenericMockHasRequestMask(m)
+	if canCache {
+		genericReqMaskMemoMu.Lock()
+		if len(genericReqMaskMemo) >= genericReqMaskMemoCap {
+			clear(genericReqMaskMemo)
+		}
+		genericReqMaskMemo[key] = res
+		genericReqMaskMemoMu.Unlock()
+	}
+	return res
+}
+
+func computeGenericMockHasRequestMask(m *models.Mock) bool {
 	if mocknoise.HasMaskedRequestValues(m) {
 		return true
 	}

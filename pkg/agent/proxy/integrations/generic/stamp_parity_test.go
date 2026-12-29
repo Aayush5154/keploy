@@ -1008,12 +1008,11 @@ func TestGeneric_StampParity_UUIDCustomer_Modes1To4AndLegacyNoNoise(t *testing.T
 	}
 }
 
-// TestGenericAndTDS_Audit25_PerSlotMasking_One3kMailAndOneWHash verifies
-// INBOX 05:24 #2 (AUDIT 25): a mask on one field (email or password_hash)
-// excuses ONLY that slot while keeping unmasked sibling IDs (customer_id /
-// ref_id) indexed and strictly enforced in both gap and open states across
-// 1 caller and 200 concurrent callers.
-func TestGenericAndTDS_Audit25_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
+// TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash verifies that a mask
+// on one field (email or password_hash) excuses only that slot while keeping
+// unmasked sibling IDs (customer_id / ref_id) indexed and strictly enforced in
+// both gap and open states across 1 caller and 200 concurrent callers.
+func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)

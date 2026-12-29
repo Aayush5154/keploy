@@ -129,9 +129,10 @@ type LearnedMarkRule5Lookup struct {
 	mockReplay    bool
 	clockPin      *dynamicval.ClockZonePin
 
-	useWholeSet bool
-	incomplete  bool
-	wholeShapes map[string]map[string]maskedFieldSummary
+	useWholeSet  bool
+	incomplete   bool
+	wholeShapes  map[string]map[string]maskedFieldSummary
+	wholeVisited map[maskedValueHash]struct{}
 
 	inMemBuilt  bool
 	inMemMocks  []*models.Mock
@@ -163,17 +164,18 @@ func NewLearnedMarkRule5Lookup(
 		l.incomplete = true
 		return l
 	}
+	l.inMemMocks = shapeMocks
 	if hasKindRecordedSetRanger(db) {
 		l.useWholeSet = true
-		shapes, incomplete := getOrBuildWholeShapeRepeatSummaries(db, kind, extract)
+		shapes, visitedNames, incomplete := getOrBuildWholeShapeRepeatSummaries(db, kind, extract)
 		if incomplete || shapes == nil {
 			l.incomplete = true
 		} else {
 			l.wholeShapes = shapes
+			l.wholeVisited = visitedNames
 		}
 		return l
 	}
-	l.inMemMocks = shapeMocks
 	return l
 }
 
@@ -203,12 +205,30 @@ func (l *LearnedMarkRule5Lookup) RefusesField(candidate *models.Mock, field, rec
 	var fm map[string]maskedFieldSummary
 	if l.useWholeSet {
 		fm = l.wholeShapes[sk]
+		if fm == nil {
+			// Fail closed ONLY on a proven wiring/extractor mismatch where
+			// candidate WAS visited by the whole-set scan yet its current
+			// shapeKey is absent. If candidate was staged outside the ranged
+			// set (e.g. ServeExactTest outside SetRecordedOfKind), fall back
+			// to the local in-memory summary rather than refusing valid own
+			// recordings.
+			if candidate.Name != "" && l.wholeVisited != nil {
+				if _, wasRanged := l.wholeVisited[hashMaskedFieldValue(candidate.Name)]; wasRanged {
+					return true
+				}
+			}
+			l.ensureInMemShapes()
+			fm = l.inMemShapes[sk]
+			if fm == nil {
+				return false
+			}
+		}
 	} else {
 		l.ensureInMemShapes()
 		fm = l.inMemShapes[sk]
-	}
-	if fm == nil {
-		return false
+		if fm == nil {
+			return false
+		}
 	}
 	sum, ok := lookupFieldSummaryNormalized(fm, field)
 	return ok && sum.shouldRefuse()

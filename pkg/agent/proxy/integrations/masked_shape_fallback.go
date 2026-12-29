@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -126,6 +127,22 @@ func SelectOwnMaskedShapeFallbackWithJudge(
 	)
 }
 
+func isEligibleOwnUnusedMaskedCand(db MockMemDb, cand *models.Mock) bool {
+	if cand == nil {
+		return false
+	}
+	// Never select a start-up, outside-every-test, foreign-test, or
+	// already-used recording: only the open test's own unused recordings
+	// are eligible, each at most once.
+	if IsOutsideEveryTestRecording(db, cand) || MappedToOtherTest(db, cand.Name) {
+		return false
+	}
+	if o, ok := db.(TestOwner); ok && !o.OwnedByOpenTest(cand) {
+		return false
+	}
+	return !IsRecordingUsed(db, cand)
+}
+
 func selectOwnMaskedShapeFallback(
 	db MockMemDb,
 	liveClearIDs []ClearIDEntry,
@@ -143,9 +160,8 @@ func selectOwnMaskedShapeFallback(
 		return nil, false
 	}
 
-	var required []ClearIDEntry
-	var unrecorded []ClearIDEntry
-	if len(liveClearIDs) > 0 && isRecordedInShape != nil {
+	var liveNonFake []ClearIDEntry
+	if len(liveClearIDs) > 0 {
 		for _, e := range liveClearIDs {
 			if e.Field == "" || e.Value == "" {
 				continue
@@ -153,6 +169,30 @@ func selectOwnMaskedShapeFallback(
 			if fakes.ContainsLiveFake(e.Value) || fakes.IsDerivedFromLiveFake(e.Value) {
 				continue
 			}
+			liveNonFake = append(liveNonFake, e)
+		}
+	}
+
+	// Strict order invariant: if the open test still has an eligible unused
+	// own recording whose readable values all equal the call's non-fake
+	// readable values, serve it right away before asking "recorded nowhere"
+	// or whole-shape unrecorded-value refusal.
+	if len(liveNonFake) > 0 && extractClearIDs != nil {
+		for _, cand := range ownUnusedInOrder {
+			if !isEligibleOwnUnusedMaskedCand(db, cand) {
+				continue
+			}
+			recEntries := extractClearIDs(cand)
+			if literalOK, _ := clearIDEntriesMatchAll(recEntries, liveNonFake, nil); literalOK {
+				return cand, true
+			}
+		}
+	}
+
+	var required []ClearIDEntry
+	var unrecorded []ClearIDEntry
+	if len(liveNonFake) > 0 && isRecordedInShape != nil {
+		for _, e := range liveNonFake {
 			if isRecordedInShape(e.Field, e.Value) {
 				required = append(required, e)
 			} else {
@@ -176,19 +216,7 @@ func selectOwnMaskedShapeFallback(
 
 	var judgeFallback *models.Mock
 	for _, cand := range ownUnusedInOrder {
-		if cand == nil {
-			continue
-		}
-		// Never select a start-up, outside-every-test, foreign-test, or
-		// already-used recording: only the open test's own unused recordings
-		// are eligible, each at most once.
-		if IsOutsideEveryTestRecording(db, cand) || MappedToOtherTest(db, cand.Name) {
-			continue
-		}
-		if o, ok := db.(TestOwner); ok && !o.OwnedByOpenTest(cand) {
-			continue
-		}
-		if IsRecordingUsed(db, cand) {
+		if !isEligibleOwnUnusedMaskedCand(db, cand) {
 			continue
 		}
 		if len(required) == 0 || extractClearIDs == nil {
@@ -419,19 +447,25 @@ func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 
 type maskedShapeRepeatCacheSlot struct{}
 
+type maskedKindCacheKey struct {
+	kind        models.Kind
+	extractorPC uintptr
+}
+
 type maskedShapeRepeatCache struct {
 	mu     sync.Mutex
 	hooked bool
-	byKind map[models.Kind]*maskedKindRepeatState
+	byKind map[maskedKindCacheKey]*maskedKindRepeatState
 }
 
 type maskedKindRepeatState struct {
-	mu         sync.Mutex
-	built      bool
-	builtGen   uint64
-	incomplete bool
-	building   chan struct{}
-	shapes     map[string]map[string]maskedFieldSummary
+	mu           sync.Mutex
+	built        bool
+	builtGen     uint64
+	incomplete   bool
+	building     chan struct{}
+	shapes       map[string]map[string]maskedFieldSummary
+	visitedNames map[maskedValueHash]struct{}
 }
 
 func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
@@ -450,18 +484,26 @@ func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
 	})
 }
 
-func (c *maskedShapeRepeatCache) kindState(kind models.Kind) *maskedKindRepeatState {
+func (c *maskedShapeRepeatCache) kindState(kind models.Kind, extractClearIDs func(*models.Mock) []ClearIDEntry) (*maskedKindRepeatState, bool) {
+	var pc uintptr
+	if extractClearIDs != nil {
+		pc = reflect.ValueOf(extractClearIDs).Pointer()
+	}
+	key := maskedKindCacheKey{kind: kind, extractorPC: pc}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.byKind == nil {
-		c.byKind = make(map[models.Kind]*maskedKindRepeatState, 4)
+		c.byKind = make(map[maskedKindCacheKey]*maskedKindRepeatState, 4)
 	}
-	ks := c.byKind[kind]
+	ks := c.byKind[key]
 	if ks == nil {
+		if len(c.byKind) >= 32 {
+			return nil, false
+		}
 		ks = &maskedKindRepeatState{}
-		c.byKind[kind] = ks
+		c.byKind[key] = ks
 	}
-	return ks
+	return ks, true
 }
 
 func maskedFallbackSetGen(db MockMemDb) (uint64, bool) {
@@ -481,7 +523,13 @@ func hasKindRecordedSetRanger(db MockMemDb) bool {
 	if _, ok := db.(RecordedSetRequestsOnlyRanger); ok {
 		return true
 	}
-	_, ok := db.(RecordedSetRanger)
+	if _, ok := db.(RecordedSetRanger); ok {
+		return true
+	}
+	if _, ok := db.(AllRecordedSetRequestsOnlyRanger); ok {
+		return true
+	}
+	_, ok := db.(AllRecordedSetRanger)
 	return ok
 }
 
@@ -494,34 +542,38 @@ func getOrBuildWholeShapeRepeatSummaries(
 	db MockMemDb,
 	kind models.Kind,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
-) (shapes map[string]map[string]maskedFieldSummary, incomplete bool) {
+) (shapes map[string]map[string]maskedFieldSummary, visitedNames map[maskedValueHash]struct{}, incomplete bool) {
 	curGen, genOK := maskedFallbackSetGen(db)
 	if !genOK || curGen == 0 {
-		return nil, true
+		return nil, nil, true
 	}
 	raw, kept := Keep(db, maskedShapeRepeatCacheSlot{}, func() any {
 		return &maskedShapeRepeatCache{}
 	})
 	if !kept {
-		return nil, true
+		return nil, nil, true
 	}
 	cache, ok := raw.(*maskedShapeRepeatCache)
 	if !ok || cache == nil {
-		return nil, true
+		return nil, nil, true
 	}
-	ks := cache.kindState(kind)
+	ks, okSlot := cache.kindState(kind, extractClearIDs)
+	if !okSlot {
+		return nil, nil, true
+	}
 
 	for {
 		curGen, genOK = maskedFallbackSetGen(db)
 		if !genOK || curGen == 0 {
-			return nil, true
+			return nil, nil, true
 		}
 		ks.mu.Lock()
 		if ks.built && ks.builtGen == curGen {
 			sh := ks.shapes
+			vn := ks.visitedNames
 			inc := ks.incomplete
 			ks.mu.Unlock()
-			return sh, inc
+			return sh, vn, inc
 		}
 		if waitCh := ks.building; waitCh != nil {
 			ks.mu.Unlock()
@@ -532,7 +584,7 @@ func getOrBuildWholeShapeRepeatSummaries(
 		ks.building = ch
 		ks.mu.Unlock()
 
-		builtShapes, builtIncomplete := buildWholeShapeRepeatSummaries(db, kind, extractClearIDs)
+		builtShapes, builtVisited, builtIncomplete := buildWholeShapeRepeatSummaries(db, kind, extractClearIDs)
 		afterGen, afterOK := maskedFallbackSetGen(db)
 		sameGen := afterOK && afterGen == curGen
 
@@ -543,8 +595,10 @@ func getOrBuildWholeShapeRepeatSummaries(
 			ks.incomplete = builtIncomplete
 			if builtIncomplete {
 				ks.shapes = nil
+				ks.visitedNames = nil
 			} else {
 				ks.shapes = builtShapes
+				ks.visitedNames = builtVisited
 			}
 		}
 		if ks.building == ch {
@@ -556,9 +610,9 @@ func getOrBuildWholeShapeRepeatSummaries(
 			cache.armWhenRestaged(db)
 		}
 		if !sameGen {
-			return nil, true
+			return nil, nil, true
 		}
-		return builtShapes, builtIncomplete
+		return builtShapes, builtVisited, builtIncomplete
 	}
 }
 
@@ -566,11 +620,12 @@ func buildWholeShapeRepeatSummaries(
 	db MockMemDb,
 	kind models.Kind,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
-) (map[string]map[string]maskedFieldSummary, bool) {
+) (map[string]map[string]maskedFieldSummary, map[maskedValueHash]struct{}, bool) {
 	builders := make(map[string]map[string]*maskedFieldRepeatTracker, 8)
+	visited := make(map[maskedValueHash]struct{}, 32)
 	incomplete := false
 
-	visit := func(_ string, load func() (*models.Mock, error)) bool {
+	visit := func(name string, load func() (*models.Mock, error)) bool {
 		m, err := load()
 		if err != nil {
 			incomplete = true
@@ -578,6 +633,13 @@ func buildWholeShapeRepeatSummaries(
 		}
 		if m == nil || (kind != "" && m.Kind != kind) {
 			return true
+		}
+		mockName := name
+		if mockName == "" {
+			mockName = m.Name
+		}
+		if mockName != "" {
+			visited[hashMaskedFieldValue(mockName)] = struct{}{}
 		}
 		entries := extractClearIDs(m)
 		if len(entries) == 0 {
@@ -602,8 +664,17 @@ func buildWholeShapeRepeatSummaries(
 	}
 
 	whole, err := RangeRecordedSetRequestsOnly(db, kind, visit)
+	if err == nil && !whole && !incomplete {
+		// Resident (RAM-only) test sets expose RecordedAll without a per-kind
+		// disk index, so RangeRecordedSetRequestsOnly returns (false, nil).
+		// Reset builders and visited before walking the full recorded set to
+		// avoid partial counts from a custom store; visit filters m.Kind != kind.
+		builders = make(map[string]map[string]*maskedFieldRepeatTracker, 8)
+		visited = make(map[maskedValueHash]struct{}, 32)
+		whole, err = RangeAllRecordedSetRequestsOnly(db, visit)
+	}
 	if err != nil || !whole || incomplete {
-		return nil, true
+		return nil, nil, true
 	}
 
 	out := make(map[string]map[string]maskedFieldSummary, len(builders))
@@ -614,7 +685,7 @@ func buildWholeShapeRepeatSummaries(
 		}
 		out[sk] = fm
 	}
-	return out, false
+	return out, visited, false
 }
 
 func maskedMockOwnerTestKey(db MockMemDb, m *models.Mock) string {
@@ -798,7 +869,7 @@ func hasRefusedUnrecordedClearValue(
 	// per-(store, setGen, kind) singleflight-shared whole-shape summary map
 	// built once per set generation. Incomplete scans never refuse.
 	if hasKindRecordedSetRanger(db) {
-		shapes, incomplete := getOrBuildWholeShapeRepeatSummaries(db, sample.Kind, extractClearIDs)
+		shapes, visitedNames, incomplete := getOrBuildWholeShapeRepeatSummaries(db, sample.Kind, extractClearIDs)
 		if incomplete || shapes == nil {
 			return false
 		}
@@ -806,6 +877,7 @@ func hasRefusedUnrecordedClearValue(
 		// represented in validOwn, e.g. if an optional field was omitted on one
 		// own mock). Unknown shape -> never refuse.
 		checkedKey := make(map[string]struct{}, 2)
+		needLocalFallback := false
 		for idx, m := range validOwn {
 			var ents []ClearIDEntry
 			if idx == 0 && sampleEntries != nil {
@@ -823,6 +895,19 @@ func hasRefusedUnrecordedClearValue(
 			checkedKey[sk] = struct{}{}
 			fm := shapes[sk]
 			if fm == nil {
+				// Fail closed ONLY on a proven wiring/extractor mismatch: the
+				// mock WAS visited during the whole-set range yet its current
+				// shapeKey is absent from the summary built under the same key.
+				// If the mock was staged outside the ranged set (for example
+				// via ServeExactTest without SetRecordedOfKind), fall back to
+				// the local in-memory tracker rather than refusing valid own
+				// recordings.
+				if m.Name != "" && visitedNames != nil {
+					if _, wasRanged := visitedNames[hashMaskedFieldValue(m.Name)]; wasRanged {
+						return true
+					}
+				}
+				needLocalFallback = true
 				continue
 			}
 			for f := range checkFields {
@@ -831,7 +916,9 @@ func hasRefusedUnrecordedClearValue(
 				}
 			}
 		}
-		return false
+		if !needLocalFallback {
+			return false
+		}
 	}
 
 	// Fallback path for in-memory stores without RecordedSetRanger (such as

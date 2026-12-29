@@ -21,6 +21,7 @@ import (
 type learnedMarkRulesMockDb struct {
 	concurrentMaskedMockDb
 	incompleteRange bool
+	ramResidentOnly bool
 }
 
 func (db *learnedMarkRulesMockDb) OwnedRecordings() (uint64, []*models.Mock, bool) {
@@ -48,7 +49,7 @@ func (db *learnedMarkRulesMockDb) ConsumedTestMocks() []*models.Mock {
 }
 
 func (db *learnedMarkRulesMockDb) RangeRecordedSetRequestsOnly(base integrations.MockMemDb, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
-	if db.incompleteRange {
+	if db.incompleteRange || db.ramResidentOnly {
 		return false, nil
 	}
 	return db.concurrentMaskedMockDb.RangeRecordedSetRequestsOnly(base, kind, visit)
@@ -396,4 +397,101 @@ func mockNameOrNil(m *models.Mock) string {
 		return "<nil>"
 	}
 	return m.Name
+}
+
+func TestHTTPLearnedMarkRules_CrossTestDiskUnmarkedBlocksMarkedSteal(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+
+	// Test 1 (on disk only, outside Test 2's pool) recorded cust-a UNMARKED
+	// once (so customer does not repeat -> Rule 5 sees hasRepeat == false).
+	// Test 2 owns only cust-b with a learned mark on body.customer.
+	// Rule 2 MUST check the recorded set on disk and refuse Test 2 calling with
+	// cust-a instead of stealing Test 2's marked cust-b recording.
+	mOtherTestA := makeLearnedMarkHTTPMock("mock-t1-a", `{"customer":"cust-a","last4":"4539"}`, "7001", t0, nil)
+	mOpenTestB := makeLearnedMarkHTTPMock("mock-t2-b", `{"customer":"cust-b","last4":"8812"}`, "7002", t0.Add(time.Second), map[string][]string{
+		"body.customer": nil,
+		"body.last4":    nil,
+	})
+
+	db := &learnedMarkRulesMockDb{
+		concurrentMaskedMockDb: concurrentMaskedMockDb{
+			filtered: []*models.Mock{mOpenTestB},
+			allMocks: []*models.Mock{mOtherTestA, mOpenTestB},
+			ownNames: map[string]bool{"mock-t2-b": true},
+			fakes:    newDeliveredPhoneFake(t),
+			setGen:   1,
+		},
+	}
+	h := &HTTP{Logger: zap.NewNop()}
+
+	// Calling with cust-a in Test 2 MUST be refused (Rule 2 sees unmarked
+	// mock-t1-a on disk), leaving mock-t2-b free for real cust-b.
+	sA, okA := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-a","last4":"0202"}`), nil)
+	if okA || sA != nil {
+		t.Fatalf("Rule 2 disk check: cust-a must not steal Test 2 marked cust-b, got ok=%v mock=%v", okA, mockNameOrNil(sA))
+	}
+	sB, okB := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-b","last4":"0202"}`), nil)
+	if !okB || sB == nil || sB.Name != "mock-t2-b" {
+		t.Fatalf("Test 2 cust-b after refused cust-a: got ok=%v mock=%v, want mock-t2-b", okB, mockNameOrNil(sB))
+	}
+}
+
+func TestHTTPLearnedMarkRules_RAMResidentSetFallback(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+
+	t.Run("rule2_cross_test_unmarked_on_ram_set", func(t *testing.T) {
+		mOtherTestA := makeLearnedMarkHTTPMock("ram-t1-a", `{"customer":"cust-a","last4":"4539"}`, "7101", t0, nil)
+		mOpenTestB := makeLearnedMarkHTTPMock("ram-t2-b", `{"customer":"cust-b","last4":"8812"}`, "7102", t0.Add(time.Second), map[string][]string{
+			"body.customer": nil,
+			"body.last4":    nil,
+		})
+		db := &learnedMarkRulesMockDb{
+			concurrentMaskedMockDb: concurrentMaskedMockDb{
+				filtered: []*models.Mock{mOpenTestB},
+				allMocks: []*models.Mock{mOtherTestA, mOpenTestB},
+				ownNames: map[string]bool{"ram-t2-b": true},
+				fakes:    newDeliveredPhoneFake(t),
+				setGen:   1,
+			},
+			ramResidentOnly: true,
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		sA, okA := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-a","last4":"0202"}`), nil)
+		if okA || sA != nil {
+			t.Fatalf("RAM set Rule 2: cust-a must not steal Test 2 marked cust-b, got ok=%v mock=%v", okA, mockNameOrNil(sA))
+		}
+		sB, okB := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-b","last4":"0202"}`), nil)
+		if !okB || sB == nil || sB.Name != "ram-t2-b" {
+			t.Fatalf("RAM set Test 2 cust-b: got ok=%v mock=%v, want ram-t2-b", okB, mockNameOrNil(sB))
+		}
+	})
+
+	t.Run("rule5c_never_recorded_c_refused_on_ram_set", func(t *testing.T) {
+		mOpenTestB := makeLearnedMarkHTTPMock("ram5-t2-b", `{"customer":"cust-b","last4":"8812"}`, "7202", t0, map[string][]string{
+			"body.customer": nil,
+			"body.last4":    nil,
+		})
+		open := []*models.Mock{mOpenTestB}
+		db := &learnedMarkRulesMockDb{
+			concurrentMaskedMockDb: concurrentMaskedMockDb{
+				filtered: open,
+				allMocks: buildRepeatingCustomerSet(t0, open),
+				ownNames: map[string]bool{"ram5-t2-b": true},
+				fakes:    newDeliveredPhoneFake(t),
+				setGen:   1,
+			},
+			ramResidentOnly: true,
+		}
+		h := &HTTP{Logger: zap.NewNop()}
+		sC, okC := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-c","last4":"0202"}`), nil)
+		if okC || sC != nil {
+			t.Fatalf("RAM set Rule 5c: never-recorded cust-c must be refused, got ok=%v mock=%v", okC, mockNameOrNil(sC))
+		}
+		sB, okB := dispatchHTTPLearnedThenStrict(t, h, db, makeLearnedMarkHTTPReq(t, `{"customer":"cust-b","last4":"0202"}`), nil)
+		if !okB || sB == nil || sB.Name != "ram5-t2-b" {
+			t.Fatalf("RAM set Rule 5c cust-b: got ok=%v mock=%v, want ram5-t2-b", okB, mockNameOrNil(sB))
+		}
+	})
 }

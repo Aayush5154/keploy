@@ -12,8 +12,10 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func testSHA256Hex(s string) string {
@@ -769,6 +771,290 @@ func TestDeliveredFakes_LegacyPIIFieldsResponseExtraction(t *testing.T) {
 			}
 			if df.IsDerivedFromLiveFake("cust-c") {
 				t.Fatalf("IsDerivedFromLiveFake(cust-c) = true, want false")
+			}
+		})
+	}
+}
+
+func TestDeliveredFakes_GRPCProtoscopeNestedWireFakePhoneExtraction(t *testing.T) {
+	// Construct exact protobuf wire bytes for Mixin{name, root} with phone
+	// strings that protoscope heuristically prints as nested wire blocks
+	// ("2: { ... }") instead of quoted literals ("2: {\"+91...\"}").
+	mkProtoscope := func(id, phone string) string {
+		var raw []byte
+		raw = protowire.AppendTag(raw, 1, protowire.BytesType)
+		raw = protowire.AppendString(raw, id)
+		raw = protowire.AppendTag(raw, 2, protowire.BytesType)
+		raw = protowire.AppendString(raw, phone)
+		return protoscope.Write(raw, protoscope.WriterOptions{})
+	}
+
+	cases := []struct {
+		name      string
+		id        string
+		phone     string
+		wantDeriv string
+	}{
+		{name: "test5_4487", id: "5", phone: "+919104414487", wantDeriv: "4487"},
+		{name: "test11_3386", id: "11", phone: "+919852853386", wantDeriv: "3386"},
+		{name: "test12_1063", id: "12", phone: "+919104411063", wantDeriv: "1063"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			decoded := mkProtoscope(tc.id, tc.phone)
+			m := &models.Mock{
+				Name: "grpc-protoscope-" + tc.name,
+				Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef6",
+						models.PIIFieldsMetadataKey: "phone: grpc",
+					},
+					GRPCResp: &models.GrpcResp{
+						Body: models.GrpcLengthPrefixedMessage{
+							DecodedData: decoded,
+						},
+					},
+				},
+			}
+			entry, ok := ExtractAnswerFakeLiterals(m)
+			if !ok || !entry.Legacy {
+				t.Fatalf("ExtractAnswerFakeLiterals = (%+v, %v), want Legacy=true ok=true (decoded=%q)", entry, ok, decoded)
+			}
+			df := NewDeliveredFakes()
+			df.AddEntry(entry)
+			if !df.ContainsLiveFake(tc.phone) {
+				t.Fatalf("ContainsLiveFake(%q) = false (literals=%v, decoded=%q)", tc.phone, entry.Literals, decoded)
+			}
+			if !df.IsDerivedFromLiveFake(tc.wantDeriv) {
+				t.Fatalf("IsDerivedFromLiveFake(%q) = false (literals=%v, decoded=%q)", tc.wantDeriv, entry.Literals, decoded)
+			}
+		})
+	}
+}
+
+func TestDeliveredFakes_NoCrossSetCacheCollisionReusedMock0(t *testing.T) {
+	// Two distinct test sets reusing the same mock name ("mock-0") with equal
+	// prefixes or equal row counts MUST never return Set 1's masked literal for
+	// Set 2 across HTTP (>64B and BodyRaw), MySQL, PostgresV3, and Mongo.
+	pad := strings.Repeat("a", 96)
+
+	type pair struct {
+		name  string
+		set1  *models.Mock
+		set2  *models.Mock
+		lit1  string
+		lit2  string
+		last1 string
+		last2 string
+	}
+
+	cases := []pair{
+		{
+			name: "http_body_after_64_bytes",
+			set1: &models.Mock{
+				Name: "mock-0",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set1",
+						models.PIIFieldsMetadataKey: "phone: response.body.phone",
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       fmt.Sprintf(`{"pad":%q,"phone":"+919100001111"}`, pad),
+					},
+				},
+			},
+			set2: &models.Mock{
+				Name: "mock-0",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set2",
+						models.PIIFieldsMetadataKey: "phone: response.body.phone",
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       fmt.Sprintf(`{"pad":%q,"phone":"+919200002222"}`, pad),
+					},
+				},
+			},
+			lit1: "+919100001111", lit2: "+919200002222", last1: "1111", last2: "2222",
+		},
+		{
+			name: "http_body_raw",
+			set1: &models.Mock{
+				Name: "mock-0",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set1",
+						models.PIIFieldsMetadataKey: "phone: response.body.phone",
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						BodyRaw:    []byte(fmt.Sprintf(`{"pad":%q,"phone":"+919100003333"}`, pad)),
+					},
+				},
+			},
+			set2: &models.Mock{
+				Name: "mock-0",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set2",
+						models.PIIFieldsMetadataKey: "phone: response.body.phone",
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						BodyRaw:    []byte(fmt.Sprintf(`{"pad":%q,"phone":"+919200004444"}`, pad)),
+					},
+				},
+			},
+			lit1: "+919100003333", lit2: "+919200004444", last1: "3333", last2: "4444",
+		},
+		{
+			name: "mysql_single_row_reused_mock0",
+			set1: &models.Mock{
+				Name: "mock-0",
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set1",
+						models.PIIFieldsMetadataKey: "phone: mysql.phone",
+					},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.TextResultSet{
+								Columns: []*mysql.ColumnDefinition41{{Name: "phone"}},
+								Rows:    []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "phone", Value: "+919100005555"}}}},
+							},
+						},
+					}},
+				},
+			},
+			set2: &models.Mock{
+				Name: "mock-0",
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set2",
+						models.PIIFieldsMetadataKey: "phone: mysql.phone",
+					},
+					MySQLResponses: []mysql.Response{{
+						PacketBundle: mysql.PacketBundle{
+							Message: &mysql.TextResultSet{
+								Columns: []*mysql.ColumnDefinition41{{Name: "phone"}},
+								Rows:    []*mysql.TextRow{{Values: []mysql.ColumnEntry{{Name: "phone", Value: "+919200006666"}}}},
+							},
+						},
+					}},
+				},
+			},
+			lit1: "+919100005555", lit2: "+919200006666", last1: "5555", last2: "6666",
+		},
+		{
+			name: "postgres_v3_single_row_reused_mock0",
+			set1: &models.Mock{
+				Name: "mock-0",
+				Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set1",
+						models.PIIFieldsMetadataKey: "phone: postgresv3.phone",
+					},
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							Response: &models.PostgresV3Response{
+								RowDescription: []models.PostgresV3ColumnDescriptor{{Name: "phone"}},
+								Rows:           []models.PostgresV3Cells{{{Value: "+919100007777"}}},
+							},
+						},
+					},
+				},
+			},
+			set2: &models.Mock{
+				Name: "mock-0",
+				Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set2",
+						models.PIIFieldsMetadataKey: "phone: postgresv3.phone",
+					},
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							Response: &models.PostgresV3Response{
+								RowDescription: []models.PostgresV3ColumnDescriptor{{Name: "phone"}},
+								Rows:           []models.PostgresV3Cells{{{Value: "+919200008888"}}},
+							},
+						},
+					},
+				},
+			},
+			lit1: "+919100007777", lit2: "+919200008888", last1: "7777", last2: "8888",
+		},
+		{
+			name: "mongo_op_reply_reused_mock0",
+			set1: &models.Mock{
+				Name: "mock-0",
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set1",
+						models.PIIFieldsMetadataKey: "phone: mongo.phone",
+					},
+					MongoResponses: []models.MongoResponse{{
+						Message: &models.MongoOpReply{
+							Documents: []string{fmt.Sprintf(`{"pad":%q,"phone":"+919100009991"}`, pad)},
+						},
+					}},
+				},
+			},
+			set2: &models.Mock{
+				Name: "mock-0",
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:set2",
+						models.PIIFieldsMetadataKey: "phone: mongo.phone",
+					},
+					MongoResponses: []models.MongoResponse{{
+						Message: &models.MongoOpReply{
+							Documents: []string{fmt.Sprintf(`{"pad":%q,"phone":"+919200009992"}`, pad)},
+						},
+					}},
+				},
+			},
+			lit1: "+919100009991", lit2: "+919200009992", last1: "9991", last2: "9992",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e1, ok1 := ExtractAnswerFakeLiterals(tc.set1)
+			if !ok1 {
+				t.Fatalf("set1 ExtractAnswerFakeLiterals failed")
+			}
+			e2, ok2 := ExtractAnswerFakeLiterals(tc.set2)
+			if !ok2 {
+				t.Fatalf("set2 ExtractAnswerFakeLiterals failed")
+			}
+			df1 := NewDeliveredFakes()
+			df1.AddEntry(e1)
+			df2 := NewDeliveredFakes()
+			df2.AddEntry(e2)
+			if !df1.ContainsLiveFake(tc.lit1) || !df1.IsDerivedFromLiveFake(tc.last1) {
+				t.Fatalf("set1 missing own fake %q (got %v)", tc.lit1, e1.Literals)
+			}
+			if !df2.ContainsLiveFake(tc.lit2) || !df2.IsDerivedFromLiveFake(tc.last2) {
+				t.Fatalf("set2 missing own fake %q (got %v, poisoned by set1)", tc.lit2, e2.Literals)
+			}
+			if df2.ContainsLiveFake(tc.lit1) {
+				t.Fatalf("set2 contaminated with set1 fake %q (got %v)", tc.lit1, e2.Literals)
 			}
 		})
 	}

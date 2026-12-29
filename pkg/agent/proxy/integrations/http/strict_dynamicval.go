@@ -2093,7 +2093,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	var learnedMarkCtx *httpLearnedMarkContext
 	getLearnedMarkCtx := func() *httpLearnedMarkContext {
 		if learnedMarkCtx == nil {
-			learnedMarkCtx = h.newHTTPLearnedMarkContext(input, live, mockDb, pool, func(field string) bool {
+			learnedMarkCtx = h.newHTTPLearnedMarkContext(ctx, input, live, mockDb, pool, func(field string) bool {
 				return httpUserNoiseCoversFieldForStrict(field, "", "", n)
 			})
 		}
@@ -4323,7 +4323,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 	var repeatLearnedMarkCtx *httpLearnedMarkContext
 	getRepeatLearnedMarkCtx := func() *httpLearnedMarkContext {
 		if repeatLearnedMarkCtx == nil {
-			repeatLearnedMarkCtx = h.newHTTPLearnedMarkContext(input, live, mockDb, answered, func(field string) bool {
+			repeatLearnedMarkCtx = h.newHTTPLearnedMarkContext(ctx, input, live, mockDb, answered, func(field string) bool {
 				return httpUserNoiseCoversFieldForStrict(field, "", "", n)
 			})
 		}

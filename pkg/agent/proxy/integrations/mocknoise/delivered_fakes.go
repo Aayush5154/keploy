@@ -2,20 +2,25 @@ package mocknoise
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"unicode/utf16"
+	"unicode/utf8"
 
+	"github.com/protocolbuffers/protoscope"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -125,6 +130,12 @@ func ExtractAnswerFakeLiterals(m *models.Mock) (DeliveredFakeEntry, bool) {
 	if m == nil || !models.MockHasPIIMaskedValues(m) {
 		return DeliveredFakeEntry{}, false
 	}
+	// Legacy mocks without Mock.Noise extract fake literals directly from the
+	// response body; bypass the process-global cache so distinct test sets
+	// reusing generic mock names (e.g. "mock-0") can never cross-contaminate.
+	if len(m.Noise) == 0 {
+		return extractAnswerFakeLiteralsUncached(m)
+	}
 	fp, cacheable := extractAnswerCacheKey(m)
 	if cacheable {
 		extractAnswerCacheMu.RLock()
@@ -146,6 +157,32 @@ func ExtractAnswerFakeLiterals(m *models.Mock) (DeliveredFakeEntry, bool) {
 	return entry, ok
 }
 
+// hashBoundedBytes hashes the full slice when <= maxHead+maxTail bytes, or
+// length + head + tail when larger so equal-prefix bodies never collide.
+func hashBoundedBytes(h interface{ Write([]byte) (int, error) }, b []byte) {
+	const (
+		maxHead = 32 << 10
+		maxTail = 32 << 10
+	)
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(len(b)))
+	_, _ = h.Write(buf[:])
+	if len(b) == 0 {
+		return
+	}
+	if len(b) <= maxHead+maxTail {
+		_, _ = h.Write(b)
+		return
+	}
+	_, _ = h.Write(b[:maxHead])
+	_, _ = h.Write([]byte{0xff})
+	_, _ = h.Write(b[len(b)-maxTail:])
+}
+
+func hashBoundedString(h interface{ Write([]byte) (int, error) }, s string) {
+	hashBoundedBytes(h, []byte(s))
+}
+
 func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 	if m == nil || m.Name == "" {
 		return [16]byte{}, false
@@ -157,6 +194,8 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 	_, _ = h.Write([]byte(m.Kind))
 	_, _ = h.Write([]byte{0})
 	_, _ = h.Write([]byte(m.Spec.Metadata[models.PIIFieldsMetadataKey]))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(m.Spec.Metadata[models.PIIMetadataKey]))
 	_, _ = h.Write([]byte{0})
 	binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Noise)))
 	_, _ = h.Write(buf[:])
@@ -184,72 +223,155 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 		_, _ = h.Write([]byte{0})
 	}
 	if m.Spec.HTTPResp != nil {
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.HTTPResp.Body)))
-		_, _ = h.Write(buf[:])
-		if len(m.Spec.HTTPResp.Body) > 0 {
-			head := len(m.Spec.HTTPResp.Body)
-			if head > 64 {
-				head = 64
-			}
-			_, _ = h.Write([]byte(m.Spec.HTTPResp.Body[:head]))
-		}
+		hashBoundedString(h, m.Spec.HTTPResp.Body)
+		hashBoundedBytes(h, m.Spec.HTTPResp.BodyRaw)
 	}
 	if m.Spec.HTTP2Resp != nil {
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.HTTP2Resp.Body)))
-		_, _ = h.Write(buf[:])
-		if len(m.Spec.HTTP2Resp.Body) > 0 {
-			head := len(m.Spec.HTTP2Resp.Body)
-			if head > 64 {
-				head = 64
-			}
-			_, _ = h.Write([]byte(m.Spec.HTTP2Resp.Body[:head]))
-		}
+		hashBoundedString(h, m.Spec.HTTP2Resp.Body)
 	}
 	if m.Spec.GRPCResp != nil {
-		d := m.Spec.GRPCResp.Body.DecodedData
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(d)))
+		hashBoundedString(h, m.Spec.GRPCResp.Body.DecodedData)
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.GRPCResp.AdditionalMessages)))
 		_, _ = h.Write(buf[:])
-		if len(d) > 0 {
-			head := len(d)
-			if head > 64 {
-				head = 64
+		for i := range m.Spec.GRPCResp.AdditionalMessages {
+			if i >= 16 {
+				break
 			}
-			_, _ = h.Write([]byte(d[:head]))
+			hashBoundedString(h, m.Spec.GRPCResp.AdditionalMessages[i].DecodedData)
 		}
 	}
 	if len(m.Spec.MongoResponses) > 0 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.MongoResponses)))
 		_, _ = h.Write(buf[:])
-		if op, ok := m.Spec.MongoResponses[0].Message.(*models.MongoOpMessage); ok && op != nil && len(op.Sections) > 0 {
-			head := len(op.Sections[0])
-			if head > 64 {
-				head = 64
+		for i := range m.Spec.MongoResponses {
+			if i >= 16 {
+				break
 			}
-			_, _ = h.Write([]byte(op.Sections[0][:head]))
+			switch msg := m.Spec.MongoResponses[i].Message.(type) {
+			case *models.MongoOpMessage:
+				if msg == nil {
+					continue
+				}
+				for j, sec := range msg.Sections {
+					if j >= 16 {
+						break
+					}
+					hashBoundedString(h, sec)
+				}
+			case *models.MongoOpReply:
+				if msg == nil {
+					continue
+				}
+				for j, doc := range msg.Documents {
+					if j >= 16 {
+						break
+					}
+					hashBoundedString(h, doc)
+				}
+			}
 		}
 	}
 	if m.Spec.PostgresV3 != nil && m.Spec.PostgresV3.Query != nil && m.Spec.PostgresV3.Query.Response != nil {
-		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.PostgresV3.Query.Response.Rows)))
+		rows := m.Spec.PostgresV3.Query.Response.Rows
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(rows)))
 		_, _ = h.Write(buf[:])
+		cellBudget := 256
+		for _, row := range rows {
+			for _, cell := range row {
+				if cellBudget <= 0 {
+					break
+				}
+				switch val := cell.Value.(type) {
+				case string:
+					hashBoundedString(h, val)
+					cellBudget--
+				case []byte:
+					hashBoundedBytes(h, val)
+					cellBudget--
+				}
+			}
+			if cellBudget <= 0 {
+				break
+			}
+		}
 	}
 	if len(m.Spec.MySQLResponses) > 0 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.MySQLResponses)))
 		_, _ = h.Write(buf[:])
+		cellBudget := 256
+		for i := range m.Spec.MySQLResponses {
+			if cellBudget <= 0 {
+				break
+			}
+			resp := &m.Spec.MySQLResponses[i]
+			if resp.Payload != "" {
+				hashBoundedString(h, resp.Payload)
+				cellBudget--
+			}
+			switch msg := resp.Message.(type) {
+			case *mysql.TextResultSet:
+				if msg == nil {
+					continue
+				}
+				for _, row := range msg.Rows {
+					if row == nil || cellBudget <= 0 {
+						break
+					}
+					for _, col := range row.Values {
+						if cellBudget <= 0 {
+							break
+						}
+						switch val := col.Value.(type) {
+						case string:
+							hashBoundedString(h, val)
+							cellBudget--
+						case []byte:
+							hashBoundedBytes(h, val)
+							cellBudget--
+						}
+					}
+				}
+			case *mysql.BinaryProtocolResultSet:
+				if msg == nil {
+					continue
+				}
+				for _, row := range msg.Rows {
+					if row == nil || cellBudget <= 0 {
+						break
+					}
+					for _, col := range row.Values {
+						if cellBudget <= 0 {
+							break
+						}
+						switch val := col.Value.(type) {
+						case string:
+							hashBoundedString(h, val)
+							cellBudget--
+						case []byte:
+							hashBoundedBytes(h, val)
+							cellBudget--
+						}
+					}
+				}
+			}
+		}
 	}
 	if len(m.Spec.GenericResponses) > 0 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.GenericResponses)))
 		_, _ = h.Write(buf[:])
-		if len(m.Spec.GenericResponses[0].Message) > 0 {
-			msg0 := m.Spec.GenericResponses[0].Message[0]
-			_, _ = h.Write([]byte(msg0.Type))
-			_, _ = h.Write([]byte{0})
-			binary.LittleEndian.PutUint64(buf[:], uint64(len(msg0.Data)))
-			_, _ = h.Write(buf[:])
-			head := len(msg0.Data)
-			if head > 64 {
-				head = 64
+		for i := range m.Spec.GenericResponses {
+			if i >= 16 {
+				break
 			}
-			_, _ = h.Write([]byte(msg0.Data[:head]))
+			for j := range m.Spec.GenericResponses[i].Message {
+				if j >= 16 {
+					break
+				}
+				msg := m.Spec.GenericResponses[i].Message[j]
+				_, _ = h.Write([]byte(msg.Type))
+				_, _ = h.Write([]byte{0})
+				hashBoundedString(h, msg.Data)
+			}
 		}
 	}
 	var full [32]byte
@@ -374,6 +496,7 @@ func collectMockResponseTexts(m *models.Mock) ([]string, bool) {
 	}
 	if s.GRPCResp != nil {
 		addStr(s.GRPCResp.Body.DecodedData)
+		collectProtoscopeWireStrings(s.GRPCResp.Body.DecodedData, addStr)
 		for _, v := range s.GRPCResp.Headers.OrdinaryHeaders {
 			addStr(v)
 		}
@@ -382,6 +505,7 @@ func collectMockResponseTexts(m *models.Mock) ([]string, bool) {
 		}
 		for i := range s.GRPCResp.AdditionalMessages {
 			addStr(s.GRPCResp.AdditionalMessages[i].DecodedData)
+			collectProtoscopeWireStrings(s.GRPCResp.AdditionalMessages[i].DecodedData, addStr)
 		}
 	}
 	for i := range s.MySQLResponses {
@@ -1402,9 +1526,19 @@ func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
 						addVal(str)
 					}
 				}
-				if spec.scanShapes {
-					if str, ok := val.(string); ok && legacyStringMatchesPIITypes(str, spec.piiTypes) {
+				if str, ok := val.(string); ok {
+					if spec.scanShapes && legacyStringMatchesPIITypes(str, spec.piiTypes) {
 						addVal(str)
+					}
+					// Nested JSON text stored inside a JSON string field.
+					if depth < 4 {
+						st := strings.TrimSpace(str)
+						if len(st) >= 2 && (st[0] == '{' || st[0] == '[') {
+							var nested any
+							if json.Unmarshal([]byte(st), &nested) == nil {
+								walkJSON(nested, depth+1)
+							}
+						}
 					}
 				}
 				walkJSON(val, depth+1)
@@ -1421,6 +1555,11 @@ func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
 	}
 
 	scanJSONText := func(raw string) {
+		if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+			if unz, ok := gunzipBounded([]byte(raw), 1<<20); ok {
+				raw = string(unz)
+			}
+		}
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			return
@@ -1461,10 +1600,12 @@ func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
 	if s.GRPCResp != nil {
 		if s.GRPCResp.Body.DecodedData != "" {
 			scanJSONText(s.GRPCResp.Body.DecodedData)
+			collectProtoscopeWireStrings(s.GRPCResp.Body.DecodedData, scanJSONText)
 		}
 		for i := range s.GRPCResp.AdditionalMessages {
 			if s.GRPCResp.AdditionalMessages[i].DecodedData != "" {
 				scanJSONText(s.GRPCResp.AdditionalMessages[i].DecodedData)
+				collectProtoscopeWireStrings(s.GRPCResp.AdditionalMessages[i].DecodedData, scanJSONText)
 			}
 		}
 	}
@@ -1666,4 +1807,106 @@ func collectLegacyPIIShapeTokens(raw string, types map[string]struct{}, addVal f
 			}
 		}
 	}
+}
+
+func gunzipBounded(b []byte, limit int64) ([]byte, bool) {
+	if limit <= 0 {
+		return nil, false
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = gr.Close() }()
+	out, err := io.ReadAll(io.LimitReader(gr, limit+1))
+	if err != nil || len(out) == 0 {
+		return nil, false
+	}
+	if int64(len(out)) > limit {
+		out = out[:limit]
+	}
+	return out, true
+}
+
+// collectProtoscopeWireStrings assembles protoscope text back into raw protobuf
+// wire bytes and walks length-delimited UTF-8 string payloads recursively.
+// Protoscope heuristically prints certain ASCII strings (such as phone numbers
+// beginning with '+' = 0x2b) as nested wire blocks ("2: { 5:SGROUP ... }")
+// instead of quoted strings, so raw-text scanning alone misses them.
+func collectProtoscopeWireStrings(decoded string, visit func(string)) {
+	if decoded == "" || visit == nil {
+		return
+	}
+	raw, err := protoscope.NewScanner(decoded).Exec()
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	budget := 256
+	walkProtobufWireStrings(raw, 0, &budget, visit)
+}
+
+func walkProtobufWireStrings(raw []byte, depth int, budget *int, visit func(string)) {
+	if depth > 6 || len(raw) == 0 || *budget <= 0 {
+		return
+	}
+	rest := raw
+	for len(rest) > 0 && *budget > 0 {
+		_, wireType, tagLen := protowire.ConsumeTag(rest)
+		if tagLen < 0 {
+			return
+		}
+		rest = rest[tagLen:]
+		*budget--
+		switch wireType {
+		case protowire.VarintType:
+			_, n := protowire.ConsumeVarint(rest)
+			if n < 0 {
+				return
+			}
+			rest = rest[n:]
+		case protowire.Fixed32Type:
+			_, n := protowire.ConsumeFixed32(rest)
+			if n < 0 {
+				return
+			}
+			rest = rest[n:]
+		case protowire.Fixed64Type:
+			_, n := protowire.ConsumeFixed64(rest)
+			if n < 0 {
+				return
+			}
+			rest = rest[n:]
+		case protowire.BytesType:
+			b, n := protowire.ConsumeBytes(rest)
+			if n < 0 {
+				return
+			}
+			rest = rest[n:]
+			if len(b) > 0 {
+				if isPrintableUTF8WireString(b) {
+					visit(string(b))
+				}
+				walkProtobufWireStrings(b, depth+1, budget, visit)
+			}
+		case protowire.StartGroupType:
+			return
+		default:
+			return
+		}
+	}
+}
+
+func isPrintableUTF8WireString(b []byte) bool {
+	if len(b) == 0 || !utf8.Valid(b) {
+		return false
+	}
+	for _, ch := range b {
+		if ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r' {
+			return false
+		}
+		if ch == 0x7f {
+			return false
+		}
+	}
+	return true
 }

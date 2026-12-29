@@ -16,15 +16,24 @@ import (
 // httpLearnedMarkContext caches per-call inputs for enforcing Rules 1 to 5
 // across HTTP/1.1 learned ReqBodyNoise paths without repeated store walks.
 type httpLearnedMarkContext struct {
-	liveEntries []integrations.ClearIDEntry
-	liveByField map[string][]string
-	fakes       *mocknoise.DeliveredFakes
-	rule5       *integrations.LearnedMarkRule5Lookup
-	allOpen     []*models.Mock
-	openByMock  map[*models.Mock]map[string][]string
+	ctx             context.Context
+	db              integrations.MockMemDb
+	input           *req
+	live            destination
+	liveEntries     []integrations.ClearIDEntry
+	liveByField     map[string][]string
+	fakes           *mocknoise.DeliveredFakes
+	rule5           *integrations.LearnedMarkRule5Lookup
+	allOpen         []*models.Mock
+	openByMock      map[*models.Mock]map[string][]string
+	ncByMock        map[*models.Mock]*util.NoiseChecker
+	diskChecked     bool
+	diskSameRoute   []*models.Mock
+	diskFieldsByPtr map[*models.Mock]map[string][]string
 }
 
 func (h *HTTP) newHTTPLearnedMarkContext(
+	ctx context.Context,
 	input *req,
 	live destination,
 	db integrations.MockMemDb,
@@ -39,6 +48,10 @@ func (h *HTTP) newHTTPLearnedMarkContext(
 		db, models.HTTP, allOpen, extractHTTPClearValuesFromMock, fakes, isUserExcused,
 	)
 	return &httpLearnedMarkContext{
+		ctx:         ctx,
+		db:          db,
+		input:       input,
+		live:        live,
 		liveEntries: liveEntries,
 		liveByField: liveByField,
 		fakes:       fakes,
@@ -73,6 +86,180 @@ func (c *httpLearnedMarkContext) fieldsOf(m *models.Mock) map[string][]string {
 	}
 	f := clearEntriesByField(extractHTTPClearValuesFromMock(m))
 	c.openByMock[m] = f
+	return f
+}
+
+func (c *httpLearnedMarkContext) noiseCheckerOf(m *models.Mock) *util.NoiseChecker {
+	if m == nil || len(m.Noise) == 0 {
+		return nil
+	}
+	if c.ncByMock == nil {
+		c.ncByMock = make(map[*models.Mock]*util.NoiseChecker, len(c.allOpen))
+	}
+	if nc, ok := c.ncByMock[m]; ok {
+		return nc
+	}
+	nc := util.NewNoiseChecker(m.Noise)
+	c.ncByMock[m] = nc
+	return nc
+}
+
+// httpDiskMockEligibleForRule2 reports whether a recording found while
+// scanning the recorded set may participate in Rule 2 cross-test blocking.
+// When the store tracks begun test owners (BegunOwnerReader), recordings
+// belonging to an unstarted future test (neither owned by the open test, nor
+// from a begun test, nor in the pool) are skipped so future tests never block
+// a begun/pool marked fit.
+func httpDiskMockEligibleForRule2(db integrations.MockMemDb, m *models.Mock) bool {
+	if db == nil || m == nil || m.Name == "" {
+		return true
+	}
+	br, hasBegun := db.(integrations.BegunOwnerReader)
+	if !hasBegun {
+		return true
+	}
+	if br.StagedOwnerBegun(m.Name) {
+		return true
+	}
+	if cur, ok := db.(interface{ IsCurrentTestMock(*models.Mock) bool }); ok && cur.IsCurrentTestMock(m) {
+		return true
+	}
+	if pm, ok := db.(integrations.PoolMembership); ok {
+		if inPool, known := pm.InPool(m); known && inPool {
+			return true
+		}
+	}
+	return false
+}
+
+func urlRedactionSiteForClearField(field string) (URLRedactionSite, bool) {
+	switch {
+	case strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "url.path."):
+		return URLRedactionSite{Kind: URLRedactionPathSegment}, true
+	case strings.HasPrefix(field, "query."):
+		return URLRedactionSite{Kind: URLRedactionQueryParam, Name: strings.TrimPrefix(field, "query.")}, true
+	case strings.HasPrefix(field, "url.query."):
+		return URLRedactionSite{Kind: URLRedactionQueryParam, Name: strings.TrimPrefix(field, "url.query.")}, true
+	default:
+		return URLRedactionSite{}, false
+	}
+}
+
+func httpURLRedactionCoversCandidateField(field string, liveVals, recVals []string, mockNoise []string) bool {
+	if !hasURLRedaction() || len(liveVals) == 0 || len(mockNoise) == 0 || len(recVals) != len(liveVals) {
+		return false
+	}
+	site, ok := urlRedactionSiteForClearField(field)
+	if !ok {
+		return false
+	}
+	for i := range liveVals {
+		if liveVals[i] == recVals[i] {
+			continue
+		}
+		if !redactedURLValueMatches(mockNoise, site, recVals[i], liveVals[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func httpURLRedactionCoversField(field string, liveVals []string, candidates []*models.Mock) bool {
+	if !hasURLRedaction() || len(liveVals) == 0 || len(candidates) == 0 {
+		return false
+	}
+	if _, ok := urlRedactionSiteForClearField(field); !ok {
+		return false
+	}
+	matchedAny := false
+	for _, m := range candidates {
+		if m == nil {
+			continue
+		}
+		recVals := clearEntriesByField(extractHTTPClearValuesFromMock(m))[field]
+		if equalStringBag(liveVals, recVals) {
+			continue
+		}
+		if !httpURLRedactionCoversCandidateField(field, liveVals, recVals, m.Noise) {
+			return false
+		}
+		matchedAny = true
+	}
+	return matchedAny
+}
+
+// loadDiskSameRouteLazily loads same-route HTTP recordings from the recorded
+// set at most once per live call when Rule 2 needs to check whether another
+// test on disk already recorded an unmarked match.
+func (c *httpLearnedMarkContext) loadDiskSameRouteLazily() []*models.Mock {
+	if c.diskChecked {
+		return c.diskSameRoute
+	}
+	c.diskChecked = true
+	if c.db == nil || c.input == nil {
+		return nil
+	}
+	liveSegs := 0
+	if c.input.url != nil {
+		liveSegs = segmentCount(c.input.url.Path)
+	}
+	seenName := make(map[string]struct{}, len(c.allOpen))
+	for _, m := range c.allOpen {
+		if m != nil && m.Name != "" {
+			seenName[m.Name] = struct{}{}
+		}
+	}
+	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if c.ctx != nil && c.ctx.Err() != nil {
+			return false
+		}
+		if name != "" {
+			if _, dup := seenName[name]; dup {
+				return true
+			}
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
+			return true
+		}
+		if !httpDiskMockEligibleForRule2(c.db, m) {
+			return true
+		}
+		if string(m.Spec.HTTPReq.Method) != c.input.method {
+			return true
+		}
+		if !sameDestination(c.live, recordedDestination(m)) {
+			return true
+		}
+		rp, _ := recordedStrictURL(m)
+		if c.input.url != nil && segmentCount(rp) != liveSegs {
+			return true
+		}
+		if m.Name != "" {
+			seenName[m.Name] = struct{}{}
+		}
+		c.diskSameRoute = append(c.diskSameRoute, m)
+		return true
+	}
+	whole, err := integrations.RangeRecordedSetRequestsOnly(c.db, models.HTTP, visit)
+	if err == nil && !whole && (c.ctx == nil || c.ctx.Err() == nil) {
+		_, _ = integrations.RangeAllRecordedSetRequestsOnly(c.db, visit)
+	}
+	return c.diskSameRoute
+}
+
+func (c *httpLearnedMarkContext) diskFieldsOf(m *models.Mock) map[string][]string {
+	if m == nil {
+		return nil
+	}
+	if c.diskFieldsByPtr == nil {
+		c.diskFieldsByPtr = make(map[*models.Mock]map[string][]string, len(c.diskSameRoute))
+	}
+	if f, ok := c.diskFieldsByPtr[m]; ok {
+		return f
+	}
+	f := clearEntriesByField(extractHTTPClearValuesFromMock(m))
+	c.diskFieldsByPtr[m] = f
 	return f
 }
 
@@ -141,13 +328,13 @@ func httpAllOpenTestRecordingsSameRoute(
 	return out
 }
 
-func httpUserNoiseCoversFieldForLearn(field string, n learnNoise) bool {
+func httpUserNoiseCoversFieldForLearn(field string, liveVals []string, n learnNoise) bool {
 	if field == "" {
 		return false
 	}
 	switch {
 	case strings.HasPrefix(field, "body."):
-		return userBodyLookupHasField(n.body, strings.TrimPrefix(field, "body."))
+		return userBodyLookupCoversLive(n.body, strings.TrimPrefix(field, "body."), liveVals)
 	case strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "url.path."):
 		return len(n.url) > 0
 	case strings.HasPrefix(field, "query.") || strings.HasPrefix(field, "url.query."):
@@ -155,7 +342,7 @@ func httpUserNoiseCoversFieldForLearn(field string, n learnNoise) bool {
 	case strings.HasPrefix(field, "header."):
 		return n.headers[strings.ToLower(strings.TrimPrefix(field, "header."))]
 	default:
-		return userBodyLookupHasField(n.body, field)
+		return userBodyLookupCoversLive(n.body, field, liveVals)
 	}
 }
 
@@ -184,17 +371,45 @@ func httpUserNoiseCoversFieldForStrict(field, recVal, liveVal string, n strictNo
 	}
 }
 
-func userBodyLookupHasField(body matcher.NoiseLookup, stripped string) bool {
+func userBodyLookupCoversLive(body matcher.NoiseLookup, stripped string, liveVals []string) bool {
 	if body.Empty() || stripped == "" {
 		return false
 	}
-	if _, _, noisy := body.Entry(stripped); noisy {
-		return true
-	}
 	norm := normalizeIndexedArrayPath(stripped)
-	if norm != stripped {
-		if _, _, noisy := body.Entry(norm); noisy {
+	if _, pats, noisy := body.Entry(stripped); noisy {
+		if len(pats) == 0 {
 			return true
+		}
+		if len(liveVals) > 0 {
+			allMatch := true
+			for _, lv := range liveVals {
+				if !body.Covers(stripped, lv, false) {
+					allMatch = false
+					break
+				}
+			}
+			if allMatch {
+				return true
+			}
+		}
+	}
+	if norm != stripped {
+		if _, pats, noisy := body.Entry(norm); noisy {
+			if len(pats) == 0 {
+				return true
+			}
+			if len(liveVals) > 0 {
+				allMatch := true
+				for _, lv := range liveVals {
+					if !body.Covers(norm, lv, false) {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					return true
+				}
+			}
 		}
 	}
 	for cur := norm; ; {
@@ -299,10 +514,15 @@ func (h *HTTP) filterLearnedGroupByRules1To5(
 
 	live := liveDestination(ctx, input)
 	liveEntries := extractHTTPClearValuesFromInput(input)
+	liveByField := clearEntriesByField(liveEntries)
 	fakes := integrations.DeliveredPIIMaskedFakes(db)
 	allOpen := httpAllOpenTestRecordingsSameRoute(db, input, live, group)
 	isUserExcused := func(field string) bool {
-		return httpUserNoiseCoversFieldForLearn(field, n)
+		return httpUserNoiseCoversFieldForLearn(field, liveByField[field], n) ||
+			httpURLRedactionCoversField(field, liveByField[field], group)
+	}
+	hasUnmarkedElsewhere := func() bool {
+		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen)
 	}
 	return integrations.FilterByLearnedMarkPrecedenceWithRule5(
 		db,
@@ -313,8 +533,82 @@ func (h *HTTP) filterLearnedGroupByRules1To5(
 		extractHTTPClearValuesFromMock,
 		nil,
 		isUserExcused,
-		nil,
+		hasUnmarkedElsewhere,
 	)
+}
+
+// httpHasUnmarkedMatchInRecordedSet lazily scans the recorded HTTP set on disk
+// (request-only) when no unmarked candidate was found in the open test's own
+// pool, enforcing Rule 2 against unmarked recordings from other tests.
+func httpHasUnmarkedMatchInRecordedSet(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	input *req,
+	live destination,
+	liveEntries []integrations.ClearIDEntry,
+	fakes *mocknoise.DeliveredFakes,
+	isUserExcused func(field string) bool,
+	alreadyChecked []*models.Mock,
+) bool {
+	if db == nil || input == nil {
+		return false
+	}
+	liveSegs := 0
+	if input.url != nil {
+		liveSegs = segmentCount(input.url.Path)
+	}
+	seenName := make(map[string]struct{}, len(alreadyChecked))
+	for _, m := range alreadyChecked {
+		if m != nil && m.Name != "" {
+			seenName[m.Name] = struct{}{}
+		}
+	}
+	found := false
+	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if name != "" {
+			if _, dup := seenName[name]; dup {
+				return true
+			}
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
+			return true
+		}
+		if !httpDiskMockEligibleForRule2(db, m) {
+			return true
+		}
+		if string(m.Spec.HTTPReq.Method) != input.method {
+			return true
+		}
+		if !sameDestination(live, recordedDestination(m)) {
+			return true
+		}
+		rp, _ := recordedStrictURL(m)
+		if input.url != nil && segmentCount(rp) != liveSegs {
+			return true
+		}
+		kind, _ := integrations.ClassifyLearnedMarkMatchDetailed(
+			liveEntries,
+			extractHTTPClearValuesFromMock(m),
+			nil,
+			fakes,
+			isUserExcused,
+			nil,
+		)
+		if kind == integrations.LearnedMarkUnmarkedMatch {
+			found = true
+			return false
+		}
+		return true
+	}
+	whole, err := integrations.RangeRecordedSetRequestsOnly(db, models.HTTP, visit)
+	if !found && err == nil && !whole && (ctx == nil || ctx.Err() == nil) {
+		_, _ = integrations.RangeAllRecordedSetRequestsOnly(db, visit)
+	}
+	return found
 }
 
 func canonicalClearFieldNameForNoiseKey(key string) string {
@@ -369,10 +663,7 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 		return learned
 	}
 
-	var mockNC *util.NoiseChecker
-	if len(m.Noise) > 0 {
-		mockNC = util.NewNoiseChecker(m.Noise)
-	}
+	mockNC := lctx.noiseCheckerOf(m)
 
 	// Compute m's differing non-masked, non-user-noised clear fields once if
 	// needed for Rule 2 subset dominance checks.
@@ -381,7 +672,7 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 	getCandDiffFields := func() []string {
 		if !candDiffComputed {
 			candDiffComputed = true
-			candDiffFields = diffClearFieldsAgainstLive(lctx.liveByField, recByField, lctx.fakes, n, mockNC)
+			candDiffFields = diffClearFieldsAgainstLive(lctx.liveByField, recByField, lctx.fakes, n, mockNC, m.Noise)
 		}
 		return candDiffFields
 	}
@@ -407,7 +698,8 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 		if httpUserNoiseCoversFieldForStrict(field, recSample, liveSample, n) {
 			continue
 		}
-		if isLiveValsMaskedOrObfuscated(liveVals, lctx.fakes, mockNC) {
+		if isLiveValsMaskedOrObfuscated(liveVals, lctx.fakes, mockNC) ||
+			httpURLRedactionCoversCandidateField(field, liveVals, recVals, m.Noise) {
 			continue
 		}
 
@@ -430,9 +722,10 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 		}
 
 		// Rule 1 & Rule 2: if ANY recording on this route (including spent own
-		// recordings of the open test) matches live on field literally while
-		// having a strict subset of candidate m's differing clear fields, then
-		// m may not use a learned mark on field.
+		// recordings of the open test and unmarked recordings from other tests
+		// on disk) matches live on field literally while having a strict subset
+		// of candidate m's differing clear fields, then m may not use a learned
+		// mark on field.
 		if !blocked {
 			mDiffs := getCandDiffFields()
 			for _, other := range lctx.allOpen {
@@ -443,14 +736,26 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 				if !equalStringBag(liveVals, otherFields[field]) {
 					continue
 				}
-				var otherNC *util.NoiseChecker
-				if len(other.Noise) > 0 {
-					otherNC = util.NewNoiseChecker(other.Noise)
-				}
-				otherDiffs := diffClearFieldsAgainstLive(lctx.liveByField, otherFields, lctx.fakes, n, otherNC)
+				otherDiffs := diffClearFieldsAgainstLive(lctx.liveByField, otherFields, lctx.fakes, n, lctx.noiseCheckerOf(other), other.Noise)
 				if strictSortedSubset(otherDiffs, mDiffs) {
 					blocked = true
 					break
+				}
+			}
+			if !blocked {
+				for _, other := range lctx.loadDiskSameRouteLazily() {
+					if other == nil || other == m {
+						continue
+					}
+					otherFields := lctx.diskFieldsOf(other)
+					if !equalStringBag(liveVals, otherFields[field]) {
+						continue
+					}
+					otherDiffs := diffClearFieldsAgainstLive(lctx.liveByField, otherFields, lctx.fakes, n, lctx.noiseCheckerOf(other), other.Noise)
+					if strictSortedSubset(otherDiffs, mDiffs) {
+						blocked = true
+						break
+					}
 				}
 			}
 		}
@@ -500,10 +805,15 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 		return fits
 	}
 
+	liveEntries := extractHTTPClearValuesFromInput(input)
+	liveByField := clearEntriesByField(liveEntries)
 	isUserExcused := func(field string) bool {
+		if httpURLRedactionCoversField(field, liveByField[field], fits) {
+			return true
+		}
 		switch {
 		case strings.HasPrefix(field, "body."):
-			return userBodyLookupHasField(n.body, strings.TrimPrefix(field, "body."))
+			return userBodyLookupCoversLive(n.body, strings.TrimPrefix(field, "body."), liveByField[field])
 		case strings.HasPrefix(field, "path.") || strings.HasPrefix(field, "url.path.") ||
 			strings.HasPrefix(field, "query.") || strings.HasPrefix(field, "url.query."):
 			return len(n.url) > 0
@@ -511,12 +821,14 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 			lk := strings.ToLower(strings.TrimPrefix(field, "header."))
 			return (n.header[lk] && !defaultAutoFlakyHeaders[lk] && !isNonRankingHeader(lk)) || len(n.headerPats[lk]) > 0
 		default:
-			return userBodyLookupHasField(n.body, field)
+			return userBodyLookupCoversLive(n.body, field, liveByField[field])
 		}
 	}
-	liveEntries := extractHTTPClearValuesFromInput(input)
 	fakes := integrations.DeliveredPIIMaskedFakes(db)
 	allOpen := httpAllOpenTestRecordingsSameRoute(db, input, live, pool)
+	hasUnmarkedElsewhere := func() bool {
+		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen)
+	}
 
 	return integrations.FilterByLearnedMarkPrecedenceWithRule5(
 		db,
@@ -527,7 +839,7 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 		extractHTTPClearValuesFromMock,
 		nil,
 		isUserExcused,
-		nil,
+		hasUnmarkedElsewhere,
 	)
 }
 
@@ -554,6 +866,7 @@ func diffClearFieldsAgainstLive(
 	fakes *mocknoise.DeliveredFakes,
 	n strictNoise,
 	mockNC *util.NoiseChecker,
+	mockNoise []string,
 ) []string {
 	var diffs []string
 	for field, liveVals := range liveByField {
@@ -572,7 +885,8 @@ func diffClearFieldsAgainstLive(
 		if httpUserNoiseCoversFieldForStrict(field, recSample, liveSample, n) {
 			continue
 		}
-		if isLiveValsMaskedOrObfuscated(liveVals, fakes, mockNC) {
+		if isLiveValsMaskedOrObfuscated(liveVals, fakes, mockNC) ||
+			httpURLRedactionCoversCandidateField(field, liveVals, recVals, mockNoise) {
 			continue
 		}
 		diffs = append(diffs, field)

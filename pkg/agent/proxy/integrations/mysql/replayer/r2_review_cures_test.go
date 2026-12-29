@@ -504,6 +504,18 @@ func TestMySQL_AllowsPerSlotNoiseIndexing_FailClosedCases(t *testing.T) {
 		}
 	})
 
+	// Secret-only Mock.Noise on password_hash must NEVER count as proof that
+	// email in keployPIIFields is covered.
+	t.Run("secret_only_noise_does_not_cover_masked_email", func(t *testing.T) {
+		m := mkR2QueryMock("secret-only-email", `UPDATE users SET password_hash='sha256-secret-001' WHERE email='masked-001@shop-mail.com'`)
+		m.Spec.Metadata[mocknoise.PIIMetadataKey] = "v1:legacy"
+		m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: mysql.email"
+		m.Noise = []string{`^sha256-secret-001$`}
+		if mysqlMockAllowsPerSlotNoiseIndexing(m) {
+			t.Fatalf("request-side redacted secret noise must NOT cover email in keployPIIFields")
+		}
+	})
+
 	// Explicit JSON body {"response":{"email":"..."}} on MySQL without matching
 	// email noise must fail closed (not treated as answer-only by prefix).
 	t.Run("json_body_response_email_without_email_noise_refuses", func(t *testing.T) {

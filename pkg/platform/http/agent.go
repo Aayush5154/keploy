@@ -2309,7 +2309,16 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				chunk := nextStoreMocksBatch(mocks[pos:])
+				chunk := nextDecodePayloadWindow(mocks[pos:], storeMocksDecodeWindowBytes)
+				if !hasOnDiskPayloads(chunk) {
+					for _, whole := range chunk {
+						if err := enc.Encode(whole); err != nil {
+							return err
+						}
+					}
+					pos += len(chunk)
+					continue
+				}
 				hydrated, rb, err := models.WithPayloads(ctx, chunk)
 				if rb > 0 {
 					sent.readBack.Add(rb)
@@ -2323,9 +2332,11 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 				}
 				for _, whole := range hydrated {
 					if err := enc.Encode(whole); err != nil {
+						clear(hydrated)
 						return err
 					}
 				}
+				clear(hydrated)
 				pos += len(chunk)
 			}
 			return nil

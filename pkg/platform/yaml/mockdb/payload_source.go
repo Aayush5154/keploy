@@ -1,12 +1,14 @@
 package mockdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/models"
@@ -14,6 +16,37 @@ import (
 	"go.uber.org/zap"
 	yamlLib "gopkg.in/yaml.v3"
 )
+
+const (
+	// payloadScratchMaxReuseBytes caps scratch buffers returned to
+	// payloadScratchPool so an oversized document (for example a 20 MiB
+	// payload) is never retained across calls.
+	payloadScratchMaxReuseBytes = 512 << 10
+)
+
+var (
+	payloadNopLogger   = zap.NewNop()
+	payloadScratchPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 16<<10)
+			return &b
+		},
+	}
+	yamlDocEndOnly    = []byte("...\n")
+	yamlDocEndAndNext = []byte("...\n---\n")
+)
+
+func getPayloadScratch() *[]byte {
+	return payloadScratchPool.Get().(*[]byte)
+}
+
+func putPayloadScratch(bp *[]byte) {
+	if bp == nil || cap(*bp) > payloadScratchMaxReuseBytes {
+		return
+	}
+	*bp = (*bp)[:0]
+	payloadScratchPool.Put(bp)
+}
 
 // payloadSource is a yaml or json mock file that a read left its mocks'
 // payloads in (IndexTestSetMocks). Each mock keeps where in the file the
@@ -177,13 +210,15 @@ func (s *payloadSource) decodeDoc(data []byte, at models.PayloadAt) (*models.Moc
 		if err := json.Unmarshal(data, &doc); err != nil {
 			return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
 		}
-		mocks, err = decodeMocksJSON([]*yaml.NetworkTrafficDocJSON{&doc}, zap.NewNop(), false)
+		docs := [1]*yaml.NetworkTrafficDocJSON{&doc}
+		mocks, err = decodeMocksJSON(docs[:], payloadNopLogger, false)
 	} else {
 		var doc yaml.NetworkTrafficDoc
 		if err := yamlLib.Unmarshal(data, &doc); err != nil {
 			return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
 		}
-		mocks, err = decodeMocks([]*yaml.NetworkTrafficDoc{&doc}, zap.NewNop(), false)
+		docs := [1]*yaml.NetworkTrafficDoc{&doc}
+		mocks, err = decodeMocks(docs[:], payloadNopLogger, false)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to read back mock %q from the mock file %s: %w", at.Name, s.path, err)
@@ -205,8 +240,140 @@ func (s *payloadSource) LoadPayload(ctx context.Context, at models.PayloadAt) (*
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	var scratch []byte
-	return s.readAndDecodeAt(f, at, &scratch)
+	scratch := getPayloadScratch()
+	defer putPayloadScratch(scratch)
+	return s.readAndDecodeAt(f, at, scratch)
+}
+
+// yamlDocSafeForBatchStream reports whether a single YAML document slice can
+// be safely concatenated into a multi-document yaml.Decoder stream delimited
+// by "\n...\n" without risking document-boundary ambiguity. Any edge-case
+// document (empty, directives, or embedded column-0 "---"/"..." markers)
+// returns false so LoadPayloadBatch falls back to single-document Unmarshal.
+func hasCol0Marker(b, marker []byte) bool {
+	off := 0
+	for {
+		idx := bytes.Index(b[off:], marker)
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		if pos > 0 && (b[pos-1] == '\n' || b[pos-1] == '\r') {
+			return true
+		}
+		off = pos + len(marker)
+	}
+}
+
+func yamlDocSafeForBatchStream(data []byte) ([]byte, bool) {
+	trimmed := bytes.TrimLeft(data, "\r\n")
+	if len(trimmed) == 0 || trimmed[len(trimmed)-1] != '\n' {
+		return nil, false
+	}
+	if trimmed[0] == '%' || bytes.HasPrefix(trimmed, []byte("...")) {
+		return nil, false
+	}
+	if (trimmed[0] == ' ' || trimmed[0] == '\t') && len(bytes.TrimSpace(trimmed)) == 0 {
+		return nil, false
+	}
+	if hasCol0Marker(trimmed, []byte("---")) || hasCol0Marker(trimmed, []byte("...")) {
+		return nil, false
+	}
+	return trimmed, true
+}
+
+// yamlBatchStreamReader streams a sequence of indexed YAML documents from f
+// separated by "...\n---\n" into a single yaml.Decoder so yaml.v3 reuses one
+// parser buffer set across the whole batch instead of allocating a fresh
+// parser per mock.
+type yamlBatchStreamReader struct {
+	f       *os.File
+	ats     []models.PayloadAt
+	scratch *[]byte
+	next    int
+	rem     []byte
+	sepRem  []byte
+	needEnd bool
+	stopped bool
+}
+
+func (r *yamlBatchStreamReader) Read(p []byte) (int, error) {
+	for len(r.sepRem) == 0 && len(r.rem) == 0 {
+		if r.stopped || r.next >= len(r.ats) {
+			if r.needEnd {
+				r.needEnd = false
+				r.sepRem = yamlDocEndOnly
+				break
+			}
+			return 0, io.EOF
+		}
+		at := r.ats[r.next]
+		if at.Length <= 0 {
+			r.stopped = true
+			continue
+		}
+		if cap(*r.scratch) < at.Length {
+			*r.scratch = make([]byte, at.Length)
+		}
+		buf := (*r.scratch)[:at.Length]
+		if n, err := r.f.ReadAt(buf, at.Offset); n != at.Length || (err != nil && !errors.Is(err, io.EOF)) {
+			r.stopped = true
+			continue
+		}
+		trimmed, ok := yamlDocSafeForBatchStream(buf)
+		if !ok {
+			r.stopped = true
+			continue
+		}
+		r.next++
+		if r.needEnd {
+			if bytes.HasPrefix(trimmed, []byte("---")) {
+				r.sepRem = yamlDocEndOnly
+			} else {
+				r.sepRem = yamlDocEndAndNext
+			}
+		}
+		r.rem = trimmed
+		r.needEnd = true
+	}
+	if len(r.sepRem) > 0 {
+		n := copy(p, r.sepRem)
+		r.sepRem = r.sepRem[n:]
+		return n, nil
+	}
+	n := copy(p, r.rem)
+	r.rem = r.rem[n:]
+	return n, nil
+}
+
+// loadPayloadBatchYAMLStream decodes ats[0..] into out using one reusable
+// yaml.Decoder, returning how many leading mocks were decoded cleanly. If any
+// document hits an edge case or error, it stops and lets LoadPayloadBatch
+// finish from that index with readAndDecodeAt for identical error handling.
+func (s *payloadSource) loadPayloadBatchYAMLStream(ctx context.Context, f *os.File, ats []models.PayloadAt, out []*models.Mock, scratch *[]byte) (int, error) {
+	dec := yamlLib.NewDecoder(&yamlBatchStreamReader{
+		f:       f,
+		ats:     ats,
+		scratch: scratch,
+	})
+	for i, at := range ats {
+		if i&63 == 0 {
+			if err := ctx.Err(); err != nil {
+				return i, err
+			}
+		}
+		var doc yaml.NetworkTrafficDoc
+		if err := dec.Decode(&doc); err != nil {
+			return i, nil
+		}
+		docs := [1]*yaml.NetworkTrafficDoc{&doc}
+		mocks, err := decodeMocks(docs[:], payloadNopLogger, false)
+		if err != nil || len(mocks) != 1 || mocks[0].Name != at.Name {
+			return i, nil
+		}
+		out[i] = mocks[0]
+	}
+	return len(ats), nil
 }
 
 // LoadPayloadBatch decodes a batch of documents using a single os.Open, f.Stat,
@@ -225,14 +392,24 @@ func (s *payloadSource) LoadPayloadBatch(ctx context.Context, ats []models.Paylo
 	defer func() { _ = f.Close() }()
 
 	out := make([]*models.Mock, len(ats))
-	var scratch []byte
-	for i, at := range ats {
+	scratch := getPayloadScratch()
+	defer putPayloadScratch(scratch)
+
+	start := 0
+	if s.format == yaml.FormatYAML && len(ats) > 1 {
+		done, ctxErr := s.loadPayloadBatchYAMLStream(ctx, f, ats, out, scratch)
+		if ctxErr != nil {
+			return nil, ctxErr
+		}
+		start = done
+	}
+	for i := start; i < len(ats); i++ {
 		if i&63 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		m, err := s.readAndDecodeAt(f, at, &scratch)
+		m, err := s.readAndDecodeAt(f, ats[i], scratch)
 		if err != nil {
 			return nil, err
 		}

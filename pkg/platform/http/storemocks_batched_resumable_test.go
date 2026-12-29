@@ -433,10 +433,14 @@ func TestStoreMocks_BatchedWithOnDiskPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatalf("IndexTestSetMocks: %v", err)
 	}
-	var batchMutateCalls atomic.Int64
+	var (
+		batchMutateCalls atomic.Int64
+		mutatedTotal     atomic.Int64
+	)
 	if bmSrc, ok := idx.Payloads.(models.BatchPayloadMutatorSource); ok {
 		bmSrc.SetBatchPayloadMutator(func(_ context.Context, ms []*models.Mock) error {
 			batchMutateCalls.Add(1)
+			mutatedTotal.Add(int64(len(ms)))
 			return nil
 		})
 	} else {
@@ -458,9 +462,13 @@ func TestStoreMocks_BatchedWithOnDiskPayloads(t *testing.T) {
 	if got := readAgentLoadedMocks(t, srv.URL); got != n {
 		t.Fatalf("agent loaded %d mocks, want %d", got, n)
 	}
-	// 750 small mocks at 500/batch -> 2 batches -> 2 batchMutate calls (not 750).
-	if got := batchMutateCalls.Load(); got != 2 {
-		t.Fatalf("batch mutator calls = %d for %d mocks, want 2 (1 per 500-mock batch)", got, n)
+	if got := mutatedTotal.Load(); got != n {
+		t.Fatalf("batch mutator observed %d mocks, want %d", got, n)
+	}
+	// 750 small mocks across 2 HTTP batches hydrate in byte-bounded (256 KiB)
+	// windows: a small handful of batched calls (far fewer than 750).
+	if got := batchMutateCalls.Load(); got < 2 || got > 10 {
+		t.Fatalf("batch mutator calls = %d for %d mocks, want in [2, 10] (byte-bounded batch windows)", got, n)
 	}
 }
 

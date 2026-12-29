@@ -25,6 +25,17 @@ import (
 const (
 	storeMocksBatchMaxMocks = 500
 	storeMocksBatchMaxBytes = 8 << 20 // 8 MiB uncompressed target per batch
+	// storeMocksDecodeWindowBytes caps how many on-disk payload bytes are
+	// decoded into Go structs at one time while streaming a batch into gob+zstd.
+	// Bounding hydration by bytes rather than mock count keeps live decoded
+	// payload objects and YAML decode garbage small even on 500-mock batches
+	// while still allowing a single oversized recording (for example 20 MiB) to
+	// decode alone in its own 1-mock window.
+	storeMocksDecodeWindowBytes = 256 << 10
+	// storeMocksWireBufReuseMaxBytes caps the capacity of a compressed wire
+	// buffer recycled between consecutive HTTP batch uploads so an oversized
+	// batch never pins a multi-MiB buffer across subsequent small batches.
+	storeMocksWireBufReuseMaxBytes = 2 << 20
 	// storeMocksPrefetchMaxBatchBytes caps 1-batch-ahead pipelined preparation
 	// to small batches (<= 2 MiB uncompressed). Batches over 2 MiB are never
 	// prepared ahead while a prior batch is uploading and wait for their own
@@ -213,6 +224,56 @@ func estimateBatchBytes(chunk []*models.Mock) int {
 	return total
 }
 
+// payloadDecodeWindowBytes returns the byte weight counted against a decode
+// window for m: 0 when m's payload is already in memory, or its on-disk
+// document length (falling back to estimateMockBytes when a custom source does
+// not report a byte length).
+func payloadDecodeWindowBytes(m *models.Mock) int {
+	if m == nil || !m.PayloadOnDisk() {
+		return 0
+	}
+	if n := m.PayloadDiskBytes(); n > 0 {
+		return n
+	}
+	if est := estimateMockBytes(m); est > 0 {
+		return est
+	}
+	return 512
+}
+
+// nextDecodePayloadWindow returns the longest prefix of remaining (at least 1
+// mock) whose on-disk payload bytes fit within maxBytes. A single recording
+// larger than maxBytes is returned alone in its own 1-mock window, and pure
+// in-memory prefixes consume 0 decode bytes so they pass through in one slice.
+func nextDecodePayloadWindow(remaining []*models.Mock, maxBytes int) []*models.Mock {
+	if len(remaining) == 0 {
+		return nil
+	}
+	if maxBytes <= 0 {
+		return remaining[:1]
+	}
+	diskBytes := 0
+	n := 0
+	for n < len(remaining) {
+		sz := payloadDecodeWindowBytes(remaining[n])
+		if sz > 0 && n > 0 && diskBytes+sz > maxBytes {
+			break
+		}
+		diskBytes += sz
+		n++
+	}
+	return remaining[:n]
+}
+
+func hasOnDiskPayloads(chunk []*models.Mock) bool {
+	for _, m := range chunk {
+		if m != nil && m.PayloadOnDisk() {
+			return true
+		}
+	}
+	return false
+}
+
 // newStoreMocksBatchZstdWriter allocates one reusable zstd encoder for a
 // batched /storemocks upload so consecutive batches reuse its 16 MiB history
 // buffer via Reset instead of allocating a fresh encoder per batch.
@@ -224,62 +285,95 @@ func newStoreMocksBatchZstdWriter() (*zstd.Encoder, error) {
 }
 
 // encodeStoreMocksBatch encodes MockBatchHeader followed by mocks as a gob
-// stream, optionally zstd-compressed. When zw is non-nil it is reset and
-// reused across batches to avoid allocating a fresh 16 MiB zstd history buffer
-// per batch, while each batch gets its own fresh send buffer so an early HTTP
-// reply, retry, or timeout can never race a later batch's encoding.
-func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, error) {
-	var wireBuf bytes.Buffer
+// stream, optionally zstd-compressed, hydrating any on-disk payloads in
+// byte-bounded sub-windows (storeMocksDecodeWindowBytes) so at most one small
+// byte window of decoded mocks is live in RAM at a time. When zw is non-nil it
+// is reset and reused across batches; when wireBuf is non-nil it is reset and
+// reused by the caller after the prior upload finishes.
+func encodeStoreMocksBatch(ctx context.Context, seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder, wireBuf *bytes.Buffer) ([]byte, int64, int64, error) {
+	if wireBuf == nil {
+		wireBuf = &bytes.Buffer{}
+	} else {
+		wireBuf.Reset()
+	}
 	var rawBytes atomic.Int64
-	var out io.Writer = &wireBuf
+	var out io.Writer = wireBuf
 	var activeZW *zstd.Encoder
 	if encoding == models.MockStreamEncodingZstd {
 		if zw != nil {
-			zw.Reset(&wireBuf)
+			zw.Reset(wireBuf)
 			activeZW = zw
 		} else {
 			var err error
-			activeZW, err = zstd.NewWriter(&wireBuf,
+			activeZW, err = zstd.NewWriter(wireBuf,
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
 				zstd.WithWindowSize(models.MockStreamZstdWindow),
 				zstd.WithEncoderConcurrency(1))
 			if err != nil {
-				return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
+				return nil, 0, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
 			}
 		}
 		out = activeZW
 	}
-	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
-	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(mocks)}); err != nil {
+	closeEncoder := func() {
 		if activeZW != nil {
 			_ = activeZW.Close()
 			if zw != nil {
 				zw.Reset(nil)
 			}
 		}
-		return nil, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
 	}
-	for i, m := range mocks {
-		if err := enc.Encode(m); err != nil {
-			if activeZW != nil {
-				_ = activeZW.Close()
-				if zw != nil {
-					zw.Reset(nil)
+
+	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
+	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(mocks)}); err != nil {
+		closeEncoder()
+		return nil, 0, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
+	}
+
+	var totalReadBack int64
+	for pos := 0; pos < len(mocks); {
+		if err := ctx.Err(); err != nil {
+			closeEncoder()
+			return nil, 0, totalReadBack, err
+		}
+		sub := nextDecodePayloadWindow(mocks[pos:], storeMocksDecodeWindowBytes)
+		if !hasOnDiskPayloads(sub) {
+			for i, m := range sub {
+				if err := enc.Encode(m); err != nil {
+					closeEncoder()
+					return nil, 0, totalReadBack, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, pos+i+1, len(mocks), err)
 				}
 			}
-			return nil, 0, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, i+1, len(mocks), err)
+			pos += len(sub)
+			continue
 		}
+		hydrated, rb, err := models.WithPayloads(ctx, sub)
+		totalReadBack += rb
+		if err != nil {
+			closeEncoder()
+			return nil, 0, totalReadBack, err
+		}
+		for i, m := range hydrated {
+			if err := enc.Encode(m); err != nil {
+				clear(hydrated)
+				closeEncoder()
+				return nil, 0, totalReadBack, fmt.Errorf("encode batch %d mock %d/%d: %w", seq, pos+i+1, len(mocks), err)
+			}
+		}
+		clear(hydrated)
+		pos += len(sub)
 	}
+
 	if activeZW != nil {
 		err := activeZW.Close()
 		if zw != nil {
 			zw.Reset(nil)
 		}
 		if err != nil {
-			return nil, 0, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
+			return nil, 0, totalReadBack, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
 		}
 	}
-	return wireBuf.Bytes(), rawBytes.Load(), nil
+	return wireBuf.Bytes(), rawBytes.Load(), totalReadBack, nil
 }
 
 // isTransientStoreMocksErr reports whether err is a transport drop/reset or
@@ -342,6 +436,7 @@ func sleepStoreMocksBackoff(ctx context.Context, attempt int) error {
 
 type preparedStoreMocksBatch struct {
 	seq            int
+	wireBuf        *bytes.Buffer
 	wireBytes      []byte
 	rawBytes       int64
 	readBack       int64
@@ -366,15 +461,24 @@ func prepareStoreMocksBatch(
 	batchZW **zstd.Encoder,
 	releaseBatchZW func(),
 ) preparedStoreMocksBatch {
+	return prepareStoreMocksBatchWithBuf(ctx, seq, chunk, hasMore, encoding, batchZW, releaseBatchZW, nil)
+}
+
+func prepareStoreMocksBatchWithBuf(
+	ctx context.Context,
+	seq int,
+	chunk []*models.Mock,
+	hasMore bool,
+	encoding string,
+	batchZW **zstd.Encoder,
+	releaseBatchZW func(),
+	wireBuf *bytes.Buffer,
+) preparedStoreMocksBatch {
 	estBytes := estimateBatchBytes(chunk)
 	largeBatch := estBytes > storeMocksZstdReuseMaxBatchBytes
 	noPrefetch := estBytes > storeMocksPrefetchMaxBatchBytes
 	if largeBatch {
 		releaseBatchZW()
-	}
-	hydrated, rb, err := models.WithPayloads(ctx, chunk)
-	if err != nil {
-		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}
 
 	var useZW *zstd.Encoder
@@ -384,7 +488,6 @@ func prepareStoreMocksBatch(
 			if zerr != nil {
 				return preparedStoreMocksBatch{
 					seq:        seq,
-					readBack:   rb,
 					largeBatch: largeBatch,
 					noPrefetch: noPrefetch,
 					err:        fmt.Errorf("start zstd encoder: %w", zerr),
@@ -395,7 +498,10 @@ func prepareStoreMocksBatch(
 		useZW = *batchZW
 	}
 
-	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
+	if wireBuf == nil {
+		wireBuf = &bytes.Buffer{}
+	}
+	wireBytes, rawBytes, rb, err := encodeStoreMocksBatch(ctx, seq, chunk, encoding, useZW, wireBuf)
 	if err != nil {
 		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}
@@ -408,6 +514,7 @@ func prepareStoreMocksBatch(
 	}
 	return preparedStoreMocksBatch{
 		seq:        seq,
+		wireBuf:    wireBuf,
 		wireBytes:  wireBytes,
 		rawBytes:   rawBytes,
 		readBack:   rb,
@@ -501,6 +608,11 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 			prepCtx, cancelPrep := context.WithCancel(ctx)
 			ready := make(chan preparedStoreMocksBatch)
 			uploadDone := make(chan struct{}, 1)
+			// At most two wire buffers are active at once (one being uploaded,
+			// one being encoded for the next batch). Buffers are recycled only
+			// after a successful HTTP upload completes, so net/http can never
+			// race a reused buffer on canceled or failed requests.
+			wirePool := make(chan *bytes.Buffer, 2)
 			var prepWG sync.WaitGroup
 			prepWG.Add(1)
 			go func() {
@@ -522,7 +634,13 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 					}
 					chunk := nextStoreMocksBatch(all[pos:])
 					hasMore := pos+len(chunk) < len(all)
-					item := prepareStoreMocksBatch(prepCtx, seq, chunk, hasMore, caps.encoding, &batchZW, releaseBatchZW)
+					var wireBuf *bytes.Buffer
+					select {
+					case wireBuf = <-wirePool:
+					default:
+						wireBuf = &bytes.Buffer{}
+					}
+					item := prepareStoreMocksBatchWithBuf(prepCtx, seq, chunk, hasMore, caps.encoding, &batchZW, releaseBatchZW, wireBuf)
 					nextOverPrefetch := hasMore && estimateBatchBytes(nextStoreMocksBatch(all[pos+len(chunk):])) > storeMocksPrefetchMaxBatchBytes
 					item.waitUploadDone = hasMore && (item.noPrefetch || nextOverPrefetch)
 					select {
@@ -565,6 +683,13 @@ func (a *AgentClient) storeMocksBatched(ctx context.Context, filtered []*models.
 				}
 				wireLen := int64(len(item.wireBytes))
 				restartReason, retries, err := a.sendStoreMocksBatch(ctx, stagingID, item.seq, item.wireBytes, caps.encoding, instanceID)
+				if err == nil && restartReason == "" && item.wireBuf != nil && item.wireBuf.Cap() <= storeMocksWireBufReuseMaxBytes {
+					select {
+					case wirePool <- item.wireBuf:
+					default:
+					}
+				}
+				item.wireBuf = nil
 				item.wireBytes = nil
 				retriesUsed += retries
 				if restartReason != "" {

@@ -1093,7 +1093,7 @@ func compareGenericJSONScalarDiff(fieldName, rVal, lVal string, inList, listOnly
 		return false
 	}
 	v, k, _ := dynamicval.MatchFieldValueVerdict(fieldName, rVal, lVal, opts)
-	if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
+	if (k == dynamicval.KindTimestamp || k == dynamicval.KindMeasured) && v != dynamicval.VerdictDifferent {
 		return false
 	}
 	if inList {
@@ -1278,6 +1278,20 @@ func jsonContainerListHasNonDateDiff(recVal, liveVal string, opts dynamicval.Opt
 		return false
 	}
 	return diff
+}
+
+// jsonContainerOnlyClockOrMeasuredDiff reports whether two valid JSON
+// containers match structurally with every differing scalar (both top-level
+// and inside lists) being strictly a clock/date or measured runtime value.
+func jsonContainerOnlyClockOrMeasuredDiff(recVal, liveVal string, opts dynamicval.Options) bool {
+	decR, okR := decodeJSONUseNumber([]byte(strings.TrimSpace(recVal)))
+	decL, okL := decodeJSONUseNumber([]byte(strings.TrimSpace(liveVal)))
+	if !okR || !okL {
+		return false
+	}
+	nodes := 0
+	diff, decided := compareGenericJSONContainerDiff("", decR, decL, true, false, opts, 0, &nodes)
+	return decided && !diff
 }
 
 func genericExtractJSONBlobsFromRaw(raw []byte) []string {
@@ -1961,7 +1975,7 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int, droppedDyn 
 			}
 			return "<epoch>", true
 		}
-		if isGenericUnsafeFieldName(fieldName) {
+		if isGenericUnsafeFieldName(fieldName) || dynamicval.IsMeasuredEqualValue(fieldName, t) {
 			if droppedDyn != nil {
 				*droppedDyn = true
 			}

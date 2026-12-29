@@ -2781,6 +2781,12 @@ func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand
 				}
 				continue
 			}
+			if isGenericUnsafeFieldName(lsl.FieldName) || dynamicval.IsMeasuredEqualValue(lsl.FieldName, strings.TrimSpace(lsl.Value)) {
+				v, k, _ := dynamicval.MatchFieldValueVerdict(lsl.FieldName, ext.Slots[p].Value, lsl.Value, dynamicval.Options{})
+				if k == dynamicval.KindMeasured && v != dynamicval.VerdictDifferent {
+					continue
+				}
+			}
 			return false
 		}
 		if lsl.Class == integrations.ShapeBucketSlotPlain && p < len(provenWeekday) && provenWeekday[p] {

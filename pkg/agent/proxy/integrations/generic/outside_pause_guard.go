@@ -3408,6 +3408,14 @@ func openTestTDSOutsideReadAllowed(
 			})
 			continue
 		}
+		if looksLikeJSONContainerStr(recSlots[i].val) && looksLikeJSONContainerStr(liveSlots[i].val) &&
+			jsonContainerOnlyClockOrMeasuredDiff(recSlots[i].val, liveSlots[i].val, sdOpts) {
+			diffs = append(diffs, integrations.OutsideWriteDiff{
+				Verdict: dynamicval.VerdictAppMinted,
+				Kind:    dynamicval.KindTimestamp,
+			})
+			continue
+		}
 		return false, nil
 	}
 	return true, diffs

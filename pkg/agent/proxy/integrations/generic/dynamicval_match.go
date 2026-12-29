@@ -8282,7 +8282,7 @@ func (s *dynamicMatchSession) tryProvenDynamicValue(fieldName, recVal, liveVal s
 		if isKnownDateForClockOrder(fieldName, liveVal, s.opts) {
 			s.missedInboundDate = true
 		}
-	} else {
+	} else if kind != dynamicval.KindMeasured {
 		s.bindLocal(recVal, liveVal, true)
 		s.noteNonDateAppMade(liveVal)
 		if isAllASCIIDigits(liveVal) {
@@ -8848,7 +8848,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		// Timestamps advance continuously on the live clock and must not be pinned
 		// in per-run echo bindings (two calls recorded in the same second can
 		// legitimately replay across a 1-second boundary).
-		if kind != dynamicval.KindTimestamp && recVal != "" && liveVal != "" {
+		if kind != dynamicval.KindTimestamp && kind != dynamicval.KindMeasured && recVal != "" && liveVal != "" {
 			s.bindLocal(recVal, liveVal, true)
 			s.noteNonDateAppMade(liveVal)
 			if isAllASCIIDigits(liveVal) {
@@ -8885,6 +8885,26 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 				}
 				if reason == "" {
 					s.unclearReason = "unclear_changing_value"
+				} else {
+					s.unclearReason = reason
+				}
+			}
+			return appMadeVerdict()
+		}
+		// Measured runtime values (e.g. duration_ms, latency) do NOT count as
+		// unclear leaves or non-date IDs so list-bearing calls that differ
+		// only in a measured field stay admitted (never refused as unclear).
+		if kind == dynamicval.KindMeasured {
+			s.usedDyn = true
+			s.dynCount++
+			if s.unclearReason == "" {
+				if fieldName == "" {
+					s.unclearField = "payload"
+				} else {
+					s.unclearField = fieldName
+				}
+				if reason == "" {
+					s.unclearReason = "measured_runtime_value"
 				} else {
 					s.unclearReason = reason
 				}
@@ -13906,7 +13926,8 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			sess.equalLeafCount++
 			return sameVerdict()
 		}
-		if isAllASCIIDigits(rs) || isAllASCIIDigits(ls) || jsonNumberIsPlainEpoch(lv) {
+		if (isAllASCIIDigits(rs) || isAllASCIIDigits(ls) || jsonNumberIsPlainEpoch(lv)) &&
+			!dynamicval.IsMeasuredEqualValue(fieldName, ls) {
 			sess.nonDateAppMadeInt = true
 		}
 		if strings.ContainsAny(rs, "eE") || strings.ContainsAny(ls, "eE") {

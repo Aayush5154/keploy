@@ -539,10 +539,11 @@ func isK8sPodHashChar(b byte) bool {
 	}
 }
 
-func isK8sPodAlphabet(s string, requireDigit bool) bool {
+func isK8sPodAlphabet(s string, requireLetterAndDigit bool) bool {
 	if s == "" {
 		return false
 	}
+	hasLetter := false
 	hasDigit := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -551,20 +552,28 @@ func isK8sPodAlphabet(s string, requireDigit bool) bool {
 		}
 		if c >= '0' && c <= '9' {
 			hasDigit = true
+		} else {
+			hasLetter = true
 		}
 	}
-	return !requireDigit || hasDigit
+	if requireLetterAndDigit {
+		return hasLetter && hasDigit
+	}
+	return true
 }
 
-// stripK8sPodSuffix strips a trailing Kubernetes pod suffix from seg ONLY for
-// StripStructuredIDs (learned marks; never used by unmarked classifiers):
-//   - Deployment/ReplicaSet form: "-HASH-SUFFIX" at the end, where HASH is 8..10
-//     chars and SUFFIX is 5 chars from bcdfghjklmnpqrstvwxz2456789.
-//   - DaemonSet/Job form: "-SUFFIX" at the end, where SUFFIX is 5 chars from
-//     bcdfghjklmnpqrstvwxz2456789 containing at least one digit.
+// stripK8sPodSuffix strips a trailing Kubernetes Deployment/ReplicaSet pod
+// suffix "-HASH-SUFFIX" from seg ONLY for StripStructuredIDs (learned marks;
+// never used by unmarked classifiers), where:
+//   - HASH is 8..10 chars from bcdfghjklmnpqrstvwxz2456789 with at least one
+//     letter AND at least one digit;
+//   - SUFFIX is exact 5 chars from bcdfghjklmnpqrstvwxz2456789.
+//
+// Single "-SUFFIX" forms are intentionally never stripped so short customer or
+// request codes (e.g. cust-24567, cust-xk4f7, req-99999) are never excused.
 func stripK8sPodSuffix(seg string) (string, bool) {
 	n := len(seg)
-	if n < 7 || seg[0] == '-' || seg[n-6] != '-' {
+	if n < 16 || seg[0] == '-' || seg[n-6] != '-' {
 		return seg, false
 	}
 	suffix := seg[n-5:]
@@ -572,31 +581,30 @@ func stripK8sPodSuffix(seg string) (string, bool) {
 		return seg, false
 	}
 	prefixBeforeSuffix := seg[:n-6]
-	if dash := strings.LastIndexByte(prefixBeforeSuffix, '-'); dash > 0 {
-		hash := prefixBeforeSuffix[dash+1:]
-		if len(hash) >= 8 && len(hash) <= 10 && isK8sPodAlphabet(hash, false) {
-			return prefixBeforeSuffix[:dash], true
-		}
+	dash := strings.LastIndexByte(prefixBeforeSuffix, '-')
+	if dash <= 0 || prefixBeforeSuffix[dash-1] == '-' {
+		return seg, false
 	}
-	if len(prefixBeforeSuffix) > 0 && isK8sPodAlphabet(suffix, true) {
-		return prefixBeforeSuffix, true
+	hash := prefixBeforeSuffix[dash+1:]
+	if len(hash) < 8 || len(hash) > 10 || !isK8sPodAlphabet(hash, true) {
+		return seg, false
 	}
-	return seg, false
+	return prefixBeforeSuffix[:dash], true
 }
 
 // StripStructuredIDs removes pieces whose format proves a structured dynamic
 // request ID (UUID, dashless UUID, ULID, KSUID, ObjectID, 16..32-char hex ID
 // via the shared isBareStructuredDynamicID classifier, or a trailing
-// Kubernetes pod suffix -HASH-SUFFIX / -SUFFIX for learned marks only) and
+// Kubernetes Deployment pod suffix -HASH-SUFFIX for learned marks only) and
 // returns the remaining text (rest) plus whether at least one piece was
 // stripped. When value contains none, returns (value, false). When removing
 // structured IDs leaves only delimiters/whitespace, returns ("", true).
 func StripStructuredIDs(value string) (rest string, hadID bool) {
 	s := strings.TrimSpace(value)
-	if len(s) < 7 || len(s) > MaxJWTLen {
+	if len(s) < 16 || len(s) > MaxJWTLen {
 		return value, false
 	}
-	if len(s) >= 16 && isBareStructuredDynamicID(s) {
+	if isBareStructuredDynamicID(s) {
 		return "", true
 	}
 
@@ -637,7 +645,7 @@ func StripStructuredIDs(value string) (rest string, hadID bool) {
 				continue
 			}
 		}
-		if len(seg) >= 7 {
+		if len(seg) >= 16 {
 			if stripped, ok := stripK8sPodSuffix(seg); ok {
 				hadID = true
 				toks = append(toks, tok{text: stripped})

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -771,9 +772,10 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 		return []ClearIDEntry{{Field: "body.2", Value: m.Spec.Metadata["host"]}}
 	}
 
-	// Row (b) with Kubernetes Deployment pod names (-HASH-SUFFIX, HASH 8..10,
-	// SUFFIX 5, alphabet bcdfghjklmnpqrstvwxz2456789): two pods repeat in the
-	// set, replay sends a third pod of the same deployment -> ANSWERED.
+	// Row (b) with Kubernetes Deployment pod names (-HASH-SUFFIX, HASH 8..10
+	// chars with at least one letter AND one digit, SUFFIX exact 5 chars, both
+	// from alphabet bcdfghjklmnpqrstvwxz2456789): two pods repeat in the set,
+	// replay sends a third pod of the same deployment -> ANSWERED.
 	t.Run("deployment_pod_names_same_prefix_answered", func(t *testing.T) {
 		all := []*models.Mock{
 			mkHostMock("pod1-a", "web-7d4b9c8f6d-k9x2m", true),
@@ -781,11 +783,13 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 			mkHostMock("pod2-a", "web-9f2c4b6d8x-p5q9r", true),
 			mkHostMock("pod2-b", "web-9f2c4b6d8x-p5q9r", true),
 		}
-		// Live sends third pod with 8-char, 9-char, and 10-char hashes.
+		// Live sends third pod with 8-char, 9-char, and 10-char hashes
+		// (each containing at least one letter and one digit).
 		for _, livePod := range []string{
 			"web-6b8d2f4g-z7w4n",
 			"web-6b8d2f4g9-z7w4n",
 			"web-6b8d2f4g9h-z7w4n",
+			"web-6b8d2f4g9h-bcdfg", // 5-letter K8s-alphabet suffix with valid letter+digit HASH
 		} {
 			got, ok := SelectByLearnedMarkPrecedenceWithRule5(
 				nil, []ClearIDEntry{{Field: "body.2", Value: livePod}},
@@ -795,45 +799,118 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 				t.Fatalf("live Deployment pod %q must be answered, got (%v, %v)", livePod, got, ok)
 			}
 		}
-		// Different deployment prefix MUST be refused.
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
-			nil, []ClearIDEntry{{Field: "body.2", Value: "api-6b8d2f4g9h-z7w4n"}},
-			all, all, nil, extract, nil, nil, nil,
-		); ok || got != nil {
-			t.Fatalf("different deployment prefix api- must be refused, got (%v, %v)", got, ok)
+		// Invalid Deployment HASH/SUFFIX or different prefix MUST be refused:
+		// - different deployment prefix
+		// - all-letter HASH (no digit)
+		// - all-digit HASH (no letter)
+		// - HASH too short (7) or too long (11)
+		// - SUFFIX too short (4) or too long (6)
+		// - vowel or forbidden digit (a, e, 0, 1, 3) in HASH or SUFFIX
+		for _, bad := range []string{
+			"api-6b8d2f4g9h-z7w4n",
+			"web-bcdfghjk-z7w4n",
+			"web-bcdfghjklm-z7w4n",
+			"web-24567892-z7w4n",
+			"web-2456789245-z7w4n",
+			"web-6b8d2f4-z7w4n",
+			"web-6b8d2f4g9hk-z7w4n",
+			"web-6b8d2f4g9h-z7w4",
+			"web-6b8d2f4g9h-z7w4nm",
+			"web-6a8d2f4g9h-z7w4n",
+			"web-6b8d2f4g9h-a7w4n",
+			"web-6b8d2f4g9h-17w4n",
+			"web-6b8d2f4g9h-07w4n",
+			"web-6b8d2f4g9h-37w4n",
+		} {
+			if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
+				nil, []ClearIDEntry{{Field: "body.2", Value: bad}},
+				all, all, nil, extract, nil, nil, nil,
+			); ok || got != nil {
+				t.Fatalf("invalid or mismatched pod %q must be refused, got (%v, %v)", bad, got, ok)
+			}
 		}
 	})
 
-	// DaemonSet/Job form (-SUFFIX, 5 chars from K8s alphabet, at least 1 digit):
-	// two pods repeat in the set, replay sends a third -> ANSWERED.
-	t.Run("daemonset_job_pod_names_same_prefix_answered", func(t *testing.T) {
+	// One DaemonSet pod name in the whole set + a new live DaemonSet pod name:
+	// answered through Rule 5 (one single value across all recordings = app-made),
+	// NOT via single -SUFFIX stripping.
+	t.Run("single_daemonset_pod_in_whole_set_answered_via_rule5", func(t *testing.T) {
 		all := []*models.Mock{
 			mkHostMock("ds1-a", "api-x4k9m", true),
 			mkHostMock("ds1-b", "api-x4k9m", true),
-			mkHostMock("ds2-a", "api-p2n7q", true),
-			mkHostMock("ds2-b", "api-p2n7q", true),
+			mkHostMock("ds1-c", "api-x4k9m", true),
 		}
 		got, ok := SelectByLearnedMarkPrecedenceWithRule5(
 			nil, []ClearIDEntry{{Field: "body.2", Value: "api-z8w5r"}},
 			all, all, nil, extract, nil, nil, nil,
 		)
 		if !ok || got == nil {
-			t.Fatalf("live DaemonSet/Job pod api-z8w5r must be answered, got (%v, %v)", got, ok)
+			t.Fatalf("single DaemonSet pod in whole set must be answered via Rule 5, got (%v, %v)", got, ok)
 		}
-		// 5 letters with NO digit in suffix is NOT a DaemonSet suffix -> REFUSED.
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
-			nil, []ClearIDEntry{{Field: "body.2", Value: "api-bcdfg"}},
-			all, all, nil, extract, nil, nil, nil,
-		); ok || got != nil {
-			t.Fatalf("5-letter suffix without digit api-bcdfg must be refused, got (%v, %v)", got, ok)
+	})
+
+	// Single -SUFFIX form is REMOVED completely: multiple DaemonSet pods in one
+	// set, plus customer/request codes matching 5-char K8s alphabet (cust-24567,
+	// cust-88888, cust-xk4f7, cust-zz2b9, req-99999), MUST NEVER be excused or
+	// swapped across customers.
+	t.Run("single_suffix_removed_daemonset_multi_and_customer_codes_refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			a, b string
+			live string
+		}{
+			{name: "two_daemonset_pods_third_live", a: "api-x4k9m", b: "api-p2n7q", live: "api-z8w5r"},
+			{name: "cust_24567_88888_never_excused", a: "cust-24567", b: "cust-88888", live: "cust-99999"},
+			{name: "cust_xk4f7_zz2b9_never_excused", a: "cust-xk4f7", b: "cust-zz2b9", live: "cust-m4p8q"},
+			{name: "req_99999_never_excused", a: "req-99999", b: "req-24567", live: "req-88888"},
+			{name: "cust_a_b_c", a: "cust-a", b: "cust-b", live: "cust-c"},
+			{name: "plain_worker_hosts", a: "worker-1", b: "worker-2", live: "worker-3"},
+			{name: "plain_node_hosts", a: "node-a", b: "node-b", live: "node-c"},
+			{name: "customer_domains", a: "cust-a.example.com", b: "cust-b.example.com", live: "cust-c.example.com"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				all := []*models.Mock{
+					mkHostMock("a1", tc.a, true),
+					mkHostMock("a2", tc.a, true),
+					mkHostMock("b1", tc.b, true),
+					mkHostMock("b2", tc.b, true),
+				}
+				// Never-recorded live code must be refused.
+				if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
+					nil, []ClearIDEntry{{Field: "body.2", Value: tc.live}},
+					all, all, nil, extract, nil, nil, nil,
+				); ok || got != nil {
+					t.Fatalf("%s: live %q must stay refused, got (%v, %v)", tc.name, tc.live, got, ok)
+				}
+				// Customer B must NEVER steal customer A's row when only A is unused.
+				onlyA := all[:2]
+				if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
+					nil, []ClearIDEntry{{Field: "body.2", Value: tc.b}},
+					onlyA, all, nil, extract, nil, nil, nil,
+				); ok || got != nil {
+					t.Fatalf("%s: live %q must NEVER steal %q's row, got (%v, %v)", tc.name, tc.b, tc.a, got, ok)
+				}
+			})
 		}
-		// Suffix with vowel/forbidden digit (a, e, 0, 1, 3) is NOT K8s alphabet -> REFUSED.
-		for _, bad := range []string{"api-a4k9m", "api-14k9m", "api-04k9m", "api-34k9m"} {
-			if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
-				nil, []ClearIDEntry{{Field: "body.2", Value: bad}},
-				all, all, nil, extract, nil, nil, nil,
-			); ok || got != nil {
-				t.Fatalf("non-K8s-alphabet suffix %q must be refused, got (%v, %v)", bad, got, ok)
+
+		// Direct StripStructuredIDs contract: only -HASH-SUFFIX (HASH 8..10
+		// with letter+digit, SUFFIX 5) strips; single -SUFFIX and all-letter/
+		// all-digit HASH never strip.
+		if rest, ok := dynamicval.StripStructuredIDs("web-7d4b9c8f6d-k9x2m"); !ok || rest != "web" {
+			t.Fatalf("StripStructuredIDs(deployment pod) = (%q, %v), want (\"web\", true)", rest, ok)
+		}
+		for _, noStrip := range []string{
+			"api-x4k9m",
+			"cust-24567",
+			"cust-88888",
+			"cust-xk4f7",
+			"cust-zz2b9",
+			"req-99999",
+			"web-bcdfghjklm-k9x2m",
+			"web-2456789245-k9x2m",
+		} {
+			if rest, ok := dynamicval.StripStructuredIDs(noStrip); ok || rest != noStrip {
+				t.Fatalf("StripStructuredIDs(%q) = (%q, %v), want (%q, false)", noStrip, rest, ok, noStrip)
 			}
 		}
 	})
@@ -850,35 +927,6 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 			all, all, nil, extract, nil, nil, nil,
 		); ok || got != nil {
 			t.Fatalf("unmarked pod name must not match different pod, got (%v, %v)", got, ok)
-		}
-	})
-
-	// Row (b) with cust-a/cust-b and plain host names worker-1/node-a: MUST STAY REFUSED.
-	t.Run("customers_and_plain_hosts_stay_refused", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			a, b string
-			live string
-		}{
-			{name: "cust_a_b_c", a: "cust-a", b: "cust-b", live: "cust-c"},
-			{name: "plain_worker_hosts", a: "worker-1", b: "worker-2", live: "worker-3"},
-			{name: "plain_node_hosts", a: "node-a", b: "node-b", live: "node-c"},
-			{name: "customer_domains", a: "cust-a.example.com", b: "cust-b.example.com", live: "cust-c.example.com"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				all := []*models.Mock{
-					mkHostMock("a1", tc.a, true),
-					mkHostMock("a2", tc.a, true),
-					mkHostMock("b1", tc.b, true),
-					mkHostMock("b2", tc.b, true),
-				}
-				if got, ok := SelectByLearnedMarkPrecedenceWithRule5(
-					nil, []ClearIDEntry{{Field: "body.2", Value: tc.live}},
-					all, all, nil, extract, nil, nil, nil,
-				); ok || got != nil {
-					t.Fatalf("%s: live %q must stay refused, got (%v, %v)", tc.name, tc.live, got, ok)
-				}
-			})
 		}
 	})
 }

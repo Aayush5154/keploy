@@ -2263,6 +2263,45 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		return &liveWordSkel
 	}
 	brokeEarly := false
+	type queryParamValMemoKey struct{ param, val string }
+	var queryParamValMemo map[queryParamValMemoKey]bool
+	hasQueryParamValMemo := func(param, val string) bool {
+		if param == "" || val == "" {
+			return false
+		}
+		k := queryParamValMemoKey{param: param, val: val}
+		if v, ok := queryParamValMemo[k]; ok {
+			return v
+		}
+		v := hasQueryParamValueInRecordedSet(ctx, mockDb, pool, input.method, livePath, param, val)
+		if queryParamValMemo == nil {
+			queryParamValMemo = make(map[queryParamValMemoKey]bool, 4)
+		}
+		queryParamValMemo[k] = v
+		return v
+	}
+	var cursorExactChecked, cursorExactElsewhere bool
+	hasCursorExactElsewhere := func() bool {
+		if cursorExactChecked {
+			return cursorExactElsewhere
+		}
+		exactCheckN := n
+		if !n.noiseStrict {
+			exactCheckN = unmaskedStrictNoise(n)
+		}
+		cursorExactElsewhere = h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactCheckN)
+		cursorExactChecked = true
+		return cursorExactElsewhere
+	}
+	var routePathChecked, routePathRecorded bool
+	hasRoutePathMemo := func() bool {
+		if routePathChecked {
+			return routePathRecorded
+		}
+		routePathRecorded = h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool)
+		routePathChecked = true
+		return routePathRecorded
+	}
 	evaluateCandidates := func(cands []*models.Mock, cursorKey string, allowFastBreak bool, skipMaskedPath string) error {
 		if len(cands) == 0 {
 			return nil
@@ -2728,14 +2767,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					if !isOwn || !cursorUnserved || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
 						return false, nil
 					}
-					if hasQueryParamValueInRecordedSet(ctx, mockDb, pool, input.method, livePath, cand.queryCursorParam, cand.queryCursorLiveVal) {
+					if hasQueryParamValMemo(cand.queryCursorParam, cand.queryCursorLiveVal) {
 						return false, nil
 					}
-					exactCheckN := n
-					if !n.noiseStrict {
-						exactCheckN = unmaskedStrictNoise(n)
-					}
-					if h.hasExactCallElsewhereInSet(ctx, input, live, mockDb, exactCheckN) {
+					if hasCursorExactElsewhere() {
 						return false, nil
 					}
 				}
@@ -2743,11 +2778,11 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					if !isOwn || !cursorUnserved || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
 						return false, nil
 					}
-					if h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
+					if hasRoutePathMemo() {
 						return false, nil
 					}
 				} else if cand.pathLongIDExempt && !isReadReq && !cand.allTimeDiffs && !cand.allUnclearMeasured {
-					if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, mockDb, pool) {
+					if rp, _ := recordedStrictURL(m); rp != livePath && hasRoutePathMemo() {
 						return false, nil
 					}
 				}
@@ -5850,58 +5885,16 @@ func hasQueryParamValueInRecordedSet(ctx context.Context, mockDb integrations.Mo
 		return false
 	}
 	normLive := normalizeExactPath(livePath)
-	matchMock := func(m *models.Mock) bool {
-		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || string(m.Spec.HTTPReq.Method) != method {
-			return false
-		}
-		rp, rq := recordedStrictURL(m)
-		if normalizeExactPath(rp) != normLive {
-			return false
-		}
-		for _, rv := range rq[param] {
-			if rv == val {
-				return true
-			}
-		}
-		return false
-	}
 	for _, m := range pool {
-		if matchMock(m) {
+		if httpMockHasQueryParamValue(m, method, normLive, param, val) {
 			return true
 		}
 	}
 	if mockDb == nil {
 		return false
 	}
-	found := false
-	loadFailed := false
-	visit := func(_ string, load func() (*models.Mock, error)) bool {
-		if ctx != nil && ctx.Err() != nil {
-			loadFailed = true
-			return false
-		}
-		m, err := load()
-		if err != nil {
-			loadFailed = true
-			return false
-		}
-		if matchMock(m) {
-			found = true
-			return false
-		}
-		return true
-	}
-	if whole, err := integrations.RangeAllRecordedSet(mockDb, visit); err != nil || loadFailed {
-		return true
-	} else if found {
-		return true
-	} else if whole {
-		return false
-	}
-	if _, err := integrations.RangeRecordedSet(mockDb, models.HTTP, visit); err != nil || loadFailed {
-		return true
-	}
-	return found
+	found, complete := lookupQueryParamValueInRecordedSet(ctx, mockDb, method, normLive, param, val, true)
+	return found || !complete
 }
 
 const maxHTTPOutsideQueryIndexEntries = 200000
@@ -5995,10 +5988,16 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 	if mockDb == nil || param == "" || val == "" {
 		return false, true
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return false, false
+	return lookupQueryParamValueInRecordedSet(ctx, mockDb, method, normalizeExactPath(livePath), param, val, false)
+}
+
+func lookupQueryParamValueInRecordedSet(ctx context.Context, mockDb integrations.MockMemDb, method, normLive, param, val string, failClosedOnErr bool) (bool, bool) {
+	if mockDb == nil || param == "" || val == "" {
+		return false, true
 	}
-	normLive := normalizeExactPath(livePath)
+	if ctx != nil && ctx.Err() != nil {
+		return failClosedOnErr, false
+	}
 	var st *httpSetOutsideQueryState
 	slot := httpSetOutsideQuerySlot{scopeRev: httpScopedKeepRev(mockDb)}
 	if v, kept := integrations.Keep(mockDb, slot, func() any {
@@ -6030,7 +6029,7 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 					select {
 					case <-waitCh:
 					case <-ctx.Done():
-						return false, false
+						return failClosedOnErr, false
 					}
 				} else {
 					<-waitCh
@@ -6056,6 +6055,7 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 				}()
 				hashes := make(map[[16]byte]struct{}, 64)
 				cleanBuild := true
+				loadErrSeen := false
 				found := false
 				visit := func(_ string, load func() (*models.Mock, error)) bool {
 					if ctx != nil && ctx.Err() != nil {
@@ -6065,7 +6065,8 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 					m, err := load()
 					if err != nil {
 						cleanBuild = false
-						return true
+						loadErrSeen = true
+						return !failClosedOnErr
 					}
 					if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 						return true
@@ -6093,12 +6094,17 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 					}
 					return true
 				}
+				rangeErrSeen := false
 				whole, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit)
 				if err != nil {
 					cleanBuild = false
+					rangeErrSeen = true
 				} else if !whole {
 					w2, err2 := integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
-					if err2 != nil || !w2 {
+					if err2 != nil {
+						cleanBuild = false
+						rangeErrSeen = true
+					} else if !w2 {
 						cleanBuild = false
 					} else {
 						whole = true
@@ -6108,7 +6114,7 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 				afterKey, afterOK := httpKnownSetKey(mockDb)
 				sameGen := afterOK && afterKey == curKey && integrations.KeptGeneration(curKey)
 				st.mu.Lock()
-				if cleanBuild && whole && err == nil && !ctxCanceled && sameGen {
+				if cleanBuild && whole && !rangeErrSeen && !loadErrSeen && !ctxCanceled && sameGen {
 					st.hashes = hashes
 					st.builtKey = curKey
 					st.failedKey = 0
@@ -6119,6 +6125,9 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 					armRestage = true
 				}
 				st.mu.Unlock()
+				if failClosedOnErr && (ctxCanceled || loadErrSeen || rangeErrSeen) {
+					return true, false
+				}
 				return found, !ctxCanceled
 			}()
 			return buildFound, buildCacheable
@@ -6126,13 +6135,16 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 	}
 
 	found := false
+	loadFailed := false
 	visit := func(_ string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
+			loadFailed = true
 			return false
 		}
 		m, err := load()
 		if err != nil {
-			return true
+			loadFailed = true
+			return !failClosedOnErr
 		}
 		if httpMockHasQueryParamValue(m, method, normLive, param, val) {
 			found = true
@@ -6142,6 +6154,9 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 	}
 	whole, err := integrations.RangeAllRecordedSetRequestsOnly(mockDb, visit)
 	ctxCanceled := ctx != nil && ctx.Err() != nil
+	if failClosedOnErr && (err != nil || loadFailed || ctxCanceled) {
+		return true, false
+	}
 	if err != nil {
 		return found, !ctxCanceled
 	}
@@ -6151,8 +6166,11 @@ func hasQueryParamValueInRecordedSetOnly(ctx context.Context, mockDb integration
 	if whole {
 		return false, !ctxCanceled
 	}
-	_, _ = integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
+	_, err2 := integrations.RangeRecordedSet(mockDb, models.HTTP, visit)
 	ctxCanceled = ctx != nil && ctx.Err() != nil
+	if failClosedOnErr && (err2 != nil || loadFailed || ctxCanceled) {
+		return true, false
+	}
 	return found, found || !ctxCanceled
 }
 

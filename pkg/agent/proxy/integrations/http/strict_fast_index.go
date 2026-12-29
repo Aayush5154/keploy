@@ -2375,6 +2375,15 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		nonDateEqualLeaves int
 	}
 	var bestUnclear *fastUnclearPick
+	var routePathChecked, routePathRecorded bool
+	hasRoutePathMemo := func() bool {
+		if routePathChecked {
+			return routePathRecorded
+		}
+		routePathRecorded = h.hasRoutePathInRecordedSet(input, livePath, db, look.owned)
+		routePathChecked = true
+		return routePathRecorded
+	}
 	for pi, prop := range proposals {
 		if pi&15 == 0 && ctx.Err() != nil {
 			return nil, false, ctx.Err()
@@ -2477,11 +2486,11 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 			if !isOwn || (servedTracker != nil && servedTracker.wasServedInReplay(m.Name)) {
 				continue
 			}
-			if h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
+			if hasRoutePathMemo() {
 				continue
 			}
 		} else if cand.pathLongIDExempt && !isRead && !cand.allTimeDiffs && !cand.allUnclearMeasured {
-			if rp, _ := recordedStrictURL(m); rp != livePath && h.hasRoutePathInRecordedSet(input, livePath, db, look.owned) {
+			if rp, _ := recordedStrictURL(m); rp != livePath && hasRoutePathMemo() {
 				continue
 			}
 		}

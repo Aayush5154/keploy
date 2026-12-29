@@ -810,6 +810,19 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if a.meta.exactSketch[slot] < 255 {
 		a.meta.exactSketch[slot]++
 	}
+	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || hasVariables(m) {
+		for _, rk := range recordedRequestKeys(m) {
+			if len(rk) > 0 && rk[0] == '~' {
+				lh := fnv.New64a()
+				_, _ = lh.Write([]byte(rk))
+				lslot := lh.Sum64() & 4095
+				if a.meta.exactSketch[lslot] < 255 {
+					a.meta.exactSketch[lslot]++
+				}
+				break
+			}
+		}
+	}
 	if m.TestModeInfo.Consume == models.ConsumeCursorSaturate {
 		a.meta.exactConsumeSketch[slot] |= 1
 	} else {
@@ -1641,9 +1654,9 @@ func httpGiantPlainWriteBodyAbsentInHomogeneousCohort(
 }
 
 // httpExactPathCohortSmallOrZero reports whether the exact (method, path)
-// cohort in DiskMocks has at most 64 recordings (including 0 for unknown paths
-// or unseen IDs), making direct RangeRecordedSetByKeys O(1) with zero
-// full-set snapshot build.
+// plus matching learned-path cohort in DiskMocks has at most 64 recordings
+// (including 0 for unknown paths or unseen IDs), making direct
+// RangeRecordedSetByKeys O(1) with zero full-set snapshot build.
 func httpExactPathCohortSmallOrZero(mockDb integrations.MockMemDb, method, path string) bool {
 	meta, ok := httpGlobalPoolMetaOf(mockDb)
 	if !ok {
@@ -1651,7 +1664,14 @@ func httpExactPathCohortSmallOrZero(mockDb integrations.MockMemDb, method, path 
 	}
 	eh := fnv.New64a()
 	_, _ = eh.Write([]byte(httpWindowExactKey(method, path)))
-	return meta.exactSketch[eh.Sum64()&4095] <= 64
+	exactCount := int(meta.exactSketch[eh.Sum64()&4095])
+	if exactCount > 64 {
+		return false
+	}
+	lh := fnv.New64a()
+	_, _ = lh.Write([]byte(requestKeyLearned(method, len(pathSegments(path)))))
+	learnedCount := int(meta.exactSketch[lh.Sum64()&4095])
+	return exactCount+learnedCount <= 64
 }
 
 func init() {

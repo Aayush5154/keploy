@@ -77,3 +77,37 @@ func TestHandleProxyInFlight_RouteAndCap(t *testing.T) {
 		t.Fatalf("unimplemented svc status = %d, want 501", rec501.Code)
 	}
 }
+
+type fakeInFlightJumpSvc struct {
+	agent.Service
+	gotWait  time.Duration
+	gotDelta time.Duration
+	called   bool
+}
+
+func (f *fakeInFlightJumpSvc) WaitProxyInFlight(_ context.Context, _ time.Duration) (int, bool, bool) {
+	return 0, false, true
+}
+
+func (f *fakeInFlightJumpSvc) WaitProxyInFlightForJump(_ context.Context, maxWait, jumpDelta time.Duration) (int, bool, bool) {
+	f.called = true
+	f.gotWait = maxWait
+	f.gotDelta = jumpDelta
+	return 0, false, true
+}
+
+func TestHandleProxyInFlight_UsesJumpWaiterWhenAvailable(t *testing.T) {
+	svc := &fakeInFlightJumpSvc{}
+	r := chi.NewRouter()
+	(DefaultRoutes{}).New(r, svc, zap.NewNop())
+
+	req := httptest.NewRequest(http.MethodGet, "/agent/proxy/inflight?waitMs=2000&jumpDeltaMs=384000", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /agent/proxy/inflight = %d, want 200", rec.Code)
+	}
+	if !svc.called || svc.gotWait != 2*time.Second || svc.gotDelta != 384*time.Second {
+		t.Fatalf("WaitProxyInFlightForJump: called=%v wait=%v delta=%v, want (true, 2s, 384s)", svc.called, svc.gotWait, svc.gotDelta)
+	}
+}

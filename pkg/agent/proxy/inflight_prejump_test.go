@@ -737,3 +737,176 @@ func TestWaitIdle_PreJumpWakeCumulativeAndPeerClose(t *testing.T) {
 		}
 	})
 }
+
+// TestWaitProxyInFlightForJump_LongPollStartedDuringWaitGetsEmptyAnswerBeforeJump
+// proves INBOX 22:19 #2 (P13256 sole Client.Timeout on post-client-v1-mcp-9):
+//  1. When a long poll (integrations.WaitIdle) starts DURING an active
+//     WaitProxyInFlight wait (after the entry WakeIdleWaitsForJump already ran),
+//     a second pre-return wake inside the same jump wakes it and waits for it
+//     to write its recorded empty answer BEFORE returning to the caller.
+//  2. A surviving idle wait whose remaining time exceeds jumpDelta is shifted
+//     at most ONCE per jump (per-jump jumpSeq), never double-shifted by the
+//     pre-return re-wake.
+func TestWaitProxyInFlightForJump_LongPollStartedDuringWaitGetsEmptyAnswerBeforeJump(t *testing.T) {
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+	runJumpWait := func(ctx context.Context, maxWait, jumpDelta time.Duration) (int, bool) {
+		if jw, ok := any(p).(interface {
+			WaitProxyInFlightForJump(context.Context, time.Duration, time.Duration) (int, bool)
+		}); ok {
+			return jw.WaitProxyInFlightForJump(ctx, maxWait, jumpDelta)
+		}
+		// Base behavior on aef0e036aa (routes/scope.go): single entry wake
+		// followed by WaitProxyInFlight with no pre-return re-wake.
+		p.WakeIdleWaitsForJump(jumpDelta)
+		return p.WaitProxyInFlight(ctx, maxWait)
+	}
+
+	t.Run("long_poll_started_during_wait_writes_empty_answer_before_jump", func(t *testing.T) {
+		// Conn 1: holds an active handshake for 150ms.
+		c1, s1 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = s1.Close() }()
+		_, tracked1 := p.acceptedConn(context.Background(), s1)
+		defer tracked1.forget()
+		hsRel := tracked1.Hold()
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = tracked1.Read(buf)
+		}()
+
+		// Conn 2: represents an SQS ReceiveMessage that starts DURING the wait.
+		c2, s2 := net.Pipe()
+		defer func() { _ = c2.Close(); _ = s2.Close() }()
+		_, tracked2 := p.acceptedConn(context.Background(), s2)
+		defer tracked2.forget()
+
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		defer cancelWait()
+
+		gotEmptyBeforeReturn := make(chan string, 1)
+		pollDone := make(chan bool, 1)
+
+		// Start the pre-jump wait for a +384s jump (like post-client-v1-mcp-9).
+		jumpDone := make(chan struct{})
+		var gotN int
+		var gotTimedOut bool
+		go func() {
+			defer close(jumpDone)
+			gotN, gotTimedOut = runJumpWait(context.Background(), 2*time.Second, 384*time.Second)
+		}()
+
+		// At +40ms (DURING the wait, after entry wake ran), Conn 2 receives a
+		// fresh SQS ReceiveMessage and enters WaitIdle(19.5s).
+		time.Sleep(40 * time.Millisecond)
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = tracked2.Read(buf)
+			ctx2 := integrations.WithRequestHolder(waitCtx, tracked2)
+			early := integrations.WaitIdle(ctx2, tracked2, 19500*time.Millisecond)
+			if !early {
+				_, _ = tracked2.Write([]byte("EMPTY_SQS_POLL"))
+			}
+			pollDone <- early
+		}()
+		if _, err := c2.Write([]byte("RECV_MSG")); err != nil {
+			t.Fatalf("write RECV_MSG: %v", err)
+		}
+		go func() {
+			buf := make([]byte, 32)
+			n, err := c2.Read(buf)
+			if err == nil && n > 0 {
+				gotEmptyBeforeReturn <- string(buf[:n])
+			}
+		}()
+
+		// Release Conn 1's handshake at +150ms.
+		time.Sleep(110 * time.Millisecond)
+		hsRel()
+
+		<-jumpDone
+		if gotN != 0 || gotTimedOut {
+			t.Fatalf("runJumpWait = (n=%d timedOut=%v), want (0, false)", gotN, gotTimedOut)
+		}
+
+		// The empty SQS poll response MUST already be delivered BEFORE the jump proceeds.
+		select {
+		case resp := <-gotEmptyBeforeReturn:
+			if resp != "EMPTY_SQS_POLL" {
+				t.Fatalf("got %q, want EMPTY_SQS_POLL", resp)
+			}
+		case <-time.After(50 * time.Millisecond):
+			cancelWait()
+			<-pollDone
+			t.Fatal("long poll started DURING pre-jump wait did NOT receive its empty answer before jump returned")
+		}
+		if early := <-pollDone; early {
+			t.Fatal("woken long poll returned endedEarly=true, want false")
+		}
+	})
+
+	t.Run("surviving_poll_is_not_double_shifted_within_one_jump", func(t *testing.T) {
+		c1, s1 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = s1.Close() }()
+		_, tracked1 := p.acceptedConn(context.Background(), s1)
+		defer tracked1.forget()
+		hsRel := tracked1.Hold()
+		go func() {
+			buf := make([]byte, 16)
+			_, _ = tracked1.Read(buf)
+		}()
+
+		c2, s2 := net.Pipe()
+		defer func() { _ = c2.Close(); _ = s2.Close() }()
+		_, tracked2 := p.acceptedConn(context.Background(), s2)
+		defer tracked2.forget()
+
+		waitCtx, cancelWait := context.WithCancel(context.Background())
+		defer cancelWait()
+
+		pollDone := make(chan bool, 1)
+		go func() {
+			ctx2 := integrations.WithRequestHolder(waitCtx, tracked2)
+			early := integrations.WaitIdle(ctx2, tracked2, 19500*time.Millisecond)
+			if !early {
+				_, _ = tracked2.Write([]byte("EMPTY_2"))
+			}
+			pollDone <- early
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		// Jump 1 (+11s) with an 80ms handshake in flight: entry + pre-return
+		// passes must NOT double-shift (2 * 11s = 22s >= 19.5s would wrongly wake!).
+		go func() {
+			time.Sleep(80 * time.Millisecond)
+			hsRel()
+		}()
+		n, timedOut := runJumpWait(context.Background(), 2*time.Second, 11*time.Second)
+		if n != 0 || timedOut {
+			t.Fatalf("jump 1 (+11s): got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+		}
+		select {
+		case early := <-pollDone:
+			t.Fatalf("surviving 19.5s poll was wrongly woken during single +11s jump (double-shifted! early=%v)", early)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		// Jump 2 (+11s): cumulative 11s + 11s = 22s >= 19.5s -> MUST wake now.
+		respCh := make(chan string, 1)
+		go func() {
+			buf := make([]byte, 32)
+			nr, _ := c2.Read(buf)
+			respCh <- string(buf[:nr])
+		}()
+		n, timedOut = runJumpWait(context.Background(), 2*time.Second, 11*time.Second)
+		if n != 0 || timedOut {
+			t.Fatalf("jump 2 (+11s): got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+		}
+		if got := <-respCh; got != "EMPTY_2" {
+			t.Fatalf("jump 2 resp = %q, want EMPTY_2", got)
+		}
+		if early := <-pollDone; early {
+			t.Fatal("jump 2 returned endedEarly=true, want false")
+		}
+	})
+}

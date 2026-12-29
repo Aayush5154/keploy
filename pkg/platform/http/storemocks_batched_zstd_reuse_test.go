@@ -254,7 +254,7 @@ func TestStoreMocksBatched_EarlyReplyDoesNotRaceNextBatchBuffer(t *testing.T) {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					defer conn.Close()
+					defer func() { _ = conn.Close() }()
 					select {
 					case <-batch1Seen:
 					case <-time.After(100 * time.Millisecond):

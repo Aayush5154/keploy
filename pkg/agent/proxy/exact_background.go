@@ -295,6 +295,14 @@ func (m *MockManager) SetRecordedOfKindPinned(src func(kind models.Kind, visit f
 	m.exact.ofKind.pinnedSrc = src
 }
 
+// SetRecordedByName installs the O(1) on-disk by-name loader across all staged
+// DiskMocks used by LoadRecordedSetMockByName.
+func (m *MockManager) SetRecordedByName(src func(name string) (*models.Mock, error)) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.byNameSrc = src
+}
+
 // SetRecordedAll sets where set-wide scans (RangeAllRecordedSet) read the
 // complete staged test set across all kinds (both resident and on-disk mocks);
 // nil clears it. Also clears any pending pre-built origin index source so a
@@ -341,6 +349,8 @@ type recordedOfKindSource struct {
 	reqOnlyStaged    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	pinnedSrc        func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
 	pinnedStaged     func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+	byNameSrc        func(name string) (*models.Mock, error)
+	byNameStaged     func(name string) (*models.Mock, error)
 	allSrc           func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allStaged        func(visit func(name string, load func() (*models.Mock, error)) bool) error
 	allReqOnlySrc    func(visit func(name string, load func() (*models.Mock, error)) bool) error
@@ -361,6 +371,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.staged = m.exact.ofKind.src
 	m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
 	m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
+	m.exact.ofKind.byNameStaged = m.exact.ofKind.byNameSrc
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
 	m.exact.ofKind.originStaged = m.exact.ofKind.originSrc
@@ -387,6 +398,9 @@ func (m *MockManager) syncRecordedSources() {
 	}
 	if m.exact.ofKind.pinnedStaged == nil && m.exact.ofKind.pinnedSrc != nil {
 		m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
+	}
+	if m.exact.ofKind.byNameStaged == nil && m.exact.ofKind.byNameSrc != nil {
+		m.exact.ofKind.byNameStaged = m.exact.ofKind.byNameSrc
 	}
 	if m.exact.ofKind.allStaged == nil && m.exact.ofKind.allSrc != nil {
 		m.exact.ofKind.allStaged = m.exact.ofKind.allSrc

@@ -3309,6 +3309,28 @@ func (a *Agent) diskRecordedOfKindPinned() func(kind models.Kind, visit func(nam
 	}
 }
 
+func (a *Agent) diskRecordedByName() func(name string) (*models.Mock, error) {
+	disks := a.stagedDisks()
+	if len(disks) == 0 {
+		return nil
+	}
+	return func(name string) (*models.Mock, error) {
+		if name == "" {
+			return nil, nil
+		}
+		for _, d := range disks {
+			loaded, err := d.LoadByNames([]string{name})
+			if err != nil {
+				return nil, err
+			}
+			if len(loaded) > 0 && loaded[0] != nil {
+				return loaded[0], nil
+			}
+		}
+		return nil, nil
+	}
+}
+
 func (a *Agent) diskRecordedOfKindMode(requestsOnly bool) func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error {
 	disks := a.stagedDisks()
 	if len(disks) == 0 {

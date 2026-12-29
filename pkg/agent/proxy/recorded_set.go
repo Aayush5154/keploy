@@ -50,6 +50,60 @@ func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string,
 	return m.rangeRecordedSetIn(m.activeReadView(), kind, visit, false)
 }
 
+var _ integrations.RecordedSetMockByNameLoader = (*MockManager)(nil)
+
+// LoadRecordedSetMockByName implements integrations.RecordedSetMockByNameLoader:
+// resolves one recording of kind by exact name in O(1) across resident trees
+// and the staged on-disk stores without active-view filtering or linear scans.
+// Resident trees and byNameStaged are snapshotted together under swapMu so a
+// lookup never pairs one staging's trees with another set's on-disk source.
+func (m *MockManager) LoadRecordedSetMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	if m == nil || m.closed.Load() || name == "" {
+		return nil, nil
+	}
+	m.swapMu.RLock()
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			m.swapMu.RUnlock()
+			return cand, nil
+		}
+	}
+	m.treesMu.RLock()
+	trees := []*TreeDb{m.startup, m.filtered, m.unfiltered}
+	m.treesMu.RUnlock()
+	m.exact.ofKind.mu.Lock()
+	byName := m.exact.ofKind.byNameStaged
+	m.exact.ofKind.mu.Unlock()
+	m.swapMu.RUnlock()
+	for _, tr := range trees {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return cand, nil
+			}
+			continue
+		}
+		for _, cand := range m.treeValues(tr, kind) {
+			if cand != nil && cand.Name == name && (kind == "" || cand.Kind == kind) {
+				return cand, nil
+			}
+		}
+	}
+	if byName == nil {
+		return nil, nil
+	}
+	mk, err := byName(name)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if kind != "" && mk.Kind != kind {
+		return nil, nil
+	}
+	return mk, nil
+}
+
 // RangeRecordedSetForAppStart implements integrations.RecordedSetAppStartRanger:
 // hides later-pause timed per-test recordings at app start just like
 // RangeRecordedSet, while returning scannedToEnd=true whenever the underlying

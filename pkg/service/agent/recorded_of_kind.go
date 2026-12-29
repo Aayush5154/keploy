@@ -40,6 +40,12 @@ func (a *Agent) readKindFromDisk() {
 	if rkp, ok := a.Proxy.(recordedOfKindPinnedSetter); ok {
 		_ = rkp.SetRecordedOfKindPinned(a.diskRecordedOfKindPinned())
 	}
+	type recordedByNameSetter interface {
+		SetRecordedByName(src func(name string) (*models.Mock, error)) error
+	}
+	if rbn, ok := a.Proxy.(recordedByNameSetter); ok {
+		_ = rbn.SetRecordedByName(a.diskRecordedByName())
+	}
 	if ra, ok := a.Proxy.(coreAgent.RecordedAllSetter); ok {
 		_ = ra.SetRecordedAll(a.allRecordedForOriginIndex())
 	}

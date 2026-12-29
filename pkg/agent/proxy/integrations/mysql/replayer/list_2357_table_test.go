@@ -895,3 +895,219 @@ func TestMySQL_0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 		}
 	}
 }
+
+// TestMySQL_OwnUnusedBeforeListGuard_Open verifies that while a test is open,
+// the open test's own unused recordings are evaluated BEFORE the outside list
+// guard: a call carrying a brand-new UUID inside a JSON list must match the
+// open test's own unused recording (not be refused by the 300 outside list
+// recordings), for 1 and 200 concurrent callers, reads and writes, disk and memory.
+func TestMySQL_OwnUnusedBeforeListGuard_Open(t *testing.T) {
+	ctx := context.Background()
+	const (
+		recDay  = "2026-12-28"
+		liveDay = "2026-12-29"
+		sqlR    = "SELECT value FROM own_list_r WHERE JSON_CONTAINS(tag, ?) AND made<?"
+		sqlW    = "INSERT INTO own_list_w(payload, made) VALUES (?, ?)"
+	)
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(40 * time.Second)},
+	}
+
+	for _, onDisk := range []bool{false, true} {
+		storeLabel := "memory"
+		if onDisk {
+			storeLabel = "disk"
+		}
+		for _, isWrite := range []bool{false, true} {
+			opLabel := "read"
+			if isWrite {
+				opLabel = "write"
+			}
+			for _, callers := range []int{1, 200} {
+				t.Run(fmt.Sprintf("%s/%s/%dc", storeLabel, opLabel, callers), func(t *testing.T) {
+					var (
+						allMocks    []*models.Mock
+						ownMocks    []*models.Mock
+						workerNames []string
+						sortOrd     int64 = 1
+					)
+					addMock := func(m *models.Mock, isOwn bool) {
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["connID"] = "c1"
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						m.TestModeInfo.SortOrder = sortOrd
+						sortOrd++
+						allMocks = append(allMocks, m)
+						if isOwn {
+							ownMocks = append(ownMocks, m)
+						} else {
+							workerNames = append(workerNames, m.Name)
+						}
+					}
+
+					// 300 outside/session list recordings in Pause 1 so ShapeBucketIndex
+					// and its list guard are active alongside the open test.
+					for i := 1; i <= 300; i++ {
+						body := fmt.Sprintf(`{"ids":["%s","%s"],"day":"%s"}`, r11UUID(9100000+i), r11UUID(9200000+i), recDay)
+						if !isWrite {
+							m := mkCountedSelectExecMock(
+								fmt.Sprintf("out-r-%03d", i), sqlR,
+								[]mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: recDay}},
+								fmt.Sprintf("out-row-%03d", i),
+								t0.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+								sortOrd,
+							)
+							addMock(m, false)
+						} else {
+							m := mkMySQLExecMock(
+								fmt.Sprintf("out-w-%03d", i), sqlW,
+								[]mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: recDay}},
+								1,
+								t0.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+							)
+							if okPkt, okCast := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); okCast {
+								okPkt.LastInsertID = uint64(100000 + i)
+							}
+							addMock(m, false)
+						}
+					}
+
+					// Open test T2 own unused recording(s) carrying a JSON list.
+					for i := 0; i < callers; i++ {
+						body := fmt.Sprintf(`{"ids":["%s","%s"],"day":"%s"}`, r11UUID(9300000+i), r11UUID(9400000+i), recDay)
+						if !isWrite {
+							m := mkCountedSelectExecMock(
+								fmt.Sprintf("own-r-%03d", i), sqlR,
+								[]mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: recDay}},
+								fmt.Sprintf("own-row-%03d", i),
+								t0.Add(31*time.Second+time.Duration(i)*time.Millisecond),
+								sortOrd,
+							)
+							addMock(m, true)
+						} else {
+							m := mkMySQLExecMock(
+								fmt.Sprintf("own-w-%03d", i), sqlW,
+								[]mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: recDay}},
+								1,
+								t0.Add(31*time.Second+time.Duration(i)*time.Millisecond),
+							)
+							if okPkt, okCast := m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket); okCast {
+								okPkt.LastInsertID = uint64(700000 + i)
+							}
+							addMock(m, true)
+						}
+					}
+
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					mm.SeedRecordedWindows(windows)
+					if onDisk {
+						disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+						if err != nil {
+							t.Fatalf("NewDiskMocksWithBudget: %v", err)
+						}
+						t.Cleanup(func() { _ = disk.Close() })
+						disk.SetIndexBudget(64 << 20)
+						disk.SetSortByReqTime()
+						disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+						for _, m := range allMocks {
+							if err := disk.Add(m); err != nil {
+								t.Fatalf("disk.Add(%s): %v", m.Name, err)
+							}
+						}
+						_ = disk.Flush()
+						disk.Finalize()
+						pw, err := proxy.NewExactPoolWindow(disk, 64<<10, workerNames, false, t0, zap.NewNop())
+						if err != nil {
+							t.Fatalf("NewExactPoolWindow: %v", err)
+						}
+						mm.SetExactPoolWindow(pw)
+						mm.SetRecordedAll(disk.RangeAll)
+						mm.SetRecordingSource(disk.RangeKeys)
+						mm.SetAppStartRecordingSource(disk.RangeKeys)
+						mm.SetRecordedOfKind(disk.RangeKind)
+						mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+					} else {
+						recSnapshot := make([]*models.Mock, 0, len(allMocks))
+						for _, m := range allMocks {
+							recSnapshot = append(recSnapshot, m.DeepCopy())
+						}
+						mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+							for _, m := range recSnapshot {
+								cp := m.DeepCopy()
+								if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+									break
+								}
+							}
+							return nil
+						})
+						mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, t0.Add(2*time.Hour))
+					}
+					ks := dynamicval.NewKnownSet()
+					ks.Freeze()
+					mm.SetInboundOrigin(ks, false)
+					mm.ServeExactTest("T1", nil)
+					mm.ReleaseExactTest("T1", windows[0].End)
+					mm.ServeExactWorker(workerNames)
+					mm.ServeExactTest("T2", ownMocks)
+
+					start := time.Now()
+					var wg sync.WaitGroup
+					gate := make(chan struct{})
+					errs := make([]string, callers)
+					for c := 0; c < callers; c++ {
+						c := c
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							// Live call keeps recorded item[0] and mints a brand-new UUID for item[1] inside the list.
+							body := fmt.Sprintf(`{"ids":["%s","%s"],"day":"%s"}`, r11UUID(9300000+c), r11UUID(9900000+c), liveDay)
+							var req mysql.Request
+							var dc *wire.DecodeContext
+							if !isWrite {
+								req, dc = mkMySQLExecLive(1, sqlR, []mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: liveDay}})
+							} else {
+								req, dc = mkMySQLExecLive(1, sqlW, []mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: liveDay}})
+							}
+							dc.Database = "shop"
+							<-gate
+							resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+							if err != nil || !ok || resp == nil {
+								errs[c] = fmt.Sprintf("c=%d ok=%v err=%v", c, ok, err)
+								return
+							}
+							if !isWrite {
+								got := firstRowString(resp)
+								if !strings.HasPrefix(got, "own-row-") {
+									errs[c] = fmt.Sprintf("c=%d got non-own row %q", c, got)
+								}
+							} else {
+								okPkt, _ := resp.Message.(*mysql.OKPacket)
+								if okPkt == nil || okPkt.LastInsertID < 700000 {
+									errs[c] = fmt.Sprintf("c=%d got non-own LastInsertID %+v", c, okPkt)
+								}
+							}
+						}()
+					}
+					close(gate)
+					wg.Wait()
+					wall := time.Since(start)
+					for _, e := range errs {
+						if e != "" {
+							t.Fatalf("%s/%s/%dc failed (wall=%v): %s", storeLabel, opLabel, callers, wall, e)
+						}
+					}
+					if wall > 5*time.Second {
+						t.Fatalf("%s/%s/%dc exceeded 5s: wall=%v", storeLabel, opLabel, callers, wall)
+					}
+					t.Logf("%s/%s/%dc: %d/%d own unused answered wall=%v", storeLabel, opLabel, callers, callers, callers, wall)
+				})
+			}
+		}
+	}
+}

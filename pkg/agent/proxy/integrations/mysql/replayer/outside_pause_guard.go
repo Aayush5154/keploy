@@ -902,7 +902,7 @@ func mysqlClassifyOutsideSlotDiff(
 	if v == dynamicval.VerdictAppMinted {
 		knd := tr.outsideGuardKind()
 		if !isWrite && knd != dynamicval.KindTimestamp &&
-			!(knd == dynamicval.KindNone && tr.sawCorrelationAppMinted) &&
+			(knd != dynamicval.KindNone || !tr.sawCorrelationAppMinted) &&
 			!integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
 			return integrations.OutsideWriteDiff{}, false
 		}

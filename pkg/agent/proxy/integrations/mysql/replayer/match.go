@@ -3199,7 +3199,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		if exactServing && sameStatementOnly && !outside && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
 			(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
-			(req.Header.Type == sCOM_STMT_PREP || req.Header.Type == sCOM_STMT_CLOSE || req.Header.Type == sCOM_QUERY || (req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "")) {
+			(req.Header.Type == sCOM_STMT_PREP || req.Header.Type == sCOM_STMT_CLOSE ||
+				(hasMySQLOwnTestIndex(mockDb) && (req.Header.Type == sCOM_QUERY || (req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "")))) {
 			initKeyedPass = runKeyedPass
 		} else if err := runKeyedPass(); err != nil {
 			return nil, false, nil, err
@@ -4007,20 +4008,6 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-		}
-	}
-	if exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
-		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
-		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
-		preWarmSQL := liveStatement
-		if req.Header.Type == sCOM_STMT_EXEC {
-			preWarmSQL = liveStmtQuery
-		}
-		if !outside && !hasMySQLOwnTestIndex(mockDb) &&
-			ownExactIndex.totalOwn(mockDb) >= mysqlOwnTestIndexMinMocks &&
-			mysqlReqHasClockDateOrTime(req, preWarmSQL) &&
-			!ownExactIndex.hasUnspentExact(mockDb, req, decodeCtx) {
-			warmMySQLOwnTestIndex(mockDb)
 		}
 	}
 	if exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&

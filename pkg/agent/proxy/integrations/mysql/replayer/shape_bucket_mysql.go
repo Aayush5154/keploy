@@ -2943,14 +2943,17 @@ func mysqlRunShapeBucketQuery(
 			// WindowEnded is never a refusal (Rule 13 point 4 / INBOX 19:09 #2):
 			// every caller reaching look 64 continues via the shared batched
 			// fallback pass (or full slow path when streaming is unavailable).
-			if isWrite && len(compoundSlots) > 0 {
+			if isWrite && idx.AllAnswersHaveData && len(compoundSlots) > 0 {
 				if atAppStart || !bigShapeNoWalk || !idx.Complete || idx.Truncated || streamFn == nil {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
-				return mysqlRunCompoundJSONBatchedFallback(
+				bfRes := mysqlRunCompoundJSONBatchedFallback(
 					ctx, mockDb, idx, shapeKey, tag, now, appZone, true, outside,
 					scope, liveSlots, compoundSlots, streamFn, isHidden, hasRedaction, hydrateOne,
 				)
+				if bfRes.outcome != mysqlShapeBucketRefused || !outside || idx.AllEchoID {
+					return bfRes
+				}
 			}
 			// For mixed English weekday names (not indexed by posPreferNumber),
 			// fall back to the slow path if multiple distinct weekday names were
@@ -5086,6 +5089,9 @@ func mysqlExtractTopLevelStableJSONScalars(s string) [][2]string {
 func mysqlExtractCanonicalJSONIdentityUUIDs(s string) (pairs [][2]string, multiArr bool) {
 	seenKey := make(map[string]int, 4)
 	mysqlWalkJSONTopLevelIdentityUUIDs(s, "", func(k, v string) bool {
+		if strings.Contains(k, ".") {
+			return true
+		}
 		if idx, exists := seenKey[k]; exists {
 			_ = idx
 			multiArr = true

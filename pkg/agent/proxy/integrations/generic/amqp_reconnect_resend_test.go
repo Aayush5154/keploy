@@ -3,6 +3,7 @@ package generic
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -94,5 +95,34 @@ func TestAMQPConnResendState_BoundedPerTest(t *testing.T) {
 	st.mu.Unlock()
 	if afterServed != 0 || afterConns != 0 || afterClosed != 0 {
 		t.Fatalf("ClearAMQPConnResendState left entries: served=%d conns=%d closed=%d, want 0/0/0", afterServed, afterConns, afterClosed)
+	}
+}
+
+// TestAMQPConnResendState_TotalByteCap proves INBOX 01:59 #3 (e) Fix-along 4:
+// amqpConnResendState caps total retained bytes at maxAMQPResendBytes (16 MiB)
+// across distinct large publishes within a single test.
+func TestAMQPConnResendState_TotalByteCap(t *testing.T) {
+	db := &stubResendMockDB{}
+	call := integrations.NewCallRound(1, nil).OfTest("test-cap")
+	pad := strings.Repeat("a", 1<<20) // ~1 MiB per distinct publish
+	for i := 0; i < 24; i++ {
+		connID := fmt.Sprintf("conn-%d", i)
+		req := [][]byte{buildAMQPPublishForBoundTest(fmt.Sprintf("msg-%03d-%s", i, pad))}
+		recordAMQPPublishServed(db, connID, call, req, nil)
+		st := getAMQPConnResendState(db)
+		st.mu.Lock()
+		tot := st.totalBytes
+		st.mu.Unlock()
+		if tot > maxAMQPResendBytes {
+			t.Fatalf("entry %d exceeded maxAMQPResendBytes: totalBytes=%d > %d", i, tot, maxAMQPResendBytes)
+		}
+	}
+	ClearAMQPConnResendState(db)
+	st := getAMQPConnResendState(db)
+	st.mu.Lock()
+	afterBytes := st.totalBytes
+	st.mu.Unlock()
+	if afterBytes != 0 {
+		t.Fatalf("ClearAMQPConnResendState left totalBytes=%d, want 0", afterBytes)
 	}
 }

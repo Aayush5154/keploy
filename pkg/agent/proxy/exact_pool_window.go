@@ -77,6 +77,25 @@ func SetWayBEqualGiantDisabledForTest(disabled bool) {
 	wayBEqualGiantDisabled.Store(disabled)
 }
 
+// cohortAdmitBytesCapOverride is a test-only override for maxCohortAdmitBytes:
+// 0 uses the production 32 MiB cap, <0 disables the byte cap (for parity tests
+// comparing byte-capped streaming vs resident admission), >0 uses that byte cap.
+var cohortAdmitBytesCapOverride atomic.Int64
+
+// SetCohortAdmitBytesCapForTest overrides maxCohortAdmitBytes in tests.
+// Pass 0 to restore the production 32 MiB cap, or -1 to disable the byte cap.
+func SetCohortAdmitBytesCapForTest(capBytes int64) {
+	cohortAdmitBytesCapOverride.Store(capBytes)
+}
+
+func effectiveCohortAdmitBytesCap() int64 {
+	v := cohortAdmitBytesCapOverride.Load()
+	if v == 0 {
+		return maxCohortAdmitBytes
+	}
+	return v
+}
+
 type poolWindowRec struct {
 	globalIdx  uint32
 	name       string
@@ -783,7 +802,7 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 				break
 			}
 			poolBytes += estPoolEntryBytes(meta.de.length)
-			if poolBytes > maxCohortAdmitBytes {
+			if byteCap := effectiveCohortAdmitBytesCap(); byteCap > 0 && poolBytes > byteCap {
 				keyGiant = true
 				keyGiantByBytes = true
 				break

@@ -490,4 +490,257 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			t.Fatalf("whole-container learned key must not bypass Rule 5, got ok=%v resp=%v err=%v", ok, resp, err)
 		}
 	})
+
+	// Rule 2 interaction with equal-recording rules (read, bare receipt write,
+	// and data-returning write; open test and pause):
+	//  - equal byte-exact READ is always answered (reads use up nothing), never
+	//    falling back to a mark-only recording;
+	//  - equal byte-exact BARE-OK write (LastInsertID==0) is confirmed/repeatable,
+	//    never falling back to a mark-only recording;
+	//  - equal byte-exact DATA write (LastInsertID>0) whose equal recording is
+	//    used up is refused, never stealing a mark-only recording.
+	t.Run("rule2_equal_spent_read_bare_write_and_data_write_open_and_pause", func(t *testing.T) {
+		const readSQL = "SELECT val FROM eq_items_r2 WHERE cust = ? AND tag = ?"
+		const bareSQL = "INSERT INTO eq_bare_r2 (cust, tag) VALUES (?, ?)"
+		const dataSQL = "INSERT INTO eq_data_r2 (cust, tag) VALUES (?, ?)"
+
+		mkRead := func(name, cust, tag, ans string, ts time.Time, ord int64, learned map[string][]string) *models.Mock {
+			m := mkCountedSelectExecMock(name, readSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
+			}, ans, ts, ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.ReqBodyNoise = learned
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+		mkBare := func(name, cust, tag string, ts time.Time, ord int64, learned map[string][]string) *models.Mock {
+			m := mkBareOKExecWriteMock(name, bareSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
+			}, ts, ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.ReqBodyNoise = learned
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+		mkData := func(name, cust, tag string, lastID uint64, ts time.Time, ord int64, learned map[string][]string) *models.Mock {
+			m := mkCountedSelectExecMock(name, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
+			}, "ok", ts, ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.MySQLResponses = []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{PayloadLength: 7, SequenceID: 1}, Type: "OK"},
+					Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: lastID},
+				},
+				Payload: fmt.Sprintf("id-%d", lastID),
+			}}
+			m.Spec.ReqBodyNoise = learned
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+
+		mark0 := map[string][]string{"parameters.0.value": {}}
+
+		t.Run("open_test", func(t *testing.T) {
+			openMocks := []*models.Mock{
+				mkRead("r-a", "cust-a", "t1", "ans-a", t0.Add(11*time.Second), 1, nil),
+				mkRead("r-b", "cust-b", "t1", "ans-b", t0.Add(12*time.Second), 2, mark0),
+				mkBare("b-a", "cust-a", "t1", t0.Add(13*time.Second), 3, nil),
+				mkBare("b-b", "cust-b", "t1", t0.Add(14*time.Second), 4, mark0),
+				mkData("d-a", "cust-a", "t1", 701, t0.Add(15*time.Second), 5, nil),
+				mkData("d-b", "cust-b", "t1", 702, t0.Add(16*time.Second), 6, mark0),
+			}
+			otherMocks := []*models.Mock{
+				mkRead("t2-r-a", "cust-a", "t1", "ans-a", t0.Add(31*time.Second), 10, nil),
+				mkRead("t2-r-b", "cust-b", "t1", "ans-b", t0.Add(32*time.Second), 11, nil),
+				mkBare("t2-b-a", "cust-a", "t1", t0.Add(33*time.Second), 12, nil),
+				mkBare("t2-b-b", "cust-b", "t1", t0.Add(34*time.Second), 13, nil),
+				mkData("t2-d-a", "cust-a", "t1", 711, t0.Add(35*time.Second), 14, nil),
+				mkData("t2-d-b", "cust-b", "t1", 712, t0.Add(36*time.Second), 15, nil),
+			}
+			mm := setupOpenTest(t, openMocks, otherMocks)
+
+			// 1. Read: call cust-a twice -> BOTH answer "ans-a" (never steals marked "ans-b"), then cust-b -> "ans-b".
+			for call := 1; call <= 2; call++ {
+				req, dc := mkMySQLExecLive(1, readSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+				})
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil || firstRowString(resp) != "ans-a" {
+					t.Fatalf("open read call %d cust-a: want ans-a, got ok=%v row=%q err=%v miss=%s", call, ok, firstRowString(resp), err, miss)
+				}
+			}
+			reqRB, dcRB := mkMySQLExecLive(1, readSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcRB.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqRB, mm, dcRB); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-b" {
+				t.Fatalf("open read cust-b: want ans-b, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+			}
+
+			// 2. Bare-OK write: call cust-a twice -> BOTH confirmed, and cust-b still confirmed.
+			for call := 1; call <= 2; call++ {
+				req, dc := mkMySQLExecLive(2, bareSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+				})
+				dc.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok || resp == nil {
+					t.Fatalf("open bare write call %d cust-a: want confirmed, got ok=%v err=%v miss=%s", call, ok, err, miss)
+				}
+			}
+			reqBB, dcBB := mkMySQLExecLive(2, bareSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcBB.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqBB, mm, dcBB); err != nil || !ok || resp == nil {
+				t.Fatalf("open bare write cust-b: want confirmed, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+
+			// 3. Data-returning write (LastInsertID>0): 1st cust-a -> 701, 2nd cust-a -> REFUSED (never steals marked 702), cust-b -> 702.
+			reqDA, dcDA := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcDA.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDA, mm, dcDA); err != nil || !ok || resp == nil || resp.Payload != "id-701" {
+				t.Fatalf("open data write call 1 cust-a: want id-701, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDA, mm, dcDA); err != nil || ok || resp != nil {
+				t.Fatalf("open data write call 2 cust-a (spent equal): must REFUSE (not steal marked d-b 702), got ok=%v resp=%v err=%v", ok, resp, err)
+			}
+			reqDB, dcDB := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcDB.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDB, mm, dcDB); err != nil || !ok || resp == nil || resp.Payload != "id-702" {
+				t.Fatalf("open data write cust-b: want id-702, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+
+			// Afterwards T2 must still get its own recordings cleanly.
+			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ServeExactTest("T2", otherMocks)
+			reqT2D, dcT2D := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcT2D.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqT2D, mm, dcT2D); err != nil || !ok || resp == nil || resp.Payload != "id-711" {
+				t.Fatalf("T2 own data write cust-a afterward: want id-711, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+		})
+
+		t.Run("pause", func(t *testing.T) {
+			pMocks := []*models.Mock{
+				mkRead("p-r-a", "cust-a", "t1", "p-ans-a", t0.Add(22*time.Second), 1, nil),
+				mkRead("p-r-b", "cust-b", "t1", "p-ans-b", t0.Add(23*time.Second), 2, mark0),
+				mkBare("p-b-a", "cust-a", "t1", t0.Add(24*time.Second), 3, nil),
+				mkBare("p-b-b", "cust-b", "t1", t0.Add(25*time.Second), 4, mark0),
+				mkData("p-d-a", "cust-a", "t1", 721, t0.Add(26*time.Second), 5, nil),
+				mkData("p-d-b", "cust-b", "t1", 722, t0.Add(27*time.Second), 6, mark0),
+			}
+			otherMocks := []*models.Mock{
+				mkRead("t2-r-a", "cust-a", "t1", "p-ans-a", t0.Add(31*time.Second), 10, nil),
+				mkRead("t2-r-b", "cust-b", "t1", "p-ans-b", t0.Add(32*time.Second), 11, nil),
+				mkBare("t2-b-a", "cust-a", "t1", t0.Add(33*time.Second), 12, nil),
+				mkBare("t2-b-b", "cust-b", "t1", t0.Add(34*time.Second), 13, nil),
+				mkData("t2-d-a", "cust-a", "t1", 731, t0.Add(35*time.Second), 14, nil),
+				mkData("t2-d-b", "cust-b", "t1", 732, t0.Add(36*time.Second), 15, nil),
+			}
+			all := append(append([]*models.Mock(nil), pMocks...), otherMocks...)
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			var pNames []string
+			for _, m := range all {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add %s: %v", m.Name, err)
+				}
+			}
+			for _, m := range pMocks {
+				pNames = append(pNames, m.Name)
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetMocksWithWindow(nil, pMocks, models.BaseTime, t0.Add(2*time.Hour))
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ServeExactPool("gap1", pNames)
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			// 1. Pause read: cust-a twice -> BOTH "p-ans-a", cust-b -> "p-ans-b".
+			for call := 1; call <= 2; call++ {
+				req, dc := mkMySQLExecLive(1, readSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+				})
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil || firstRowString(resp) != "p-ans-a" {
+					t.Fatalf("pause read call %d cust-a: want p-ans-a, got ok=%v row=%q err=%v miss=%s", call, ok, firstRowString(resp), err, miss)
+				}
+			}
+			// 2. Pause bare-OK write: cust-a twice -> BOTH confirmed.
+			for call := 1; call <= 2; call++ {
+				req, dc := mkMySQLExecLive(2, bareSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+				})
+				dc.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || !ok || resp == nil {
+					t.Fatalf("pause bare write call %d cust-a: want confirmed, got ok=%v err=%v miss=%s", call, ok, err, miss)
+				}
+			}
+			// 3. Pause data write: 1st cust-a -> 721, 2nd cust-a -> REFUSED (never steals marked p-d-b 722), cust-b -> 722.
+			reqDA, dcDA := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcDA.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDA, mm, dcDA); err != nil || !ok || resp == nil || resp.Payload != "id-721" {
+				t.Fatalf("pause data write call 1 cust-a: want id-721, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDA, mm, dcDA); err != nil || ok || resp != nil {
+				t.Fatalf("pause data write call 2 cust-a (spent equal): must REFUSE (not steal marked p-d-b 722), got ok=%v resp=%v err=%v", ok, resp, err)
+			}
+			reqDB, dcDB := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "t1"},
+			})
+			dcDB.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqDB, mm, dcDB); err != nil || !ok || resp == nil || resp.Payload != "id-722" {
+				t.Fatalf("pause data write cust-b: want id-722, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+		})
+	})
 }

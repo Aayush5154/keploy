@@ -4402,8 +4402,16 @@ func mysqlSlotIsExplicitNoise(gate *strictGate, m *models.Mock, reqType string, 
 	if gate != nil && hasKey(gate.userBodyNoise) {
 		return true
 	}
-	if m != nil && (hasKey(m.Spec.ReqBodyNoise) || hasSliceKey(m.Noise)) {
-		return true
+	if m != nil {
+		effNoise := m.Spec.ReqBodyNoise
+		if gate != nil && len(effNoise) > 0 {
+			if lctx := gate.getLearnedMarkCtx(); lctx != nil {
+				effNoise = lctx.filterLearnedNoise(m, effNoise)
+			}
+		}
+		if hasKey(effNoise) || hasSliceKey(m.Noise) {
+			return true
+		}
 	}
 	return false
 }

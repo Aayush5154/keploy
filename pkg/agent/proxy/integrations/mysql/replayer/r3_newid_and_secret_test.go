@@ -1826,3 +1826,306 @@ func TestMySQL_R37_SplitJobBetweenPauseAndTest_Over64ShapeBucketParity(t *testin
 		})
 	}
 }
+
+// TestMySQL_R38_WriteUUIDRepeatWholeSetKnownAndIncomplete verifies that the
+// write UUID repeat guard always consults the whole-set summary before
+// refusing:
+//   - a UUID recorded in an earlier pause or a later pause is never "new"
+//     (confirmed in both gap and open, for both COM_QUERY Exec and prepared),
+//   - a UUID recorded nowhere refuses when whole-set counts are complete,
+//   - an incomplete/capped (>4,096 distinct IDs) or masked/noise-marked
+//     whole-set count never refuses (gap and open, Exec and prepared),
+//   - a JSON list UUID recorded only in another pause confirms while an
+//     unrecorded JSON list UUID still refuses,
+//   - 15 vs 16 visible recordings give identical answers in gap and open.
+func TestMySQL_R38_WriteUUIDRepeatWholeSetKnownAndIncomplete(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(70 * time.Second), End: t0.Add(75 * time.Second)},
+	}
+	const auditPreparedSQL = "INSERT INTO audit_log_r38 (customer_id, created_at) VALUES (?, ?)"
+	const jsonListPreparedSQL = "INSERT INTO batch_items_r38 (payload, created_at) VALUES (?, ?)"
+
+	mkAudit := func(prepared bool, name, custID, tsStr string, ts time.Time, sortOrd int64) *models.Mock {
+		if prepared {
+			m := mkBareOKExecWriteMock(name, auditPreparedSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: custID},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tsStr},
+			}, ts, sortOrd)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+		q := fmt.Sprintf("INSERT INTO audit_log_r38 (customer_id, created_at) VALUES ('%s', '%s')", custID, tsStr)
+		m := mkMySQLNeverWriteQueryMock(name, q, ts)
+		m.Spec.Metadata["connID"] = "c1"
+		m.TestModeInfo.SortOrder = sortOrd
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		makeBareOKMock(m)
+		return m
+	}
+
+	mkJSONList := func(prepared bool, name, itemID, tsStr string, ts time.Time, sortOrd int64) *models.Mock {
+		payload := fmt.Sprintf(`{"items":[{"id":"%s"}]}`, itemID)
+		if prepared {
+			m := mkBareOKExecWriteMock(name, jsonListPreparedSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: payload},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tsStr},
+			}, ts, sortOrd)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+		q := fmt.Sprintf("INSERT INTO batch_items_r38 (payload, created_at) VALUES ('%s', '%s')", payload, tsStr)
+		m := mkMySQLNeverWriteQueryMock(name, q, ts)
+		m.Spec.Metadata["connID"] = "c1"
+		m.TestModeInfo.SortOrder = sortOrd
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		makeBareOKMock(m)
+		return m
+	}
+
+	mkLive := func(prepared, isJSONList bool, p0, p1 string) (mysql.Request, *wire.DecodeContext) {
+		if prepared {
+			sqlText := auditPreparedSQL
+			if isJSONList {
+				sqlText = jsonListPreparedSQL
+			}
+			req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: p0},
+				{Type: uint16(mysql.FieldTypeVarString), Value: p1},
+			})
+			dc.Database = "shop"
+			return req, dc
+		}
+		var q string
+		if isJSONList {
+			q = fmt.Sprintf("INSERT INTO batch_items_r38 (payload, created_at) VALUES ('%s', '%s')", p0, p1)
+		} else {
+			q = fmt.Sprintf("INSERT INTO audit_log_r38 (customer_id, created_at) VALUES ('%s', '%s')", p0, p1)
+		}
+		return mkMySQLNeverWriteQueryLive(q)
+	}
+
+	stageAndCheck := func(
+		t *testing.T,
+		allMocks []*models.Mock,
+		windowMocks []*models.Mock,
+		p1Names []string,
+		openT2 bool,
+		prepared, isJSONList bool,
+		checks []struct {
+			label       string
+			p0          string
+			wantConfirm bool
+		},
+	) {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 8<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(32 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range allMocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", m.Name, err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		for _, chk := range checks {
+			t.Run(chk.label, func(t *testing.T) {
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.SetMocksWithWindow(nil, windowMocks, models.BaseTime, t0.Add(2*time.Hour))
+				mm.ServeExactTest("T1", nil)
+				mm.ReleaseExactTest("T1", windows[0].End)
+				if openT2 {
+					mm.ServeExactWorker(p1Names)
+					mm.ServeExactTest("T2", nil)
+				} else {
+					mm.ServeExactPool("gap1", p1Names)
+				}
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				req, dc := mkLive(prepared, isJSONList, chk.p0, "2026-12-29T12:00:00Z")
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("%s: unexpected err: %v", chk.label, err)
+				}
+				if chk.wantConfirm && (!ok || resp == nil) {
+					t.Fatalf("%s (openT2=%v prepared=%v): want confirm, got refused (miss=%s)", chk.label, openT2, prepared, miss)
+				}
+				if !chk.wantConfirm && (ok || resp != nil) {
+					t.Fatalf("%s (openT2=%v prepared=%v): want refuse, got confirmed", chk.label, openT2, prepared)
+				}
+			})
+		}
+	}
+
+	// Matrix 1: complete / capped (>4096) / marked x (earlier pause, later pause, nowhere)
+	// x (Exec COM_QUERY, prepared COM_STMT_EXECUTE) x (gap, open).
+	for _, prepared := range []bool{false, true} {
+		proto := "exec_query"
+		if prepared {
+			proto = "prepared"
+		}
+		for _, openT2 := range []bool{false, true} {
+			mode := "gap"
+			if openT2 {
+				mode = "open"
+			}
+			for _, countMode := range []string{"complete", "capped_over_4096", "marked_elsewhere"} {
+				t.Run(fmt.Sprintf("%s_%s_%s", proto, mode, countMode), func(t *testing.T) {
+					cEarly := r11UUID(9510000)
+					c1 := r11UUID(9510001)
+					c2 := r11UUID(9510002)
+					cLate := r11UUID(9510003)
+					cNowhere := r11UUID(9519999)
+
+					// Pause 0 (before T1): holds cEarly.
+					mEarly := mkAudit(prepared, "p0-early", cEarly, "2026-12-28T12:00:05Z", t0.Add(5*time.Second), 1)
+					// Pause 1 (between T1 and T2): holds {c1, c1, c2} (< 16 visible).
+					p1 := []*models.Mock{
+						mkAudit(prepared, "p1-c1-1", c1, "2026-12-28T12:00:20Z", t0.Add(20*time.Second), 2),
+						mkAudit(prepared, "p1-c1-2", c1, "2026-12-28T12:00:21Z", t0.Add(21*time.Second), 3),
+						mkAudit(prepared, "p1-c2-1", c2, "2026-12-28T12:00:22Z", t0.Add(22*time.Second), 4),
+					}
+					// Pause 2 (after T2): holds cLate.
+					mLate := mkAudit(prepared, "p2-late", cLate, "2026-12-28T12:00:55Z", t0.Add(55*time.Second), 5)
+
+					all := make([]*models.Mock, 0, 16)
+					all = append(all, mEarly)
+					all = append(all, p1...)
+					all = append(all, mLate)
+					p1Names := []string{"p1-c1-1", "p1-c1-2", "p1-c2-1"}
+
+					wantNowhereConfirm := false
+					switch countMode {
+					case "capped_over_4096":
+						wantNowhereConfirm = true
+						for i := 0; i < 4100; i++ {
+							id := r11UUID(9530000 + i)
+							all = append(all, mkAudit(
+								prepared,
+								fmt.Sprintf("p2-cap-%04d", i),
+								id,
+								fmt.Sprintf("2026-12-28T12:00:56.%04dZ", i),
+								t0.Add(56*time.Second+time.Duration(i)*time.Microsecond),
+								int64(10+i),
+							))
+						}
+					case "marked_elsewhere":
+						wantNowhereConfirm = true
+						mMarked := mkAudit(prepared, "p2-marked", r11UUID(9540009), "2026-12-28T12:00:57Z", t0.Add(57*time.Second), 10)
+						if prepared {
+							mMarked.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+						} else {
+							mMarked.Spec.ReqBodyNoise = map[string][]string{"body.query.literals.0": {}}
+						}
+						all = append(all, mMarked)
+					}
+
+					stageAndCheck(t, all, p1, p1Names, openT2, prepared, false, []struct {
+						label       string
+						p0          string
+						wantConfirm bool
+					}{
+						{"earlier_pause_id", cEarly, true},
+						{"later_pause_id", cLate, true},
+						{"nowhere_id", cNowhere, wantNowhereConfirm},
+					})
+				})
+			}
+
+			// Matrix 2: JSON list ID known in earlier/later pause vs nowhere.
+			t.Run(fmt.Sprintf("%s_%s_json_list_other_pause", proto, mode), func(t *testing.T) {
+				uEarly := r11UUID(9550000)
+				uLocal := r11UUID(9550001)
+				uLate := r11UUID(9550002)
+				uNowhere := r11UUID(9559999)
+
+				mEarly := mkJSONList(prepared, "p0-list-early", uEarly, "2026-12-28T12:00:05Z", t0.Add(5*time.Second), 1)
+				p1 := []*models.Mock{
+					mkJSONList(prepared, "p1-list-1", uLocal, "2026-12-28T12:00:20Z", t0.Add(20*time.Second), 2),
+				}
+				mLate := mkJSONList(prepared, "p2-list-late", uLate, "2026-12-28T12:00:55Z", t0.Add(55*time.Second), 3)
+				all := []*models.Mock{mEarly, p1[0], mLate}
+				p1Names := []string{"p1-list-1"}
+
+				stageAndCheck(t, all, p1, p1Names, openT2, prepared, true, []struct {
+					label       string
+					p0          string
+					wantConfirm bool
+				}{
+					{"json_list_earlier_pause", fmt.Sprintf(`{"items":[{"id":"%s"}]}`, uEarly), true},
+					{"json_list_later_pause", fmt.Sprintf(`{"items":[{"id":"%s"}]}`, uLate), true},
+					{"json_list_nowhere", fmt.Sprintf(`{"items":[{"id":"%s"}]}`, uNowhere), false},
+				})
+			})
+		}
+	}
+
+	// Matrix 3: 15 vs 16 visible recordings parity (both gap and open).
+	for _, openT2 := range []bool{false, true} {
+		mode := "gap"
+		if openT2 {
+			mode = "open"
+		}
+		for _, count := range []int{15, 16} {
+			t.Run(fmt.Sprintf("parity_%d_recordings_%s", count, mode), func(t *testing.T) {
+				c1 := r11UUID(9560001)
+				c2 := r11UUID(9560002)
+				cLate := r11UUID(9560003)
+				cNowhere := r11UUID(9569999)
+
+				p1 := make([]*models.Mock, 0, count)
+				p1Names := make([]string, 0, count)
+				for i := 0; i < count-1; i++ {
+					name := fmt.Sprintf("p1-c1-%02d", i)
+					m := mkAudit(true, name, c1, fmt.Sprintf("2026-12-28T12:00:%02dZ", 16+i), t0.Add(time.Duration(16+i)*time.Second), int64(i+1))
+					p1 = append(p1, m)
+					p1Names = append(p1Names, name)
+				}
+				mSingle := mkAudit(true, "p1-c2-single", c2, "2026-12-28T12:00:35Z", t0.Add(35*time.Second), int64(count))
+				p1 = append(p1, mSingle)
+				p1Names = append(p1Names, mSingle.Name)
+				mLate := mkAudit(true, "p2-c3-late", cLate, "2026-12-28T12:00:55Z", t0.Add(55*time.Second), int64(count+1))
+				all := append(append([]*models.Mock{}, p1...), mLate)
+
+				windowMocks := p1
+				if count >= 16 {
+					windowMocks = all
+				}
+				stageAndCheck(t, all, windowMocks, p1Names, openT2, true, false, []struct {
+					label       string
+					p0          string
+					wantConfirm bool
+				}{
+					{"later_pause_id", cLate, true},
+					{"nowhere_id", cNowhere, false},
+				})
+			})
+		}
+	}
+}

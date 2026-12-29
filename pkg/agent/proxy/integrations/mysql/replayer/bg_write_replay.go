@@ -1200,7 +1200,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], urv, ulv) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(true, k), urv, ulv) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(true, k) && !mysqlLearnedMarkBlocksOutsideSlot(mockDb, ref, true, k, urv, ulv, nil), urv, ulv) {
 				return false
 			}
 		}
@@ -1244,7 +1244,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			if quickRejectPlainInt(colName, role, hasEqualFixedAnchor, varies[k], rs, ls) {
 				return false
 			}
-			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(false, k), rs, ls) {
+			if !mysqlBgWriteSlotDiffAllowed(ctx, mockDb, ref, getBaseOpts(), colName, role, hasEqualFixedAnchor, varies[k], isSlotNoised(false, k) && !mysqlLearnedMarkBlocksOutsideSlot(mockDb, ref, false, k, rs, ls, nil), rs, ls) {
 				return false
 			}
 		}

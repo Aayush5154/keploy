@@ -2498,6 +2498,10 @@ func mysqlRunShapeBucketQuery(
 	streamResidentFn func(ctx context.Context, shapeKey string, hasRedaction bool, visit func(m *models.Mock) bool) error,
 	hydrateOne func(name string) (*models.Mock, error),
 ) mysqlShapeBucketResult {
+	var userBodyNoise map[string][]string
+	if gate != nil {
+		userBodyNoise = gate.userBodyNoise
+	}
 	hasRedaction := false
 	shapeKey, ok := mysqlShapeBucketKeyForLive(req, liveSQL, liveParams, false, hasRedaction)
 	if !ok || shapeKey == "" {
@@ -2797,7 +2801,7 @@ func mysqlRunShapeBucketQuery(
 			}
 			return mysqlRunScalarWindowBatchedFallback(
 				ctx, mockDb, idx, shapeKey, tag, now, appZone, isWrite, isQueryReq, outside,
-				scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, false, qOpts, streamFn, isHidden, hasRedaction, hydrateOne,
+				scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, false, qOpts, streamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 			)
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
@@ -3265,7 +3269,7 @@ func mysqlRunShapeBucketQuery(
 				isQueryReq := req.Header != nil && req.Header.Type == comQuery
 				return mysqlRunScalarWindowBatchedFallback(
 					ctx, mockDb, idx, shapeKey, tag, now, appZone, false, isQueryReq, outside,
-					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, streamFn, isHidden, hasRedaction, hydrateOne,
+					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, streamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 				)
 			}
 			mysqlShapeBucketSlowPathCalls.Add(1)
@@ -3401,7 +3405,7 @@ func mysqlRunShapeBucketQuery(
 				if mysqlMockHasRequestMaskOrNoise(m) {
 					isQueryReq := req.Header != nil && req.Header.Type == comQuery
 					if !pickLatestPresent && len(markedReadCands) < mysqlBigShapeWindowCap &&
-						mysqlMarkedReadFitsUnmarkedSlots(m, isQueryReq, scope, liveSlots, baseSlotCount, calReadSlots, baseOpts) {
+						mysqlMarkedReadFitsUnmarkedSlotsWithDb(mockDb, m, isQueryReq, scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, userBodyNoise) {
 						markedReadCands = append(markedReadCands, m)
 					}
 					return integrations.ShapeBucketClaimSkipCaller, nil
@@ -3728,7 +3732,7 @@ func mysqlRunShapeBucketQuery(
 				}
 				return mysqlRunScalarWindowBatchedFallback(
 					ctx, mockDb, idx, shapeKey, tag, now, appZone, isWrite, isQueryReq, outside,
-					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, winStreamFn, isHidden, hasRedaction, hydrateOne,
+					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, winStreamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 				)
 			}
 			mysqlShapeBucketSlowPathCalls.Add(1)
@@ -5071,6 +5075,20 @@ func mysqlMarkedReadFitsUnmarkedSlots(
 	calReadSlots []int,
 	baseOpts dynamicval.Options,
 ) bool {
+	return mysqlMarkedReadFitsUnmarkedSlotsWithDb(nil, m, isQueryReq, scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, nil)
+}
+
+func mysqlMarkedReadFitsUnmarkedSlotsWithDb(
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	isQueryReq bool,
+	scope mysqlShapeBucketScope,
+	liveSlots []integrations.ShapeBucketSlot,
+	baseSlotCount int,
+	calReadSlots []int,
+	baseOpts dynamicval.Options,
+	userBodyNoise map[string][]string,
+) bool {
 	if baseSlotCount <= 0 || baseSlotCount > len(liveSlots) {
 		baseSlotCount = len(liveSlots)
 	}
@@ -5084,7 +5102,10 @@ func mysqlMarkedReadFitsUnmarkedSlots(
 		ls := liveSlots[p]
 		rs := recEx.Slots[p]
 		if mysqlPlaceRedactsSlot(pRed, isQueryReq, p) ||
-			mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, rs.Value) {
+			mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, ls.Value) {
+			if mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQueryReq, p, rs.Value, ls.Value, userBodyNoise) {
+				return false
+			}
 			continue
 		}
 		if ls.IsNullOrAbsent != rs.IsNullOrAbsent {
@@ -5350,6 +5371,7 @@ func mysqlRunScalarWindowBatchedFallback(
 	isHidden func(m *models.Mock) bool,
 	hasRedaction bool,
 	hydrateOne func(name string) (*models.Mock, error),
+	userBodyNoise map[string][]string,
 ) mysqlShapeBucketResult {
 	if baseSlotCount <= 0 || baseSlotCount > len(liveSlots) {
 		baseSlotCount = len(liveSlots)
@@ -5598,6 +5620,9 @@ func mysqlRunScalarWindowBatchedFallback(
 				}
 			}
 			if isMarked && p < len(entry.slotMarked) && entry.slotMarked[p] {
+				if mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQueryReq, p, rs.Value, ls.Value, userBodyNoise) {
+					return false
+				}
 				allExact = false
 				continue
 			}

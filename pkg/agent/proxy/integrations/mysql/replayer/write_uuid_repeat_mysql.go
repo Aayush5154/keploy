@@ -912,12 +912,12 @@ func buildMySQLWriteUUIDRepeatMetaLocal(
 }
 
 // getOrBuildMySQLWriteUUIDRepeatMetaAll returns the recording-driven UUID
-// repeat summary computed across all non-test-owned recordings of the write
-// shape in the set (leaving out per-test recordings, matching the shape-bucket
-// outside stream). Used only to loosen false singletons from partial pause
-// windows (such as two-pod heartbeats when only {A, B, A} are visible in the
-// current pause). Cached once per (set generation, shapeKey) via
-// storeMySQLWriteUUIDRepeatMeta; never caches aborted/cancelled/errored scans.
+// repeat summary computed across all recordings of the write shape in the set
+// (including per-test recordings). Used only to loosen local repeat-guard
+// refusals (e.g. a UUID recorded in another pause, split jobs across a pause
+// and a test, or an incomplete/capped/marked whole-set summary). Cached once
+// per (set generation, shapeKey) via storeMySQLWriteUUIDRepeatMeta; never
+// caches aborted/cancelled/errored scans.
 func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -1030,6 +1030,11 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 	if wholeMeta == nil {
 		return true
 	}
+	// A UUID recorded anywhere in the whole set is never "new", and an
+	// incomplete/capped/marked whole-set summary never refuses.
+	if !mysqlWriteUUIDRepeatRefusesSlots(wholeMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+		return false
+	}
 	allSingletonsMulti := func(singles, multi map[uint64]struct{}) bool {
 		if len(singles) == 0 || len(multi) == 0 {
 			return false
@@ -1038,6 +1043,27 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 			if _, ok := multi[h]; !ok {
 				return false
 			}
+		}
+		return true
+	}
+	wholeSlotRefuses := func(p int, liveVal string) bool {
+		if wholeMeta.hasMarked || wholeMeta.recCount < 2 {
+			return false
+		}
+		if p >= len(wholeMeta.slotRepeats) || !wholeMeta.slotRepeats[p] {
+			return false
+		}
+		if p < len(wholeMeta.slotUnclear) && wholeMeta.slotUnclear[p] {
+			return false
+		}
+		if p < len(wholeMeta.slotValsCapped) && wholeMeta.slotValsCapped[p] {
+			return false
+		}
+		if p >= len(wholeMeta.slotVals) || len(wholeMeta.slotVals[p]) < 2 {
+			return false
+		}
+		if _, ok := wholeMeta.slotVals[p][mysqlWriteUUIDHash(liveVal)]; ok {
+			return false
 		}
 		return true
 	}
@@ -1051,6 +1077,9 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 				hasSlotRepeat = true
 				if p < len(localMeta.slotVals) && !localMeta.slotValsCapped[p] && len(localMeta.slotVals[p]) >= 2 {
 					if _, ok := localMeta.slotVals[p][mysqlWriteUUIDHash(liveSlots[p].Value)]; !ok {
+						if !wholeSlotRefuses(p, liveSlots[p].Value) {
+							continue
+						}
 						var singles, multi map[uint64]struct{}
 						if p < len(localMeta.slotSingletons) {
 							singles = localMeta.slotSingletons[p]
@@ -1071,6 +1100,9 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 					if st == integrations.ShapeBucketSlotPresenceAbsent &&
 						p < len(localMeta.slotRepeats) && localMeta.slotRepeats[p] &&
 						p < len(liveSlots) && !liveSlots[p].IsNullOrAbsent {
+						if !wholeSlotRefuses(p, liveSlots[p].Value) {
+							continue
+						}
 						var singles, multi map[uint64]struct{}
 						if p < len(localMeta.slotSingletons) {
 							singles = localMeta.slotSingletons[p]
@@ -1098,12 +1130,18 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 			}
 			for _, lf := range collectMySQLJSONUUIDLeaves(p, tr) {
 				if lf.inList {
-					if localMeta.jsonListUnclear[lf.path] {
+					if localMeta.jsonListUnclear[lf.path] || wholeMeta.hasMarked || wholeMeta.jsonListUnclear[lf.path] {
 						continue
 					}
 					if vals := localMeta.jsonListVals[lf.path]; len(vals) > 0 {
 						if _, ok := vals[lf.hash]; !ok {
-							return true
+							wVals := wholeMeta.jsonListVals[lf.path]
+							if len(wVals) == 0 {
+								continue
+							}
+							if _, knownInWhole := wVals[lf.hash]; !knownInWhole {
+								return true
+							}
 						}
 					}
 					continue
@@ -1111,8 +1149,18 @@ func mysqlWriteUUIDRepeatRefusesWithWholeLoosen(
 				if localMeta.recCount < 2 || !localMeta.jsonKeyRepeats[lf.path] {
 					continue
 				}
+				if wholeMeta.hasMarked || wholeMeta.recCount < 2 || !wholeMeta.jsonKeyRepeats[lf.path] {
+					continue
+				}
 				if vals := localMeta.jsonKeyVals[lf.path]; len(vals) >= 2 {
 					if _, ok := vals[lf.hash]; !ok {
+						wVals := wholeMeta.jsonKeyVals[lf.path]
+						if len(wVals) < 2 {
+							continue
+						}
+						if _, knownInWhole := wVals[lf.hash]; knownInWhole {
+							continue
+						}
 						if !allSingletonsMulti(localMeta.jsonKeySingletons[lf.path], wholeMeta.jsonKeyMulti[lf.path]) {
 							return true
 						}

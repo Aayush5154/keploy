@@ -27,37 +27,38 @@ func TestMySQL_1608_WeekdayRefusedRead_10000Rows_200Callers(t *testing.T) {
 	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC) // Monday
 
+	// Build the 10,000-row DiskMocks once and share across gap & open subtests.
+	const total = 10000
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(64 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	allNames := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("wk-read-%05d", i)
+		// Recorded on Friday (day_of_week=5) with the SAME recorded ID 1500001
+		// (exact wkB- / same6000 GiantBucket shape).
+		q := "SELECT value FROM own WHERE id=1500001 AND day_of_week=5 AND made<'2026-12-27'"
+		m := mkCountedSelectQueryMock(name, q, "own-1500001", recBase.Add(time.Duration(i)*time.Microsecond), int64(i+1))
+		m.Spec.Metadata["type"] = "mocks"
+		m.Spec.Metadata["database"] = "shop"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %d: %v", i, err)
+		}
+		allNames = append(allNames, name)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
 	for _, state := range []string{"gap", "open"} {
 		t.Run(state, func(t *testing.T) {
-			const total = 10000
-			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
-			if err != nil {
-				t.Fatalf("NewDiskMocksWithBudget: %v", err)
-			}
-			t.Cleanup(func() { _ = disk.Close() })
-			disk.SetIndexBudget(64 << 20)
-			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-
-			allNames := make([]string, 0, total)
-			for i := 0; i < total; i++ {
-				name := fmt.Sprintf("wk-read-%05d", i)
-				// Recorded on Friday (day_of_week=5) with the SAME recorded ID 1500001
-				// (exact wkB- / same6000 GiantBucket shape).
-				q := "SELECT value FROM own WHERE id=1500001 AND day_of_week=5 AND made<'2026-12-27'"
-				m := mkCountedSelectQueryMock(name, q, "own-1500001", recBase.Add(time.Duration(i)*time.Microsecond), int64(i+1))
-				m.Spec.Metadata["type"] = "mocks"
-				m.Spec.Metadata["database"] = "shop"
-				m.TestModeInfo.Lifetime = models.LifetimePerTest
-				if err := disk.Add(m); err != nil {
-					t.Fatalf("disk.Add %d: %v", i, err)
-				}
-				allNames = append(allNames, name)
-			}
-			if err := disk.Flush(); err != nil {
-				t.Fatalf("disk.Flush: %v", err)
-			}
-			disk.Finalize()
-
 			pw, err := proxy.NewExactPoolWindow(disk, 64<<10, allNames, false, recBase, zap.NewNop())
 			if err != nil {
 				t.Fatalf("NewExactPoolWindow: %v", err)

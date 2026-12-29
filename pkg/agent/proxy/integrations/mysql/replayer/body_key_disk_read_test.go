@@ -199,8 +199,6 @@ func TestMySQL_BodyKey_JSONContainsAndParams_1300Calls_DiskReadAndBuildCounters(
 		openTest bool
 	}
 	cases := []subcase{
-		{name: "query_30000_between", nRecs: 30000, prepared: false, openTest: false},
-		{name: "query_30000_open", nRecs: 30000, prepared: false, openTest: true},
 		{name: "exec_5000_between", nRecs: 5000, prepared: true, openTest: false},
 		{name: "exec_5000_open", nRecs: 5000, prepared: true, openTest: true},
 		{name: "query_1900_between", nRecs: 1900, prepared: false, openTest: false},

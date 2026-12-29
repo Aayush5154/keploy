@@ -755,7 +755,9 @@ func TestMySQLDiskStore_F5_GiantCohortUnusedBeforeUsed(t *testing.T) {
 			liveAtOffset: time.Hour,
 		},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			pool := make([]*models.Mock, 0, totalGiant)
 			for i := 0; i < totalGiant; i++ {
 				nm := fmt.Sprintf("g-%04d", i)

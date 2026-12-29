@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1587,31 +1589,30 @@ func TestMySQLReasonsCoverage(t *testing.T) {
 // app-made or Unclear places -> zero refusals; then one value dynamicval calls
 // Different -> refused.
 func TestRefusalsHaveAReason(t *testing.T) {
+	t.Parallel()
 	const totalGenerated = 20000
-	rng := rand.New(rand.NewSource(20261225))
 	base := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	winStart := base.Add(-time.Minute)
 	winEnd := base.Add(10 * time.Minute)
 	ctx := context.Background()
 
-	randUUID := func() string {
-		return fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x",
-			rng.Uint32(), rng.Uint32()&0xffff, rng.Uint32()&0xfff, rng.Uint32()&0xfff, rng.Uint64()&0xffffffffffff)
-	}
 	const nanoAlpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-	randNano21 := func() string {
-		b := make([]byte, 21)
-		for i := range b {
-			b[i] = nanoAlpha[rng.Intn(len(nanoAlpha))]
+	makePair := func(rng *rand.Rand, i int) (recReq *models.Mock, liveReq mysql.Request, dctx *wire.DecodeContext, badLive mysql.Request) {
+		randUUID := func() string {
+			return fmt.Sprintf("%08x-%04x-4%03x-8%03x-%012x",
+				rng.Uint32(), rng.Uint32()&0xffff, rng.Uint32()&0xfff, rng.Uint32()&0xfff, rng.Uint64()&0xffffffffffff)
 		}
-		return string(b)
-	}
-	randDate := func() string {
-		d := base.AddDate(0, 0, -rng.Intn(365))
-		return d.Format("2006-01-02")
-	}
-
-	makePair := func(i int) (recReq *models.Mock, liveReq mysql.Request, dctx *wire.DecodeContext, badLive mysql.Request) {
+		randNano21 := func() string {
+			b := make([]byte, 21)
+			for k := range b {
+				b[k] = nanoAlpha[rng.Intn(len(nanoAlpha))]
+			}
+			return string(b)
+		}
+		randDate := func() string {
+			d := base.AddDate(0, 0, -rng.Intn(365))
+			return d.Format("2006-01-02")
+		}
 		dctx = &wire.DecodeContext{Database: "shop"}
 		shape := i % 12
 		switch shape {
@@ -1762,39 +1763,67 @@ func TestRefusalsHaveAReason(t *testing.T) {
 		}
 	}
 
-	// Batch 200 mocks per MockManager (100 batches * 200 = 20,000 requests) to keep
-	// memory bounded and runtime fast while exercising the real proxy.MockManager.
-	refused := 0
+	// Batch 200 mocks per MockManager (100 batches * 200 = 20,000 requests)
+	// distributed across worker goroutines with deterministic per-batch seeds
+	// to keep memory bounded and runtime fast while exercising all 20,000 rows.
 	const batchSize = 200
-	for b := 0; b < totalGenerated; b += batchSize {
-		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Minute), true })
-		for j := 0; j < batchSize; j++ {
-			idx := b + j
-			rec, live, dctx, _ := makePair(idx)
-			mm.SetMocksWithWindow([]*models.Mock{rec}, nil, winStart, winEnd)
-			mm.ServeExactTest(fmt.Sprintf("t-%d", idx), []*models.Mock{rec})
-			if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, dctx); err != nil || !ok {
-				refused++
-				if refused <= 5 {
-					t.Errorf("request %d (shape %d) falsely refused: ok=%v err=%v miss=%s", idx, idx%12, ok, err, miss)
-				}
-			}
-			// Every 100th batch across all 12 shapes (240 checks): prove a real
-			// different value IS refused with a concrete reason & place/closest mock.
-			if idx%100 < 12 {
-				rec2, _, dctx2, bad2 := makePair(idx)
-				mm.SetMocksWithWindow([]*models.Mock{rec2}, nil, winStart, winEnd)
-				mm.ServeExactTest(fmt.Sprintf("tb-%d", idx), []*models.Mock{rec2})
-				if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), bad2, mm, dctx2); err != nil || ok || miss == "" || (!strings.Contains(miss, "closestMock:") && !strings.Contains(miss, "fieldDiffs:") && !strings.Contains(miss, "matchPhase:")) {
-					t.Fatalf("bad request %d (shape %d) must be refused with reason+place: ok=%v err=%v miss=%q", idx, idx%12, ok, err, miss)
-				}
-			}
-		}
-		mm.Close()
+	numBatches := totalGenerated / batchSize
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
 	}
-	if refused != 0 {
-		t.Fatalf("TestRefusalsHaveAReason: %d/%d generated requests falsely refused, want 0", refused, totalGenerated)
+	if workers > 4 {
+		workers = 4
+	}
+	var refused atomic.Int64
+	var badErr atomic.Value
+	var wg sync.WaitGroup
+	batchCh := make(chan int, numBatches)
+	for b := 0; b < totalGenerated; b += batchSize {
+		batchCh <- b
+	}
+	close(batchCh)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for b := range batchCh {
+				rng := rand.New(rand.NewSource(20261225 + int64(b)))
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return base.Add(time.Minute), true })
+				for j := 0; j < batchSize; j++ {
+					idx := b + j
+					rec, live, dctx, _ := makePair(rng, idx)
+					mm.SetMocksWithWindow([]*models.Mock{rec}, nil, winStart, winEnd)
+					mm.ServeExactTest(fmt.Sprintf("t-%d", idx), []*models.Mock{rec})
+					if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), live, mm, dctx); err != nil || !ok {
+						if refused.Add(1) <= 5 {
+							t.Errorf("request %d (shape %d) falsely refused: ok=%v err=%v miss=%s", idx, idx%12, ok, err, miss)
+						}
+					}
+					// Every 100th batch across all 12 shapes (240 checks): prove a real
+					// different value IS refused with a concrete reason & place/closest mock.
+					if idx%100 < 12 {
+						rec2, _, dctx2, bad2 := makePair(rng, idx)
+						mm.SetMocksWithWindow([]*models.Mock{rec2}, nil, winStart, winEnd)
+						mm.ServeExactTest(fmt.Sprintf("tb-%d", idx), []*models.Mock{rec2})
+						if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), bad2, mm, dctx2); err != nil || ok || miss == "" || (!strings.Contains(miss, "closestMock:") && !strings.Contains(miss, "fieldDiffs:") && !strings.Contains(miss, "matchPhase:")) {
+							badErr.CompareAndSwap(nil, fmt.Sprintf("bad request %d (shape %d) must be refused with reason+place: ok=%v err=%v miss=%q", idx, idx%12, ok, err, miss))
+							mm.Close()
+							return
+						}
+					}
+				}
+				mm.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	if v := badErr.Load(); v != nil {
+		t.Fatal(v.(string))
+	}
+	if n := refused.Load(); n != 0 {
+		t.Fatalf("TestRefusalsHaveAReason: %d/%d generated requests falsely refused, want 0", n, totalGenerated)
 	}
 }
 

@@ -2935,7 +2935,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				return err
 			}
 			pass1ShapeUsed := false
-			if exactServing && !isMockReplay && mysqlExactMatching(mockDb) && mockDb.IsTestWindowActive() && !outside &&
+			if exactServing && !isMockReplay && mysqlExactMatching(mockDb) && mockDb.IsTestWindowActive() && !outside && !giantMySQL &&
 				strictExact && !opts.exactOnly && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil {
 				switch req.Header.Type {
@@ -5718,7 +5718,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
+			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside && !giantMySQL &&
 				req.Header.Type == sCOM_QUERY && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil && !readsLegacy(qp) {
@@ -5849,7 +5849,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
+			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside && !giantMySQL &&
 				req.Header.Type == sCOM_STMT_EXEC && liveExec.identity != "" && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if sessSnap := getMySQLSessionShapeSnapshot(mockDb, opts.openTestName); sessSnap != nil && !sessSnap.hasUnnamedExec(nil) {
@@ -5936,7 +5936,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
-			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside &&
+			if !useShapeCands && exactServing && !isMockReplay && mysqlExactMatching(mockDb) && keyedPass && mockDb.IsTestWindowActive() && !outsideKeyedPass && !outside && !giantMySQL &&
 				req.Header.Type == sCOM_STMT_PREP && !opts.fullScan && !opts.wholeWalk &&
 				opts.probed == nil && opts.examined == nil && strictExact && !opts.exactOnly {
 				if sessSnap := getMySQLSessionShapeSnapshot(mockDb, opts.openTestName); sessSnap != nil {

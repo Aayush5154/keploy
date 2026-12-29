@@ -5112,10 +5112,10 @@ func TestMySQL_R24_2233_200NewIDsOneMarkedRead_SingleSharedDecode(t *testing.T) 
 			poolP1to3 = append(poolP1to3, name)
 		}
 	}
-	for i := 0; i < 300; i++ {
+	for i := 0; i < 6000; i++ {
 		p := i % 4
 		id := int64(5100 + i)
-		add(fmt.Sprintf("sh-%03d", i), id, fmt.Sprintf("own-%d", id), pauseAt[p].Add(time.Duration(i)*time.Millisecond), false, p < 3)
+		add(fmt.Sprintf("sh-%04d", i), id, fmt.Sprintf("own-%d", id), pauseAt[p].Add(time.Duration(i)*time.Microsecond), false, p < 3)
 	}
 	add("sh-p3-marked", 42, "own-42-marked", pauseAt[2].Add(500*time.Millisecond), true, true)
 

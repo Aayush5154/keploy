@@ -1463,14 +1463,20 @@ type mysqlSessionShapeCacheSlot struct{}
 
 var mysqlSessionShapeFastRejectCount atomic.Uint64
 
+type mysqlSessionShapeKey struct {
+	view    uint64
+	structG uint64
+	sessRev uint64
+}
+
 type mysqlSessionShapeEntry struct {
-	gen  integrations.SharedGen
+	gen  mysqlSessionShapeKey
 	snap *mysqlOutsideSnapshot
 }
 
 type mysqlSessionShapeFlight struct {
 	done chan struct{}
-	gen  integrations.SharedGen
+	gen  mysqlSessionShapeKey
 	snap *mysqlOutsideSnapshot
 }
 
@@ -1510,24 +1516,51 @@ func (c *mysqlSessionShapeCache) dropAll() {
 // never-recorded calls inside an open test do not rescan the entire session
 // pool on every miss. The snapshot belongs strictly to openTestName (never
 // shared across tests) and is dropped on AtViewEnd and WhenRestaged.
+var mysqlSessionShapeBuildCount atomic.Int64
+
+// MySQLSessionShapeBuildCountForTest returns the cumulative number of
+// getMySQLSessionShapeSnapshot rebuilds for counter regression tests.
+func MySQLSessionShapeBuildCountForTest() int64 {
+	return mysqlSessionShapeBuildCount.Load()
+}
+
+func mysqlSessionShapeKeyFor(db integrations.MockMemDb) (mysqlSessionShapeKey, bool) {
+	if db == nil {
+		return mysqlSessionShapeKey{}, false
+	}
+	type sessRevReader interface {
+		SessionStructuralRevisionByKind(models.Kind) uint64
+	}
+	var sessRev uint64
+	if sr, ok := db.(sessRevReader); ok {
+		sessRev = sr.SessionStructuralRevisionByKind(models.MySQL)
+	} else if root := unwrapMySQLRootMockDb(db); root != nil {
+		if sr, ok := root.(sessRevReader); ok {
+			sessRev = sr.SessionStructuralRevisionByKind(models.MySQL)
+		}
+	}
+	if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG {
+		if _, okVE := db.(integrations.ViewEnd); okVE {
+			if sGen := sg.StructuralStagingGeneration(); sGen != 0 {
+				var vGen uint64
+				if sh, okSh := integrations.SharedGenerationOf(db, models.MySQL); okSh {
+					vGen = sh.View
+				}
+				return mysqlSessionShapeKey{view: vGen, structG: sGen, sessRev: sessRev}, true
+			}
+		}
+	}
+	if sh, okSh := integrations.SharedGenerationOf(db, models.MySQL); okSh && (sh.View != 0 || sh.Store != 0) {
+		return mysqlSessionShapeKey{view: sh.View, structG: sh.Store, sessRev: sessRev}, true
+	}
+	return mysqlSessionShapeKey{}, false
+}
+
 func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string) *mysqlOutsideSnapshot {
 	if db == nil || openTestName == "" || integrations.OwnRepeat(db) {
 		return nil
 	}
-	gen, hasGen := integrations.SharedGenerationOf(db, models.MySQL)
-	var fallbackGen uint64
-	canCache := hasGen && (gen.View != 0 || gen.Store != 0)
-	if !canCache {
-		if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG {
-			if _, okVE := db.(integrations.ViewEnd); okVE {
-				fallbackGen = sg.StructuralStagingGeneration()
-				if fallbackGen != 0 {
-					gen = integrations.SharedGen{Store: fallbackGen}
-					canCache = true
-				}
-			}
-		}
-	}
+	gen, canCache := mysqlSessionShapeKeyFor(db)
 	var cache *mysqlSessionShapeCache
 	var myFlight *mysqlSessionShapeFlight
 	if canCache {
@@ -1672,18 +1705,11 @@ func getMySQLSessionShapeSnapshot(db integrations.MockMemDb, openTestName string
 	if len(sess) < 16 {
 		return nil
 	}
+	mysqlSessionShapeBuildCount.Add(1)
 	snap := buildMySQLOutsideSnapshot(sess, nil, false, nil)
 	builtSnap = snap
 	if cache != nil && canCache {
-		afterSame := false
-		if hasGen {
-			if afterGen, afterOK := integrations.SharedGenerationOf(db, models.MySQL); afterOK && afterGen == gen {
-				afterSame = true
-			}
-		} else if sg, okSG := db.(integrations.StructuralStagingGenerationReader); okSG && sg.StructuralStagingGeneration() == fallbackGen {
-			afterSame = true
-		}
-		if afterSame {
+		if afterGen, afterOK := mysqlSessionShapeKeyFor(db); afterOK && afterGen == gen {
 			cache.mu.Lock()
 			if cache.hooked[openTestName] {
 				if cache.byTest == nil {

@@ -115,7 +115,7 @@ func (ix *strictIndex) isUniformPlainBucket(key string) bool {
 
 	uniform := true
 	first := ix.entries[pos[0]]
-	if first == nil || first.Spec.HTTPReq == nil || len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+	if first == nil || first.Spec.HTTPReq == nil || httpMockHasRequestNoise(first) || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
 		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
 		uniform = false
 	}
@@ -123,7 +123,7 @@ func (ix *strictIndex) isUniformPlainBucket(key string) bool {
 		prev := first
 		for _, p := range pos[1:] {
 			m := ix.entries[p]
-			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+			if m == nil || m.Spec.HTTPReq == nil || httpMockHasRequestNoise(m) || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
 				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
 				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
 				recordedBefore(m, prev) ||
@@ -895,7 +895,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				filtered := cands[:0]
 				for _, m := range cands {
 					r := m.Spec.HTTPReq
-					if r != nil && !r.BodyUndecoded && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
+					if r != nil && !r.BodyUndecoded && !httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && !bodyClock(m.Spec.Clocks) {
 						mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
 						if mt != "application/x-www-form-urlencoded" && !strings.HasPrefix(mt, "multipart/") {
 							recBytes := recordedBody(r)
@@ -924,7 +924,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 		// candidates, preserving preferLatestStartupBoot).
 		if firstFitCan && firstFitOwn && m != nil && m.Spec.HTTPReq != nil &&
 			m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
-			len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
+			!httpMockHasRequestNoise(m) && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
 			own != nil && own(m) &&
 			sameRecordedHTTPPlainRequest(firstFit, m) {
 			continue
@@ -976,8 +976,8 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				firstFitOwn = own != nil && own(m)
 				firstFitSame = sameDestination(live, recordedDestination(m))
 				firstFitCan = firstFitOwn && m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
-					len(m.Noise) == 0 && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
-					(!hasURLRedaction() || len(m.Noise) == 0)
+					!httpMockHasRequestNoise(m) && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
+					(!hasURLRedaction() || !httpMockHasRequestNoise(m))
 				// Unbeatable fit: open test's own, same host, non-cursor, non-redacted
 				// URL, and bidirectional exact header match (no missing, changed, or
 				// extra live headers including login/non-meaning headers) ->
@@ -1063,7 +1063,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				singleMarkedFast = uniqueFit &&
 					!fits[0].TestModeInfo.Concurrent &&
 					len(fits[0].Spec.ReqBodyNoise) == 1 &&
-					len(fits[0].Noise) == 0 &&
+					!httpMockHasRequestNoise(fits[0]) &&
 					!hasGlobalNoiseMarkings(n) &&
 					((look.ownedIx != nil && len(look.ownedIx.byKey[pk]) > 16) ||
 						len(look.owned) > 16 ||

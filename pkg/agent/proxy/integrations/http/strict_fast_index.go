@@ -171,9 +171,17 @@ func getOrBuildRecordedPrint(r *models.HTTPReq) *cachedRecordedPrint {
 		length: len(body),
 		sample: sample,
 	}
-	if old, _ := recordedBodyPrints.Swap(addr, entry); old == nil || old.(*cachedRecordedPrint).req != wp {
-		runtime.AddCleanup(r, forgetRecordedPrint, recordedPrintCleanupKey{addr: addr, req: wp})
+	if actual, loaded := recordedBodyPrints.LoadOrStore(addr, entry); loaded {
+		c := actual.(*cachedRecordedPrint)
+		if c.req.Value() == r && c.ptr == ptr && c.length == len(body) && c.sample == sample {
+			return c
+		}
+		if old, _ := recordedBodyPrints.Swap(addr, entry); old == nil || old.(*cachedRecordedPrint).req != wp {
+			runtime.AddCleanup(r, forgetRecordedPrint, recordedPrintCleanupKey{addr: addr, req: wp})
+		}
+		return entry
 	}
+	runtime.AddCleanup(r, forgetRecordedPrint, recordedPrintCleanupKey{addr: addr, req: wp})
 	return entry
 }
 
@@ -212,7 +220,7 @@ func recordedPlainPrint(m *models.Mock) (uint64, bool) {
 		return 0, false
 	}
 	r := m.Spec.HTTPReq
-	if r.BodyUndecoded || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
+	if r.BodyUndecoded || httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
 		return plainPrint(m)
 	}
 	mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
@@ -232,7 +240,7 @@ func recordedMaskedPrint(m *models.Mock, userMask *bodyNoiseMask, maskKey string
 		return 0, false
 	}
 	r := m.Spec.HTTPReq
-	if r.BodyUndecoded || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
+	if r.BodyUndecoded || httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) {
 		return 0, false
 	}
 	mt := mediaTypeKey(headerValue(r.Header, "Content-Type"))
@@ -316,7 +324,7 @@ func recordedStrictMaskedPrint(m *models.Mock) (*bodyNoiseMask, uint64, bool) {
 		return nil, 0, false
 	}
 	if mask == nil {
-		sum, ok := recordedPlainPrint(m)
+		sum, ok := recordedPlainBodyPrintByReq(r)
 		return nil, sum, ok
 	}
 	sum, ok := recordedMaskedBodyPrintByReq(r, mask)
@@ -859,13 +867,13 @@ func (ix *dynamicPoolBucketIndex) uniformPlainBucket(pk string) ([]*models.Mock,
 
 	uniform := true
 	first := bucket[0]
-	if first == nil || first.Spec.HTTPReq == nil || len(first.Noise) > 0 || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
+	if first == nil || first.Spec.HTTPReq == nil || httpMockHasRequestNoise(first) || len(first.Spec.Clocks) > 0 || len(first.Spec.ReqBodyNoise) > 0 ||
 		isOpenAtStop(first) || isExpectContinueRefused(first) || first.Spec.Metadata[models.BootEpochMetadataKey] != "" {
 		uniform = false
 	}
 	if uniform {
 		for _, m := range bucket[1:] {
-			if m == nil || m.Spec.HTTPReq == nil || len(m.Noise) > 0 || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+			if m == nil || m.Spec.HTTPReq == nil || httpMockHasRequestNoise(m) || len(m.Spec.Clocks) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
 				isOpenAtStop(m) || isExpectContinueRefused(m) || m.Spec.Metadata[models.BootEpochMetadataKey] != "" ||
 				m.TestModeInfo.Consume != first.TestModeInfo.Consume || m.TestModeInfo.Lifetime != first.TestModeInfo.Lifetime ||
 				!sameRecordedHTTPPlainRequest(first, m) {
@@ -1850,7 +1858,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 		return nil, false
 	}
 	for _, m := range live {
-		if m == nil || m.Spec.HTTPReq == nil || learnsURL(m) || hasVariables(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
+		if m == nil || m.Spec.HTTPReq == nil || learnsURL(m) || hasVariables(m) || mockMadeWithPIIMasking(m) || httpMockHasRequestNoise(m) {
 			return nil, false
 		}
 	}
@@ -1884,7 +1892,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 				continue
 			}
 			method := string(m.Spec.HTTPReq.Method)
-			if learnsURL(m) || hasVariables(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
+			if learnsURL(m) || hasVariables(m) || mockMadeWithPIIMasking(m) || httpMockHasRequestNoise(m) {
 				built.byMethodWild[method] = append(built.byMethodWild[method], m)
 				continue
 			}
@@ -2076,7 +2084,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 				}
 				continue
 			}
-			if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+			if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m) {
 				return nil, false, nil
 			}
 			if servedTracker != nil && (input.method == "GET" || input.method == "HEAD") {
@@ -2351,7 +2359,7 @@ func (h *HTTP) strictIndexedDynamicOrBinaryFast(
 		if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 			continue
 		}
-		if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+		if mockMadeWithPIIMasking(m) || len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m) {
 			return nil, false, nil
 		}
 		if servedTracker != nil && isRead {

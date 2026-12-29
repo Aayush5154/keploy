@@ -167,7 +167,7 @@ func unmaskedStrictNoise(n strictNoise) strictNoise {
 }
 
 func hasAnyNoiseMarks(m *models.Mock, n strictNoise) bool {
-	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0)) || hasGlobalNoiseMarkings(n)
+	return (m != nil && (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m))) || hasGlobalNoiseMarkings(n)
 }
 
 func (n strictNoise) withValueOnly(m map[string]bool) strictNoise {
@@ -2500,10 +2500,11 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 	//     ClosestMock, answeredDiag, backgroundCall) stream exact leaf-level
 	//     diffs with streamPlainJSONDiffs so ranking and background verdicts
 	//     stay identical to full DOM comparison without multi-GB allocations.
-	const (
-		largePlainBodyBoolBytes   = 32 << 10
-		largePlainBodyStreamBytes = 32 << 10
-	)
+	largePlainBodyBoolBytes := 32 << 10
+	if testDisableLargeBodyFastPaths.Load() {
+		largePlainBodyBoolBytes = 1 << 20
+	}
+	const largePlainBodyStreamBytes = 32 << 10
 	streamEligible := len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
 		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx)
 	if streamEligible && (len(rec) >= largePlainBodyStreamBytes || len(live) >= largePlainBodyStreamBytes) {

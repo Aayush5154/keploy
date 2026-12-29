@@ -449,7 +449,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		if isOpenAtStop(m) || isExpectContinueRefused(m) {
 			return false
 		}
-		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
+		if httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
 			hasVariables(m) || h.cachedMockPerson(m) != "" || mockHasRedactedURLSlot(m) ||
 			pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) ||
 			integrations.AbsentVerdictFor(mockDb, m) != nil ||

@@ -293,10 +293,29 @@ func httpWriteDiffDisallowedCore(
 		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
-		if bareReceipt && strings.Contains(f.diff.Path, "[]") && rec == "" && live == "" &&
-			(f.diff.Kind == "" || f.diff.Kind == models.DiffKindValueChanged) &&
-			httpArrayBodyOnlyClockOrEphemeralDiff(mockDb, input, m, diffs, false) {
-			return false
+		if strings.Contains(f.diff.Path, "[]") && rec == "" && live == "" {
+			if f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged {
+				if bareReceipt {
+					return true
+				}
+				hasUnadmittedOther = true
+				continue
+			}
+			if httpArrayBodyOnlyClockOrEphemeralDiff(mockDb, input, m, diffs, false) {
+				if bareReceipt {
+					return false
+				}
+				hasMovedClock = true
+				continue
+			}
+			if !bareReceipt && !isReadOnlyOrLookupHTTPInput(input) && httpArrayBodyNonClockDiffsAdmitted(input, m, fieldOpts) {
+				continue
+			}
+			if bareReceipt {
+				return true
+			}
+			hasUnadmittedOther = true
+			continue
 		}
 		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
@@ -1370,7 +1389,7 @@ func (h *HTTP) selectOutsideRuleASecondLookOpt(
 	for _, m := range cands {
 		if inGapFast && m != nil && m.Spec.HTTPReq != nil &&
 			!isHTTPDataFreeWrite(input, m) &&
-			len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) {
+			!httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 && !mockMayHaveMaskedURL(m) {
 			if !mockMatchesExactPathAndQuery(input, m) ||
 				(len(input.body) > 0 && plainBodyCannotMatchExact(recordedBody(m.Spec.HTTPReq), input.body)) {
 				continue

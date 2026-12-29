@@ -9,6 +9,8 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
@@ -19,15 +21,41 @@ const (
 	piiFieldsMetadataKey = "keployPIIFields"
 )
 
-// mockMadeWithPIIMasking reports whether m was recorded with PII masking
-// enabled (using the PII-only metadata keys; never triggered by secret
-// redaction alone).
+// mockMadeWithPIIMasking reports whether m has proven masked values in its
+// REQUEST (never triggered by a bare keployPII stamp or response-only masks).
 func mockMadeWithPIIMasking(m *models.Mock) bool {
-	if m == nil || len(m.Spec.Metadata) == 0 {
+	return mocknoise.HasMaskedRequestValues(m)
+}
+
+// httpMockHasRequestNoise reports whether m.Noise can affect request matching.
+// Header-only and response-only field paths are ignored, and anchored exact
+// value masks (^...$ written by PII masking or secret redaction) return true
+// only when mocknoise.HasMaskedRequestValues(m) proves a masked value actually
+// appears in the request.
+func httpMockHasRequestNoise(m *models.Mock) bool {
+	if m == nil || len(m.Noise) == 0 {
 		return false
 	}
-	return strings.HasPrefix(m.Spec.Metadata[piiMetadataKey], "v1:") ||
-		strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey]) != ""
+	hasAnchored := false
+	for _, raw := range m.Noise {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		lk := strings.ToLower(pat)
+		if strings.HasPrefix(lk, "header.") || strings.HasPrefix(lk, "response.") || strings.HasPrefix(lk, "resp.") {
+			continue
+		}
+		if len(pat) >= 3 && pat[0] == '^' && pat[len(pat)-1] == '$' {
+			hasAnchored = true
+			continue
+		}
+		return true
+	}
+	if hasAnchored {
+		return mocknoise.HasMaskedRequestValues(m)
+	}
+	return false
 }
 
 func anyMockMayHaveMaskedURL(pool []*models.Mock) bool {
@@ -50,6 +78,12 @@ func mockMayHaveMaskedURL(m *models.Mock) bool {
 	}
 	fields := strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey])
 	if fields == "" {
+		if m.Spec.HTTPReq != nil && len(m.Noise) > 0 {
+			nc := util.NewNoiseChecker(m.Noise)
+			if nc != nil && !nc.IsNoisyWithin(m.Spec.HTTPReq.URL) {
+				return false
+			}
+		}
 		return true
 	}
 	sawEntry := false
@@ -154,11 +188,17 @@ func strictMaskedPathMatchesMock(ctx context.Context, input *req, live destinati
 		k.liveRawPath = input.url.EscapedPath()
 	}
 
-	pathSegDiffs, pathSameShape := countMaskedPathSegmentDiffs(recPath, livePath, n.url)
+	pathSegDiffs, pathSameShape, diffRecSeg := countMaskedPathSegmentDiffs(recPath, livePath, n.url)
 	if !pathSameShape || pathSegDiffs > 1 {
 		return false
 	}
 	if pathSegDiffs == 1 {
+		// When Mock.Noise lists exact masked values, a differing clear-text
+		// path segment (e.g. a customer ID) must never be excused as masked
+		// unless the recorded segment itself matches a noise mask.
+		if len(m.Noise) > 0 && (k.values == nil || !k.values.IsNoisyWithin(diffRecSeg)) {
+			return false
+		}
 		// One path segment differs -> query must match strictly.
 		if len(k.queryDiffs(recQuery, liveQuery)) > 0 {
 			return false
@@ -166,7 +206,11 @@ func strictMaskedPathMatchesMock(ctx context.Context, input *req, live destinati
 	} else {
 		// Path matched strictly -> require exactly one differing query value
 		// (same key set, same arity, no missing or extra query keys).
-		if !exactlyOneQueryValueDiffers(recQuery, liveQuery) {
+		diffRecQVal, oneQDiff := exactlyOneQueryValueDiffers(recQuery, liveQuery)
+		if !oneQDiff {
+			return false
+		}
+		if len(m.Noise) > 0 && (k.values == nil || !k.values.IsNoisyWithin(diffRecQVal)) {
 			return false
 		}
 	}
@@ -179,22 +223,24 @@ func strictMaskedPathMatchesMock(ctx context.Context, input *req, live destinati
 	return len(k.clockDiffs(ctx, input, m)) == 0
 }
 
-func countMaskedPathSegmentDiffs(recPath, livePath string, urlNoise []*regexp.Regexp) (int, bool) {
+func countMaskedPathSegmentDiffs(recPath, livePath string, urlNoise []*regexp.Regexp) (int, bool, string) {
 	rSegs := splitCleanPathSegments(maskURLNoise(recPath, urlNoise))
 	lSegs := splitCleanPathSegments(maskURLNoise(livePath, urlNoise))
 	if len(rSegs) != len(lSegs) {
-		return 0, false
+		return 0, false, ""
 	}
 	diffs := 0
+	diffRecSeg := ""
 	for i := range rSegs {
 		if rSegs[i] != lSegs[i] {
 			diffs++
+			diffRecSeg = rSegs[i]
 			if diffs > 1 {
-				return diffs, true
+				return diffs, true, ""
 			}
 		}
 	}
-	return diffs, true
+	return diffs, true, diffRecSeg
 }
 
 func splitCleanPathSegments(p string) []string {
@@ -205,28 +251,30 @@ func splitCleanPathSegments(p string) []string {
 	return strings.Split(trimmed, "/")
 }
 
-func exactlyOneQueryValueDiffers(recQ, liveQ url.Values) bool {
+func exactlyOneQueryValueDiffers(recQ, liveQ url.Values) (string, bool) {
 	if len(recQ) != len(liveQ) {
-		return false
+		return "", false
 	}
 	diffs := 0
+	diffRecVal := ""
 	for k, rv := range recQ {
 		lv, ok := liveQ[k]
 		if !ok || len(rv) != len(lv) {
-			return false
+			return "", false
 		}
 		if sameMembers(rv, lv) {
 			continue
 		}
 		if len(rv) != 1 {
-			return false
+			return "", false
 		}
 		diffs++
+		diffRecVal = rv[0]
 		if diffs > 1 {
-			return false
+			return "", false
 		}
 	}
-	return diffs == 1
+	return diffRecVal, diffs == 1
 }
 
 func (h *HTTP) strictServeMaskedPathFits(ctx context.Context, input *req, live destination, fits []*models.Mock, own func(*models.Mock) bool, mockDb integrations.MockMemDb, n strictNoise, statefulMocks bool) (served *models.Mock, answered *answeredSequence, retry bool, err error) {

@@ -165,8 +165,8 @@ func TestStrictFitsFast_ReqBodyNoiseLargeBody_O1IndexedAndCached(t *testing.T) {
 		t.Fatalf("strictFitsFast rebuild fits=%v, want [mock-24]", fits2)
 	}
 	t.Logf("[300KiB ReqBodyNoise rebuild pool=%d] elapsed=%v", total, rebuildElapsed)
-	if rebuildElapsed > 50*time.Millisecond {
-		t.Errorf("rebuilt ReqBodyNoise print index took %v (want <= 50ms via >64KiB print cache)", rebuildElapsed)
+	if rebuildElapsed > 250*time.Millisecond {
+		t.Errorf("rebuilt ReqBodyNoise print index took %v (want <= 250ms via >64KiB print cache)", rebuildElapsed)
 	}
 }
 

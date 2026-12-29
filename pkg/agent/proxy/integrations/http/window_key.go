@@ -757,7 +757,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if len(m.Spec.Clocks) > 0 || pathHasClockOrDateHint(path) || strings.Contains(rawQuery, ":") || strings.Contains(rawQuery, "-") {
 		flags |= httpCohortHasClock
 	}
-	if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) || m.Spec.HTTPReq.BodyUndecoded {
+	if httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || mockHasRedactedURLSlot(m) || mockMayHaveMaskedURL(m) || hasVariables(m) || m.Spec.HTTPReq.BodyUndecoded {
 		flags |= httpCohortHasNoiseOrRedacted
 	}
 	if isHTTPDataFreeResp(m) || isHTTPExtraTrivialAckForMeta(m) || mockHasOutsideLoginHeader(m) || (len(m.Spec.HTTPReq.Body) > 0 && bodyHasLoginOrSTSContextFast(m.Spec.HTTPReq.Body)) {
@@ -1793,7 +1793,7 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 	if m.Spec.Metadata["type"] == "config" {
 		return nil, true, 0
 	}
-	if hasVariables(m) || learnsURL(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || pathHasRedactedSegment(m) {
+	if hasVariables(m) || learnsURLPath(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || pathHasRedactedSegment(m) {
 		return nil, true, 0
 	}
 	method, path, ok := indexedRequest(m)

@@ -318,7 +318,7 @@ func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *r
 						entry = built
 					}
 				}
-				if entry != nil {
+				if entry != nil && entry.gen == gen {
 					if !entry.hasAny {
 						return nil
 					}

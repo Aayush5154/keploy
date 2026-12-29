@@ -75,7 +75,7 @@ func TestHTTP_R8d_Q17_AllDoors_RandomFastEqualsFull(t *testing.T) {
 		pause1 := base.Add(45 * time.Second)
 		scGetMarked := makeR5ProdMock(
 			"sc-get-marked", http.MethodGet,
-			fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=deadbeef01020304", recHost, mkUID("71000090", 1), recDay), "", "",
+			fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%s", recHost, mkUID("71000090", 1), recDay, mkUID("aaaaaaaa", 1)), "", "",
 			`{"door":"get","marked":true}`,
 			pause1.Add(1*time.Millisecond), false,
 		)
@@ -85,7 +85,7 @@ func TestHTTP_R8d_Q17_AllDoors_RandomFastEqualsFull(t *testing.T) {
 			uid := mkUID("71000001", i)
 			addOut(makeR5ProdMock(
 				fmt.Sprintf("sc-get-%03d", i), http.MethodGet,
-				fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%016x", recHost, uid, recDay, i), "", "",
+				fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s", recHost, uid, recDay), "", "",
 				fmt.Sprintf(`{"door":"get","id":%q}`, uid),
 				pause1.Add(time.Duration(i+1)*2*time.Millisecond), false,
 			))
@@ -200,10 +200,10 @@ func TestHTTP_R8d_Q17_AllDoors_RandomFastEqualsFull(t *testing.T) {
 		g2 := 1 + rng.Intn(poolSize)
 		calls := []q17Call{
 			// Recorded scalar GET (exact + moved date + masked + never-recorded).
-			{label: "sc_get_exact", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%016x", recHost, mkUID("71000001", g1), recDay, g1)},
-			{label: "sc_get_moved_date", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%016x", recHost, mkUID("71000001", g2), liveDay, g2)},
-			{label: "sc_get_marked", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=cafebabe05060708", recHost, mkUID("71000090", 1), recDay)},
-			{label: "sc_get_never_rec", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%016x", recHost, mkUID("99000001", 1), liveDay, 1)},
+			{label: "sc_get_exact", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s", recHost, mkUID("71000001", g1), recDay)},
+			{label: "sc_get_moved_date", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s", recHost, mkUID("71000001", g2), liveDay)},
+			{label: "sc_get_marked", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%s", recHost, mkUID("71000090", 1), recDay, mkUID("bbbbbbbb", 2))},
+			{label: "sc_get_never_rec", method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s", recHost, mkUID("99000001", 1), liveDay)},
 
 			// Scalar POST lookup: recorded, new pod name, moved date, never-recorded.
 			{label: "sc_lkp_exact", method: http.MethodPost, url: recHost + "/v1/q17/profile/lookup", body: fmt.Sprintf(`{"customer_id":%q,"pod":%q,"day":%q}`, mkUID("72000001", 1+rng.Intn(poolSize)), recPod, recDay)},
@@ -247,7 +247,7 @@ func TestHTTP_R8d_Q17_AllDoors_RandomFastEqualsFull(t *testing.T) {
 			idx := 1 + rng.Intn(poolSize)
 			switch rng.Intn(5) {
 			case 0:
-				calls = append(calls, q17Call{label: fmt.Sprintf("rnd_get_%d", k), method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s&nonce=%016x", recHost, mkUID("71000001", idx), recDay, idx)})
+				calls = append(calls, q17Call{label: fmt.Sprintf("rnd_get_%d", k), method: http.MethodGet, url: fmt.Sprintf("%s/v1/q17/item?id=%s&day=%s", recHost, mkUID("71000001", idx), recDay)})
 			case 1:
 				pod := recPod
 				if rng.Intn(2) == 0 {
@@ -327,7 +327,18 @@ func TestHTTP_R8d_Q17_AllDoors_RandomFastEqualsFull(t *testing.T) {
 				uOn := usedSet(mmOn, namesOn)
 				uOff := usedSet(mmOff, namesOff)
 				if len(uOn) != len(uOff) {
-					t.Fatalf("%s used-set size mismatch: ON=%d OFF=%d", subName, len(uOn), len(uOff))
+					var onlyOn, onlyOff []string
+					for k := range uOn {
+						if !uOff[k] {
+							onlyOn = append(onlyOn, k)
+						}
+					}
+					for k := range uOff {
+						if !uOn[k] {
+							onlyOff = append(onlyOff, k)
+						}
+					}
+					t.Fatalf("%s used-set size mismatch: ON=%d OFF=%d onlyOn=%v onlyOff=%v", subName, len(uOn), len(uOff), onlyOn, onlyOff)
 				}
 				for k := range uOn {
 					if !uOff[k] {

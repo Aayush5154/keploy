@@ -1335,10 +1335,10 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 			}
 			return dec.Mock, false, true
 		case integrations.OutsidePauseRefuse:
-			if !inGap && !isReadOnlyHTTPInput(input) && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
+			if !inGap && !isReadOnlyOrLookupHTTPInput(input) && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
 				return nil, false, false
 			}
-			if isReadOnlyHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
 				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
 					if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, fittingOrdered, servedTracker, oneLoginTr, claims, dryCheck); fb != nil {
 						return fb, false, true
@@ -1862,6 +1862,13 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 			if !inGap && dec.Reason == integrations.OutsidePauseRefuseAllUsed && !outsideWriteDiffsHaveAppMinted(combinedDiffs) {
 				return nil, false
 			}
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
+					if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, fittingOrdered, servedTracker, oneLoginTr, claims, false); fb != nil {
+						return []*models.Mock{fb}, false
+					}
+				}
+			}
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return nil, true
 
@@ -1951,7 +1958,7 @@ func (h *HTTP) shouldEnforceHTTPOutsidePauseInStrict(
 			if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
 				for _, pm := range pool {
 					if pm != nil && (own == nil || !own(pm)) && !integrations.OwnedByOpenTest(mockDb, pm) &&
-						(len(pm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(pm.Noise)) {
+						(len(pm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(pm)) {
 						return true
 					}
 				}
@@ -2161,7 +2168,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	if !isNarrowOutsideHTTPWrite(input) && len(fits) == 0 {
 		hasMarkedRouteCand := false
 		for _, rc := range routeCands {
-			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(rc.Noise)) {
+			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(rc)) {
 				hasMarkedRouteCand = true
 				break
 			}
@@ -2235,7 +2242,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 			}
 		}
-		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m))
 		if isAllMarked {
 			for _, wd := range wDiffs {
 				if !wd.MarkedOrMasked {
@@ -2460,7 +2467,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
 							continue
 						}
-						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpMockHasRequestNoise(sm) {
 							continue
 						}
 						if !hasSched {
@@ -2517,7 +2524,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
 							continue
 						}
-						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpMockHasRequestNoise(sm) {
 							continue
 						}
 						if !hasSched {
@@ -3084,6 +3091,11 @@ func (h *HTTP) matchGiantOutsidePause(
 					continue
 				}
 				return act, sv, nc, nil
+			}
+			if isReadOnlyOrLookupHTTPInput(input) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) && lastFitMock != nil {
+				if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); !exactInSet {
+					return integrations.OutsidePauseServe, h.renderOutsidePickedMock(input, lastFitMock), false, nil
+				}
 			}
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return integrations.OutsidePauseRefuse, nil, false, nil
@@ -4650,7 +4662,7 @@ func (h *HTTP) pickHTTPOutsideChangedReadFallback(
 		}
 		if picked == nil {
 			for i := len(eligible) - 1; i >= 0; i-- {
-				if httpOutsideMockRepeatableInStore(mockDb, eligible[i], nil) {
+				if isReadOnlyOrLookupHTTPInput(input) || httpOutsideMockRepeatableInStore(mockDb, eligible[i], nil) {
 					picked = eligible[i]
 					break
 				}

@@ -12,6 +12,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -317,16 +318,32 @@ func isColdCachePersonCollectionSegment(seg string) bool {
 	}
 }
 
+func coldCacheNoiseTouchesIdentityHeader(noise []string) bool {
+	for _, raw := range noise {
+		lk := strings.ToLower(strings.TrimSpace(raw))
+		if strings.HasPrefix(lk, "header.") {
+			if isColdCacheIdentityHeader(strings.TrimPrefix(lk, "header.")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func coldCacheCandidateAllowed(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
-	if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || len(m.Noise) > 0 {
+	if hasVariables(m) || models.IsMessageDelivery(m) || isOpenAtStop(m) || isExpectContinueRefused(m) || mockMadeWithPIIMasking(m) || httpMockHasRequestNoise(m) || coldCacheNoiseTouchesIdentityHeader(m.Noise) {
 		return false
 	}
 	if m.Spec.HTTPReq != nil {
+		var nc *util.NoiseChecker
+		if len(m.Noise) > 0 {
+			nc = util.NewNoiseChecker(m.Noise)
+		}
 		for hk, hv := range m.Spec.HTTPReq.Header {
-			if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || authid.IsMasked(hv)) {
+			if isColdCacheIdentityHeader(hk) && (strings.Contains(hv, "[REDACTED]") || authid.IsMasked(hv) || (nc != nil && nc.IsNoisyWithin(hv))) {
 				return false
 			}
 		}
@@ -689,7 +706,7 @@ func isExactLiteralRecording(m *models.Mock) bool {
 	r := m.Spec.HTTPReq
 	if mockMayHaveMaskedURL(m) || pathHasRedactedSegment(m) ||
 		strings.Contains(r.URL, "[REDACTED]") || strings.Contains(r.Body, "[REDACTED]") ||
-		learnsURL(m) || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+		learnsURL(m) || httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 {
 		return false
 	}
 	return true

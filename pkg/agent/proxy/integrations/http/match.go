@@ -2394,7 +2394,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					if !integrations.OwnedByOpenTest(mockDb, m) &&
 						integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 						(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
-						(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise)) {
+						(len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m)) {
 						kept = append(kept, m)
 					}
 				}
@@ -9750,7 +9750,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		!integrations.RefusesAnswer(origDb, matchedMock) &&
 		integrations.IsOutsideEveryTestRecording(origDb, matchedMock) &&
 		(isReadOnlyOrLookupHTTPMock(matchedMock) || isHTTPDataFreeResp(matchedMock)) &&
-		(len(matchedMock.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(matchedMock.Noise))
+		(len(matchedMock.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(matchedMock))
 
 	if isSessionOrConnection {
 		hasNewNoise := hasNewNoiseTop
@@ -11574,7 +11574,7 @@ func (h *HTTP) tryFastExactOutsideBucket(
 		if m == nil || m.Spec.HTTPReq == nil || !hasHTTPResponseOrSpilled(m) {
 			return false, false
 		}
-		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
+		if httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
 			hasVariables(m) || mockHasOutsideLoginHeader(m) || mockHasRedactedURLSlot(m) ||
 			integrations.AbsentVerdictFor(mockDb, m) != nil ||
 			integrations.BorrowedByChangedCall(mockDb, m.Name, dynamicval.VerdictUnclear) {
@@ -12416,7 +12416,7 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		if string(m.Spec.HTTPReq.Method) != input.method {
 			continue
 		}
-		if fastProtectedSkip && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 {
+		if fastProtectedSkip && !httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 && len(m.Spec.Clocks) == 0 {
 			if diffKey, differed := plainFlatJSONFirstDiffKey(recordedBody(m.Spec.HTTPReq), input.body); differed && diffKey != "" && isOutsideWriteRoutingBodyKey("body."+diffKey) {
 				continue
 			}
@@ -13494,7 +13494,7 @@ func httpSchemaMatchedAllUnmarked(mocks []*models.Mock) bool {
 		if m == nil {
 			continue
 		}
-		if len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise) || hasVariables(m) {
+		if len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m) || hasVariables(m) {
 			return false
 		}
 	}

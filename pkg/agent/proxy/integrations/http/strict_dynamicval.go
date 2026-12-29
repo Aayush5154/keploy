@@ -2279,7 +2279,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				isMarkedRepCM := !integrations.OwnedByOpenTest(mockDb, cm) &&
 					integrations.IsOutsideEveryTestRecording(mockDb, cm) &&
 					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, cm)) &&
-					(len(cm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(cm.Noise))
+					(len(cm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(cm))
 				if !isBucketRepeatableRead(ctx) && !isMarkedRepCM && dynIx != nil && dynIx.isConsumed(cm) {
 					continue
 				}
@@ -2672,13 +2672,6 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					if claimedELB == nil && sourceELB != nil {
 						claimedELB = sourceELB
 					}
-					if !testDisableLargeBodyFastPaths.Load() && m.TestModeInfo.Concurrent && sourceELB != nil && isOwn && cand.equalLeaves > 0 && cand.diffCount <= 1 &&
-						!cand.equalClockDateWrongDist && (!cand.hasTimeDiff || cand.allTimeDiffsExactTZ) && cand.workloadClaimDiffs == 0 &&
-						canUnbeatableStopCore(m, isOwn, cursorUnserved, cand.diffCount, sourceELB, true) {
-						if cand.equalLeaves > bestConcurrentEq {
-							bestConcurrentEq = cand.equalLeaves
-						}
-					}
 					return false, nil
 				}
 				wordTemplateOK := false
@@ -2791,11 +2784,17 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			// Concurrent recordings of the same test still tie-break by ViewIndex
 			// among equal-leaf ties, so keep scanning proposals at the same
 			// nonDateEqualLeaves count, but stop before evaluating strictly
-			// lower-equal-leaf (e.g. 0-leaf filler) proposals.
+			// lower-equal-leaf (e.g. 0-leaf filler) proposals. Gate out
+			// datedShortNum, time diffs, and pre-window mocks so a later mock
+			// winning on inWin or datedShortNumDist is never cut off.
 			if !testDisableLargeBodyFastPaths.Load() && m.TestModeInfo.Concurrent && sourceELB != nil && isOwn && cand.equalLeaves > 0 && cand.diffCount <= 1 &&
+				!cand.hasDatedShortNum && !cand.hasTimeDiff &&
 				canUnbeatableStopCore(m, isOwn, cursorUnserved, cand.diffCount, sourceELB, true) {
-				if cand.equalLeaves > bestConcurrentEq {
-					bestConcurrentEq = cand.equalLeaves
+				winStart, winEnd, hasWin := httpActiveRecordedWindow(mockDb)
+				if !hasWin || httpMockInRecordedWindow(m, winStart, winEnd) {
+					if cand.equalLeaves > bestConcurrentEq {
+						bestConcurrentEq = cand.equalLeaves
+					}
 				}
 			}
 			return false, nil
@@ -2830,7 +2829,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				isMarkedRepM := !integrations.OwnedByOpenTest(mockDb, m) &&
 					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
-					(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+					(len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m))
 				if !isBucketRepeatableRead(ctx) && !isMarkedRepM && dynIx != nil && dynIx.isConsumed(m) {
 					return false
 				}
@@ -3150,7 +3149,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				isMarkedRepM2 := !integrations.OwnedByOpenTest(mockDb, m) &&
 					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
-					(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+					(len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m))
 				if !isBucketRepeatableRead(ctx) && !isMarkedRepM2 && dynIx != nil && dynIx.isConsumed(m) {
 					continue
 				}
@@ -4018,7 +4017,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				hasOwnFit = true
 				break
 			}
-			if (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise)) &&
+			if (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m)) &&
 				integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 				(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) {
 				markedOutsideFits = append(markedOutsideFits, m)
@@ -4185,7 +4184,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			!integrations.OwnedByOpenTest(mockDb, chosenRef) &&
 			integrations.IsOutsideEveryTestRecording(mockDb, chosenRef) &&
 			(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, chosenRef)) &&
-			(len(chosenRef.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(chosenRef.Noise))
+			(len(chosenRef.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(chosenRef))
 		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks && !isMarkedOutsideRepeatable, n.url, member)
 	}
 	if answered != nil {

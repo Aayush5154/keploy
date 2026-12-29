@@ -580,7 +580,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 				first.TestModeInfo.Lifetime == models.LifetimeSession &&
 				(first.TestModeInfo.Consume == models.ConsumeReuse || first.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
 				!models.IsMessageDelivery(first) &&
-				len(first.Noise) == 0 && len(first.Spec.ReqBodyNoise) == 0 && len(first.Spec.Clocks) == 0 &&
+				!httpMockHasRequestNoise(first) && len(first.Spec.ReqBodyNoise) == 0 && len(first.Spec.Clocks) == 0 &&
 				!hasVariables(first) && !mockHasOutsideLoginHeader(first) && !mockHasRedactedURLSlot(first) &&
 				(first.Spec.Metadata[models.BootEpochMetadataKey] == "" || first.Spec.Metadata[models.BootEpochMetadataKey] == "0") &&
 				!pathHasRedactedSegment(first) && !mockMayHaveMaskedURL(first) &&
@@ -592,7 +592,7 @@ func (h *HTTP) tryUniformExactOutsideSession(
 				for _, m := range bucket[1:] {
 					if m.Name == "" || m.TestModeInfo.Lifetime != models.LifetimeSession ||
 						m.TestModeInfo.Consume != first.TestModeInfo.Consume || models.IsMessageDelivery(m) ||
-						len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
+						httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 ||
 						hasVariables(m) || mockHasOutsideLoginHeader(m) || mockHasRedactedURLSlot(m) ||
 						(m.Spec.Metadata[models.BootEpochMetadataKey] != "" && m.Spec.Metadata[models.BootEpochMetadataKey] != "0") ||
 						pathHasRedactedSegment(m) || mockMayHaveMaskedURL(m) ||
@@ -893,7 +893,7 @@ func (h *HTTP) tryFastKeyedExactEarlyStop(
 				return true
 			}
 			sawAnyLive = true
-			if len(mk.Noise) > 0 || len(mk.Spec.ReqBodyNoise) > 0 || len(mk.Spec.Clocks) > 0 ||
+			if httpMockHasRequestNoise(mk) || len(mk.Spec.ReqBodyNoise) > 0 || len(mk.Spec.Clocks) > 0 ||
 				hasVariables(mk) || mockHasOutsideLoginHeader(mk) || mockHasRedactedURLSlot(mk) ||
 				pathHasRedactedSegment(mk) || mockMayHaveMaskedURL(mk) ||
 				integrations.AbsentVerdictFor(mockDb, mk) != nil ||

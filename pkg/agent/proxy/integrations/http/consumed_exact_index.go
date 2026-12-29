@@ -1356,7 +1356,7 @@ func recordedBodyNoisePrint(m *models.Mock, n strictNoise) (uint64, bool) {
 		return 0, false
 	}
 	r := m.Spec.HTTPReq
-	if r.BodyUndecoded || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) || len(m.Noise) > 0 {
+	if r.BodyUndecoded || len(m.Spec.ReqBodyNoise) > 0 || bodyClock(m.Spec.Clocks) || httpMockHasRequestNoise(m) {
 		return 0, false
 	}
 	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || isMultipartMediaType(mt) {
@@ -1381,7 +1381,7 @@ func buildQueryBucket(entries []*models.Mock, exact []int, urlNoise []*regexp.Re
 			continue
 		}
 		r := m.Spec.HTTPReq
-		if r.BodyUndecoded || len(r.Body) > 0 || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 {
+		if r.BodyUndecoded || len(r.Body) > 0 || httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 {
 			qb.rest = append(qb.rest, p)
 			continue
 		}

@@ -2100,7 +2100,7 @@ func strictFitsFast(ctx context.Context, input *req, live destination, pool []*m
 			var rOK bool
 			if userMask == nil {
 				rSum, rOK = recordedPlainPrint(m)
-				if !rOK {
+				if !rOK && !testDisableLargeBodyFastPaths.Load() {
 					if mMask, mSum, mOK := recordedStrictMaskedPrint(m); mOK {
 						if mMask == nil {
 							rSum, rOK = mSum, true
@@ -2258,6 +2258,25 @@ func learnsURL(m *models.Mock) bool {
 	}
 	for k := range clocksOf(m) {
 		if strings.HasPrefix(k, "url") {
+			return true
+		}
+	}
+	return pathHasRedactedSegment(m)
+}
+
+// learnsURLPath reports whether m has URL-path-level learned noise or clocks
+// (excluding query-only "url.query.*" keys that leave the HTTP path static).
+func learnsURLPath(m *models.Mock) bool {
+	isPathURLKey := func(k string) bool {
+		return strings.HasPrefix(k, "url") && !strings.HasPrefix(k, "url.query.") && k != "url.query"
+	}
+	for k := range m.Spec.ReqBodyNoise {
+		if isPathURLKey(k) {
+			return true
+		}
+	}
+	for k := range clocksOf(m) {
+		if isPathURLKey(k) {
 			return true
 		}
 	}

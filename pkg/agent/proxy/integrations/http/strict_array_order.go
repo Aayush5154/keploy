@@ -108,9 +108,6 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 			return recordedBefore(active[i], active[j])
 		})
 	}
-	if activeField == "" {
-		activeField = "body"
-	}
 	return active, activeField, true, nil
 }
 

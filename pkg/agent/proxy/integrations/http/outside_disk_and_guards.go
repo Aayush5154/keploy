@@ -409,7 +409,7 @@ func allowHTTPChangedDiffInPhase(
 	if isHTTPBeforeFirstTest(mockDb) && !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) &&
 		!isHTTPDataFreeWrite(input, m) &&
 		!allDiffsMarkedAsNoise(diffs, candMarks) &&
-		!(cand.allTimeDiffs || cand.exactTZTimeDiffs) &&
+		!cand.allTimeDiffs && !cand.exactTZTimeDiffs &&
 		len(m.Spec.Correlations) == 0 &&
 		responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
 		return false

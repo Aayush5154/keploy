@@ -1275,7 +1275,7 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 		if isGenericUnsafeFieldName(fieldName) || dynamicval.IsMeasuredEqualValue(fieldName, t) {
 			return "<dyn>", true
 		}
-		if isPlainNumericWord(t) || isLikelyRandomJSONStaticToken(t) {
+		if isPlainNumericWord(t) || isLikelyRandomJSONStaticToken(t) || dynamicval.IsWrappedOrBareStructuredID(t) {
 			return "", false
 		}
 		if len(t) > 64 {

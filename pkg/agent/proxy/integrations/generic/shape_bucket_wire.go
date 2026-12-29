@@ -788,6 +788,12 @@ func tryGenericShapeBucketOutsideWrite(
 			eligible, isGloballySpent,
 		)
 	}
+	refuseOrMarkedWrite := func() (bool, *models.Mock, bool, []genericDynamicBinding) {
+		if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+			return true, wonM, false, bindsM
+		}
+		return true, nil, true, nil
+	}
 	tag := "ow:" + scopeTag + ":" + extraTag
 	viewTag := formatGenericShapeBucketViewTag(tag, false, pool, spentBg)
 	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, nil, pool, spentBg)
@@ -881,7 +887,7 @@ func tryGenericShapeBucketOutsideWrite(
 					// index proves zero recordings exist within +-402 days of
 					// liveDay (e.g. 2019 against 2026 recordings), refuse O(log N).
 					if hits, complete := idx.ProbeDateDayRangeComplete(p, pd.DayEpoch-402, pd.DayEpoch+402); complete && len(hits) == 0 {
-						return true, nil, true, nil
+						return refuseOrMarkedWrite()
 					}
 				}
 			}
@@ -940,7 +946,7 @@ func tryGenericShapeBucketOutsideWrite(
 				}
 			}
 			if allBadDate {
-				return true, nil, true, nil
+				return refuseOrMarkedWrite()
 			}
 		}
 		if !bigShape && idx.AllAnswersHaveData {
@@ -1058,7 +1064,7 @@ func tryGenericShapeBucketOutsideWrite(
 					}
 				}
 				if bigShape || sawRef {
-					return true, nil, true, nil
+					return refuseOrMarkedWrite()
 				}
 				return false, nil, false, nil
 			} else if !sawRef && len(resAll.Candidates) > 0 {
@@ -1066,17 +1072,17 @@ func tryGenericShapeBucketOutsideWrite(
 					return true, cand3, false, binds3
 				}
 				if bigShape {
-					return true, nil, true, nil
+					return refuseOrMarkedWrite()
 				}
 				return false, nil, false, nil
 			} else {
 				if bigShape || sawRef {
-					return true, nil, true, nil
+					return refuseOrMarkedWrite()
 				}
 				return false, nil, false, nil
 			}
 		} else {
-			return true, nil, true, nil
+			return refuseOrMarkedWrite()
 		}
 	}
 
@@ -1230,7 +1236,7 @@ func tryGenericShapeBucketOutsideWrite(
 							}
 							if enforceBareReceiptAdmit || isLockShape {
 								if !baseOpts.IndexIncomplete && !sameCrossZoneClock(qualField, recSl.Value, liveSl.Value, slotOpts) {
-									return true, nil, true, nil
+									return refuseOrMarkedWrite()
 								}
 							} else {
 								continue
@@ -1238,7 +1244,7 @@ func tryGenericShapeBucketOutsideWrite(
 						}
 						verdict, _, _ := dynamicval.MatchFieldValueVerdict(qualField, recSl.Value, liveSl.Value, slotOpts)
 						if verdict == dynamicval.VerdictDifferent {
-							return true, nil, true, nil
+							return refuseOrMarkedWrite()
 						}
 					}
 				}
@@ -1455,12 +1461,16 @@ func matchGenericMarkedWrites(
 	if len(marked) == 0 || (ctx != nil && ctx.Err() != nil) {
 		return nil, nil
 	}
-	evalEntry := func(e sharedMarkedReadEntry) (*models.Mock, []genericDynamicBinding) {
+	isLockShape := isGenericOrTDSLockShape(liveRaw)
+	evalEntry := func(e sharedMarkedReadEntry, reuseBare bool) (*models.Mock, []genericDynamicBinding) {
 		cand := e.mock
-		if cand == nil || isRefusedMock(refused, cand) || isGloballySpent(cand) || !eligible(cand) {
+		if cand == nil || isRefusedMock(refused, cand) || (!reuseBare && isGloballySpent(cand)) || !eligible(cand) {
 			return nil, nil
 		}
 		candIsBare := genericMockIsBareReceipt(cand)
+		if reuseBare && (!candIsBare || (!isLockShape && !genericReleasedWouldAnswer(cand, reqBuff))) {
+			return nil, nil
+		}
 		// Never borrow a noise-marked data-bearing echo write (e.g. wrote-<rec-uuid>)
 		// for a never-recorded live UUID when unmarked recordings of the same shape
 		// refuse unknown UUIDs (gap, or open test after its own writes were served).
@@ -1470,16 +1480,25 @@ func matchGenericMarkedWrites(
 			(!inOpenTest || genericOpenTestAnsweredOwnShape(mockDb, live.ShapeKey)) {
 			return nil, nil
 		}
-		if e.nc != nil && sentReq.isRecorded(cand.Spec.GenericRequests, e.nc, false) {
+		claimOrReuse := func() bool {
 			if ctx != nil && ctx.Err() != nil {
-				return nil, nil
+				return false
 			}
 			sc := genericShapeBucketStoreClaimOf(ctx)
-			if sc != nil && sc.claim != nil {
+			if sc == nil {
+				return true
+			}
+			if !reuseBare && sc.claim != nil {
 				if !sc.claim(cand) {
-					return nil, nil
+					return false
 				}
-				sc.claimed = cand
+			}
+			sc.claimed = cand
+			return true
+		}
+		if e.nc != nil && sentReq.isRecorded(cand.Spec.GenericRequests, e.nc, false) {
+			if !claimOrReuse() {
+				return nil, nil
 			}
 			return cand, nil
 		}
@@ -1502,21 +1521,22 @@ func matchGenericMarkedWrites(
 		if !fits {
 			return nil, nil
 		}
-		if ctx != nil && ctx.Err() != nil {
+		if !claimOrReuse() {
 			return nil, nil
-		}
-		sc := genericShapeBucketStoreClaimOf(ctx)
-		if sc != nil && sc.claim != nil {
-			if !sc.claim(cand) {
-				return nil, nil
-			}
-			sc.claimed = cand
 		}
 		return cand, mres.bindings
 	}
 	if len(marked) <= genericShapeBucketBigShapeThreshold {
 		for _, e := range marked {
-			if won, binds := evalEntry(e); won != nil {
+			if won, binds := evalEntry(e, false); won != nil {
+				return won, binds
+			}
+		}
+		// Match outside_pause_guard.go: once all fitting bare-receipt marked
+		// writes are spent, reuse the last fitting bare-receipt recording in
+		// reverse recorded order.
+		for i := len(marked) - 1; i >= 0; i-- {
+			if won, binds := evalEntry(marked[i], true); won != nil {
 				return won, binds
 			}
 		}
@@ -1528,8 +1548,6 @@ func matchGenericMarkedWrites(
 			entryByMock[e.mock] = e
 		}
 	}
-	var wonMock *models.Mock
-	var wonBinds []genericDynamicBinding
 	nowAt := baseOpts.Now
 	if nowAt.IsZero() {
 		nowAt = integrations.AppClockNow(mockDb, time.Now())
@@ -1539,35 +1557,54 @@ func matchGenericMarkedWrites(
 		appZone = integrations.AppZoneOf(ctx)
 	}
 	var zeroKey [32]byte
-	viewTag := "mw:" + live.ShapeKey + "|" + strconv.Itoa(len(marked))
-	stream := func(sCtx context.Context, visit func(m *models.Mock) bool) error {
-		for i, e := range marked {
-			if i&63 == 0 && sCtx != nil && sCtx.Err() != nil {
-				return sCtx.Err()
-			}
-			if e.mock != nil && !visit(e.mock) {
+	runBatched := func(tagPrefix string, reuseBare bool) (*models.Mock, []genericDynamicBinding) {
+		var wonMock *models.Mock
+		var wonBinds []genericDynamicBinding
+		viewTag := tagPrefix + live.ShapeKey + "|" + strconv.Itoa(len(marked))
+		stream := func(sCtx context.Context, visit func(m *models.Mock) bool) error {
+			if reuseBare {
+				for i := len(marked) - 1; i >= 0; i-- {
+					if i&63 == 0 && sCtx != nil && sCtx.Err() != nil {
+						return sCtx.Err()
+					}
+					if marked[i].mock != nil && !visit(marked[i].mock) {
+						return nil
+					}
+				}
 				return nil
 			}
+			for i, e := range marked {
+				if i&63 == 0 && sCtx != nil && sCtx.Err() != nil {
+					return sCtx.Err()
+				}
+				if e.mock != nil && !visit(e.mock) {
+					return nil
+				}
+			}
+			return nil
 		}
-		return nil
-	}
-	match := func(m *models.Mock) bool {
-		if wonMock != nil {
-			return true
-		}
-		if e, ok := entryByMock[m]; ok {
-			if w, b := evalEntry(e); w != nil {
-				wonMock = w
-				wonBinds = b
+		match := func(m *models.Mock) bool {
+			if wonMock != nil {
 				return true
 			}
+			if e, ok := entryByMock[m]; ok {
+				if w, b := evalEntry(e, reuseBare); w != nil {
+					wonMock = w
+					wonBinds = b
+					return true
+				}
+			}
+			return false
 		}
-		return false
+		_, _ = integrations.RunShapeBucketBatchedFallback(
+			ctx, mockDb, models.GENERIC, tagPrefix+live.ShapeKey, viewTag, zeroKey, nowAt, appZone, nil, stream, match,
+		)
+		return wonMock, wonBinds
 	}
-	_, _ = integrations.RunShapeBucketBatchedFallback(
-		ctx, mockDb, models.GENERIC, "mw:"+live.ShapeKey, viewTag, zeroKey, nowAt, appZone, nil, stream, match,
-	)
-	return wonMock, wonBinds
+	if won, binds := runBatched("mw:", false); won != nil {
+		return won, binds
+	}
+	return runBatched("mwr:", true)
 }
 
 // isGenericOrTDSLockShape reports whether liveRaw targets a distributed lock
@@ -2217,9 +2254,14 @@ func genericOutsideWriteNonClockDateRefused(
 	if qOpts.AppZone == nil && ctx != nil {
 		qOpts.AppZone = integrations.AppZoneOf(ctx)
 	}
+	for _, c := range shapeCands {
+		if c != nil && len(c.Noise) > 0 {
+			return false
+		}
+	}
 	checked := 0
 	for _, c := range shapeCands {
-		if c == nil || len(c.Noise) > 0 {
+		if c == nil {
 			return false
 		}
 		if !genericCandidateDateMismatchesClock(ctx, c, live, qOpts, baseOpts) {

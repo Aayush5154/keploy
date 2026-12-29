@@ -6042,16 +6042,17 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		routeIdx = built
 	}
 
-	// Parity with loadHTTPShapeBucketIndex (idx.NumRecs <= 256): when neither
-	// the outside route index nor the open test's own index exceeds 256
-	// recordings (e.g. overlapping per-test sets with zero outside mocks),
-	// return httpBucketFallback so overlapping non-own per-test recordings
-	// stay visible to the full matcher.
+	// Parity with loadHTTPShapeBucketIndex (idx.NumRecs <= 256): when there are
+	// zero outside recordings on the route and either the open test's own index
+	// is small (<=256) or carries noise-marked own mocks that require the full
+	// matcher's literal-over-noise tie-breaking (e.g. overlapping per-test sets
+	// with mixed body.id / body.text noise), return httpBucketFallback.
 	ownCount := 0
 	if ownIdx != nil {
 		ownCount = len(ownIdx.ownMocks)
 	}
-	if !useGiant && routeIdx.numRecs() == 0 && len(routeIdx.specialNames) == 0 && ownCount <= 256 {
+	if !useGiant && routeIdx.numRecs() == 0 && len(routeIdx.specialNames) == 0 &&
+		(ownCount <= 256 || (ownIdx != nil && len(ownIdx.specialIdxs) > 0 && ownCount <= 1024)) {
 		return httpBucketFallback, nil, ""
 	}
 
@@ -6396,8 +6397,8 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				continue
 			}
 			isReusableRec := routeIdx.isReusable(rIdx)
-			if isMutatingWrite {
-				if !isReusableRec && integrations.IsRecordingUsed(mockDb, &models.Mock{Name: name}) {
+			if isMutatingWrite && !isReusableRec {
+				if integrations.IsRecordingUsed(mockDb, &models.Mock{Name: name}) {
 					if !sawUnspent {
 						advanceTo = i + 1
 					}
@@ -6428,8 +6429,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				continue
 			}
 			if isMutatingWrite && (len(hits) == 1 || len(hits) > httpShapeBucketWindow64) {
+				if isReusableRec && !integrations.OwnedByOpenTest(mockDb, m) {
+					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, ""
+				}
 				if wClaims != nil && !wClaims.tryReserve(name) {
 					spentReordered = append(spentReordered, rIdx)
+					looks--
 					continue
 				}
 				return httpBucketNarrowed, []*models.Mock{m}, name
@@ -6708,6 +6713,22 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 						}
 					}
 					fitSpecials = append(fitSpecials, idx)
+				}
+				if len(fitSpecials) > 1 {
+					var exactNonList []uint32
+					for _, idx := range fitSpecials {
+						pm := ownIdx.ownMocks[idx]
+						if pm != nil && pm.Spec.HTTPReq != nil {
+							if ps, okS := summarizeHTTPArrayBodyCached(strings.TrimSpace(pm.Spec.HTTPReq.Body)); okS && ps.nonListHash == liveSum.nonListHash {
+								exactNonList = append(exactNonList, idx)
+							}
+						}
+					}
+					if len(exactNonList) > 0 {
+						fitSpecials = exactNonList
+					} else if anyLiveUUIDNew && len(fitSpecials) > httpShapeBucketWindow64 {
+						return httpBucketFallback, nil, ""
+					}
 				}
 				if len(fitSpecials) > 0 {
 					if out, narrowed, preRes, decided := tryOwnWithCase2(fitSpecials, false, !anyLiveUUIDNew); decided {

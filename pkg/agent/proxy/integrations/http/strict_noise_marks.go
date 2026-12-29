@@ -291,8 +291,7 @@ func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *r
 		return nil
 	}
 	if base, ok := cacheKeyBase(mockDb); ok {
-		sg, sgOK := integrations.StagingGenerationOf(base, models.HTTP)
-		if gen, genOK := httpStructuralStagingEpoch(base); genOK && (!sgOK || integrations.KeptGeneration(sg)) {
+		if gen, genOK := integrations.StagingGenerationOf(base, models.HTTP); genOK && integrations.KeptGeneration(gen) {
 			slot := callKindNoiseSlot{scopeRev: httpScopedKeepRev(mockDb)}
 			rawHolder, kept := integrations.Keep(base, slot, func() any {
 				return &callKindNoiseHolder{byURL: make(map[string]*callKindNoiseEntry)}
@@ -305,16 +304,15 @@ func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *r
 				holder.mu.Unlock()
 				if entry == nil || entry.gen != gen {
 					all := stagedOf(mockDb)
-					afterGen, afterOK := httpStructuralStagingEpoch(base)
-					afterSG, afterSGOK := integrations.StagingGenerationOf(base, models.HTTP)
-					if afterOK && afterGen == gen && (!afterSGOK || integrations.KeptGeneration(afterSG)) {
+					afterGen, afterOK := integrations.StagingGenerationOf(base, models.HTTP)
+					if afterOK && afterGen == gen && integrations.KeptGeneration(afterGen) {
 						byKind, hasAny := buildCallKindNoiseFromSlice(all, n.url)
 						built := &callKindNoiseEntry{gen: gen, hasAny: hasAny, byKind: byKind}
 						integrations.WhenRestaged(base, slot, func() { holder.clear() })
 						holder.mu.Lock()
 						holder.byURL[uKey] = built
 						holder.mu.Unlock()
-						if again, ok2 := httpStructuralStagingEpoch(base); !ok2 || again != gen {
+						if again, ok2 := integrations.StagingGenerationOf(base, models.HTTP); !ok2 || again != gen {
 							holder.clear()
 						}
 						entry = built

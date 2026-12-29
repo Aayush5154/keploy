@@ -30,15 +30,17 @@ func TestHTTP_List1k_OverlappingPerTestArrayPayload_ExactBodyTextMatch(t *testin
 	baseT := time.Date(2026, 12, 25, 17, 6, 44, 0, time.UTC)
 
 	for _, tc := range []struct {
-		name         string
-		addTags      bool
-		withReqNoise bool
-		withNoise    bool
+		name           string
+		addTags        bool
+		withReqNoise   bool
+		withNoise      bool
+		withMixedText  bool
 	}{
 		{name: "body1k_control", addTags: false, withReqNoise: false, withNoise: true},
 		{name: "list1k_no_noise", addTags: true, withReqNoise: false, withNoise: false},
 		{name: "list1k_req_body_noise", addTags: true, withReqNoise: true, withNoise: false},
 		{name: "list1k_mock_noise_body_id", addTags: true, withReqNoise: false, withNoise: true},
+		{name: "list1k_mixed_body_id_and_text_noise", addTags: true, withReqNoise: false, withNoise: false, withMixedText: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
@@ -75,6 +77,18 @@ func TestHTTP_List1k_OverlappingPerTestArrayPayload_ExactBodyTextMatch(t *testin
 						}
 						if tc.withNoise {
 							m.Noise = []string{"body.id"}
+						}
+						if tc.withMixedText {
+							// Mirror real list1k recording noise distribution:
+							// ~200 mocks carry [body.id, body.text], ~90 carry
+							// [body.id], and ~10 carry no noise marks.
+							if idx%30 == 0 {
+								m.Noise = nil
+							} else if idx%3 == 0 {
+								m.Noise = []string{"body.id"}
+							} else {
+								m.Noise = []string{"body.id", "body.text"}
+							}
 						}
 						if err := disk.Add(m); err != nil {
 							t.Fatal(err)
@@ -159,6 +173,52 @@ func TestHTTP_List1k_OverlappingPerTestArrayPayload_ExactBodyTextMatch(t *testin
 			t.Logf("%s: right=%d other=%d missed=%d firstWrong=%v", tc.name, right, other, missed, firstWrong)
 			if right != 300 || other != 0 || missed != 0 {
 				t.Fatalf("%s: got right=%d other=%d missed=%d (want 300/0/0); firstWrong=%v", tc.name, right, other, missed, firstWrong)
+			}
+		})
+	}
+}
+
+// TestHTTP_List1k_InOrderArrayDoesNotBypassOneDoorRanking verifies that a
+// marked recording carrying an in-order JSON array ("tags":[1,2]) does not
+// bypass strictDynamicValServeModeCore one-door ranking via
+// strictArrayOrderUniqueFits and steal a call whose distinguishing "text"
+// field matches an unmarked recording literally (only differing on "id").
+func TestHTTP_List1k_InOrderArrayDoesNotBypassOneDoorRanking(t *testing.T) {
+	provenswitch.Pin(false)
+	t.Cleanup(provenswitch.Unpin)
+	pad := strings.Repeat("the same words. ", 62)
+	baseT := time.Date(2026, 12, 25, 17, 6, 44, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name string
+		tags string
+	}{
+		{name: "body1k", tags: ""},
+		{name: "list1k", tags: `,"tags":[1,2]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mMarked := makeR5ProdMock("mock-13", http.MethodPost, "http://127.0.0.1:8097/events", "",
+				`{"id":"0dff81b2-e4e8-4662-803e-000000000013","text":"`+pad+`request 9 call 2"`+tc.tags+`}`,
+				`{"value":"314"}`, baseT.Add(13*time.Millisecond), true)
+			mMarked.Spec.ReqBodyNoise = map[string][]string{"body.id": nil, "body.text": nil}
+			mMarked.TestModeInfo.Concurrent = true
+
+			mLiteral := makeR5ProdMock("mock-19", http.MethodPost, "http://127.0.0.1:8097/events", "",
+				`{"id":"0dff81b2-e4e8-4662-803e-000000000019","text":"`+pad+`request 10 call 2"`+tc.tags+`}`,
+				`{"value":"318"}`, baseT.Add(19*time.Millisecond), true)
+			mLiteral.TestModeInfo.Concurrent = true
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SetExactMatching(true)
+			mm.SetMocksWithWindow(nil, nil, baseT.Add(-time.Second), baseT.Add(10*time.Second))
+			mm.ServeExactTest("get-list1k-3", []*models.Mock{mMarked, mLiteral})
+
+			h := httpparser.New(zap.NewNop())
+			liveBody := `{"id":"aaaaaaaa-bbbb-4ccc-8ddd-000000000010","text":"` + pad + `request 10 call 2"` + tc.tags + `}`
+			code, mk, rb := sendR5HTTP(t, h, mm, http.MethodPost, "http://127.0.0.1:8097/events", "", liveBody)
+			if code != http.StatusOK || rb != `{"value":"318"}` {
+				t.Fatalf("%s: want 200 {\"value\":\"318\"} (mock-19), got code=%d mock=%s body=%s", tc.name, code, mk, rb)
 			}
 		})
 	}

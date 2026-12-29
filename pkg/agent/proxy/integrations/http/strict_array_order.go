@@ -74,7 +74,7 @@ func strictArrayOrderUniqueFits(ctx context.Context, input *req, live destinatio
 			continue
 		}
 		field, matched := strictArrayOrderMatchesMock(ctx, input, live, liveDoc, m, n)
-		if !matched {
+		if !matched || field == "" {
 			continue
 		}
 		if own != nil && own(m) {

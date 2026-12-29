@@ -15,7 +15,7 @@ import (
 )
 
 // TestMySQL_R5_B2_GapChangedWriteAAB_NoCrossOwnerTheft reproduces mysql-r4-strict
-// Blocker 2 (INBOX 16:00 #2a): with A ("cpu") and B ("mem") each recorded once in
+// Blocker 2: with A ("cpu") and B ("mem") each recorded once in
 // gap 1 and once in gap 2 (distinct LastInsertIDs), replaying A, A, B in gap 1
 // with changed decimals must serve A1 (101) to call 1, REFUSE call 2 (must NOT
 // steal B1 102), and serve B1 (102) to call 3. Verified for both text and
@@ -102,7 +102,7 @@ func TestMySQL_R5_B2_GapChangedWriteAAB_NoCrossOwnerTheft(t *testing.T) {
 }
 
 // TestMySQL_R5_B3_OpenTestOwnWindowWorkerWriteAnswered reproduces mysql-r4-strict
-// Blocker 3 (INBOX 16:00 #2a): a plain-OK worker write recorded twice inside T1's
+// Blocker 3: a plain-OK worker write recorded twice inside T1's
 // own window [8s, 20s] (no earlier recording) and replayed while T1 is open with
 // a new UUID must be ANSWERED (not refused by rp <= curPause), while recordings
 // lying strictly after T1's window end (pause 1) stay refused.

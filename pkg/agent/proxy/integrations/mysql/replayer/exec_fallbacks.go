@@ -53,6 +53,8 @@ type execFallbacks struct {
 	ownerRank           func(*models.Mock) int
 	strictAllowFallback func(*models.Mock) bool
 	eager               bool
+	giantCap            int
+	nonOwnCount         int
 	list                []execFallback
 
 	window, anyTier, scored *models.Mock
@@ -65,18 +67,31 @@ type execFallbacks struct {
 // reset starts a pass over: the walk's full scan after its first pass.
 func (f *execFallbacks) reset() {
 	f.list = f.list[:0]
+	f.nonOwnCount = 0
 	f.window, f.anyTier, f.scored, f.windowRank, f.maxScore = nil, nil, nil, 0, 0
 	f.windowRead, f.anyTierRead, f.scoredRead = false, false, false
 }
 
 // addDefinitive notes a definitive match the walk gated as it met it.
 func (f *execFallbacks) addDefinitive(mock *models.Mock) {
+	if f.giantCap > 0 && !f.testsOwn(mock) {
+		if f.nonOwnCount >= f.giantCap {
+			return
+		}
+		f.nonOwnCount++
+	}
 	f.list = append(f.list, execFallback{mock: mock, definitive: true})
 }
 
 // add lists a fallback the walk met. Eager, it is gated now and the picks
 // follow at once, as the walk did before it deferred the gate.
 func (f *execFallbacks) add(mock *models.Mock, score int, queryExact bool) {
+	if f.giantCap > 0 && !f.testsOwn(mock) {
+		if f.nonOwnCount >= f.giantCap {
+			return
+		}
+		f.nonOwnCount++
+	}
 	f.list = append(f.list, execFallback{mock: mock, score: score, queryExact: queryExact})
 	if !f.eager {
 		return

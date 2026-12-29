@@ -5,6 +5,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -26,6 +27,279 @@ var ownCommands = integrations.NewOwnIndex(models.MySQL, func(mk *models.Mock) (
 	}
 	return commandType(mk.Spec.MySQLRequests[0].PacketBundle), true
 })
+
+type mysqlOwnExactKey struct {
+	cmdType string
+	key     string
+}
+
+const mysqlOwnExactFallbackKey = "\x00fallback"
+
+// mysqlOwnExactIndex indexes the open test's own MySQL recordings once per
+// view under their exact call key (normalized query for COM_QUERY/PREPARE,
+// (statement-hash, param-hash) for COM_STMT_EXECUTE, schema for INIT_DB,
+// paramID+data for SEND_LONG_DATA, command type for CLOSE/others), with a
+// monotonic per-key cursor past spent recordings so both ownExactRepeats and
+// open-test keyed pass lookup stay O(1) at 5, 50, and 200+ own recordings.
+type mysqlOwnExactIndex struct {
+	mu          sync.Mutex
+	view        uint64
+	first       **models.Mock
+	n           int
+	by          map[mysqlOwnExactKey][]*models.Mock
+	cursor      map[mysqlOwnExactKey]int
+	hasAnyNoise bool
+}
+
+var ownExactIndex = &mysqlOwnExactIndex{}
+
+func ownExactKeyForMock(mk *models.Mock) (mysqlOwnExactKey, bool) {
+	if mk == nil || mk.Kind != models.MySQL || len(mk.Spec.MySQLRequests) == 0 {
+		return mysqlOwnExactKey{}, false
+	}
+	r := &mk.Spec.MySQLRequests[0]
+	if r.Header == nil {
+		return mysqlOwnExactKey{}, false
+	}
+	ct := r.Header.Type
+	if len(mk.Spec.MySQLRequests) > 1 {
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	}
+	switch ct {
+	case comQuery:
+		if qp, ok := r.Message.(*mysql.QueryPacket); ok && qp != nil && !readsLegacy(qp) {
+			return mysqlOwnExactKey{cmdType: ct, key: sqlStatementIdentity(qp.Query)}, true
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	case comStmtPrepare:
+		if sp, ok := r.Message.(*mysql.StmtPreparePacket); ok && sp != nil {
+			return mysqlOwnExactKey{cmdType: ct, key: sqlStatementIdentity(sp.Query)}, true
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	case comStmtExecute:
+		if ep, ok := r.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			q := r.StoredQuery()
+			if q != "" && !legacyRecorded(ep) && !readsQueryAttributes(q) {
+				stmtID := sqlStatementIdentity(q)
+				if executeAttributesFrom(ep, -1) == len(ep.Parameters) && len(ep.Parameters) <= countSQLPlaceholders(stmtID) {
+					if pk, pkOK := executeParamKey(foldKey(stmtID), ep.Parameters); pkOK {
+						return mysqlOwnExactKey{cmdType: ct, key: pk}, true
+					}
+				}
+			}
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	case "COM_INIT_DB":
+		if ip, ok := r.Message.(*mysql.InitDBPacket); ok && ip != nil {
+			return mysqlOwnExactKey{cmdType: ct, key: ip.Schema}, true
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	case "COM_STMT_SEND_LONG_DATA":
+		if lp, ok := r.Message.(*mysql.StmtSendLongDataPacket); ok && lp != nil {
+			return mysqlOwnExactKey{cmdType: ct, key: strconv.FormatUint(uint64(lp.ParameterID), 10) + "\x00" + string(lp.Data)}, true
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: mysqlOwnExactFallbackKey}, true
+	default:
+		return mysqlOwnExactKey{cmdType: ct}, true
+	}
+}
+
+func ownExactKeyForLive(req mysql.Request, decodeCtx *wire.DecodeContext) (mysqlOwnExactKey, bool) {
+	if req.Header == nil {
+		return mysqlOwnExactKey{}, false
+	}
+	ct := req.Header.Type
+	switch ct {
+	case comQuery:
+		qp, ok := req.Message.(*mysql.QueryPacket)
+		if !ok || qp == nil || readsLegacy(qp) {
+			return mysqlOwnExactKey{}, false
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: sqlStatementIdentity(qp.Query)}, true
+	case comStmtPrepare:
+		sp, ok := req.Message.(*mysql.StmtPreparePacket)
+		if !ok || sp == nil {
+			return mysqlOwnExactKey{}, false
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: sqlStatementIdentity(sp.Query)}, true
+	case comStmtExecute:
+		ep, ok := req.Message.(*mysql.StmtExecutePacket)
+		if !ok || ep == nil || legacyRecorded(ep) {
+			return mysqlOwnExactKey{}, false
+		}
+		liveSQL := ""
+		if decodeCtx != nil {
+			liveSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+		}
+		if liveSQL == "" {
+			liveSQL = req.StoredQuery()
+		}
+		if liveSQL == "" || readsQueryAttributes(liveSQL) {
+			return mysqlOwnExactKey{}, false
+		}
+		stmtID := sqlStatementIdentity(liveSQL)
+		if executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(stmtID) {
+			return mysqlOwnExactKey{}, false
+		}
+		pk, pkOK := executeParamKey(foldKey(stmtID), ep.Parameters)
+		if !pkOK {
+			return mysqlOwnExactKey{}, false
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: pk}, true
+	case "COM_INIT_DB":
+		ip, ok := req.Message.(*mysql.InitDBPacket)
+		if !ok || ip == nil {
+			return mysqlOwnExactKey{}, false
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: ip.Schema}, true
+	case "COM_STMT_SEND_LONG_DATA":
+		lp, ok := req.Message.(*mysql.StmtSendLongDataPacket)
+		if !ok || lp == nil {
+			return mysqlOwnExactKey{}, false
+		}
+		return mysqlOwnExactKey{cmdType: ct, key: strconv.FormatUint(uint64(lp.ParameterID), 10) + "\x00" + string(lp.Data)}, true
+	default:
+		return mysqlOwnExactKey{cmdType: ct}, true
+	}
+}
+
+func (x *mysqlOwnExactIndex) ensureLocked(view uint64, owned []*models.Mock) {
+	if x.by != nil && x.view == view && x.first == &owned[0] && x.n == len(owned) {
+		return
+	}
+	by := make(map[mysqlOwnExactKey][]*models.Mock, len(owned))
+	hasNoise := false
+	for _, mk := range owned {
+		if mk == nil || mk.Kind != models.MySQL {
+			continue
+		}
+		if mysqlMockHasRequestMaskOrNoise(mk) {
+			hasNoise = true
+		}
+		if rk, ok := ownExactKeyForMock(mk); ok {
+			by[rk] = append(by[rk], mk)
+		}
+	}
+	x.view, x.first, x.n = view, &owned[0], len(owned)
+	x.by = by
+	x.cursor = make(map[mysqlOwnExactKey]int)
+	x.hasAnyNoise = hasNoise
+}
+
+// allForLive returns the open test's own recordings (spent or unspent) filed
+// under req's exact key plus any unkeyable fallback bucket of the same command
+// type. Falls back to ownCommands.Of when req is not exact-keyable.
+func (x *mysqlOwnExactIndex) allForLive(db integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) ([]*models.Mock, bool) {
+	l, ok := db.(integrations.OwnedLister)
+	if !ok {
+		return nil, false
+	}
+	view, owned, ok := l.OwnedRecordings()
+	if !ok || len(owned) == 0 {
+		return nil, true
+	}
+	k, keyable := ownExactKeyForLive(req, decodeCtx)
+	if !keyable {
+		return ownCommands.Of(db, commandType(req.PacketBundle)), false
+	}
+	x.mu.Lock()
+	x.ensureLocked(view, owned)
+	exact := x.by[k]
+	fb := x.by[mysqlOwnExactKey{cmdType: k.cmdType, key: mysqlOwnExactFallbackKey}]
+	x.mu.Unlock()
+	if len(fb) == 0 {
+		return exact, true
+	}
+	if len(exact) == 0 {
+		return fb, true
+	}
+	combined := make([]*models.Mock, 0, len(exact)+len(fb))
+	combined = append(combined, exact...)
+	combined = append(combined, fb...)
+	return combined, true
+}
+
+// unspentForLive returns the unspent tail of exact own recordings for req when
+// the open test has no unkeyable fallback for req's command type and no
+// noise-marked own mocks. Advances a monotonic per-key cursor past spent mocks
+// so 5, 50, or 200+ own recordings per test cost O(1) per call.
+func (x *mysqlOwnExactIndex) unspentForLive(db integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) ([]*models.Mock, bool) {
+	l, ok := db.(integrations.OwnedLister)
+	if !ok {
+		return nil, false
+	}
+	view, owned, ok := l.OwnedRecordings()
+	if !ok {
+		return nil, false
+	}
+	if len(owned) == 0 {
+		return nil, true
+	}
+	k, keyable := ownExactKeyForLive(req, decodeCtx)
+	if !keyable {
+		return nil, false
+	}
+	sg, hasSG := db.(integrations.StagingGenerations)
+	x.mu.Lock()
+	x.ensureLocked(view, owned)
+	if x.hasAnyNoise || len(x.by[mysqlOwnExactKey{cmdType: k.cmdType, key: mysqlOwnExactFallbackKey}]) > 0 {
+		x.mu.Unlock()
+		return nil, false
+	}
+	list := x.by[k]
+	if len(list) == 0 {
+		x.mu.Unlock()
+		return nil, true
+	}
+	c := x.cursor[k]
+	if hasSG {
+		for c < len(list) && (list[c] == nil || (list[c].Name != "" && sg.MockSpent(list[c].Name))) {
+			c++
+		}
+		x.cursor[k] = c
+	}
+	x.mu.Unlock()
+	if c >= len(list) {
+		return nil, true
+	}
+	return list[c:], true
+}
+
+// totalOwn returns the number of own recordings in the current open test view
+// (0 when no test is open or the store does not expose OwnedLister).
+func (x *mysqlOwnExactIndex) totalOwn(db integrations.MockMemDb) int {
+	l, ok := db.(integrations.OwnedLister)
+	if !ok {
+		return 0
+	}
+	_, owned, ok := l.OwnedRecordings()
+	if !ok {
+		return 0
+	}
+	return len(owned)
+}
+
+// hasUnspentExact reports in O(1) whether the open test owns an unspent exact
+// recording for req (regardless of how many own recordings the test has).
+func (x *mysqlOwnExactIndex) hasUnspentExact(db integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
+	if cands, ok := x.unspentForLive(db, req, decodeCtx); ok {
+		return len(cands) > 0
+	}
+	cands, ok := x.allForLive(db, req, decodeCtx)
+	if !ok || len(cands) == 0 {
+		return false
+	}
+	sg, hasSG := db.(integrations.StagingGenerations)
+	for _, mk := range cands {
+		if mk == nil {
+			continue
+		}
+		if !hasSG || mk.Name == "" || !sg.MockSpent(mk.Name) {
+			return true
+		}
+	}
+	return false
+}
 
 // commandType is a command's type, "" for one with no header.
 func commandType(b mysql.PacketBundle) string {

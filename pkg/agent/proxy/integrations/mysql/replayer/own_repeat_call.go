@@ -13,6 +13,13 @@ import (
 var (
 	readOnlyParserOnce sync.Once
 	readOnlyParser     *sqlparser.Parser
+	readOnlyCacheMu    sync.RWMutex
+	readOnlyCache      = make(map[string]bool, 256)
+)
+
+const (
+	sqlReadOnlyCacheMaxEntries = 4096
+	sqlReadOnlyCacheMaxLen     = 1024
 )
 
 func getReadOnlyParser() *sqlparser.Parser {
@@ -86,6 +93,16 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 		return false
 	}
 
+	cacheable := len(trimmed) <= sqlReadOnlyCacheMaxLen
+	if cacheable {
+		readOnlyCacheMu.RLock()
+		cached, hit := readOnlyCache[trimmed]
+		readOnlyCacheMu.RUnlock()
+		if hit {
+			return cached
+		}
+	}
+
 	defer func() {
 		if r := recover(); r != nil {
 			readOnly = false
@@ -98,9 +115,24 @@ func sqlIsReadOnly(sqlText string) (readOnly bool) {
 	}
 	stmt, err := p.Parse(trimmed)
 	if err != nil {
+		if cacheable {
+			readOnlyCacheMu.Lock()
+			if len(readOnlyCache) < sqlReadOnlyCacheMaxEntries {
+				readOnlyCache[trimmed] = false
+			}
+			readOnlyCacheMu.Unlock()
+		}
 		return false
 	}
-	return sqlStmtIsReadOnly(stmt, trimmed)
+	res := sqlStmtIsReadOnly(stmt, trimmed)
+	if cacheable {
+		readOnlyCacheMu.Lock()
+		if len(readOnlyCache) < sqlReadOnlyCacheMaxEntries {
+			readOnlyCache[trimmed] = res
+		}
+		readOnlyCacheMu.Unlock()
+	}
+	return res
 }
 
 func sqlStmtIsReadOnly(stmt sqlparser.Statement, trimmed string) bool {

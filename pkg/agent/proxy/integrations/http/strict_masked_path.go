@@ -5,11 +5,14 @@ import (
 	"hash/fnv"
 	"net/url"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unsafe"
+	"weak"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -391,6 +394,46 @@ func httpPIIFieldsAllSpecificNamedPlaces(m *models.Mock, raw string, rpm *mockno
 // non-truncated HTTP places recognized by rpm.IsPlaceMasked without
 // keployRedaction. Returns (rpm, false) when the whole recording must fail
 // closed into the coalesced shared pass.
+type httpPerPlaceCacheEntry struct {
+	mock       weak.Pointer[models.Mock]
+	req        weak.Pointer[models.HTTPReq]
+	metaHash   uint64
+	rpm        *mocknoise.RequestPlaceMatcher
+	perPlaceOK bool
+}
+
+type httpPerPlaceCleanupKey struct {
+	addr uintptr
+	mock weak.Pointer[models.Mock]
+}
+
+var httpPerPlaceCache sync.Map // uintptr -> *httpPerPlaceCacheEntry
+
+func httpPerPlaceMetaHash(m *models.Mock) uint64 {
+	h := fnv.New64a()
+	write := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	write(strconv.Itoa(len(m.Noise)))
+	for _, p := range m.Noise {
+		write(p)
+	}
+	write(strconv.Itoa(len(m.Spec.ReqBodyNoise)))
+	if len(m.Spec.Metadata) > 0 {
+		write(m.Spec.Metadata[piiMetadataKey])
+		write(m.Spec.Metadata[piiFieldsMetadataKey])
+		write(m.Spec.Metadata[redactionMetadataKey])
+		write(m.Spec.Metadata[piiNoiseMetadataKey])
+		write(m.Spec.Metadata[piiUnmaskedMetadataKey])
+	}
+	if r := m.Spec.HTTPReq; r != nil {
+		write(r.URL)
+		write(strconv.Itoa(len(r.Body)))
+	}
+	return h.Sum64()
+}
+
 func httpMockCanIndexPerPlace(m *models.Mock) (*mocknoise.RequestPlaceMatcher, bool) {
 	if m == nil {
 		return nil, true
@@ -400,6 +443,36 @@ func httpMockCanIndexPerPlace(m *models.Mock) (*mocknoise.RequestPlaceMatcher, b
 		md[redactionMetadataKey] == "" && md[piiNoiseMetadataKey] == "" && md[piiUnmaskedMetadataKey] == "")) {
 		return nil, true
 	}
+	addr := uintptr(unsafe.Pointer(m))
+	mh := httpPerPlaceMetaHash(m)
+	if v, ok := httpPerPlaceCache.Load(addr); ok {
+		e := v.(*httpPerPlaceCacheEntry)
+		if e.mock.Value() == m && e.req.Value() == m.Spec.HTTPReq && e.metaHash == mh {
+			return e.rpm, e.perPlaceOK
+		}
+	}
+	rpm, perPlaceOK := computeHTTPMockCanIndexPerPlace(m, md)
+	wm := weak.Make(m)
+	entry := &httpPerPlaceCacheEntry{
+		mock:       wm,
+		req:        weak.Make(m.Spec.HTTPReq),
+		metaHash:   mh,
+		rpm:        rpm,
+		perPlaceOK: perPlaceOK,
+	}
+	if _, loaded := httpPerPlaceCache.LoadOrStore(addr, entry); !loaded {
+		runtime.AddCleanup(m, func(k httpPerPlaceCleanupKey) {
+			if cur, ok := httpPerPlaceCache.Load(k.addr); ok && cur.(*httpPerPlaceCacheEntry).mock == k.mock {
+				httpPerPlaceCache.Delete(k.addr)
+			}
+		}, httpPerPlaceCleanupKey{addr: addr, mock: wm})
+	} else {
+		httpPerPlaceCache.Store(addr, entry)
+	}
+	return rpm, perPlaceOK
+}
+
+func computeHTTPMockCanIndexPerPlace(m *models.Mock, md map[string]string) (*mocknoise.RequestPlaceMatcher, bool) {
 	for _, raw := range m.Noise {
 		pat := strings.TrimSpace(raw)
 		if pat == "" {

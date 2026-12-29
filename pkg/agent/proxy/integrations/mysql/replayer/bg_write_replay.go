@@ -1551,7 +1551,10 @@ func pickMySQLInTestBackgroundWrite(
 				if om == nil {
 					continue
 				}
-				if ex := extractMySQLShapeBucketRec(om, scope); !ex.Undecided && len(ex.Slots) > 0 {
+				ex := extractMySQLShapeBucketRec(om, scope)
+				if ex.Undecided || len(ex.Slots) == 0 {
+					wrb.MarkIncomplete()
+				} else {
 					wrb.Observe(om, ex.Slots)
 				}
 			}

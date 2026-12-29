@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	mysqlWriteUUIDRepeatMaxDistinct = 65536
-	mysqlWriteUUIDRepeatMaxVals     = 4096
-	mysqlWriteUUIDRepeatMaxShapes   = 512
+	mysqlWriteUUIDRepeatMaxDistinct  = 65536
+	mysqlWriteUUIDRepeatMaxVals      = 4096
+	mysqlWriteUUIDRepeatMaxShapes    = 512
+	mysqlWriteUUIDRepeatMaxJSONPaths = 256
 )
 
 type mysqlWriteUUIDRepeatSlot struct{}
@@ -69,7 +70,6 @@ type mysqlWriteUUIDRepeatBuilder struct {
 	recCount          int
 	distinctWholeReqs int
 	hasMarked         bool
-	seenPtr           map[*models.Mock]struct{}
 	seenNames         map[string]struct{}
 	wholeReqCounts    map[uint64]int
 	slotSeen          []map[uint64]struct{}
@@ -85,6 +85,11 @@ type mysqlWriteUUIDRepeatBuilder struct {
 	jsonVals          map[string]map[uint64]struct{}
 	jsonListVals      map[string]map[uint64]struct{}
 	jsonListUnclear   map[string]bool
+}
+
+func (b *mysqlWriteUUIDRepeatBuilder) MarkIncomplete() {
+	b.hasMarked = true
+	b.recCount++
 }
 
 func newMySQLWriteUUIDRepeatBuilder() *mysqlWriteUUIDRepeatBuilder {
@@ -235,8 +240,33 @@ func collectMySQLJSONUUIDLeaves(slotIdx int, raw string) []mysqlJSONUUIDLeaf {
 	return out
 }
 
+func (b *mysqlWriteUUIDRepeatBuilder) jsonPathCapReached(path string) bool {
+	if _, ok := b.jsonListVals[path]; ok {
+		return false
+	}
+	if _, ok := b.jsonSeen[path]; ok {
+		return false
+	}
+	if _, ok := b.jsonRepeats[path]; ok {
+		return false
+	}
+	total := len(b.jsonListVals) + len(b.jsonSeen) + len(b.jsonRepeats)
+	if total >= mysqlWriteUUIDRepeatMaxJSONPaths {
+		b.hasMarked = true
+		b.jsonListVals = nil
+		b.jsonListUnclear = nil
+		b.jsonSeen = nil
+		b.jsonRepeats = nil
+		b.jsonRawRepeats = nil
+		b.jsonUnclear = nil
+		b.jsonVals = nil
+		return true
+	}
+	return false
+}
+
 func (b *mysqlWriteUUIDRepeatBuilder) observeJSONListLeaf(path string, h uint64) {
-	if b.jsonListUnclear[path] {
+	if b.hasMarked || b.jsonListUnclear[path] || b.jsonPathCapReached(path) {
 		return
 	}
 	if b.jsonListVals == nil {
@@ -262,7 +292,7 @@ func (b *mysqlWriteUUIDRepeatBuilder) observeJSONListLeaf(path string, h uint64)
 }
 
 func (b *mysqlWriteUUIDRepeatBuilder) observeJSONLeaf(path string, h uint64) {
-	if b.jsonUnclear[path] {
+	if b.hasMarked || b.jsonUnclear[path] || b.jsonPathCapReached(path) {
 		return
 	}
 	if b.jsonRepeats[path] {
@@ -345,15 +375,9 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 	if m == nil {
 		return
 	}
-	// Deduplicate identical mock instances/names (e.g. repeated candidates
-	// across tiers) so one recording is never counted twice.
-	if b.seenPtr == nil {
-		b.seenPtr = make(map[*models.Mock]struct{}, 16)
-	}
-	if _, dup := b.seenPtr[m]; dup {
-		return
-	}
-	b.seenPtr[m] = struct{}{}
+	// Deduplicate by recording name only (never pin *models.Mock pointers across
+	// streamed disk loads) so one recording yielded from multiple tiers is never
+	// counted twice.
 	if m.Name != "" {
 		if b.seenNames == nil {
 			b.seenNames = make(map[string]struct{}, 16)
@@ -364,7 +388,7 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 		b.seenNames[m.Name] = struct{}{}
 	}
 	b.recCount++
-	if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+	if b.hasMarked || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
 		b.hasMarked = true
 		return
 	}
@@ -496,7 +520,6 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 		}
 	}
 	// Free all temporary builder maps before retaining immutable metadata.
-	b.seenPtr = nil
 	b.seenNames = nil
 	b.wholeReqCounts = nil
 	b.slotSeen = nil

@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -687,6 +688,416 @@ func TestMySQL_BareReceiptWrite_NonRepeatingInListUUID_RefusedBothStates(t *test
 				t.Fatalf("recorded in-list UUID + new duration_ms (%s): ok=%v err=%v miss=%s", mode, ok, err, miss)
 			}
 		})
+	}
+}
+
+// TestMySQL_BareReceiptWrite_MaskedRecordingPeerNotRefused verifies that when
+// a write shape has 20 unmasked recordings (customer 1 repeating) plus 1
+// masked recording (customer 2 with a masked secret token), the UUID guard
+// marks the shape incomplete and never refuses customer 2's recorded write
+// across RAM and disk, between tests and open test, plain slot and JSON list.
+func TestMySQL_BareReceiptWrite_MaskedRecordingPeerNotRefused(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	cust1 := r11UUID(1600101)
+	cust2 := r11UUID(1600102)
+
+	for _, isList := range []bool{false, true} {
+		for _, useDisk := range []bool{false, true} {
+			for _, openTest := range []bool{false, true} {
+				kind := "plain"
+				if isList {
+					kind = "list"
+				}
+				store := "ram"
+				if useDisk {
+					store = "disk"
+				}
+				state := "between"
+				if openTest {
+					state = "open"
+				}
+				t.Run(fmt.Sprintf("%s_%s_%s", kind, store, state), func(t *testing.T) {
+					sqlText := "INSERT INTO audit_masked_plain(customer_id, note) VALUES (?, ?)"
+					mkCol := func(c string) string { return c }
+					if isList {
+						sqlText = "INSERT INTO audit_masked_list(payload, note) VALUES (?, ?)"
+						mkCol = func(c string) string {
+							return fmt.Sprintf(`{"items":[{"customer_id":"%s"}]}`, c)
+						}
+					}
+					var allMocks []*models.Mock
+					for i := 0; i < 20; i++ {
+						m := mkBareOKExecWriteMock(fmt.Sprintf("unmasked-%02d", i), sqlText, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: mkCol(cust1)},
+							{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("plain-note-%02d", i)},
+						}, t0.Add(20*time.Second+time.Duration(i)*time.Millisecond), int64(i+1))
+						allMocks = append(allMocks, m)
+					}
+					// Customer 2's recording carried a masked secret in note -> HasProvenMasks / Undecided.
+					masked := mkBareOKExecWriteMock("masked-cust2", sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: mkCol(cust2)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "[REDACTED]"},
+					}, t0.Add(21*time.Second), 21)
+					masked.Noise = []string{"[REDACTED]"}
+					allMocks = append(allMocks, masked)
+
+					mgr := setupMySQLMeasuredListMockManager(t, allMocks, openTest, false, useDisk, t0, liveNow)
+
+					req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: mkCol(cust2)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "live-secret-token-value-xyz"},
+					})
+					dc.Database = "shop"
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mgr, dc)
+					if err != nil || !ok || resp == nil {
+						t.Fatalf("%s/%s/%s: customer 2 masked write must be answered, got ok=%v err=%v miss=%s",
+							kind, store, state, ok, err, miss)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestMySQL_IndexedVsUnindexed_RandomCallsParity runs the exact same
+// deterministic sequence of random calls across EVERY MySQL indexed door
+// (reads with BodyKey/ShapeBucket, bare-receipt repeating/distinct/in-list
+// writes, background writes) down BOTH the indexed fast path (ON) and the
+// unindexed reference path (OFF via SetMySQLGiantExactBypassForTest) in
+// between-tests and open-test states, at both >64 and >256 pool sizes,
+// mixing: a shape recorded ONCE, a new pod/host name, an app-made key, a
+// moved date, one masked recording peer, and a never-recorded customer,
+// comparing answered/refused outcome, returned row value, and exact spent-mock
+// state across every recording.
+func TestMySQL_IndexedVsUnindexed_RandomCallsParity(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	const (
+		sqlRead       = "SELECT payload FROM par_reads WHERE body = ? AND made < ?"
+		sqlReadOnce   = "SELECT payload FROM par_once_read WHERE body = ? AND made < ?"
+		sqlWriteRep   = "INSERT INTO par_write_rep(customer_id, order_id, made) VALUES (?, ?, ?)"
+		sqlWriteAppID = "INSERT INTO par_write_appid(event_id, made) VALUES (?, ?)"
+		sqlWriteList  = "INSERT INTO par_write_list(payload, made) VALUES (?, ?)"
+		sqlWriteMask  = "INSERT INTO par_write_mask(customer_id, note) VALUES (?, ?)"
+		sqlWritePod   = "UPDATE par_heartbeats SET pod_name = ?, updated_at = ? WHERE service = ?"
+		sqlWriteOnce  = "INSERT INTO par_once_write(id, made) VALUES (?, ?)"
+	)
+	recCust := r11UUID(1600201)
+	recListU1 := r11UUID(1600211)
+	recListU2 := r11UUID(1600212)
+	maskCust1 := r11UUID(1600221)
+	maskCust2 := r11UUID(1600222)
+	onceReadCust := r11UUID(1600231)
+
+	type callSpec struct {
+		desc   string
+		sql    string
+		params []mysql.Parameter
+	}
+
+	rng := rand.New(rand.NewSource(20261229))
+	const nCust = 8
+	calls := make([]callSpec, 0, 64)
+	for step := 0; step < 64; step++ {
+		switch rng.Intn(10) {
+		case 0: // Read recorded customer with fresh request_id + moved date
+			ci := rng.Intn(nCust)
+			body := fmt.Sprintf(`{"customer":"%s","request_id":"%s"}`, r11UUID(1600300+ci), r11UUID(9400000+step))
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_read_rec_c%d", step, ci),
+				sql:  sqlRead,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 1: // Read never-recorded customer
+			body := fmt.Sprintf(`{"customer":"%s","request_id":"%s"}`, r11UUID(8800000+step), r11UUID(9410000+step))
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_read_unrec", step),
+				sql:  sqlRead,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 2: // Shape recorded ONCE (read with fresh request_id + moved date)
+			body := fmt.Sprintf(`{"customer":"%s","request_id":"%s"}`, onceReadCust, r11UUID(9415000+step))
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_read_once", step),
+				sql:  sqlReadOnce,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 3: // Write repeating customer + fresh app-made order_id + moved date -> confirmed
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_rec_cust", step),
+				sql:  sqlWriteRep,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: recCust},
+					{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9420000 + step)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 4: // Write never-recorded customer -> refused
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_unrec_cust", step),
+				sql:  sqlWriteRep,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8820000 + step)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9430000 + step)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 5: // Write app-made key (distinct UUID in every recording) + moved date -> confirmed
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_appid", step),
+				sql:  sqlWriteAppID,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9435000 + step)},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 6: // Write JSON list with recorded UUIDs + fresh top-level request_id -> confirmed
+			body := fmt.Sprintf(`{"request_id":"%s","items":[{"id":"%s"},{"id":"%s"}]}`,
+				r11UUID(9440000+step), recListU1, recListU2)
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_list_rec", step),
+				sql:  sqlWriteList,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 7: // Write JSON list with never-recorded UUID inside items[] -> refused
+			body := fmt.Sprintf(`{"request_id":"%s","items":[{"id":"%s"},{"id":"%s"}]}`,
+				r11UUID(9450000+step), recListU1, r11UUID(8850000+step))
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_list_unrec", step),
+				sql:  sqlWriteList,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+				},
+			})
+		case 8: // Masked recording peer (customer 2 recorded once with masked note) -> confirmed
+			calls = append(calls, callSpec{
+				desc: fmt.Sprintf("step%d_write_masked_peer", step),
+				sql:  sqlWriteMask,
+				params: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: maskCust2},
+					{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("live-secret-%02d", step)},
+				},
+			})
+		case 9: // Background heartbeat with new pod/host name + moved date, plus shape recorded ONCE
+			if step%2 == 0 {
+				calls = append(calls, callSpec{
+					desc: fmt.Sprintf("step%d_bg_new_pod", step),
+					sql:  sqlWritePod,
+					params: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("api-pod-live-%02d", step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29 12:00:00"},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "checkout"},
+					},
+				})
+			} else {
+				calls = append(calls, callSpec{
+					desc: fmt.Sprintf("step%d_write_once", step),
+					sql:  sqlWriteOnce,
+					params: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9460000 + step)},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
+					},
+				})
+			}
+		}
+	}
+
+	buildMocks := func(poolTarget int) ([]*models.Mock, []string) {
+		var mocks []*models.Mock
+		var names []string
+		seq := int64(1)
+		perCust := 3
+		if poolTarget >= 256 {
+			perCust = 20 // 8*20 = 160 reads + writes > 256 total
+		}
+		for ci := 0; ci < nCust; ci++ {
+			for k := 0; k < perCust; k++ {
+				name := fmt.Sprintf("par-r-%d-%d", ci, k)
+				body := fmt.Sprintf(`{"customer":"%s","request_id":"%s"}`, r11UUID(1600300+ci), r11UUID(3100000+int(seq)))
+				m := mkCountedSelectExecMock(name, sqlRead, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: body},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+				}, fmt.Sprintf("row-c%d-%d", ci, k), t0.Add(22*time.Second+time.Duration(seq)*time.Millisecond), seq)
+				mocks = append(mocks, m)
+				names = append(names, name)
+				seq++
+			}
+		}
+		// Shape recorded ONCE (read)
+		{
+			name := "par-r-once"
+			body := fmt.Sprintf(`{"customer":"%s","request_id":"%s"}`, onceReadCust, r11UUID(3190001))
+			m := mkCountedSelectExecMock(name, sqlReadOnce, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: body},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+			}, "row-once", t0.Add(22*time.Second+time.Duration(seq)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		writeCount := 20
+		if poolTarget >= 256 {
+			writeCount = 40
+		}
+		for i := 0; i < writeCount; i++ {
+			name := fmt.Sprintf("par-wr-%02d", i)
+			m := mkBareOKExecWriteMock(name, sqlWriteRep, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: recCust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(3200000 + i)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+			}, t0.Add(24*time.Second+time.Duration(i)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		for i := 0; i < writeCount; i++ {
+			name := fmt.Sprintf("par-wa-%02d", i)
+			m := mkBareOKExecWriteMock(name, sqlWriteAppID, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(3250000 + i)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+			}, t0.Add(24*time.Second+time.Duration(writeCount+i)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		for i := 0; i < writeCount; i++ {
+			name := fmt.Sprintf("par-wl-%02d", i)
+			body := fmt.Sprintf(`{"request_id":"%s","items":[{"id":"%s"},{"id":"%s"}]}`,
+				r11UUID(3300000+i), recListU1, recListU2)
+			m := mkBareOKExecWriteMock(name, sqlWriteList, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: body},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+			}, t0.Add(25*time.Second+time.Duration(i)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		// 20 unmasked repeating writes + 1 masked peer recording
+		for i := 0; i < 20; i++ {
+			name := fmt.Sprintf("par-wm-%02d", i)
+			m := mkBareOKExecWriteMock(name, sqlWriteMask, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: maskCust1},
+				{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("note-%02d", i)},
+			}, t0.Add(26*time.Second+time.Duration(i)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		{
+			name := "par-wm-masked"
+			m := mkBareOKExecWriteMock(name, sqlWriteMask, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: maskCust2},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "[REDACTED]"},
+			}, t0.Add(26*time.Second+30*time.Millisecond), seq)
+			m.Noise = []string{"[REDACTED]"}
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		// Background heartbeat recordings with distinct pod names
+		for i := 0; i < 4; i++ {
+			name := fmt.Sprintf("par-pod-%d", i)
+			m := mkBareOKExecWriteMock(name, sqlWritePod, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("api-pod-rec-%d", i)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28 12:00:00"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "checkout"},
+			}, t0.Add(27*time.Second+time.Duration(i)*time.Millisecond), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+			seq++
+		}
+		// Shape recorded ONCE (write)
+		{
+			name := "par-w-once"
+			m := mkBareOKExecWriteMock(name, sqlWriteOnce, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(3400001)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-28"},
+			}, t0.Add(28*time.Second), seq)
+			mocks = append(mocks, m)
+			names = append(names, name)
+		}
+		return mocks, names
+	}
+
+	type callOut struct {
+		ok   bool
+		row  string
+		miss string
+	}
+	runPath := func(t *testing.T, poolTarget int, useDisk, openTest, bypass bool) ([]callOut, map[string]bool) {
+		t.Helper()
+		replayer.SetMySQLGiantExactBypassForTest(bypass)
+		defer replayer.SetMySQLGiantExactBypassForTest(false)
+		mocks, names := buildMocks(poolTarget)
+		if len(mocks) <= poolTarget {
+			t.Fatalf("pool size %d must exceed %d", len(mocks), poolTarget)
+		}
+		mm := setupMySQLMeasuredListMockManager(t, mocks, openTest, false, useDisk, t0, liveNow)
+		outs := make([]callOut, len(calls))
+		for i, cs := range calls {
+			req, dc := mkMySQLExecLive(1, cs.sql, cs.params)
+			dc.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if err != nil {
+				t.Fatalf("bypass=%v %s err: %v", bypass, cs.desc, err)
+			}
+			row := ""
+			if ok && resp != nil && (cs.sql == sqlRead || cs.sql == sqlReadOnce) {
+				row = firstRowString(resp)
+			}
+			outs[i] = callOut{ok: ok, row: row, miss: miss}
+		}
+		spent := make(map[string]bool, len(names))
+		for _, n := range names {
+			spent[n] = mm.MockSpent(n)
+		}
+		return outs, spent
+	}
+
+	for _, poolTarget := range []int{64, 256} {
+		for _, useDisk := range []bool{false, true} {
+			store := "ram"
+			if useDisk {
+				store = "disk"
+			}
+			for _, openTest := range []bool{false, true} {
+				mode := "between"
+				if openTest {
+					mode = "open"
+				}
+				t.Run(fmt.Sprintf("gt%d_%s_%s", poolTarget, store, mode), func(t *testing.T) {
+					idxOut, idxSpent := runPath(t, poolTarget, useDisk, openTest, false)
+					refOut, refSpent := runPath(t, poolTarget, useDisk, openTest, true)
+					for i, cs := range calls {
+						if idxOut[i].ok != refOut[i].ok || idxOut[i].row != refOut[i].row {
+							t.Fatalf("gt%d/%s/%s %s mismatch: indexed={ok:%v row:%q miss:%s} vs unindexed={ok:%v row:%q miss:%s}",
+								poolTarget, store, mode, cs.desc, idxOut[i].ok, idxOut[i].row, idxOut[i].miss, refOut[i].ok, refOut[i].row, refOut[i].miss)
+						}
+					}
+					for name, refS := range refSpent {
+						if idxSpent[name] != refS {
+							t.Fatalf("gt%d/%s/%s spent state mismatch on %s: indexed=%v vs unindexed=%v", poolTarget, store, mode, name, idxSpent[name], refS)
+						}
+					}
+				})
+			}
+		}
 	}
 }
 

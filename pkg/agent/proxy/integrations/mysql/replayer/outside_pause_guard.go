@@ -1235,7 +1235,10 @@ func decideMySQLOutsidePauseMock(
 					if cm == nil {
 						continue
 					}
-					if ex := extractMySQLShapeBucketRec(cm, scope); !ex.Undecided && len(ex.Slots) > 0 {
+					ex := extractMySQLShapeBucketRec(cm, scope)
+					if ex.Undecided || len(ex.Slots) == 0 {
+						wrb.MarkIncomplete()
+					} else {
 						wrb.Observe(cm, ex.Slots)
 					}
 				}

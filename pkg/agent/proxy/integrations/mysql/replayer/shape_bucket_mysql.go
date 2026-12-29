@@ -2071,8 +2071,12 @@ func mysqlRunShapeBucketQuery(
 				recordMySQLShapeMarkedName(mockDb, shapeKey, m.Name)
 			}
 			ex := extractMySQLShapeBucketRec(m, scope)
-			if activeWRB != nil && !ex.Undecided && len(ex.Slots) > 0 {
-				activeWRB.Observe(m, ex.Slots)
+			if activeWRB != nil {
+				if ex.Undecided || len(ex.Slots) == 0 {
+					activeWRB.MarkIncomplete()
+				} else {
+					activeWRB.Observe(m, ex.Slots)
+				}
 			}
 			return ex
 		},

@@ -57,6 +57,16 @@ func (p *diskServingProxy) SetRecordedOfKind(src func(kind models.Kind, visit fu
 	return nil
 }
 
+func (p *diskServingProxy) SetRecordedAll(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	p.mm.SetRecordedAll(src)
+	return nil
+}
+
+func (p *diskServingProxy) SetRecordedAllRequestsOnly(src func(visit func(name string, load func() (*models.Mock, error)) bool) error) error {
+	p.mm.SetRecordedAllRequestsOnly(src)
+	return nil
+}
+
 // SetPoolNames installs the pool's names, the key of each test's recordings
 // and the scope table on the manager, as the agent's proxy does
 // (Proxy.SetPoolNames): they bound the set's teardown

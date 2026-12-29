@@ -562,7 +562,7 @@ func digitsAfter(w, prefix string) bool {
 
 func isHex(w string) bool {
 	for _, c := range w {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+		if !('0' <= c && c <= '9') && !('a' <= c && c <= 'f') {
 			return false
 		}
 	}

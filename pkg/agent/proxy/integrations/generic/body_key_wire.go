@@ -720,6 +720,9 @@ func lookupGenericBodyKeyCandidates(
 			cSeen := make(map[uint32]struct{}, maxLimit)
 			cPos := make([]uint32, 0, maxLimit)
 			cPos = appendUniqueBodyKeyPositions(cPos, cSeen, cRes.CandidatePositions, maxLimit)
+			if !isWrite && len(cPos) > 1 {
+				return nil, false
+			}
 			if len(cPos) > 0 {
 				var truncated bool
 				var err error

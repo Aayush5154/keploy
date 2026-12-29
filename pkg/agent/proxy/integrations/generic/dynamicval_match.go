@@ -2782,7 +2782,7 @@ func (s *genericDynamicEchoState) hasBoundLiveSlot(scopeKey genericDynamicScopeK
 		return false
 	}
 	for _, sl := range slots {
-		if sl.IsNullOrAbsent || sl.Value == "" {
+		if sl.IsNullOrAbsent || sl.Value == "" || sl.Class == integrations.ShapeBucketSlotDate {
 			continue
 		}
 		if _, ok := sc.revBound[sl.Value]; ok {

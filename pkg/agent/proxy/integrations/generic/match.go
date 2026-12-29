@@ -204,6 +204,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 	var dynBaseOpts dynamicval.Options
 	dynBaseOptsReady := false
 	var refused map[any]struct{}
+	var bgClaimLost []*models.Mock
 	const maxNonExactSnapRetries = 512
 	const maxRepeatableBgReadClaimRetries = 64
 	attempt := 0
@@ -1272,8 +1273,13 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									return true, responseMock, nil
 								}
 							}
+							var doorCSkipped map[any]struct{}
 							for {
-								matched := snap.pickLiteral(snap.bgUnfSingle, snap.bgUnfMulti, reqKey, sentReq, refused)
+								skipMap := refused
+								if doorCSkipped != nil {
+									skipMap = doorCSkipped
+								}
+								matched := snap.pickLiteral(snap.bgUnfSingle, snap.bgUnfMulti, reqKey, sentReq, skipMap)
 								if matched == nil {
 									break
 								}
@@ -1294,19 +1300,26 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 									if shouldMarkBgGoneInSnap(mockDb, matched) {
 										snap.markGone(matched)
 									}
-									markRefused(&refused, matched)
+									if doorCSkipped == nil {
+										doorCSkipped = make(map[any]struct{}, len(refused)+1)
+										for k := range refused {
+											doorCSkipped[k] = struct{}{}
+										}
+									}
+									markRefused(&doorCSkipped, matched)
+									bgClaimLost = append(bgClaimLost, matched)
 									continue
 								}
-								if !repeatableBgRead && shouldMarkBgGoneInSnap(mockDb, matched) {
-									snap.markGone(matched)
-								}
-								stateServed(ctx, matched, reqBuff)
 								if consumed {
 									noteGenericBgServed(logger, mockDb, matched)
 									if repeatableBgRead {
 										noteBgReadKeyServed(mockDb, genericBgLiteralReadKey(reqKey))
 									}
 								}
+								if !repeatableBgRead && shouldMarkBgGoneInSnap(mockDb, matched) {
+									snap.markGone(matched)
+								}
+								stateServed(ctx, matched, reqBuff)
 								logger.Debug("Background mock found for generic request", zap.String("Mock", updatedMock.Name), zap.Int64("sortOrder", updatedMock.TestModeInfo.SortOrder))
 								return true, responseMock, nil
 							}
@@ -3115,25 +3128,41 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 				// never message deliveries or AMQP no-reply publishes) with one
 				// notice per test set.
 				if !bgPausedRefuse {
-					if spentBg := integrations.SpentBackground(mockDb, models.GENERIC); len(spentBg) > 0 {
-						revSpent := make([]*models.Mock, 0, len(spentBg))
-						for i := len(spentBg) - 1; i >= 0; i-- {
-							m := spentBg[i]
+					spentBg := integrations.SpentBackground(mockDb, models.GENERIC)
+					if len(spentBg) > 0 || len(bgClaimLost) > 0 {
+						revSpent := make([]*models.Mock, 0, len(spentBg)+len(bgClaimLost))
+						var seenSpent map[*models.Mock]struct{}
+						if len(bgClaimLost) > 0 {
+							seenSpent = make(map[*models.Mock]struct{}, len(spentBg)+len(bgClaimLost))
+						}
+						appendSpent := func(m *models.Mock) {
 							if m == nil || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
-								continue
+								return
 							}
 							if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest && !isReadReq() {
-								continue
+								return
 							}
 							if isRefusedMock(refused, m) {
-								continue
+								return
+							}
+							if seenSpent != nil {
+								if _, dup := seenSpent[m]; dup {
+									return
+								}
+								seenSpent[m] = struct{}{}
 							}
 							if raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, maxGenericDynamicValBytes); ok {
 								if _, _, allNoReply := extractAMQP091NoReplyUnits(raw, nil); allNoReply && isAMQPResponseHeartbeatOrEmpty(m.Spec.GenericResponses) {
-									continue
+									return
 								}
 							}
 							revSpent = append(revSpent, m)
+						}
+						for i := len(spentBg) - 1; i >= 0; i-- {
+							appendSpent(spentBg[i])
+						}
+						for i := len(bgClaimLost) - 1; i >= 0; i-- {
+							appendSpent(bgClaimLost[i])
 						}
 						if len(revSpent) > 0 {
 							spentOut := findDynamicValMatchOutcomeWithOpts(ctx, revSpent, reqBuff, mockDb, dynBaseOpts, logger)

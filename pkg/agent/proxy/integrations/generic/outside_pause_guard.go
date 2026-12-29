@@ -1195,6 +1195,7 @@ func matchOutsideChangedWritePool(
 		ctx, logger, mockDb, pool, includeSpentBg,
 		liveRaw, liveShapeKey, inOpenTest, nonExact, scopeTag, extraTag,
 	)
+	var evalSkippedOpt func(candDiffByMock map[*models.Mock][]integrations.OutsideWriteDiff) bool
 	if attempted && scanErr == nil && scanRes.Complete {
 		st := scanRes.Summary.state
 		if st == nil || st.totalMocks == 0 {
@@ -1314,6 +1315,9 @@ func matchOutsideChangedWritePool(
 		curPauseLoop, schedLoop, hasSchedLoop := integrations.CurrentPauseIndex(root)
 		optFitCount := 0
 		curPauseOptFits := 0
+		var optFitMocks []*models.Mock
+		var skippedOptGroups []*outsideWritePreparedGroup
+		allowOptSkipPool := len(st.groups) > 64
 		inCurPauseMock := func(m *models.Mock) bool {
 			if !hasSchedLoop || schedLoop == nil || curPauseLoop < 0 || m == nil {
 				return true
@@ -1321,34 +1325,48 @@ func matchOutsideChangedWritePool(
 			pIdx, okP := integrations.RecordingPauseIndex(schedLoop, m)
 			return okP && pIdx == curPauseLoop
 		}
-		for _, g := range st.groups {
+		evalGroup := func(g *outsideWritePreparedGroup, allowOptSkip bool) {
 			if limitHit {
-				break
+				return
 			}
 			if ctx != nil && ctx.Err() != nil {
-				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+				return
 			}
 			if work >= genericDynamicTotalNodesLimit {
 				limitHit = true
-				break
+				return
 			}
-			if liveShapeKey != "" && !sharedAllShape {
+			if allowOptSkip && liveShapeKey != "" && !sharedAllShape {
 				allShape = append(allShape, g.mocks...)
 			}
 			// Once we already hold 2 optimal fallback fits (and 2 in the
 			// present pause when applicable), skip differing-UUID groups in
 			// nanoseconds instead of running full JSON/TDS dynamicval on
 			// hundreds of differing-UUID recordings per caller.
-			if len(liveWriteUUIDs) > 0 && optFitCount >= 2 && (curPauseOptFits >= 2 || !inCurPauseMock(g.rep)) {
-				var rawCheck []byte
-				var okRC bool
-				if g.repPrep != nil && len(g.repPrep.raw) > 0 {
-					rawCheck, okRC = g.repPrep.raw, true
-				} else {
-					rawCheck, okRC = mockRecordedRawBounded(g.rep)
+			if allowOptSkip && allowOptSkipPool && len(liveWriteUUIDs) > 0 && optFitCount >= 16 && (curPauseOptFits >= 16 || !inCurPauseMock(g.rep)) {
+				stillUnused := false
+				for _, fm := range optFitMocks {
+					if !isUsed(fm) {
+						stillUnused = true
+						break
+					}
 				}
-				if okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
-					continue
+				if !stillUnused {
+					optFitMocks = optFitMocks[:0]
+					optFitCount = 0
+					curPauseOptFits = 0
+				} else {
+					var rawCheck []byte
+					var okRC bool
+					if g.repPrep != nil && len(g.repPrep.raw) > 0 {
+						rawCheck, okRC = g.repPrep.raw, true
+					} else {
+						rawCheck, okRC = mockRecordedRawBounded(g.rep)
+					}
+					if okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
+						skippedOptGroups = append(skippedOptGroups, g)
+						return
+					}
 				}
 			}
 			if !g.hasDateCand && !liveHasDate {
@@ -1360,10 +1378,10 @@ func matchOutsideChangedWritePool(
 				res := matchGenericDynamicPreparedWithWriteLookup(ctx, g.repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
 				if res.aborted {
 					if ctx != nil && ctx.Err() != nil {
-						return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+						return
 					}
 					limitHit = true
-					break
+					return
 				}
 				grpIsBareReceipt := (hasSharedReceiptOnly && sharedShapeReceiptOnly) || genericMockIsBareReceipt(g.rep)
 				if !res.matched || res.opaqueBinaryDiff || res.unclearReason == "binary_frame_diff" || res.unclearReason == "token_count_unclear" {
@@ -1378,15 +1396,15 @@ func matchOutsideChangedWritePool(
 					if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, grpIsBareReceipt, g.rep, res) {
 						sawRefusedBareReceipt = true
 					}
-					continue
+					return
 				}
 				if genericOutsideWriteRefusesCandidate(enforceBareReceiptAdmit, atAppStart, grpIsBareReceipt, g.rep, res) {
 					sawRefusedBareReceipt = true
-					continue
+					return
 				}
 				if hasSharedReceiptOnly && res.usedUnnamedPlainNumber && (!sharedShapeReceiptOnly || !genericReleasedWouldAnswer(g.rep, reqBuff)) {
 					prunedPlainNumber = true
-					continue
+					return
 				}
 				for _, m := range g.mocks {
 					if len(res.bindings) > 0 {
@@ -1398,16 +1416,17 @@ func matchOutsideChangedWritePool(
 					fits = append(fits, sc)
 					if !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) && !isUsed(m) {
 						optFitCount++
+						optFitMocks = append(optFitMocks, m)
 						if inCurPauseMock(m) {
 							curPauseOptFits++
 						}
 					}
 				}
-				continue
+				return
 			}
 			for j, m := range g.mocks {
 				if j&63 == 0 && ctx != nil && ctx.Err() != nil {
-					return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+					return
 				}
 				if work >= genericDynamicTotalNodesLimit {
 					limitHit = true
@@ -1419,7 +1438,7 @@ func matchOutsideChangedWritePool(
 				res := matchGenericDynamicPreparedWithWriteLookup(ctx, g.repPrep, livePrep, opts, echo, scopeKey, hasScope, true, nil, nil, &work)
 				if res.aborted {
 					if ctx != nil && ctx.Err() != nil {
-						return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+						return
 					}
 					limitHit = true
 					break
@@ -1452,10 +1471,57 @@ func matchOutsideChangedWritePool(
 				fits = append(fits, sc)
 				if !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) && !isUsed(m) {
 					optFitCount++
+					optFitMocks = append(optFitMocks, m)
 					if inCurPauseMock(m) {
 						curPauseOptFits++
 					}
 				}
+			}
+		}
+		for _, g := range st.groups {
+			if limitHit {
+				break
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, false, false, false, nil, genericDynamicScopeKey{}, false
+			}
+			evalGroup(g, true)
+		}
+		if len(skippedOptGroups) > 0 && !limitHit {
+			evalSkippedOpt = func(candDiffByMock map[*models.Mock][]integrations.OutsideWriteDiff) bool {
+				addedUnused := false
+				for len(skippedOptGroups) > 0 && !limitHit {
+					if ctx != nil && ctx.Err() != nil {
+						return false
+					}
+					g := skippedOptGroups[0]
+					skippedOptGroups = skippedOptGroups[1:]
+					prevLen := len(fits)
+					evalGroup(g, false)
+					for k := prevLen; k < len(fits); k++ {
+						f := fits[k]
+						if candDiffByMock != nil && f.m != nil {
+							candDiffByMock[f.m] = appendGenericOutsideWriteDiffs(nil, f.res, f.byNoise)
+						}
+						if !isUsed(f.m) {
+							addedUnused = true
+						}
+					}
+					if addedUnused {
+						return true
+					}
+				}
+				return addedUnused
+			}
+			hasUnusedFit := false
+			for _, f := range fits {
+				if !isUsed(f.m) {
+					hasUnusedFit = true
+					break
+				}
+			}
+			if !hasUnusedFit {
+				evalSkippedOpt(nil)
 			}
 		}
 	}
@@ -2216,11 +2282,18 @@ func matchOutsideChangedWritePool(
 		},
 		AnswerBytes: genericCanonicalAnswerBytesForPause,
 	}
-	var dec integrations.OutsidePauseDecision[*models.Mock]
-	if inOpenTest {
-		dec = integrations.DecideInOpenTestOutsideChangedCall(root, req, shapeCands)
-	} else {
-		dec = integrations.DecideOutsideChangedCall(root, req, shapeCands)
+	runDecide := func() integrations.OutsidePauseDecision[*models.Mock] {
+		if inOpenTest {
+			return integrations.DecideInOpenTestOutsideChangedCall(root, req, shapeCands)
+		}
+		return integrations.DecideOutsideChangedCall(root, req, shapeCands)
+	}
+	dec := runDecide()
+	for dec.Action != integrations.OutsidePauseServe && evalSkippedOpt != nil {
+		if !evalSkippedOpt(candDiffByMock) {
+			break
+		}
+		dec = runDecide()
 	}
 	noteLimit := func(m *models.Mock) {
 		if !limitHit || m == nil {

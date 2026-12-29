@@ -4021,7 +4021,11 @@ func extractOutsideReadSQLTemplate(raw []byte) string {
 	} else if utf8.Valid(raw) {
 		s := strings.TrimSpace(string(raw))
 		if len(s) > 0 && s[0] != '{' {
-			sql = s
+			if start, _, hasJSON := findGenericEmbeddedJSONSpan([]byte(s)); hasJSON {
+				sql = strings.TrimSpace(s[:start])
+			} else {
+				sql = s
+			}
 		}
 	}
 	if sql == "" {

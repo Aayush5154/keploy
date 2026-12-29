@@ -15,14 +15,23 @@ import (
 
 type fakeInFlightSvc struct {
 	agent.Service
-	inFlight int
-	timedOut bool
-	tracked  bool
-	gotWait  time.Duration
+	inFlight  int
+	timedOut  bool
+	tracked   bool
+	gotWait   time.Duration
+	gotDelta  time.Duration
+	callOrder []string
+}
+
+func (f *fakeInFlightSvc) WakeProxyIdleWaits(delta time.Duration) int {
+	f.gotDelta = delta
+	f.callOrder = append(f.callOrder, "wake")
+	return 1
 }
 
 func (f *fakeInFlightSvc) WaitProxyInFlight(_ context.Context, maxWait time.Duration) (int, bool, bool) {
 	f.gotWait = maxWait
+	f.callOrder = append(f.callOrder, "wait")
 	return f.inFlight, f.timedOut, f.tracked
 }
 
@@ -31,8 +40,9 @@ func TestHandleProxyInFlight_RouteAndCap(t *testing.T) {
 	r := chi.NewRouter()
 	(DefaultRoutes{}).New(r, svc, zap.NewNop())
 
-	// waitMs=5000 must be clamped to maxProxyInFlightWait (2000ms).
-	req := httptest.NewRequest(http.MethodGet, "/agent/proxy/inflight?waitMs=5000", nil)
+	// waitMs=5000 must be clamped to maxProxyInFlightWait (2000ms), and
+	// jumpDeltaMs=35000 must wake idle waits BEFORE WaitProxyInFlight runs.
+	req := httptest.NewRequest(http.MethodGet, "/agent/proxy/inflight?waitMs=5000&jumpDeltaMs=35000", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -40,6 +50,12 @@ func TestHandleProxyInFlight_RouteAndCap(t *testing.T) {
 	}
 	if svc.gotWait != 2*time.Second {
 		t.Fatalf("waitMs clamp: got %v, want 2s", svc.gotWait)
+	}
+	if svc.gotDelta != 35*time.Second {
+		t.Fatalf("jumpDeltaMs: got %v, want 35s", svc.gotDelta)
+	}
+	if len(svc.callOrder) != 2 || svc.callOrder[0] != "wake" || svc.callOrder[1] != "wait" {
+		t.Fatalf("call order = %v, want [wake wait]", svc.callOrder)
 	}
 	var body struct {
 		InFlight int  `json:"inFlight"`

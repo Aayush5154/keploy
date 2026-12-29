@@ -1169,3 +1169,147 @@ func TestINBOX0042_LargeAnswerRepeatedInLaterPauses(t *testing.T) {
 		}
 	}
 }
+
+// TestR33_CC1Blockers_B2LargeList_B3OwnWeekday_F2NumList provides red-first
+// coverage for cc1 B2 (>16-item / >512B unchanged list with new request_id on
+// read & write), B3 (equal weekday in the open test's own unused recording on
+// a moved day), and F2 (reordered JSON number array [3,1,2] vs [1,2,3]).
+func TestR33_CC1Blockers_B2LargeList_B3OwnWeekday_F2NumList(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recMon := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC) // Monday
+	liveTue := recMon.Add(24 * time.Hour)                    // Tuesday
+	recDay := "2026-12-28"
+	liveDay := "2026-12-29"
+
+	t.Run("B2_20item_list_new_reqid_read_and_write", func(t *testing.T) {
+		mkIDs20 := func(seed string, swapLast string) string {
+			var b strings.Builder
+			b.WriteByte('[')
+			for i := 1; i <= 20; i++ {
+				if i > 1 {
+					b.WriteByte(',')
+				}
+				u := r29MakeUUID(seed, i)
+				if i == 20 && swapLast != "" {
+					u = swapLast
+				}
+				fmt.Fprintf(&b, "%q", u)
+			}
+			b.WriteByte(']')
+			return b.String()
+		}
+		mkRead20 := func(reqID, idsJSON, day string) []byte {
+			body := fmt.Sprintf(`{"request_id":%q,"ids":%s}`, reqID, idsJSON)
+			sql := fmt.Sprintf("SELECT o.value FROM own o JOIN OPENJSON(@p1, '$.ids') f ON o.id = f.value WHERE '%s' = @p2", day)
+			return buildTDSPauseRPC(sql, "@p1 nvarchar(4000),@p2 nvarchar(16)", []string{"@p1", "@p2"}, []string{body, day})
+		}
+		mkWrite20 := func(reqID, idsJSON, day string) []byte {
+			body := fmt.Sprintf(`{"request_id":%q,"lines":%s}`, reqID, idsJSON)
+			sql := fmt.Sprintf("INSERT INTO orders(body) OUTPUT INSERTED.id SELECT @p1 WHERE '%s' = @p2", day)
+			return buildTDSPauseRPC(sql, "@p1 nvarchar(4000),@p2 nvarchar(16)", []string{"@p1", "@p2"}, []string{body, day})
+		}
+
+		// 1. Read: 20-item (>512B) unchanged list + new request_id MUST answer;
+		//    changing item #20 inside the list MUST refuse.
+		idsA := mkIDs20("61000001", "")
+		idsB := mkIDs20("62000001", "")
+		readPool := []*models.Mock{
+			mkFinalReviewBinMock("b2-r1", mkRead20(r29MakeUUID("60000001", 1), idsA, recDay), []byte("ans-r1"), recMon.Add(22*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("b2-r2", mkRead20(r29MakeUUID("60000001", 2), idsB, recDay), []byte("ans-r2"), recMon.Add(23*time.Second), models.LifetimeSession),
+		}
+		mmR := setupGenericBareReceiptEnv(t, recMon, liveTue, readPool, false)
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRead20(r29MakeUUID("99000001", 1), idsA, liveDay)}, mmR)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "ans-r1" {
+			t.Fatalf("B2 read 20-item unchanged list + new request_id MUST answer ans-r1, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+		badIDs := mkIDs20("61000001", r29MakeUUID("99990001", 99))
+		okBad, respBad, errBad := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkRead20(r29MakeUUID("99000001", 2), badIDs, liveDay)}, mmR)
+		if errBad == nil && okBad {
+			t.Fatalf("B2 read 20-item list with changed item #20 MUST refuse, got %q", decodeGenericRespData(t, respBad))
+		}
+
+		// 2. Write: 20-item (>512B) unchanged list + new request_id MUST answer;
+		//    changing item #20 inside the list MUST refuse.
+		writePool := []*models.Mock{
+			mkFinalReviewBinMock("b2-w1", mkWrite20(r29MakeUUID("60000002", 1), idsA, recDay), []byte(`{"id":"w-1"}`), recMon.Add(22*time.Second), models.LifetimeSession),
+			mkFinalReviewBinMock("b2-w2", mkWrite20(r29MakeUUID("60000002", 2), idsB, recDay), []byte(`{"id":"w-2"}`), recMon.Add(23*time.Second), models.LifetimeSession),
+		}
+		mmW := setupGenericBareReceiptEnv(t, recMon, liveTue, writePool, false)
+		okW, respW, errW := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkWrite20(r29MakeUUID("99000002", 1), idsA, liveDay)}, mmW)
+		if errW != nil || !okW || decodeGenericRespData(t, respW) != `{"id":"w-1"}` {
+			t.Fatalf("B2 write 20-item unchanged list + new request_id MUST answer w-1, got ok=%v resp=%q err=%v", okW, decodeGenericRespData(t, respW), errW)
+		}
+		okWBad, respWBad, errWBad := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkWrite20(r29MakeUUID("99000002", 2), badIDs, liveDay)}, mmW)
+		if errWBad == nil && okWBad {
+			t.Fatalf("B2 write 20-item list with changed item #20 MUST refuse, got %q", decodeGenericRespData(t, respWBad))
+		}
+	})
+
+	t.Run("B3_own_unused_equal_weekday_served_on_tuesday", func(t *testing.T) {
+		mkSchedRPC := func(wd, day string) []byte {
+			return buildTDSPauseRPC(
+				"SELECT hours FROM sched WHERE weekday = @p1 AND valid_from <= @p2",
+				"@p1 nvarchar(16),@p2 nvarchar(16)",
+				[]string{"@p1", "@p2"},
+				[]string{wd, day},
+			)
+		}
+		ownMon := mkFinalReviewBinMock("own-mon", mkSchedRPC("monday", recDay), []byte("mon-hours-09-17"), recMon.Add(32*time.Second), models.LifetimePerTest)
+		ownMon.TestModeInfo.IsFiltered = true
+		t1Own := mkFinalReviewBinMock("t1", []byte("GET /t1"), []byte("t1"), recMon.Add(15*time.Second), models.LifetimePerTest)
+
+		mm := proxy.NewMockManager(nil, nil, logger)
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveTue, true })
+		seedGenericPauseSchedule(mm, recMon, []time.Duration{10 * time.Second, 30 * time.Second}, 10*time.Second)
+		seedRecordedAllForTest(mm, []*models.Mock{t1Own, ownMon})
+		mm.SetMocksWithWindow([]*models.Mock{t1Own, ownMon}, nil, models.BaseTime, recMon.Add(time.Hour))
+		mm.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm.ServeExactTest("test-2", []*models.Mock{ownMon})
+
+		// Replay on Tuesday with literal weekday="monday" (e.g. GET /hours?day=monday)
+		// and valid_from=today (2026-12-29): MUST serve the test's own unused recording!
+		ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{mkSchedRPC("monday", liveDay)}, mm)
+		if err != nil || !ok || decodeGenericRespData(t, resp) != "mon-hours-09-17" {
+			t.Fatalf("B3 own unused equal weekday on Tuesday MUST serve mon-hours-09-17, got ok=%v resp=%q err=%v", ok, decodeGenericRespData(t, resp), err)
+		}
+	})
+
+	t.Run("F2_reordered_number_list_pool_20", func(t *testing.T) {
+		mkNumRPC := func(payload string) []byte {
+			return buildTDSPauseRPC(
+				"SELECT value FROM numjobs WHERE payload = @p1",
+				"@p1 nvarchar(4000)",
+				[]string{"@p1"},
+				[]string{payload},
+			)
+		}
+		execMode := func(bypass bool) (bool, string) {
+			prev := generic.SetOutsideRuleABypassFastPathForTest(bypass)
+			defer generic.SetOutsideRuleABypassFastPathForTest(prev)
+			pool := make([]*models.Mock, 0, 20)
+			for i := 0; i < 20; i++ {
+				cust := fmt.Sprintf("c-%02d", i)
+				body := fmt.Sprintf(`{"customer":%q,"nums":[%d,%d,%d]}`, cust, i*10+1, i*10+2, i*10+3)
+				pool = append(pool, mkFinalReviewBinMock(
+					fmt.Sprintf("num-%02d", i), mkNumRPC(body), []byte("nrow-"+cust),
+					recMon.Add(22*time.Second+time.Duration(i)*time.Millisecond), models.LifetimeSession,
+				))
+			}
+			mm := setupGenericBareReceiptEnv(t, recMon, liveTue, pool, true)
+			live := mkNumRPC(`{"customer":"c-17","nums":[173,171,172]}`)
+			ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{live}, mm)
+			if err != nil {
+				t.Fatalf("bypass=%v err: %v", bypass, err)
+			}
+			return ok, decodeGenericRespData(t, resp)
+		}
+		okF, respF := execMode(false)
+		okFull, respFull := execMode(true)
+		if okF != okFull || respF != respFull || !okF || respF != "nrow-c-17" {
+			t.Fatalf("F2 reordered number list: fast=(%v,%q) full=(%v,%q), want (true,nrow-c-17)", okF, respF, okFull, respFull)
+		}
+	})
+}

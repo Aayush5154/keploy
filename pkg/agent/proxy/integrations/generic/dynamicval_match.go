@@ -1676,7 +1676,7 @@ type genericDynamicEchoState struct {
 	tdsPreparedSelectHandles      map[tdsConnHandleKey]bool
 	tdsPreparedSelectExecDigests  map[[32]byte]struct{}
 	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
-	tdsSetUUIDMu                  sync.Mutex
+	tdsSetUUIDWait                chan struct{}
 	tdsSetUUIDOwners              map[string]string
 	tdsSetUUIDScanned             bool
 	tdsSetUUIDGen                 uint64
@@ -1684,6 +1684,7 @@ type genericDynamicEchoState struct {
 	laterPauseMu                  sync.Mutex
 	laterPauseBatch               *genericLaterPauseLookupBatch
 	tdsWriteUUIDMu                sync.Mutex
+	tdsWriteUUIDWait              chan struct{}
 	tdsWriteUUIDIdx               map[string][]string
 	tdsWriteUUIDScanned           bool
 	tdsWriteUUIDGen               uint64
@@ -2415,19 +2416,21 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
-			s.tdsSetUUIDMu.Lock()
+		}
+		if !hasGen || !s.tdsSetUUIDHasGen || curGen != s.tdsSetUUIDGen {
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 			s.tdsSetUUIDGen = 0
 			s.tdsSetUUIDHasGen = false
-			s.tdsSetUUIDMu.Unlock()
-			s.tdsWriteUUIDMu.Lock()
+		}
+		s.tdsWriteUUIDMu.Lock()
+		if !hasGen || !s.tdsWriteUUIDHasGen || curGen != s.tdsWriteUUIDGen {
 			s.tdsWriteUUIDIdx = nil
 			s.tdsWriteUUIDScanned = false
 			s.tdsWriteUUIDGen = 0
 			s.tdsWriteUUIDHasGen = false
-			s.tdsWriteUUIDMu.Unlock()
 		}
+		s.tdsWriteUUIDMu.Unlock()
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
 		s.setNoticed = false
@@ -2493,19 +2496,21 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
-			s.tdsSetUUIDMu.Lock()
+		}
+		if !hasGen || !s.tdsSetUUIDHasGen || curGen != s.tdsSetUUIDGen {
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
 			s.tdsSetUUIDGen = 0
 			s.tdsSetUUIDHasGen = false
-			s.tdsSetUUIDMu.Unlock()
-			s.tdsWriteUUIDMu.Lock()
+		}
+		s.tdsWriteUUIDMu.Lock()
+		if !hasGen || !s.tdsWriteUUIDHasGen || curGen != s.tdsWriteUUIDGen {
 			s.tdsWriteUUIDIdx = nil
 			s.tdsWriteUUIDScanned = false
 			s.tdsWriteUUIDGen = 0
 			s.tdsWriteUUIDHasGen = false
-			s.tdsWriteUUIDMu.Unlock()
 		}
+		s.tdsWriteUUIDMu.Unlock()
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
 		s.setNoticed = false
@@ -2631,19 +2636,21 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.tdsPreparedSelectHandles = nil
 			st.tdsPreparedSelectExecDigests = nil
 			st.tdsPreparedHandleCols = nil
-			st.tdsSetUUIDMu.Lock()
+		}
+		if !hasGen || !st.tdsSetUUIDHasGen || curGen != st.tdsSetUUIDGen {
 			st.tdsSetUUIDOwners = nil
 			st.tdsSetUUIDScanned = false
 			st.tdsSetUUIDGen = 0
 			st.tdsSetUUIDHasGen = false
-			st.tdsSetUUIDMu.Unlock()
-			st.tdsWriteUUIDMu.Lock()
+		}
+		st.tdsWriteUUIDMu.Lock()
+		if !hasGen || !st.tdsWriteUUIDHasGen || curGen != st.tdsWriteUUIDGen {
 			st.tdsWriteUUIDIdx = nil
 			st.tdsWriteUUIDScanned = false
 			st.tdsWriteUUIDGen = 0
 			st.tdsWriteUUIDHasGen = false
-			st.tdsWriteUUIDMu.Unlock()
 		}
+		st.tdsWriteUUIDMu.Unlock()
 		st.setNoticed = false
 		st.setUnclearNoticed = false
 		st.setIncompleteNoticed = false
@@ -5249,7 +5256,7 @@ func findRepeatAnsweredOwnAppMinted(
 				return true
 			}
 		}
-		res := matchGenericDynamicPreparedWithLookups(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, tdsReadAllow, &totalWork)
+		res := matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, tdsReadAllow, &totalWork, false)
 		if res.aborted {
 			return -1, genericDynamicMatchOutcome{}, false
 		}
@@ -6419,7 +6426,8 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		if candLivePrep != nil && len(candLivePrep.raw) >= 8 && (candLivePrep.raw[0] == 0x01 || candLivePrep.raw[0] == 0x03) {
 			tdsReadAllow = newTDSReadUnboundIDChecker(db, mock, tcsMocks, echo, echoEpoch, scopeKey, matchHasScope, opts)
 		}
-		res := matchGenericDynamicPreparedWithLookups(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, tdsReadAllow, &totalWork)
+		outsideRec := allowOutside || servedFn != nil
+		res := matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, candLivePrep, opts, matchEcho, scopeKey, matchHasScope, true, candNoise, writeRandomCodeLookup, tdsReadAllow, &totalWork, outsideRec)
 		if res.aborted {
 			return false, true
 		}
@@ -7588,7 +7596,7 @@ func judgeGenericPairWithScopeAndDB(ctx context.Context, db integrations.MockMem
 	if livePrep != nil && len(livePrep.raw) >= 8 && (livePrep.raw[0] == 0x01 || livePrep.raw[0] == 0x03) {
 		tdsReadAllow = newTDSReadUnboundIDChecker(db, candMock, ownMocks, echo, echoEpoch, scopeKey, hasScope, opts)
 	}
-	res := matchGenericDynamicPreparedWithLookups(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nc, writeLookup, tdsReadAllow, nil)
+	res := matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, true, nc, writeLookup, tdsReadAllow, nil, false)
 	return res.verdict
 }
 
@@ -7764,6 +7772,7 @@ type dynamicMatchSession struct {
 	recCallDate               time.Time
 	liveCallDate              time.Time
 	hasCallDate               bool
+	outsideRecording          bool
 }
 
 func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
@@ -7918,6 +7927,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		recCallDate:               s.recCallDate,
 		liveCallDate:              s.liveCallDate,
 		hasCallDate:               s.hasCallDate,
+		outsideRecording:          s.outsideRecording,
 	}
 }
 
@@ -8770,7 +8780,7 @@ func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveV
 
 func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal string) genericMatchVerdict {
 	if recVal == liveVal {
-		if !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
+		if s.outsideRecording && !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
 			recFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.recCallDate, time.UTC)) ||
 				(!s.opts.RecordedAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.opts.RecordedAt, s.opts.AppZone))
 			liveFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveVal, s.liveCallDate, time.UTC)) ||
@@ -9099,6 +9109,10 @@ func matchGenericDynamicPreparedWithWriteLookup(ctx context.Context, recPrep, li
 }
 
 func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, tdsAllowUnboundReadID func(recVal, liveVal string, isGUID bool) bool, totalWork *int) dynamicMatchResult {
+	return matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, livePrep, opts, echo, scopeKey, hasScope, allowUnorderedArrays, noiseChecker, writeRandomCodeLookup, tdsAllowUnboundReadID, totalWork, true)
+}
+
+func matchGenericDynamicPreparedWithLookupsMode(ctx context.Context, recPrep, livePrep *preparedGenericPayload, opts dynamicval.Options, echo *genericDynamicEchoState, scopeKey genericDynamicScopeKey, hasScope bool, allowUnorderedArrays bool, noiseChecker *util.NoiseChecker, writeRandomCodeLookup func(fieldName, liveVal string, opts dynamicval.Options) bool, tdsAllowUnboundReadID func(recVal, liveVal string, isGUID bool) bool, totalWork *int, outsideRecording bool) dynamicMatchResult {
 	if ctx != nil && ctx.Err() != nil {
 		return dynamicMatchResult{aborted: true}
 	}
@@ -9166,6 +9180,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 	}
 	if recPrep.isUTF8 && livePrep.isUTF8 {
 		sess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+		sess.outsideRecording = outsideRecording
 		sess.allowUnorderedArrays = allowUnorderedArrays
 		sess.noiseChecker = noiseChecker
 		sess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
@@ -9231,6 +9246,7 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 	// timestamps, printable text/JSON runs (equal or variable length), and
 	// binary object containers (PDF/ZIP/PNG/JPEG/GZIP).
 	binSess := newDynamicMatchSession(ctx, opts, echo, scopeKey, hasScope)
+	binSess.outsideRecording = outsideRecording
 	binSess.allowUnorderedArrays = allowUnorderedArrays
 	binSess.noiseChecker = noiseChecker
 	binSess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))

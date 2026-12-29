@@ -4657,39 +4657,49 @@ func (s *genericDynamicEchoState) lookupRecordedMocksByNameBatched(
 	s.laterPauseMu.Unlock()
 
 	if leader {
-		// Brief yield so concurrent callers in a 200-conn wave coalesce into
-		// this single pass before detaching the batch.
-		runtime.Gosched()
-		s.laterPauseMu.Lock()
-		if s.laterPauseBatch == batch {
-			s.laterPauseBatch = nil
-		}
-		wantSnap := make(map[string]*models.Mock, len(batch.want))
-		for n := range batch.want {
-			wantSnap[n] = nil
-		}
-		s.laterPauseMu.Unlock()
+		func() {
+			var wantSnap map[string]*models.Mock
+			defer func() {
+				s.laterPauseMu.Lock()
+				if s.laterPauseBatch == batch {
+					s.laterPauseBatch = nil
+				}
+				if wantSnap != nil {
+					batch.want = wantSnap
+				}
+				close(batch.done)
+				s.laterPauseMu.Unlock()
+			}()
+			// Brief yield so concurrent callers in a 200-conn wave coalesce into
+			// this single pass before detaching the batch.
+			runtime.Gosched()
+			s.laterPauseMu.Lock()
+			if s.laterPauseBatch == batch {
+				s.laterPauseBatch = nil
+			}
+			wantSnap = make(map[string]*models.Mock, len(batch.want))
+			for n := range batch.want {
+				wantSnap[n] = nil
+			}
+			s.laterPauseMu.Unlock()
 
-		rem := len(wantSnap)
-		if rem > 0 {
-			_, _ = integrations.RangeAllRecordedSet(root, func(name string, load func() (*models.Mock, error)) bool {
-				if _, ok := wantSnap[name]; !ok || wantSnap[name] != nil {
-					return true
-				}
-				if mk, err := load(); err == nil && mk != nil && mk.Kind == models.GENERIC {
-					wantSnap[name] = mk
-					rem--
-					if rem == 0 {
-						return false
+			rem := len(wantSnap)
+			if rem > 0 {
+				_, _ = integrations.RangeAllRecordedSet(root, func(name string, load func() (*models.Mock, error)) bool {
+					if _, ok := wantSnap[name]; !ok || wantSnap[name] != nil {
+						return true
 					}
-				}
-				return true
-			})
-		}
-		s.laterPauseMu.Lock()
-		batch.want = wantSnap
-		close(batch.done)
-		s.laterPauseMu.Unlock()
+					if mk, err := load(); err == nil && mk != nil && mk.Kind == models.GENERIC {
+						wantSnap[name] = mk
+						rem--
+						if rem == 0 {
+							return false
+						}
+					}
+					return true
+				})
+			}
+		}()
 	} else {
 		if ctx != nil {
 			select {
@@ -4791,54 +4801,96 @@ func (s *genericDynamicEchoState) getOrBuildTDSRecordedWriteByUUID(
 		root = db
 	}
 	gen, hasGen := integrations.RecordedSetGenOf(root)
-	s.tdsWriteUUIDMu.Lock()
-	defer s.tdsWriteUUIDMu.Unlock()
-	if s.tdsWriteUUIDScanned && (!hasGen || (s.tdsWriteUUIDHasGen && s.tdsWriteUUIDGen == gen)) {
-		return s.tdsWriteUUIDIdx
-	}
-	idx := make(map[string][]string, 64)
-	addMock := func(m *models.Mock) {
-		if m == nil || m.Kind != models.GENERIC || m.Name == "" || len(m.Spec.GenericRequests) == 0 {
-			return
+	for {
+		s.tdsWriteUUIDMu.Lock()
+		if s.tdsWriteUUIDScanned && (!hasGen || (s.tdsWriteUUIDHasGen && s.tdsWriteUUIDGen == gen)) {
+			cached := s.tdsWriteUUIDIdx
+			s.tdsWriteUUIDMu.Unlock()
+			return cached
 		}
-		if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
-			return
-		}
-		raw, ok := mockRecordedRawBounded(m)
-		if !ok || len(raw) < 8 || (raw[0] != 0x01 && raw[0] != 0x03) {
-			return
-		}
-		if !isTDSOutsideWritePacket(raw) {
-			return
-		}
-		uuids := collectGenericRawUUIDs(raw)
-		for _, u := range uuids {
-			lu := strings.ToLower(u)
-			names := idx[lu]
-			if len(names) == 0 || names[len(names)-1] != m.Name {
-				idx[lu] = append(names, m.Name)
+		if wait := s.tdsWriteUUIDWait; wait != nil {
+			s.tdsWriteUUIDMu.Unlock()
+			if ctx != nil {
+				select {
+				case <-wait:
+				case <-ctx.Done():
+					return nil
+				}
+			} else {
+				<-wait
 			}
+			continue
 		}
+		wait := make(chan struct{})
+		s.tdsWriteUUIDWait = wait
+		s.tdsWriteUUIDMu.Unlock()
+
+		// Walk the recorded set with ZERO locks held so test-boundary callbacks
+		// (swapMu -> echo.mu -> tdsWriteUUIDMu) never deadlock against Range*.
+		return func() map[string][]string {
+			defer func() {
+				s.tdsWriteUUIDMu.Lock()
+				if s.tdsWriteUUIDWait == wait {
+					s.tdsWriteUUIDWait = nil
+				}
+				close(wait)
+				s.tdsWriteUUIDMu.Unlock()
+			}()
+			idx := make(map[string][]string, 64)
+			addMock := func(m *models.Mock) {
+				if m == nil || m.Kind != models.GENERIC || m.Name == "" || len(m.Spec.GenericRequests) == 0 {
+					return
+				}
+				if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+					return
+				}
+				raw, ok := mockRecordedRawBounded(m)
+				if !ok || len(raw) < 8 || (raw[0] != 0x01 && raw[0] != 0x03) {
+					return
+				}
+				if !isTDSOutsideWritePacket(raw) {
+					return
+				}
+				uuids := collectGenericRawUUIDs(raw)
+				for _, u := range uuids {
+					lu := strings.ToLower(u)
+					names := idx[lu]
+					if len(names) == 0 || names[len(names)-1] != m.Name {
+						idx[lu] = append(names, m.Name)
+					}
+				}
+			}
+			loadErr := false
+			whole, err := integrations.RangeAllRecordedSetRequestsOnly(root, func(_ string, load func() (*models.Mock, error)) bool {
+				if ctx != nil && ctx.Err() != nil {
+					return false
+				}
+				m, lerr := load()
+				if lerr != nil {
+					loadErr = true
+					return true
+				}
+				if m == nil {
+					return true
+				}
+				addMock(m)
+				return true
+			})
+			if err == nil && whole && !loadErr && (ctx == nil || ctx.Err() == nil) {
+				afterGen, afterHasGen := integrations.RecordedSetGenOf(root)
+				s.tdsWriteUUIDMu.Lock()
+				if !hasGen || (afterHasGen && afterGen == gen) {
+					s.tdsWriteUUIDIdx = idx
+					s.tdsWriteUUIDScanned = true
+					s.tdsWriteUUIDGen = gen
+					s.tdsWriteUUIDHasGen = hasGen
+				}
+				s.tdsWriteUUIDMu.Unlock()
+				return idx
+			}
+			return nil
+		}()
 	}
-	whole, err := integrations.RangeAllRecordedSetRequestsOnly(root, func(_ string, load func() (*models.Mock, error)) bool {
-		if ctx != nil && ctx.Err() != nil {
-			return false
-		}
-		m, lerr := load()
-		if lerr != nil || m == nil {
-			return true
-		}
-		addMock(m)
-		return true
-	})
-	if err == nil && whole {
-		s.tdsWriteUUIDIdx = idx
-		s.tdsWriteUUIDScanned = true
-		s.tdsWriteUUIDGen = gen
-		s.tdsWriteUUIDHasGen = hasGen
-		return idx
-	}
-	return nil
 }
 
 // tryGenericTDSRecordedWriteByOwnID implements INBOX 00:25 #1 + 00:34 #1 for

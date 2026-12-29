@@ -2229,7 +2229,7 @@ func matchTDSPacketsWithInfo(sess *dynamicMatchSession, recInfo, liveInfo *prepa
 			continue
 		}
 		if rp.val == lp.val || inListEqualIdx[i] {
-			if rp.val == lp.val && isTDSWeekdayFieldName(judgeField) && (!sess.opts.Now.IsZero() || sess.hasCallDate) {
+			if sess.outsideRecording && rp.val == lp.val && isTDSWeekdayFieldName(judgeField) && (!sess.opts.Now.IsZero() || sess.hasCallDate) {
 				recDate, liveDate, hasDate := sess.recCallDate, sess.liveCallDate, sess.hasCallDate
 				if !hasDate {
 					for j := range recRPC.params {
@@ -2872,21 +2872,36 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 		return false
 	}
 	recGen, hasGen := integrations.RecordedSetGenOf(db)
-	echo.mu.Lock()
-	scanned := echo.tdsSetUUIDScanned && (!hasGen || (echo.tdsSetUUIDHasGen && echo.tdsSetUUIDGen == recGen))
-	owners := echo.tdsSetUUIDOwners
-	echo.mu.Unlock()
-	if !scanned {
-		// Single-flight across concurrent callers per set version (INBOX 00:07 #2):
-		// avoid 40 goroutines streaming the entire recorded set from disk at once.
-		echo.tdsSetUUIDMu.Lock()
-		defer echo.tdsSetUUIDMu.Unlock()
+	var owners map[string]string
+	for {
 		echo.mu.Lock()
-		scanned = echo.tdsSetUUIDScanned && (!hasGen || (echo.tdsSetUUIDHasGen && echo.tdsSetUUIDGen == recGen))
-		owners = echo.tdsSetUUIDOwners
+		if echo.tdsSetUUIDScanned && (!hasGen || (echo.tdsSetUUIDHasGen && echo.tdsSetUUIDGen == recGen)) {
+			owners = echo.tdsSetUUIDOwners
+			echo.mu.Unlock()
+			break
+		}
+		if wait := echo.tdsSetUUIDWait; wait != nil {
+			echo.mu.Unlock()
+			<-wait
+			continue
+		}
+		wait := make(chan struct{})
+		echo.tdsSetUUIDWait = wait
 		echo.mu.Unlock()
-		if !scanned {
-			built := make(map[string]string, 64)
+
+		// Single-flight disk walk with ZERO echo locks held so test-boundary
+		// callbacks (swapMu -> echo.mu) never deadlock against Range* (swapMu.RLock).
+		owners = func() map[string]string {
+			var built map[string]string
+			defer func() {
+				echo.mu.Lock()
+				if echo.tdsSetUUIDWait == wait {
+					echo.tdsSetUUIDWait = nil
+				}
+				close(wait)
+				echo.mu.Unlock()
+			}()
+			built = make(map[string]string, 64)
 			loadErr := false
 			// Capping at maxTDSSetUUIDOwners still marks the walk scanned on a
 			// whole, error-free pass so giant sets do not re-walk on every call.
@@ -2922,18 +2937,19 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 				})
 				return true
 			})
+			afterGen, afterHasGen := integrations.RecordedSetGenOf(db)
 			echo.mu.Lock()
-			if echo.epoch == echoEpoch && whole && rangeErr == nil && !loadErr {
+			genMatches := (hasGen && afterHasGen && afterGen == recGen) || (!hasGen && echo.epoch == echoEpoch)
+			if genMatches && whole && rangeErr == nil && !loadErr {
 				echo.tdsSetUUIDOwners = built
 				echo.tdsSetUUIDScanned = true
 				echo.tdsSetUUIDGen = recGen
 				echo.tdsSetUUIDHasGen = hasGen
-				owners = echo.tdsSetUUIDOwners
-			} else {
-				owners = built
 			}
 			echo.mu.Unlock()
-		}
+			return built
+		}()
+		break
 	}
 	if len(owners) == 0 {
 		return false

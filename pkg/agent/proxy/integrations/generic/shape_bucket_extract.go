@@ -950,6 +950,30 @@ func appendGenericEmbeddedJSONScalarSlots(prefix string, v any, depth int, out *
 				}
 				return true
 			}
+			allNum := true
+			for _, elem := range x {
+				if _, ok := elem.(json.Number); !ok {
+					allNum = false
+					break
+				}
+			}
+			if allNum {
+				sorted := make([]string, len(x))
+				for i, elem := range x {
+					sorted[i] = canonicalGenericJSONNumText(elem.(json.Number).String())
+				}
+				slices.Sort(sorted)
+				for i, s := range sorted {
+					if len(*out) >= 64 {
+						return false
+					}
+					*out = append(*out, rawGenericSlot{
+						fieldName: prefix + "[" + strconv.Itoa(i) + "]",
+						val:       s,
+					})
+				}
+				return true
+			}
 		}
 		for i, elem := range x {
 			sub := prefix + "[" + strconv.Itoa(i) + "]"
@@ -1036,51 +1060,224 @@ func outsideTextLineFormMismatch(recRaw, liveRaw []byte) bool {
 	return recSig != liveSig
 }
 
+func canonicalGenericJSONNumText(s string) string {
+	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return strconv.FormatInt(iv, 10)
+	}
+	if fv, err := strconv.ParseFloat(s, 64); err == nil {
+		return strconv.FormatFloat(fv, 'g', -1, 64)
+	}
+	return s
+}
+
+func extractGenericJSONScalar(v any) (val string, isNull bool, ok bool) {
+	switch x := v.(type) {
+	case string:
+		return x, false, true
+	case json.Number:
+		return canonicalGenericJSONNumText(x.String()), false, true
+	case bool:
+		return strconv.FormatBool(x), false, true
+	case nil:
+		return "", true, true
+	default:
+		return "", false, false
+	}
+}
+
+func compareGenericJSONScalarDiff(fieldName, rVal, lVal string, inList, listOnly bool, opts dynamicval.Options) bool {
+	if listOnly && !inList {
+		return false
+	}
+	if rVal == lVal {
+		return false
+	}
+	v, k, _ := dynamicval.MatchFieldValueVerdict(fieldName, rVal, lVal, opts)
+	if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
+		return false
+	}
+	if inList {
+		return true
+	}
+	// Top-level field outside any list: allow top-level UUID/correlation
+	// request_id changes per INBOX 00:08 #2, refuse other scalar diffs.
+	return !isTDSReadUUIDPair(k, rVal, lVal) && v != dynamicval.VerdictAppMinted
+}
+
+// compareGenericJSONContainerDiff compares two decoded JSON trees directly up
+// to maxGenericDynamicJSONNodes (no 16-item / 512-byte shape-bucket cap). When
+// depth/node budget is exceeded, decided is false so callers never refuse an
+// unchanged large list solely due to a size limit (cc1 B2).
+func compareGenericJSONContainerDiff(prefix string, recNode, liveNode any, inList, listOnly bool, opts dynamicval.Options, depth int, nodes *int) (diff bool, decided bool) {
+	if depth > 32 || *nodes >= maxGenericDynamicJSONNodes {
+		return false, false
+	}
+	*nodes++
+	switch r := recNode.(type) {
+	case map[string]any:
+		l, ok := liveNode.(map[string]any)
+		if !ok || len(r) != len(l) {
+			return true, true
+		}
+		for k, rv := range r {
+			lv, exists := l[k]
+			if !exists {
+				return true, true
+			}
+			sub := k
+			if prefix != "" {
+				sub = prefix + "." + k
+			}
+			d, dec := compareGenericJSONContainerDiff(sub, rv, lv, inList, listOnly, opts, depth+1, nodes)
+			if !dec {
+				return false, false
+			}
+			if d {
+				return true, true
+			}
+		}
+		return false, true
+	case []any:
+		l, ok := liveNode.([]any)
+		if !ok || len(r) != len(l) {
+			return true, true
+		}
+		if len(r) > 1 {
+			allStr := true
+			for i := range r {
+				if _, okR := r[i].(string); !okR {
+					allStr = false
+					break
+				}
+				if _, okL := l[i].(string); !okL {
+					allStr = false
+					break
+				}
+			}
+			if allStr {
+				rs := make([]string, len(r))
+				ls := make([]string, len(l))
+				for i := range r {
+					rs[i] = r[i].(string)
+					ls[i] = l[i].(string)
+				}
+				slices.Sort(rs)
+				slices.Sort(ls)
+				for i := range rs {
+					if *nodes >= maxGenericDynamicJSONNodes {
+						return false, false
+					}
+					*nodes++
+					sub := prefix + "[" + strconv.Itoa(i) + "]"
+					if compareGenericJSONScalarDiff(sub, rs[i], ls[i], true, listOnly, opts) {
+						return true, true
+					}
+				}
+				return false, true
+			}
+			allNum := true
+			for i := range r {
+				if _, okR := r[i].(json.Number); !okR {
+					allNum = false
+					break
+				}
+				if _, okL := l[i].(json.Number); !okL {
+					allNum = false
+					break
+				}
+			}
+			if allNum {
+				rs := make([]string, len(r))
+				ls := make([]string, len(l))
+				for i := range r {
+					rs[i] = canonicalGenericJSONNumText(r[i].(json.Number).String())
+					ls[i] = canonicalGenericJSONNumText(l[i].(json.Number).String())
+				}
+				slices.Sort(rs)
+				slices.Sort(ls)
+				for i := range rs {
+					if *nodes >= maxGenericDynamicJSONNodes {
+						return false, false
+					}
+					*nodes++
+					sub := prefix + "[" + strconv.Itoa(i) + "]"
+					if compareGenericJSONScalarDiff(sub, rs[i], ls[i], true, listOnly, opts) {
+						return true, true
+					}
+				}
+				return false, true
+			}
+		}
+		for i := range r {
+			sub := prefix + "[" + strconv.Itoa(i) + "]"
+			d, dec := compareGenericJSONContainerDiff(sub, r[i], l[i], true, listOnly, opts, depth+1, nodes)
+			if !dec {
+				return false, false
+			}
+			if d {
+				return true, true
+			}
+		}
+		return false, true
+	default:
+		rVal, rNull, rOK := extractGenericJSONScalar(recNode)
+		lVal, lNull, lOK := extractGenericJSONScalar(liveNode)
+		if !rOK || !lOK {
+			return false, false
+		}
+		if rNull != lNull {
+			return true, true
+		}
+		if rNull {
+			return false, true
+		}
+		return compareGenericJSONScalarDiff(prefix, rVal, lVal, inList, listOnly, opts), true
+	}
+}
+
+func collectGenericJSONListUUIDs(v any, inList bool, depth int, nodes *int, out *[]string) {
+	if depth > 32 || *nodes >= maxGenericDynamicJSONNodes {
+		return
+	}
+	*nodes++
+	switch x := v.(type) {
+	case map[string]any:
+		for _, elem := range x {
+			collectGenericJSONListUUIDs(elem, inList, depth+1, nodes, out)
+		}
+	case []any:
+		for _, elem := range x {
+			collectGenericJSONListUUIDs(elem, true, depth+1, nodes, out)
+		}
+	case string:
+		if !inList {
+			return
+		}
+		tv := strings.TrimSpace(x)
+		if len(tv) == 36 && isCanonicalUUID36(tv) {
+			*out = append(*out, strings.ToLower(tv))
+		}
+	}
+}
+
 // jsonContainerListHasNonDateDiff implements INBOX 00:08 #2 for JSON read
 // parameters: refuses when JSON container structure differs, when ANY leaf
-// INSIDE a JSON array ("[" in path) differs by a non-date value, or when a
-// top-level non-UUID/non-date value differs. A changed top-level UUID
-// (e.g. request_id) BESIDE an unchanged/date-only list does NOT trigger refusal.
+// INSIDE a JSON array differs by a non-date value, or when a top-level
+// non-UUID/non-date value differs. A changed top-level UUID (e.g. request_id)
+// BESIDE an unchanged/date-only list does NOT trigger refusal, regardless of
+// list length or byte size (cc1 B2).
 func jsonContainerListHasNonDateDiff(recVal, liveVal string, opts dynamicval.Options) bool {
 	decR, okR := decodeJSONUseNumber([]byte(strings.TrimSpace(recVal)))
 	decL, okL := decodeJSONUseNumber([]byte(strings.TrimSpace(liveVal)))
 	if !okR || !okL {
-		return true
+		return okR != okL
 	}
-	var sigR, sigL strings.Builder
-	if !appendGenericJSONStructuralSig(&sigR, decR, 0) ||
-		!appendGenericJSONStructuralSig(&sigL, decL, 0) ||
-		sigR.String() != sigL.String() {
-		return true
+	nodes := 0
+	diff, decided := compareGenericJSONContainerDiff("", decR, decL, false, false, opts, 0, &nodes)
+	if !decided {
+		return false
 	}
-	var rSlots, lSlots []rawGenericSlot
-	if !appendGenericEmbeddedJSONScalarSlots("", decR, 0, &rSlots) ||
-		!appendGenericEmbeddedJSONScalarSlots("", decL, 0, &lSlots) ||
-		len(rSlots) != len(lSlots) {
-		return true
-	}
-	for i := range rSlots {
-		if rSlots[i].fieldName != lSlots[i].fieldName || rSlots[i].isNull != lSlots[i].isNull {
-			return true
-		}
-		if rSlots[i].val == lSlots[i].val {
-			continue
-		}
-		v, k, _ := dynamicval.MatchFieldValueVerdict(lSlots[i].fieldName, rSlots[i].val, lSlots[i].val, opts)
-		if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
-			continue
-		}
-		inList := strings.Contains(lSlots[i].fieldName, "[")
-		if inList {
-			return true
-		}
-		// Top-level field outside any list: allow top-level UUID/correlation
-		// request_id changes per INBOX 00:08 #2, refuse other scalar diffs.
-		if !isTDSReadUUIDPair(k, rSlots[i].val, lSlots[i].val) && v != dynamicval.VerdictAppMinted {
-			return true
-		}
-	}
-	return false
+	return diff
 }
 
 func genericExtractJSONBlobsFromRaw(raw []byte) []string {
@@ -1115,8 +1312,8 @@ func genericExtractJSONBlobsFromRaw(raw []byte) []string {
 }
 
 // genericLiveJSONListUUIDs extracts all canonical lowercase UUIDs that appear
-// strictly INSIDE a JSON array ("[" in path) in liveRaw, ignoring top-level
-// fields such as request_id and non-UUID list values such as weekdays/hours.
+// strictly INSIDE a JSON array in liveRaw, ignoring top-level fields such as
+// request_id and non-UUID list values such as weekdays/hours.
 func genericLiveJSONListUUIDs(liveRaw []byte) []string {
 	if len(liveRaw) < 36 {
 		return nil
@@ -1126,33 +1323,22 @@ func genericLiveJSONListUUIDs(liveRaw []byte) []string {
 		return nil
 	}
 	var out []string
+	nodes := 0
 	for _, b := range blobs {
 		dec, ok := decodeJSONUseNumber([]byte(b))
 		if !ok {
 			continue
 		}
-		var slots []rawGenericSlot
-		if !appendGenericEmbeddedJSONScalarSlots("", dec, 0, &slots) {
-			continue
-		}
-		for _, sl := range slots {
-			if sl.isNull || !strings.Contains(sl.fieldName, "[") {
-				continue
-			}
-			v := strings.TrimSpace(sl.val)
-			if len(v) == 36 && isCanonicalUUID36(v) {
-				out = append(out, strings.ToLower(v))
-			}
-		}
+		collectGenericJSONListUUIDs(dec, false, 0, &nodes, &out)
 	}
 	return out
 }
 
 // genericWriteListHasNewNonDateID implements INBOX 00:08 #2 for data-bearing
-// list writes: returns true ONLY when a value INSIDE a JSON array ("[") in
-// liveRaw differs from chosen's corresponding JSON array value by a non-date
-// field (never refusing merely because a top-level request_id beside an
-// unchanged list changed).
+// list writes: returns true ONLY when a value INSIDE a JSON array in liveRaw
+// differs from chosen's corresponding JSON array value by a non-date field
+// (never refusing merely because a top-level request_id beside an unchanged
+// list changed, or because the list exceeds 16 items / 512 bytes).
 func genericWriteListHasNewNonDateID(chosen *models.Mock, liveRaw []byte, opts dynamicval.Options) bool {
 	if chosen == nil || len(liveRaw) == 0 {
 		return false
@@ -1172,38 +1358,18 @@ func genericWriteListHasNewNonDateID(chosen *models.Mock, liveRaw []byte, opts d
 	if opts.RecordedAt.IsZero() && !chosen.Spec.ReqTimestampMock.IsZero() {
 		opts.RecordedAt = chosen.Spec.ReqTimestampMock
 	}
+	nodes := 0
 	for bi := range recBlobs {
 		decR, okR := decodeJSONUseNumber([]byte(recBlobs[bi]))
 		decL, okL := decodeJSONUseNumber([]byte(liveBlobs[bi]))
 		if !okR || !okL {
-			return true
-		}
-		var sigR, sigL strings.Builder
-		if !appendGenericJSONStructuralSig(&sigR, decR, 0) ||
-			!appendGenericJSONStructuralSig(&sigL, decL, 0) ||
-			sigR.String() != sigL.String() {
-			return true
-		}
-		var rSlots, lSlots []rawGenericSlot
-		if !appendGenericEmbeddedJSONScalarSlots("", decR, 0, &rSlots) ||
-			!appendGenericEmbeddedJSONScalarSlots("", decL, 0, &lSlots) ||
-			len(rSlots) != len(lSlots) {
-			return true
-		}
-		for i := range rSlots {
-			if !strings.Contains(lSlots[i].fieldName, "[") {
-				continue
-			}
-			if rSlots[i].fieldName != lSlots[i].fieldName || rSlots[i].isNull != lSlots[i].isNull {
+			if okR != okL {
 				return true
 			}
-			if rSlots[i].val == lSlots[i].val {
-				continue
-			}
-			v, k, _ := dynamicval.MatchFieldValueVerdict(lSlots[i].fieldName, rSlots[i].val, lSlots[i].val, opts)
-			if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
-				continue
-			}
+			continue
+		}
+		diff, decided := compareGenericJSONContainerDiff("", decR, decL, false, true, opts, 0, &nodes)
+		if decided && diff {
 			return true
 		}
 	}

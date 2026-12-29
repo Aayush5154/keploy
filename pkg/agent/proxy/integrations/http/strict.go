@@ -747,6 +747,15 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				return served, nil, retry, nil
 			}
 		}
+		if !isDryMatch(ctx) && !n.noiseStrict && !dynClockRefused {
+			if fbServed, fbRetry, fbErr := h.strictMaskedOwnFallbackServe(ctx, input, live, pool, ownedBy(ctx), mockDb, n); fbErr != nil {
+				return nil, nil, false, fbErr
+			} else if fbRetry {
+				return nil, nil, true, nil
+			} else if fbServed != nil {
+				return fbServed, nil, false, nil
+			}
+		}
 		// A miss: if strictFitsAndNear already found a route-matching nearest
 		// recording, reuse it instead of running strictDiff a second time over
 		// every route candidate; otherwise run strictClosest (which stops at

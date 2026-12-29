@@ -518,13 +518,14 @@ func TestGeneric_TwoID_SpentUUID_And_ExactMatchingSuppressed_NoEndlessLoop(t *te
 		mm.SetMocksWithWindow([]*models.Mock{piiMock}, []*models.Mock{a1, b1}, models.BaseTime, base.Add(3*time.Hour))
 		mm.ServeExactTest("test-1", []*models.Mock{piiMock})
 
-		// Serve the PII-masked recording inside test-1 to trigger ExactMatchingSuppressed.
+		// Serve the PII-masked recording inside test-1: exact matching must stay armed.
 		okPII, _, errPII := runWithDeadline(t, "serve_pii_masked", []byte("GET pii:user\n"), mm)
 		if errPII != nil || !okPII {
 			t.Fatalf("serve PII-masked recording failed: ok=%v err=%v", okPII, errPII)
 		}
-		if !mm.ExactMatchingSuppressed() {
-			t.Fatal("expected ExactMatchingSuppressed() == true after serving PII-masked answer")
+		if mm.ExactMatchingSuppressed() || !mm.ExactMatchingArmed() {
+			t.Fatalf("serving masked answer must never disable exact matching (suppressed=%v armed=%v)",
+				mm.ExactMatchingSuppressed(), mm.ExactMatchingArmed())
 		}
 
 		// Enter pause 1 with a1 already spent in the store; call must finish well within 2s.

@@ -15,9 +15,9 @@ const (
 	PIIFieldsMetadataKey = "keployPIIFields"
 
 	// PIIMaskedStrictNotice is emitted once per test-set report when a test in
-	// the set was served an answer carrying PII-masked values and its later
-	// calls were therefore decided as in v3.13.23 instead of strictly.
-	PIIMaskedStrictNotice = "not judged strictly after a masked answer"
+	// the set was served a dependency answer carrying masked personal-data
+	// values; exact matching stays armed with bounded fake matching.
+	PIIMaskedStrictNotice = "masked dependency answer served; exact matching kept armed with bounded fake matching"
 )
 
 // MockMadeWithPIIMasking reports whether m was recorded with PII masking

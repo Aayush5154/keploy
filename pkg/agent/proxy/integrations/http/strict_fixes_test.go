@@ -2058,7 +2058,8 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 		}
 	})
 
-	// (d) Call after a PII-masked answer: ExactMatchingSuppressed=true must relax to released selection even when ExactMatchingArmed=true.
+	// (d) Call after a masked answer: ExactMatchingSuppressed never disables
+	// exact matching when ExactMatchingArmed=true.
 	supDb := &piiSuppressedMockDb{
 		exactMatchingMockReplayDb: &exactMatchingMockReplayDb{
 			mockMemDb: &mockMemDb{updateUnFilteredReturn: true, mocks: []*models.Mock{rec}},
@@ -2066,11 +2067,11 @@ func TestStrictHTTP_MockReplayExactMatchingArmed(t *testing.T) {
 		},
 		suppressed: true,
 	}
-	if exactMatchingFor(supDb) {
-		t.Fatalf("exactMatchingFor must be false when ExactMatchingSuppressed() is true (after PII-masked answer)")
+	if !exactMatchingFor(supDb) {
+		t.Fatalf("exactMatchingFor must remain true even if ExactMatchingSuppressed() is true")
 	}
-	if ok, stub, _, err := h.match(context.Background(), driftedIn, supDb, nil, nil, nil, false, false, false, true, false); err != nil || !ok || stub == nil {
-		t.Fatalf("PII-suppressed store must answer via released selection: ok=%v stub=%v err=%v", ok, stub, err)
+	if ok, stub, _, err := h.match(context.Background(), driftedIn, supDb, nil, nil, nil, false, false, false, true, false); err != nil || ok || stub != nil {
+		t.Fatalf("drifted call must still be refused when ExactMatchingArmed=true: ok=%v stub=%v err=%v", ok, stub, err)
 	}
 }
 

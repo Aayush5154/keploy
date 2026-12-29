@@ -210,6 +210,14 @@ type Options struct {
 	// across two outgoing calls.
 	IsKnownRecordedValue func(v string) bool
 
+	// IsDeliveredFake, when non-nil, reports whether a difference between
+	// recorded and live is explained by a fake personal-data value delivered
+	// by a masked dependency answer earlier in the currently open test (plain,
+	// lower-cased, SHA-256 hex, URL-unescaped, or boundary-preserving embedded
+	// fake without confusing two distinct delivered fakes). Nil when no masked
+	// answer was served in the open test (zero overhead).
+	IsDeliveredFake func(recorded, live string) bool
+
 	// IsCredentialRotation, when non-nil, reports whether recVal and liveVal
 	// are both credentials issued by answers of the SAME token call in the
 	// staged set (e.g. rotated OAuth/STS tokens). Checked ONLY in credential
@@ -898,6 +906,9 @@ func MatchFieldValue(fieldName, recVal, liveVal string, opts Options) (Kind, boo
 // Legacy MatchValue and MatchFieldValue return ok=true ONLY when
 // MatchValueVerdict returns VerdictAppMinted.
 func MatchValueVerdict(recorded, live string, opts Options) (Verdict, Kind, string) {
+	if opts.IsDeliveredFake != nil && recorded != "" && live != "" && recorded != live && opts.IsDeliveredFake(recorded, live) {
+		return VerdictAppMinted, KindID, ""
+	}
 	return matchValueVerdictDepth(recorded, live, opts, 0)
 }
 
@@ -914,6 +925,9 @@ func MatchFieldValueVerdict(fieldName, recorded, live string, opts Options) (Ver
 func MatchValueWithReason(recVal, liveVal string, opts Options) (Kind, bool, string) {
 	if recVal == "" || liveVal == "" || recVal == liveVal {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)
+	}
+	if opts.IsDeliveredFake != nil && opts.IsDeliveredFake(recVal, liveVal) {
+		return KindID, true, ""
 	}
 	if opts.MockReplay {
 		return KindNone, false, RefusalMessageWithValues(opts.FieldName, recVal, liveVal)

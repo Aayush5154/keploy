@@ -822,7 +822,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 							}
 						}
-						if !ok && (!provenswitch.On() || httpExactMatchingSuppressed(db)) && extra > 0 && len(extraMatched) > 0 && pCtx.Err() == nil &&
+						if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && pCtx.Err() == nil &&
 							isReadOnlyHTTPInput(input) {
 							repeatNoise := h.newStrictNoiseFor(pCtx, input, headerNoise, bodyNoise, urlNoise).withSources(db)
 							liveDest := liveDestination(pCtx, input)
@@ -879,7 +879,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 								stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
 							}
 						}
-						if !ok && (exactForCall || httpExactMatchingSuppressed(db)) && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+						if !ok && exactForCall && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 							if cc, hit := h.tryColdCacheRead(pCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
 								stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
 							}
@@ -1037,7 +1037,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						stub, ok, diag, lmiss, repeat = hydrated, true, nil, nil, true
 					}
 				}
-				if !ok && (!provenswitch.On() || httpExactMatchingSuppressed(db)) && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
+				if !ok && !provenswitch.On() && extra > 0 && len(extraMatched) > 0 && reqCtx.Err() == nil &&
 					isReadOnlyHTTPInput(input) {
 					// In default strict mode, an identical repeat of a READ
 					// (GET/HEAD or proven read-only POST such as GraphQL query,
@@ -1176,7 +1176,7 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 						stub, ok, diag, lmiss, repeat = rt, true, nil, nil, true
 					}
 				}
-				if !ok && (exactForCall || httpExactMatchingSuppressed(db)) && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
+				if !ok && exactForCall && !ambiguousRedacted && extra == 0 && !restaged() && integrations.UnheldWhy(db) == "" {
 					if cc, hit := h.tryColdCacheRead(reqCtx, input, request, db, headerNoise, bodyNoise, urlNoise, diag, lmiss, restaged); hit {
 						stub, ok, diag, lmiss, repeat = cc, true, nil, nil, true
 					}

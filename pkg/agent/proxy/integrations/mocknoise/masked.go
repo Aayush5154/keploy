@@ -14,6 +14,13 @@ const (
 	// PIIFieldsMetadataKey is the Spec.Metadata key listing comma-separated
 	// masked field labels ("kind: path" or "path") for a recording.
 	PIIFieldsMetadataKey = "keployPIIFields"
+	// PIINoiseMetadataKey is the Spec.Metadata key written by modern PII
+	// masking writers ("1") to prove that every PII-masked value in the
+	// recording was also recorded into Mock.Noise.
+	PIINoiseMetadataKey = "keployPIINoise"
+	// PIIBlankedStamp is the Spec.Metadata[PIIMetadataKey] value written when
+	// fail-closed masking blanked a recording.
+	PIIBlankedStamp = "blanked"
 	// RedactionMetadataKey is the Spec.Metadata key set by enterprise secret
 	// redaction stamps.
 	RedactionMetadataKey = "keployRedaction"
@@ -72,26 +79,81 @@ func ResetMaskedValueWorkCount() {
 	maskedWorkCounter.Store(0)
 }
 
-// HasProvenMasks reports whether m carries explicit proof that record-time
-// masking ran on it (Mock.Noise entries, PII stamp/fields, or redaction stamp).
+// HasProvenMasks reports whether m carries explicit proof that at least one
+// value in the recording was masked or blanked. A bare keployPII HMAC stamp
+// written on an unmasked recording during a PII-masked run proves no mask and
+// returns false.
 func HasProvenMasks(m *models.Mock) bool {
+	return HasMaskedValues(m)
+}
+
+// HasMaskedValues reports whether m carries evidence that at least one value
+// anywhere in the recording (request or response) was actually masked or
+// blanked:
+//   - a non-empty Mock.Noise entry,
+//   - a non-empty field entry in Spec.Metadata[PIIFieldsMetadataKey],
+//   - the fail-closed "blanked" stamp in Spec.Metadata[PIIMetadataKey], or
+//   - a non-empty redaction stamp in Spec.Metadata[RedactionMetadataKey]
+//     (other than "none").
+//
+// A bare keployPII HMAC stamp ("v1:<mac>") written on an unmasked recording
+// during a PII-masked run returns false. Callers deciding whether request-side
+// indexes, guards, or fast-refusal paths may run should call
+// HasMaskedRequestValues instead so response-only masks do not disable them.
+//
+// Limitation: PostgreSQL V3 secret redaction redacts bind/literal values
+// without populating Mock.Noise or metadata, so HasMaskedValues and
+// HasMaskedRequestValues return false for those recordings; PostgreSQL guards
+// must still consult their registered redacted-bind equality callback
+// (RegisterPostgresV3RedactedBindEqual) before refusing a bind mismatch.
+func HasMaskedValues(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
-	if len(m.Noise) > 0 {
+	if hasNonEmptyNoise(m.Noise) {
 		return true
 	}
 	md := m.Spec.Metadata
-	return md[PIIMetadataKey] != "" || md[PIIFieldsMetadataKey] != "" || md[RedactionMetadataKey] != ""
+	if len(md) == 0 {
+		return false
+	}
+	if models.MockHasPIIMaskedValues(m) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(md[PIIMetadataKey]), PIIBlankedStamp) {
+		return true
+	}
+	if hasRedactionStamp(md) {
+		return true
+	}
+	return false
+}
+
+func hasRedactionStamp(md map[string]string) bool {
+	if len(md) == 0 {
+		return false
+	}
+	red := strings.TrimSpace(md[RedactionMetadataKey])
+	return red != "" && !strings.EqualFold(red, "none")
+}
+
+func hasNonEmptyNoise(noise []string) bool {
+	for _, pat := range noise {
+		if strings.TrimSpace(pat) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // IsLegacyMaskedRecording reports whether m was produced by an older
-// PII-masking version (carries a keployPII stamp with no Mock.Noise entries).
-// Newer versions record every masked value in Mock.Noise and no longer mask
-// map keys or MongoDB query controls, so legacy map-key / truncated-field
-// rules never activate on modern recordings.
+// PII-masking version that recorded masked field names in keployPIIFields
+// without writing Mock.Noise entries. A bare keployPII stamp with no
+// keployPIIFields and no Mock.Noise indicates zero masked values and returns
+// false. Newer versions record every masked value in Mock.Noise, so legacy
+// map-key / truncated-field rules never activate on modern recordings.
 func IsLegacyMaskedRecording(m *models.Mock) bool {
-	return m != nil && m.Spec.Metadata[PIIMetadataKey] != "" && len(m.Noise) == 0
+	return m != nil && m.Spec.Metadata[PIIMetadataKey] != "" && !hasNonEmptyNoise(m.Noise) && models.MockHasPIIMaskedValues(m)
 }
 
 // SameMaskedMapKey reports whether an unmatched recorded object key recKey
@@ -259,19 +321,30 @@ func (mm *MaskedValueMatcher) Match(fieldPath, recordedVal, liveVal string) Mask
 		}
 	}
 
-	// Step (c): key unavailable / remask declined -> only provably masked
-	// recordings may use listed or detector-confirmed strict form fallback.
+	// Step (c): key unavailable / remask declined -> only recordings with proven
+	// masked values may use listed or legacy-fallback strict form matching.
 	if !mm.hasProvenMasks {
 		return MaskedMatchResult{}
 	}
 	if !listed {
-		if mm.detector != nil {
-			if detKind, ok := mm.detector(mm.mock, fieldPath, recordedVal, liveVal); ok {
-				kind = detKind
-				listed = true
+		// On modern recordings carrying Mock.Noise, every masked value is
+		// explicitly listed in Mock.Noise or keployPIIFields; never excuse an
+		// unlisted clear-text value (such as a customer ID) merely because
+		// another field elsewhere in the recording was masked.
+		//
+		// Older recordings without Mock.Noise (keployPIIFields-only legacy PII
+		// recordings and keployRedaction-stamped recordings without Mock.Noise)
+		// still allow the registered record-time detector as before; bare
+		// keployPII stamps and blanked recordings never enter here.
+		if !hasNonEmptyNoise(mm.mock.Noise) && (models.MockHasPIIMaskedValues(mm.mock) || hasRedactionStamp(mm.mock.Spec.Metadata)) {
+			if mm.detector != nil {
+				if detKind, ok := mm.detector(mm.mock, fieldPath, recordedVal, liveVal); ok {
+					kind = detKind
+					listed = true
+				}
 			}
 		}
-		if !listed {
+		if !listed && IsLegacyMaskedRecording(mm.mock) {
 			if legacyKind, ok := mm.legacyPIIFieldFallback(fieldPath, recordedVal, liveVal); ok {
 				kind = legacyKind
 				listed = true

@@ -237,13 +237,17 @@ func TestMatchMaskedValue_OrderAndSoundness(t *testing.T) {
 		}
 		RegisterMaskedValueRemasker(nil)
 
-		// 5. Legacy PII-stamped mock: mutated projection.name 2 vs 1 matches via form fallback,
-		// while an unmasked mock refuses 2 vs 1.
+		// 5. Legacy PII-stamped mock (carries truncated keployPIIFields without
+		// Mock.Noise): mutated projection.name 2 vs 1 matches via form fallback,
+		// while BOTH an unmasked mock AND a bare keployPII stamp (no
+		// keployPIIFields, no Mock.Noise) refuse 2 vs 1 and refuse differing
+		// customer IDs.
 		legacyPII := &models.Mock{
 			Name: "legacy-pii-stamped",
 			Spec: models.MockSpec{
 				Metadata: map[string]string{
-					PIIMetadataKey: "v1-stamp",
+					PIIMetadataKey:       "v1-stamp",
+					PIIFieldsMetadataKey: "custom: mongo.filter.name, and more",
 				},
 			},
 		}
@@ -253,6 +257,96 @@ func TestMatchMaskedValue_OrderAndSoundness(t *testing.T) {
 		if res := MatchMaskedValue(legacyPII, "cmd.sort.name.$numberInt", "-2", "-1"); !res.Matched || !res.UsedFormFallback {
 			t.Fatalf("legacy PII-stamped sort.name -2 vs -1 must match via form fallback, got %+v", res)
 		}
+		bareStamp := &models.Mock{
+			Name: "bare-pii-stamp",
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					PIIMetadataKey: "v1:9f86d081884c7d65",
+				},
+			},
+		}
+		if IsLegacyMaskedRecording(bareStamp) {
+			t.Fatal("bare keployPII stamp without keployPIIFields must not be treated as legacy masked")
+		}
+		if res := MatchMaskedValue(bareStamp, "cmd.projection.name.$numberInt", "2", "1"); res.Matched {
+			t.Fatalf("bare keployPII stamp must refuse projection.name 2 vs 1, got %+v", res)
+		}
+		if res := MatchMaskedValue(bareStamp, "cmd.filter.customer_id", "1500001", "1500002"); res.Matched {
+			t.Fatalf("bare keployPII stamp must refuse differing customer_id, got %+v", res)
+		}
+		// Modern recording with an answer-only mask and a registered detector
+		// must still refuse differing unlisted clear-text fields.
+		RegisterMaskedValueDetector(func(_ *models.Mock, fieldPath, _, _ string) (string, bool) {
+			return "custom", true
+		})
+		answerMasked := &models.Mock{
+			Name:  "modern-answer-masked",
+			Noise: []string{"^zqxk@wmbp\\.com$"},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					PIIMetadataKey:       "v1:9f86d081884c7d65",
+					PIIFieldsMetadataKey: "email: mysql.email",
+				},
+			},
+		}
+		if res := MatchMaskedValue(answerMasked, "cmd.filter.customer_id", "1500001", "1500002"); res.Matched {
+			t.Fatalf("modern recording with mask elsewhere must refuse unlisted customer_id, got %+v", res)
+		}
+		// Older recordings without Mock.Noise (keployRedaction: "v1" / "keyed-v1"
+		// / "sealed-v1", legacy keployPII+keployPIIFields, keployPIIFields-only)
+		// must continue allowing the registered detector as before; bare keployPII
+		// and blanked stamps must still refuse.
+		for _, oldCase := range []struct {
+			name string
+			meta map[string]string
+			want bool
+		}{
+			{
+				name: "keployRedaction v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "v1"},
+				want: true,
+			},
+			{
+				name: "keployRedaction keyed-v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "keyed-v1 kid-1"},
+				want: true,
+			},
+			{
+				name: "keployRedaction sealed-v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "sealed-v1"},
+				want: true,
+			},
+			{
+				name: "legacy keployPII with keployPIIFields and no Noise",
+				meta: map[string]string{PIIMetadataKey: "v1:legacy", PIIFieldsMetadataKey: "email: body.email"},
+				want: true,
+			},
+			{
+				name: "keployPIIFields only without Noise",
+				meta: map[string]string{PIIFieldsMetadataKey: "email: body.email"},
+				want: true,
+			},
+			{
+				name: "bare keployPII stamp refuses even with detector registered",
+				meta: map[string]string{PIIMetadataKey: "v1:9f86d081884c7d65"},
+				want: false,
+			},
+			{
+				name: "blanked keployPII stamp refuses detector fallback",
+				meta: map[string]string{PIIMetadataKey: PIIBlankedStamp},
+				want: false,
+			},
+		} {
+			mOld := &models.Mock{
+				Name: oldCase.name,
+				Spec: models.MockSpec{Metadata: oldCase.meta},
+			}
+			res := MatchMaskedValue(mOld, "body.secret_field", "zqxk@wmbp.com", "user@acme.com")
+			if res.Matched != oldCase.want {
+				t.Fatalf("%s: Matched = %v, want %v (res=%+v)", oldCase.name, res.Matched, oldCase.want, res)
+			}
+		}
+		RegisterMaskedValueDetector(nil)
 		unmasked := &models.Mock{Name: "plain-unmasked"}
 		if res := MatchMaskedValue(unmasked, "cmd.projection.name.$numberInt", "2", "1"); res.Matched {
 			t.Fatalf("unmasked mock must refuse projection.name 2 vs 1, got %+v", res)
@@ -321,4 +415,181 @@ func TestMatchMaskedValue_OrderAndSoundness(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestHasMaskedValues(t *testing.T) {
+	cases := []struct {
+		name       string
+		mock       *models.Mock
+		wantMasked bool
+		wantProven bool
+	}{
+		{
+			name:       "nil mock",
+			mock:       nil,
+			wantMasked: false,
+			wantProven: false,
+		},
+		{
+			name:       "plain unmasked mock",
+			mock:       &models.Mock{Name: "plain"},
+			wantMasked: false,
+			wantProven: false,
+		},
+		{
+			name: "bare keployPII stamp only",
+			mock: &models.Mock{
+				Name: "bare-pii-stamp",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey: "v1:9f86d081884c7d65",
+					},
+				},
+			},
+			wantMasked: false,
+			wantProven: false,
+		},
+		{
+			name: "bare keployPII stamp with empty keployPIIFields and whitespace noise",
+			mock: &models.Mock{
+				Name:  "bare-pii-empty-fields",
+				Noise: []string{"", "   "},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:9f86d081884c7d65",
+						PIIFieldsMetadataKey: " ,  , ",
+						"keployPIIUnmasked":  "body.id",
+					},
+				},
+			},
+			wantMasked: false,
+			wantProven: false,
+		},
+		{
+			name: "non-empty Mock.Noise",
+			mock: &models.Mock{
+				Name:  "noise-only",
+				Noise: []string{"^fake-secret$"},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "bare keployPII stamp plus non-empty Mock.Noise",
+			mock: &models.Mock{
+				Name:  "pii-and-noise",
+				Noise: []string{"^fake@example\\.com$"},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey: "v1:9f86d081884c7d65",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "keployPIIFields naming masked fields",
+			mock: &models.Mock{
+				Name: "pii-fields",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:9f86d081884c7d65",
+						PIIFieldsMetadataKey: "email: body.email",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "keployPIIFields without keployPII stamp",
+			mock: &models.Mock{
+				Name: "pii-fields-only",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIFieldsMetadataKey: "custom: mongo.filter.name, and more",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "blanked PII stamp",
+			mock: &models.Mock{
+				Name: "blanked-pii",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey: PIIBlankedStamp,
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "blanked PII stamp trimmed and case-insensitive",
+			mock: &models.Mock{
+				Name: "blanked-pii-upper",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey: " BLANKED ",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "redaction stamp keyed-v1 with kid",
+			mock: &models.Mock{
+				Name: "redaction-keyed",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						RedactionMetadataKey: "keyed-v1 kid-123",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "redaction stamp sealed-v1",
+			mock: &models.Mock{
+				Name: "redaction-sealed",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						RedactionMetadataKey: "sealed-v1",
+					},
+				},
+			},
+			wantMasked: true,
+			wantProven: true,
+		},
+		{
+			name: "empty or none redaction stamp",
+			mock: &models.Mock{
+				Name: "redaction-none",
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						RedactionMetadataKey: "none",
+					},
+				},
+			},
+			wantMasked: false,
+			wantProven: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasMaskedValues(tc.mock); got != tc.wantMasked {
+				t.Fatalf("HasMaskedValues() = %v, want %v", got, tc.wantMasked)
+			}
+			if got := HasProvenMasks(tc.mock); got != tc.wantProven {
+				t.Fatalf("HasProvenMasks() = %v, want %v", got, tc.wantProven)
+			}
+		})
+	}
 }

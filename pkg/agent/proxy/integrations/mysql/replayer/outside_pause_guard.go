@@ -1235,21 +1235,7 @@ func decideMySQLOutsidePauseMock(
 				atAppStart: false,
 			}
 			if wMeta == nil && len(cands) <= 64 {
-				wrb := newMySQLWriteUUIDRepeatBuilder()
-				for _, cm := range cands {
-					if cm == nil {
-						continue
-					}
-					ex := extractMySQLShapeBucketRec(cm, scope)
-					if ex.Undecided || len(ex.Slots) == 0 {
-						wrb.MarkIncomplete()
-					} else {
-						wrb.Observe(cm, ex.Slots)
-					}
-				}
-				if wrb.recCount >= 1 {
-					wMeta = wrb.Finalize()
-				}
+				wMeta = getOrBuildMySQLWriteUUIDRepeatMetaAll(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, cands)
 			}
 			if wMeta != nil && wMeta.hasAnyGuard() {
 				if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
@@ -3373,29 +3359,52 @@ type mysqlReadEqualAnswerFlight struct {
 
 type mysqlReadEqualAnswerCache struct {
 	mu       sync.RWMutex
+	builtKey uint64
+	hasGen   bool
+	armed    bool
 	entries  map[string]*mysqlReadEqualAnswerEntry
 	inFlight map[string]*mysqlReadEqualAnswerFlight
 }
 
 func (c *mysqlReadEqualAnswerCache) getOrBuild(
 	ctx context.Context,
+	rootDb integrations.MockMemDb,
+	curKey uint64,
+	hasGen bool,
 	key string,
 	build func() (*mysqlReadEqualAnswerEntry, bool),
 ) *mysqlReadEqualAnswerEntry {
 	c.mu.RLock()
-	if e, ok := c.entries[key]; ok {
-		c.mu.RUnlock()
-		return e
+	if c.builtKey == curKey && c.hasGen == hasGen {
+		if e, ok := c.entries[key]; ok {
+			c.mu.RUnlock()
+			return e
+		}
 	}
 	c.mu.RUnlock()
 
+	shouldArm := false
 	c.mu.Lock()
+	if c.builtKey != curKey || c.hasGen != hasGen {
+		c.entries = nil
+		c.inFlight = nil
+		c.builtKey = curKey
+		c.hasGen = hasGen
+		c.armed = false
+	}
 	if e, ok := c.entries[key]; ok {
 		c.mu.Unlock()
 		return e
 	}
+	if !hasGen && !c.armed {
+		c.armed = true
+		shouldArm = true
+	}
 	if f, ok := c.inFlight[key]; ok {
 		c.mu.Unlock()
+		if shouldArm {
+			c.armWhenRestaged(rootDb)
+		}
 		if ctx != nil {
 			select {
 			case <-f.done:
@@ -3413,6 +3422,9 @@ func (c *mysqlReadEqualAnswerCache) getOrBuild(
 	f := &mysqlReadEqualAnswerFlight{done: make(chan struct{})}
 	c.inFlight[key] = f
 	c.mu.Unlock()
+	if shouldArm {
+		c.armWhenRestaged(rootDb)
+	}
 
 	var (
 		e         *mysqlReadEqualAnswerEntry
@@ -3420,8 +3432,10 @@ func (c *mysqlReadEqualAnswerCache) getOrBuild(
 	)
 	defer func() {
 		f.entry = e
+		_, afterKey, afterHasGen, afterOK := mysqlWriteUUIDRepeatCacheKey(rootDb)
+		sameSet := afterOK && afterKey == curKey && afterHasGen == hasGen
 		c.mu.Lock()
-		if e != nil && cacheable {
+		if e != nil && cacheable && sameSet && c.builtKey == curKey && c.hasGen == hasGen {
 			if c.entries == nil {
 				c.entries = make(map[string]*mysqlReadEqualAnswerEntry, 8)
 			}
@@ -3438,10 +3452,20 @@ func (c *mysqlReadEqualAnswerCache) getOrBuild(
 	return e
 }
 
-func (c *mysqlReadEqualAnswerCache) clear() {
-	c.mu.Lock()
-	c.entries = nil
-	c.mu.Unlock()
+func (c *mysqlReadEqualAnswerCache) armWhenRestaged(rootDb integrations.MockMemDb) {
+	if rootDb == nil {
+		return
+	}
+	integrations.WhenRestaged(rootDb, mysqlReadEqualAnswerCacheSlot{}, func() {
+		c.mu.Lock()
+		if !c.hasGen {
+			c.entries = nil
+			c.inFlight = nil
+			c.builtKey = 0
+		}
+		c.armed = false
+		c.mu.Unlock()
+	})
 }
 
 func mysqlIsCaseEAppMadeIDValue(val string) bool {
@@ -3802,22 +3826,22 @@ func pickMySQLAllDistinctEqualAnswerRead(
 		return nil
 	}
 
-	rootDb := unwrapMySQLRootMockDb(mockDb)
+	rootDb, curKey, hasGen, curOK := mysqlWriteUUIDRepeatCacheKey(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
 	}
 	var cache *mysqlReadEqualAnswerCache
-	if v, okKeep := integrations.Keep(rootDb, mysqlReadEqualAnswerCacheSlot{}, func() any {
-		c := &mysqlReadEqualAnswerCache{}
-		integrations.WhenRestaged(rootDb, mysqlReadEqualAnswerCacheSlot{}, c.clear)
-		return c
-	}); okKeep {
-		cache, _ = v.(*mysqlReadEqualAnswerCache)
+	if curOK && curKey != 0 {
+		if v, okKeep := integrations.Keep(rootDb, mysqlReadEqualAnswerCacheSlot{}, func() any {
+			return &mysqlReadEqualAnswerCache{}
+		}); okKeep {
+			cache, _ = v.(*mysqlReadEqualAnswerCache)
+		}
 	}
 
 	var entry *mysqlReadEqualAnswerEntry
 	if cache != nil {
-		entry = cache.getOrBuild(ctx, normShape, func() (*mysqlReadEqualAnswerEntry, bool) {
+		entry = cache.getOrBuild(ctx, rootDb, curKey, hasGen, normShape, func() (*mysqlReadEqualAnswerEntry, bool) {
 			return buildMySQLReadEqualAnswerEntry(ctx, rootDb, req, liveSQL, decodeCtx, reqType, normShape, len(liveVals), fallbackCands)
 		})
 	} else {

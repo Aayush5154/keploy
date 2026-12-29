@@ -14,6 +14,10 @@ import (
 	"go.uber.org/zap"
 )
 
+func MySQLWindowRevisionForTest(mockDb integrations.MockMemDb) [2]uint64 {
+	return mysqlWindowRevision(mockDb)
+}
+
 type clockPinProbeTestDb struct {
 	*exactMatchingOnlyMySQLDb
 	appClock  time.Time

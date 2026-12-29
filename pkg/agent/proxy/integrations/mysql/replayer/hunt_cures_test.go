@@ -528,8 +528,10 @@ func TestMySQL_OutsideBetweenTestsReadPrefersCurrentGapOverStartup(t *testing.T)
 				mm.ServeExactTest("t2", nil)
 				mm.ServeExactPool("gap2", []string{mPending.Name, mRunning.Name, mDone.Name})
 				r2, ok2, miss2, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dctx)
-				if err2 != nil || !ok2 || okRowsOf(r2) != 2 {
-					t.Fatalf("%s gap2: want running(2) before done(3), got ok=%v rows=%d err=%v miss=%s", name, ok2, okRowsOf(r2), err2, miss2)
+				// INBOX 20:50: present pause (gap2 = done(3)) is preferred over
+				// unused leftovers from an earlier pause (gap1 = running(2)).
+				if err2 != nil || !ok2 || okRowsOf(r2) != 3 {
+					t.Fatalf("%s gap2: want present-pause done(3), got ok=%v rows=%d err=%v miss=%s", name, ok2, okRowsOf(r2), err2, miss2)
 				}
 
 				mm.ServeExactTest("t3", nil)

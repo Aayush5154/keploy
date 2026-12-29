@@ -90,16 +90,17 @@ type mysqlGiantExactBucket struct {
 	// Store reads run under loadMu; WhenRestaged never does.
 	loadMu sync.Mutex
 
-	mu          sync.Mutex
-	loaded      []*models.Mock
-	loadedNames map[string]struct{}
-	servedNames map[string]struct{}
-	inFlight    map[string]struct{}
-	cursor      int
-	exhausted   bool
-	anyComplex  bool
-	hasLastTs   bool
-	lastTs      time.Time
+	mu              sync.Mutex
+	loaded          []*models.Mock
+	loadedNames     map[string]struct{}
+	servedNames     map[string]struct{}
+	inFlight        map[string]struct{}
+	lastPresentRead *models.Mock
+	cursor          int
+	exhausted       bool
+	anyComplex      bool
+	hasLastTs       bool
+	lastTs          time.Time
 }
 
 type mysqlGiantExactStoreState struct {
@@ -279,6 +280,7 @@ type mysqlGiantExactArgs struct {
 	waitsForBound       func(*models.Mock) bool
 	skippedAtCmdPhase   func(*models.Mock) bool
 	outsideGapEffRank   func(*models.Mock) int
+	exactReadPauseRank  func(*models.Mock) int
 	compareQuery        func(*models.Mock, int, mysql.PacketBundle, func(mysql.PacketBundle) string) (bool, int, string)
 }
 
@@ -390,6 +392,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 	if sv, hasSV := integrations.SequenceViewOf(a.mockDb); hasSV && sv.WorkerBand {
 		return nil, nil, nil, false
 	}
+	isReadCmd := !mysqlCommandIsWrite(a.req, a.decodeCtx)
 
 	epoch, okEp := mysqlGiantExactEpochFor(
 		a.mockDb,
@@ -580,9 +583,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		if a.outside {
 			rank := a.outsideGapEffRank(m)
 			if a.pastFirstTest && a.gapsKnown {
-				// Only unused rank 0 (gap before open) or rank 1 (own gap) cannot
-				// be outranked by any used mock (ranks >= 2).
-				if rank > 1 {
+				// Only unused rank 0 (present pause) cannot be outranked by
+				// recordings in another pause.
+				if rank > 0 {
 					return false
 				}
 			} else if a.gapsKnown {
@@ -594,6 +597,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 			}
 		} else {
 			if a.testsOwn(m) || mysqlOutsideSnapshotUsed(a.mockDb, m.Name) {
+				return false
+			}
+			if a.exactServing && a.exactReadPauseRank != nil && a.exactReadPauseRank(m) != 0 {
 				return false
 			}
 		}
@@ -633,11 +639,11 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		return true
 	}
 
-	tryClaimLoaded := func() (*models.Mock, int, bool) {
+	tryClaimLoaded := func() (*models.Mock, int, bool, bool) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.anyComplex {
-			return nil, -1, false
+			return nil, -1, false, false
 		}
 		for b.cursor < len(b.loaded) {
 			m := b.loaded[b.cursor]
@@ -646,6 +652,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				continue
 			}
 			if _, served := b.servedNames[m.Name]; served {
+				if isReadCmd && (b.lastPresentRead == nil || !m.Spec.ReqTimestampMock.Before(b.lastPresentRead.Spec.ReqTimestampMock)) {
+					b.lastPresentRead = m
+				}
 				b.loaded[b.cursor] = nil
 				b.cursor++
 				continue
@@ -668,6 +677,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				continue
 			}
 			if _, served := b.servedNames[m.Name]; served {
+				if isReadCmd && (b.lastPresentRead == nil || !m.Spec.ReqTimestampMock.Before(b.lastPresentRead.Spec.ReqTimestampMock)) {
+					b.lastPresentRead = m
+				}
 				b.loaded[i] = nil
 				continue
 			}
@@ -675,6 +687,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				continue
 			}
 			if isUsedMock(m) {
+				if isReadCmd && (b.lastPresentRead == nil || !m.Spec.ReqTimestampMock.Before(b.lastPresentRead.Spec.ReqTimestampMock)) {
+					b.lastPresentRead = m
+				}
 				b.servedNames[m.Name] = struct{}{}
 				b.loaded[i] = nil
 				continue
@@ -683,9 +698,19 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				continue
 			}
 			b.inFlight[m.Name] = struct{}{}
-			return m, i, true
+			if isReadCmd && (b.lastPresentRead == nil || !m.Spec.ReqTimestampMock.Before(b.lastPresentRead.Spec.ReqTimestampMock)) {
+				b.lastPresentRead = m
+			}
+			return m, i, false, true
 		}
-		return nil, -1, false
+		// Claim and fallback under ONE lock (b.mu): once all present-pause
+		// recordings in the bucket are claimed/spent (b.exhausted), repeat
+		// the last used present-pause read directly instead of falling back
+		// to older pauses.
+		if isReadCmd && b.exhausted && b.lastPresentRead != nil && !isRefused(b.lastPresentRead) && a.txAgrees(b.lastPresentRead) {
+			return b.lastPresentRead, -1, true, true
+		}
+		return nil, -1, false, false
 	}
 
 	loadOneChunk := func() bool {
@@ -825,8 +850,11 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 	}
 
 	for attempt := 0; attempt < 16; attempt++ {
-		if m, _, ok := tryClaimLoaded(); ok {
+		if m, _, repeat, ok := tryClaimLoaded(); ok {
 			mysqlGiantExactServedCount.Add(1)
+			if repeat {
+				return m, &m.Spec.MySQLResponses[0], nil, true
+			}
 			mName := m.Name
 			rel := func(committed bool) {
 				b.mu.Lock()
@@ -839,6 +867,10 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 			return m, &m.Spec.MySQLResponses[0], rel, true
 		}
 		if !loadOneChunk() {
+			if m, _, repeat, ok := tryClaimLoaded(); ok && repeat {
+				mysqlGiantExactServedCount.Add(1)
+				return m, &m.Spec.MySQLResponses[0], nil, true
+			}
 			return nil, nil, nil, false
 		}
 	}

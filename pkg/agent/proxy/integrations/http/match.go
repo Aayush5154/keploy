@@ -5770,7 +5770,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 				hasAnyMarks := hasGlobalNoiseMarkings(strictN)
 				if !hasAnyMarks {
 					for _, sm := range schemaMatched {
-						if sm != nil && (len(sm.Spec.ReqBodyNoise) > 0 || len(sm.Noise) > 0) {
+						if sm != nil && (len(sm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(sm)) {
 							hasAnyMarks = true
 							break
 						}
@@ -12456,13 +12456,14 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 		diffs := strictDiff(ctx, input, live, m, n)
 		liveNow := integrations.AppClockNow(mockDb, time.Now())
 		loginOnly := outsideWriteIsLoginOnlyRepeatWithCount(input, m, diffs, soleLogin, liveNow)
-		if !loginOnly && (len(diffs) == 0 || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || !n.body.Empty()) {
+		hasReqOrLoginNoise := httpMockHasRequestNoise(m) || (len(m.Noise) > 0 && mockHasRedactedOutsideLoginHeader(m))
+		if !loginOnly && (len(diffs) == 0 || hasReqOrLoginNoise || len(m.Spec.ReqBodyNoise) > 0 || len(m.Spec.Clocks) > 0 || !n.body.Empty()) {
 			rawMock := m.ShallowCopy()
 			rawMock.Noise = nil
 			rawMock.Spec.ReqBodyNoise = nil
 			rawMock.Spec.Clocks = nil
 			rawDiffs := strictDiff(ctx, input, live, rawMock, strictNoise{header: n.header, headerPats: n.headerPats})
-			rawSole := soleLogin || (len(diffs) == 0 && len(m.Noise) > 0)
+			rawSole := soleLogin || (len(diffs) == 0 && hasReqOrLoginNoise)
 			if outsideWriteIsLoginOnlyRepeatWithCount(input, rawMock, rawDiffs, rawSole, liveNow) {
 				loginOnly = true
 				diffs = rawDiffs
@@ -12638,13 +12639,30 @@ func (h *HTTP) selectOutsideChangedWriteReceiptFallback(
 	return picked
 }
 
+func mockHasRedactedOutsideLoginHeader(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	for hk, rv := range m.Spec.HTTPReq.Header {
+		lk := strings.ToLower(hk)
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
+		}
+		if httpLoginHeaderRedactedForMock(m, lk, rv) {
+			return true
+		}
+	}
+	return false
+}
+
 var mockPersonHashSeed = maphash.MakeSeed()
 
 type mockPersonCacheEntry struct {
-	bodyLen  int
-	bodyHash uint64
-	authHash uint64
-	person   string
+	bodyLen      int
+	bodyHash     uint64
+	authHash     uint64
+	authRedacted bool
+	person       string
 }
 
 type mockPersonCache struct {
@@ -12673,20 +12691,26 @@ func (h *HTTP) cachedMockPerson(m *models.Mock) string {
 		return ""
 	}
 	req := m.Spec.HTTPReq
+	authVal := mockAuthHeaderValue(req.Header)
+	authRedacted := authVal != "" && httpLoginHeaderRedactedForMock(m, "authorization", authVal)
+	reqHeaders := req.Header
+	if authRedacted {
+		reqHeaders = nil
+	}
 	if req.BodyUndecoded || h == nil || m.Name == "" {
-		return models.RequestPersonIdentity(req.Header, string(recordedBody(req)))
+		return models.RequestPersonIdentity(reqHeaders, string(recordedBody(req)))
 	}
 	bodyLen := len(req.Body)
 	bodyHash := hashPersonString(req.Body)
-	authHash := hashPersonString(mockAuthHeaderValue(req.Header))
+	authHash := hashPersonString(authVal)
 	h.personCache.mu.RLock()
-	if e, ok := h.personCache.m[m.Name]; ok && e.bodyLen == bodyLen && e.bodyHash == bodyHash && e.authHash == authHash {
+	if e, ok := h.personCache.m[m.Name]; ok && e.bodyLen == bodyLen && e.bodyHash == bodyHash && e.authHash == authHash && e.authRedacted == authRedacted {
 		h.personCache.mu.RUnlock()
 		return e.person
 	}
 	h.personCache.mu.RUnlock()
 
-	person := models.RequestPersonIdentity(req.Header, req.Body)
+	person := models.RequestPersonIdentity(reqHeaders, req.Body)
 
 	h.personCache.mu.Lock()
 	if h.personCache.m == nil {
@@ -12695,10 +12719,11 @@ func (h *HTTP) cachedMockPerson(m *models.Mock) string {
 		clear(h.personCache.m)
 	}
 	h.personCache.m[m.Name] = mockPersonCacheEntry{
-		bodyLen:  bodyLen,
-		bodyHash: bodyHash,
-		authHash: authHash,
-		person:   person,
+		bodyLen:      bodyLen,
+		bodyHash:     bodyHash,
+		authHash:     authHash,
+		authRedacted: authRedacted,
+		person:       person,
 	}
 	h.personCache.mu.Unlock()
 	return person
@@ -12789,7 +12814,7 @@ func (h *HTTP) isMaskedBodySignInIndistinguishable(input *req, fits []*models.Mo
 		if m == nil || m.Spec.HTTPReq == nil {
 			return false
 		}
-		if len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 {
+		if !httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0 {
 			return false
 		}
 		if h.cachedMockPerson(m) != "" {

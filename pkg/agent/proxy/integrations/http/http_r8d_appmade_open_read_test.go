@@ -15,7 +15,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// TestHTTP_R8d_AppMadeOpenRead_B1 verifies INBOX 04:55 Case B.1 on HTTP/1.1:
+// TestHTTP_R8d_AppMadeOpenRead_B1 verifies open-test app-minted UUID reads on HTTP/1.1:
 // When a test is OPEN on a shape with >256 outside recordings (300 outside +
 // 1 or 5 own recordings) where the ID at that place is DIFFERENT in EVERY
 // recording (app-made UUID, e.g. Hibernate SELECT/GET/POST lookup by
@@ -219,7 +219,7 @@ func TestHTTP_R8d_AppMadeOpenRead_B1(t *testing.T) {
 		})
 	})
 
-	// 3. Scalar POST lookup read with account_id (1 own recording, no date shift — exact Hibernate SELECT shape).
+	// 3. Scalar POST lookup read with account_id (1 own recording, no date shift - exact Hibernate SELECT shape).
 	t.Run("scalar_post_lookup_single_own_account_id", func(t *testing.T) {
 		const urlStr = "http://127.0.0.1:8097/api/accounts/lookup"
 		mkBody := func(uid string) string {

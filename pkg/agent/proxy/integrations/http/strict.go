@@ -490,7 +490,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 				hasPoolNoiseMarks := hasGlobalNoiseMarkings(n)
 				if !hasPoolNoiseMarks {
 					for _, pm := range pool {
-						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || len(pm.Noise) > 0) {
+						if pm != nil && (len(pm.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(pm)) {
 							hasPoolNoiseMarks = true
 							break
 						}

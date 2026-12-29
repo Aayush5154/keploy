@@ -402,7 +402,7 @@ func (h *HTTP) buildMarkedFieldChecker(mockDb integrations.MockMemDb, input *req
 		liveQuery = input.url.Query()
 	}
 	for _, m := range pool {
-		if m == nil || (len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0) {
+		if m == nil || (!httpMockHasRequestNoise(m) && len(m.Spec.ReqBodyNoise) == 0) {
 			continue
 		}
 		if input != nil && m.Spec.HTTPReq != nil {

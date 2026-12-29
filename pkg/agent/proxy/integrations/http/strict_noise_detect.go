@@ -1216,7 +1216,7 @@ func hasBodyNoiseMarksInFits(fits []*models.Mock, n strictNoise) bool {
 		return true
 	}
 	for _, m := range fits {
-		if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+		if m != nil && (len(m.Spec.ReqBodyNoise) > 0 || httpMockHasRequestNoise(m)) {
 			return true
 		}
 	}

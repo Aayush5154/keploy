@@ -508,11 +508,14 @@ func allowHTTPChangedDiffInPhase(
 		emitAPIKeyQueryNotice(mockDb, m, diffs)
 		return true
 	}
-	wordTemplateAllowed := wordTemplateOK && !(!integrations.OutsideTestView(mockDb) &&
+	wordTemplateAllowed := wordTemplateOK
+	if wordTemplateAllowed && !integrations.OutsideTestView(mockDb) &&
 		integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 		isReadOnlyOrLookupHTTPInput(input) &&
 		!dataFreeWrite &&
-		httpCandHasNonEphemeralUUIDDiff(cand))
+		httpCandHasNonEphemeralUUIDDiff(cand) {
+		wordTemplateAllowed = false
+	}
 	if markedNoise || nonEntity || clockMoved || allDiffsAreRotatedCredentialSecret(diffs) || wordTemplateAllowed || (cand.allMaskedURLUnclear && !provenswitch.On()) {
 		return true
 	}
@@ -2755,7 +2758,7 @@ func httpArrayBodyNonClockDiffsAdmitted(input *req, m *models.Mock, fieldOpts dy
 	}
 	recSum, okRec := summarizeHTTPArrayBodyCached(strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq))))
 	liveSum, okLive := summarizeHTTPArrayBodyCached(strings.TrimSpace(string(input.body)))
-	if !okRec || !okLive || recSum.nonDynHash != liveSum.nonDynHash {
+	if !okRec || !okLive || recSum.stableUnorderedHash != liveSum.stableUnorderedHash {
 		return false
 	}
 	for k, lv := range liveSum.uuids {

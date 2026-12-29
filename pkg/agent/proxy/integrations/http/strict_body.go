@@ -360,7 +360,7 @@ func plainPrint(m *models.Mock) (uint64, bool) {
 	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return 0, false
 	}
-	if len(m.Noise) == 0 {
+	if !httpMockHasRequestNoise(m) {
 		return bodyPrint(recordedBody(r), nil)
 	}
 	k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
@@ -388,7 +388,7 @@ func strictMaskedPrint(m *models.Mock, cache map[string]*bodyNoiseMask) (*bodyNo
 	// fail closed to rest when m.Noise actually redacts the request body.
 	var plainSum uint64
 	hasPlainSum := false
-	if len(m.Noise) > 0 {
+	if httpMockHasRequestNoise(m) {
 		k := strictKnown{values: util.NewNoiseChecker(m.Noise)}
 		if k.redacted(r.Body) {
 			return nil, 0, false

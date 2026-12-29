@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -775,9 +776,22 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 		flags |= httpCohortHasExplicitTestOwner
 	}
 	var loginHashes []uint64
+	var loginNC *util.NoiseChecker
+	loginNCBuilt := false
 	for hk, rv := range m.Spec.HTTPReq.Header {
-		lk := strings.ToLower(hk)
+		lk := strings.ToLower(strings.TrimSpace(hk))
 		if !models.IsLoginWallHeader(lk) {
+			continue
+		}
+		tv := strings.TrimSpace(rv)
+		if tv == "" {
+			continue
+		}
+		if !loginNCBuilt && len(m.Noise) > 0 {
+			loginNCBuilt = true
+			loginNC = util.NewNoiseChecker(m.Noise)
+		}
+		if httpLoginHeaderIsMasked(lk, tv, m.Noise, loginNC, nil, m.Spec.Metadata) {
 			continue
 		}
 		if rn := models.NormalizeLoginWallValue(lk, rv); rn != "" {
@@ -870,12 +884,18 @@ func mockMayContributeToLoginWall(m *models.Mock) bool {
 		return false
 	}
 	for k, v := range m.Spec.HTTPReq.Header {
-		if strings.TrimSpace(v) == "" {
+		tv := strings.TrimSpace(v)
+		if tv == "" {
 			continue
 		}
-		if models.IsLoginWallHeader(strings.ToLower(strings.TrimSpace(k))) {
-			return true
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if !models.IsLoginWallHeader(lk) {
+			continue
 		}
+		if httpLoginHeaderRedactedForMock(m, lk, tv) {
+			continue
+		}
+		return true
 	}
 	if m.HasSpilledResponse() {
 		return true
@@ -914,11 +934,15 @@ func mockHasOutsideLoginHeader(m *models.Mock) bool {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return false
 	}
-	for k := range m.Spec.HTTPReq.Header {
+	for k, v := range m.Spec.HTTPReq.Header {
 		lk := strings.ToLower(k)
-		if models.IsLoginWallHeader(lk) || isOutsideWriteCredentialHeader(lk) {
-			return true
+		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
+			continue
 		}
+		if httpLoginHeaderRedactedForMock(m, lk, strings.TrimSpace(v)) {
+			continue
+		}
+		return true
 	}
 	return false
 }

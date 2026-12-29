@@ -154,6 +154,9 @@ func getOrBuildRecordedPrint(r *models.HTTPReq) *cachedRecordedPrint {
 	if r == nil || r.BodyUndecoded || len(r.Body) == 0 {
 		return nil
 	}
+	if testDisableLargeBodyFastPaths.Load() && len(r.Body) > maxCachedRecordedJSONBytes {
+		return nil
+	}
 	body := r.Body
 	addr := uintptr(unsafe.Pointer(r))
 	ptr := uintptr(unsafe.Pointer(unsafe.StringData(body)))
@@ -316,7 +319,7 @@ func recordedStrictMaskedPrint(m *models.Mock) (*bodyNoiseMask, uint64, bool) {
 	if mt := mediaTypeKey(headerValue(r.Header, "Content-Type")); mt == "application/x-www-form-urlencoded" || strings.HasPrefix(mt, "multipart/") {
 		return nil, 0, false
 	}
-	if len(m.Noise) > 0 {
+	if httpMockHasRequestNoise(m) {
 		return strictMaskedPrint(m, nil)
 	}
 	mask, ok := parseBodyNoiseMask(m.Spec.ReqBodyNoise, false, nil)
@@ -547,6 +550,9 @@ func (c *dynamicPoolIndexCache) shrinkPoolLoginInfo(mockDb integrations.MockMemD
 			for k, rv := range m.Spec.HTTPReq.Header {
 				lk := strings.ToLower(k)
 				if !models.IsRequestLoginHeader(lk) {
+					continue
+				}
+				if isRecordedHeaderKeyNoised(m.Noise, lk) || isRecordedHeaderMasked(m, rv) {
 					continue
 				}
 				exactVals[lk+"\x00"+rv] = struct{}{}
@@ -931,6 +937,21 @@ func (ix *dynamicPoolBucketIndex) bucketHasNoKnownLogins(pk string, n strictNois
 	return noKnown
 }
 
+// isRecordedHeaderKeyNoised reports whether mockNoise explicitly lists
+// "header.<lk>" (case-insensitively) as a noised header key.
+func isRecordedHeaderKeyNoised(mockNoise []string, lk string) bool {
+	if len(mockNoise) == 0 || lk == "" {
+		return false
+	}
+	target := "header." + lk
+	for _, mn := range mockNoise {
+		if strings.EqualFold(strings.TrimSpace(mn), target) {
+			return true
+		}
+	}
+	return false
+}
+
 // bucketHasExactLoginValue reports whether any recording in byMethodPath[pk]
 // carries an exact byte-equal login header value matching liveHeader, OR the
 // bucket holds more than one distinct recorded login header value (in which
@@ -951,6 +972,9 @@ func (ix *dynamicPoolBucketIndex) bucketHasExactLoginValue(pk string, liveHeader
 			for hk, rv := range m.Spec.HTTPReq.Header {
 				lk := strings.ToLower(hk)
 				if !models.IsRequestLoginHeader(lk) {
+					continue
+				}
+				if isRecordedHeaderKeyNoised(m.Noise, lk) || isRecordedHeaderMasked(m, rv) {
 					continue
 				}
 				vals[lk+"\x00"+rv] = struct{}{}

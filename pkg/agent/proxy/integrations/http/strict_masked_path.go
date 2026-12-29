@@ -2,10 +2,14 @@ package http
 
 import (
 	"context"
+	"hash/fnv"
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -17,24 +21,240 @@ import (
 )
 
 const (
-	piiMetadataKey       = "keployPII"
-	piiFieldsMetadataKey = "keployPIIFields"
+	piiMetadataKey         = "keployPII"
+	piiFieldsMetadataKey   = "keployPIIFields"
+	piiNoiseMetadataKey    = "keployPIINoise"
+	piiUnmaskedMetadataKey = "keployPIIUnmasked"
+	redactionMetadataKey   = "keployRedaction"
+
+	httpMockMaskFlagPII      uint8 = 1 << 0
+	httpMockMaskFlagReqNoise uint8 = 1 << 1
+	httpMockMaskCacheMax           = 65536
 )
 
-// mockMadeWithPIIMasking reports whether m has proven masked values in its
-// REQUEST (never triggered by a bare keployPII stamp or response-only masks).
-func mockMadeWithPIIMasking(m *models.Mock) bool {
-	return mocknoise.HasMaskedRequestValues(m)
+var (
+	httpMockMaskCachePtr  atomic.Pointer[sync.Map]
+	httpMockMaskCacheSize atomic.Int64
+)
+
+func init() {
+	httpMockMaskCachePtr.Store(&sync.Map{})
 }
 
-// httpMockHasRequestNoise reports whether m.Noise can affect request matching.
-// Header-only and response-only field paths are ignored, and anchored exact
-// value masks (^...$ written by PII masking or secret redaction) return true
-// only when mocknoise.HasMaskedRequestValues(m) proves a masked value actually
-// appears in the request.
-func httpMockHasRequestNoise(m *models.Mock) bool {
-	if m == nil || len(m.Noise) == 0 {
+func httpMockMaskFingerprint(m *models.Mock) [2]uint64 {
+	h1 := fnv.New64a()
+	h2 := fnv.New64()
+	writePair := func(s string) {
+		_, _ = h1.Write([]byte(s))
+		_, _ = h1.Write([]byte{0})
+		_, _ = h2.Write([]byte(s))
+		_, _ = h2.Write([]byte{1})
+	}
+	writePair(m.Name)
+	writePair(strconv.Itoa(len(m.Noise)))
+	for _, pat := range m.Noise {
+		writePair(pat)
+	}
+	if len(m.Spec.Metadata) > 0 {
+		writePair(m.Spec.Metadata[piiMetadataKey])
+		writePair(m.Spec.Metadata[piiFieldsMetadataKey])
+		writePair(m.Spec.Metadata[redactionMetadataKey])
+		writePair(m.Spec.Metadata[piiNoiseMetadataKey])
+		writePair(m.Spec.Metadata[piiUnmaskedMetadataKey])
+	}
+	if m.HasSpilledResponse() {
+		writePair("spilled:1")
+	} else {
+		writePair("spilled:0")
+	}
+	if r := m.Spec.HTTPReq; r != nil {
+		writePair(string(r.Method))
+		writePair(r.URL)
+		writePair(strconv.Itoa(len(r.Body)))
+		if len(r.Body) <= 512 {
+			writePair(r.Body)
+		} else {
+			writePair(r.Body[:256])
+			writePair(r.Body[len(r.Body)-256:])
+		}
+		if len(r.Header) > 0 {
+			keys := make([]string, 0, len(r.Header))
+			for k := range r.Header {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				writePair(k)
+				writePair(r.Header[k])
+			}
+		}
+	}
+	if resp := m.Spec.HTTPResp; resp != nil {
+		writePair(strconv.Itoa(resp.StatusCode))
+		writePair(strconv.Itoa(len(resp.Body)))
+		if len(resp.Body) <= 256 {
+			writePair(resp.Body)
+		} else {
+			writePair(resp.Body[:128])
+			writePair(resp.Body[len(resp.Body)-128:])
+		}
+	}
+	return [2]uint64{h1.Sum64(), h2.Sum64()}
+}
+
+// httpMockAnchoredNoiseHitsRequest reports whether any anchored ^...$ pattern
+// in m.Noise matches m.Spec.HTTPReq's URL, URLParams, or Body (ignoring
+// request login headers such as Authorization and ignoring HTTPResp). Used
+// when Spec.Metadata has no PII/redaction stamp (e.g. URL redaction tests or
+// bearer-token-only Noise).
+func httpMockAnchoredNoiseHitsRequest(m *models.Mock, anchored []string) bool {
+	if m == nil || m.Spec.HTTPReq == nil || len(anchored) == 0 {
 		return false
+	}
+	r := m.Spec.HTTPReq
+	nc := util.NewNoiseChecker(anchored)
+	if nc == nil {
+		return false
+	}
+	if r.URL != "" {
+		if nc.IsNoisyWithin(r.URL) {
+			return true
+		}
+		if u, err := url.Parse(r.URL); err == nil && u != nil {
+			if u.Path != "" && nc.IsNoisyWithin(u.Path) {
+				return true
+			}
+			for _, vals := range u.Query() {
+				for _, v := range vals {
+					if v != "" && nc.IsNoisyWithin(v) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	for _, v := range r.URLParams {
+		if v != "" && nc.IsNoisyWithin(v) {
+			return true
+		}
+	}
+	if r.Body != "" && nc.IsNoisyWithin(r.Body) {
+		return true
+	}
+	return false
+}
+
+// httpMockMaskFlags evaluates and memoizes (hasPIIMasks, hasReqNoise) per
+// recording fingerprint using a strictly bounded value-keyed map (zero
+// *models.Mock pointers retained), so hot call-time loops evaluate each
+// recording at most once across all concurrent callers.
+func httpMockMaskFlags(m *models.Mock) (bool, bool) {
+	if m == nil {
+		return false, false
+	}
+	if len(m.Noise) == 0 {
+		md := m.Spec.Metadata
+		if len(md) == 0 || (md[piiMetadataKey] == "" && md[piiFieldsMetadataKey] == "" &&
+			md[redactionMetadataKey] == "" && md[piiNoiseMetadataKey] == "" && md[piiUnmaskedMetadataKey] == "") {
+			return false, false
+		}
+	}
+	fp := httpMockMaskFingerprint(m)
+	cache := httpMockMaskCachePtr.Load()
+	if v, ok := cache.Load(fp); ok {
+		flags := v.(uint8)
+		return flags&httpMockMaskFlagPII != 0, flags&httpMockMaskFlagReqNoise != 0
+	}
+	hasPII := mocknoise.HasMaskedRequestValues(m)
+	hasReqNoise := false
+	if len(m.Noise) > 0 {
+		var anchored []string
+		for _, raw := range m.Noise {
+			pat := strings.TrimSpace(raw)
+			if pat == "" {
+				continue
+			}
+			lk := strings.ToLower(pat)
+			if strings.HasPrefix(lk, "header.") || strings.HasPrefix(lk, "response.") || strings.HasPrefix(lk, "resp.") {
+				continue
+			}
+			if len(pat) >= 3 && pat[0] == '^' && pat[len(pat)-1] == '$' {
+				anchored = append(anchored, pat)
+				continue
+			}
+			hasReqNoise = true
+			break
+		}
+		if !hasReqNoise && len(anchored) > 0 {
+			hasReqNoise = hasPII || httpMockAnchoredNoiseHitsRequest(m, anchored)
+		}
+	}
+	var flags uint8
+	if hasPII {
+		flags |= httpMockMaskFlagPII
+	}
+	if hasReqNoise {
+		flags |= httpMockMaskFlagReqNoise
+	}
+	if _, loaded := cache.LoadOrStore(fp, flags); !loaded {
+		if httpMockMaskCacheSize.Add(1) > httpMockMaskCacheMax {
+			if httpMockMaskCachePtr.CompareAndSwap(cache, &sync.Map{}) {
+				httpMockMaskCacheSize.Store(0)
+			}
+		}
+	}
+	return hasPII, hasReqNoise
+}
+
+// httpMockHasRequestDroppedMask reports whether Spec.Metadata records a
+// request-side dropped/unread/offloaded mask that cannot be matched per-slot
+// through Mock.Noise alone.
+func httpMockHasRequestDroppedMask(md map[string]string) bool {
+	if len(md) == 0 {
+		return false
+	}
+	raw := md[piiUnmaskedMetadataKey]
+	if strings.TrimSpace(raw) == "" {
+		return false
+	}
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.ToLower(strings.TrimSpace(part))
+		if p == "" || p == "signed-body" ||
+			p == "response-body-unmasked-dropped" ||
+			p == "response-header-unmasked-dropped" ||
+			p == "grpc-response-body-unmasked-dropped" {
+			continue
+		}
+		if p == "body-ref-offloaded" || strings.HasSuffix(p, "-dropped") || strings.HasSuffix(p, "-unread") {
+			return true
+		}
+	}
+	return false
+}
+
+// httpMockCanMaskPerSlot reports whether every request-side mask on m is
+// represented by exact anchored ^...$ value patterns in m.Noise, so scalar
+// ShapeBucket indexing can mark only the masked slot(s) unsafe while keeping
+// unmasked sibling identity slots (such as customer_id) indexed for O(1)
+// lookup and refusal.
+func httpMockCanMaskPerSlot(m *models.Mock) (*util.NoiseChecker, bool) {
+	if m == nil || len(m.Noise) == 0 {
+		return nil, false
+	}
+	md := m.Spec.Metadata
+	if len(md) > 0 {
+		if strings.EqualFold(strings.TrimSpace(md[piiMetadataKey]), "blanked") {
+			return nil, false
+		}
+		if httpMockHasRequestDroppedMask(md) {
+			return nil, false
+		}
+		// Legacy writers could populate keployPIIFields without recording
+		// those PII fakes into Mock.Noise (keployPIINoise absent).
+		if models.MockHasPIIMaskedValues(m) && strings.TrimSpace(md[piiFieldsMetadataKey]) != "" &&
+			strings.TrimSpace(md[piiNoiseMetadataKey]) == "" {
+			return nil, false
+		}
 	}
 	hasAnchored := false
 	for _, raw := range m.Noise {
@@ -50,10 +270,88 @@ func httpMockHasRequestNoise(m *models.Mock) bool {
 			hasAnchored = true
 			continue
 		}
+		return nil, false
+	}
+	if !hasAnchored {
+		return nil, false
+	}
+	return util.NewNoiseChecker(m.Noise), true
+}
+
+// mockMadeWithPIIMasking reports whether m has proven masked values in its
+// REQUEST (never triggered by a bare keployPII stamp or response-only masks).
+func mockMadeWithPIIMasking(m *models.Mock) bool {
+	hasPII, _ := httpMockMaskFlags(m)
+	return hasPII
+}
+
+// httpMockHasRequestNoise reports whether m.Noise can affect request matching.
+// Header-only and response-only field paths are ignored, and anchored exact
+// value masks (^...$ written by PII masking or secret redaction) return true
+// only when mocknoise.HasMaskedRequestValues(m) proves a masked value actually
+// appears in the request.
+func httpMockHasRequestNoise(m *models.Mock) bool {
+	_, hasReqNoise := httpMockMaskFlags(m)
+	return hasReqNoise
+}
+
+// httpMockNoiseCoversField reports whether m.Noise explicitly names fieldPath
+// as a body/query field path (e.g. "body.email" or "email", not an anchored
+// ^...$ value pattern).
+func httpMockNoiseCoversField(noise []string, fieldPath string) bool {
+	if len(noise) == 0 || fieldPath == "" {
+		return false
+	}
+	target := strings.ToLower(strings.TrimSpace(fieldPath))
+	bare := strings.TrimPrefix(target, "body.")
+	bare = strings.TrimPrefix(bare, "query.")
+	for _, raw := range noise {
+		pat := strings.TrimSpace(raw)
+		if pat == "" || (len(pat) >= 3 && pat[0] == '^' && pat[len(pat)-1] == '$') {
+			continue
+		}
+		lp := strings.ToLower(pat)
+		if lp == target || lp == bare || lp == "body."+bare || lp == "body" {
+			return true
+		}
+		lpBare := strings.TrimPrefix(lp, "body.")
+		if strings.HasPrefix(bare, lpBare+".") || strings.HasPrefix(bare, lpBare+"[") {
+			return true
+		}
+	}
+	return false
+}
+
+// httpLegacyPIIFieldsMayCoverSlot reports whether a legacy keployPIIFields
+// metadata list (without Mock.Noise) might cover fieldPath. Returns true when
+// raw is empty, contains "and more", or matches fieldPath's bare leaf/path.
+func httpLegacyPIIFieldsMayCoverSlot(raw, fieldPath string) bool {
+	if strings.TrimSpace(raw) == "" {
 		return true
 	}
-	if hasAnchored {
-		return mocknoise.HasMaskedRequestValues(m)
+	target := strings.ToLower(strings.TrimSpace(fieldPath))
+	bare := strings.TrimPrefix(target, "body.")
+	bare = strings.TrimPrefix(bare, "query.")
+	for _, part := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if strings.EqualFold(p, "and more") {
+			return true
+		}
+		if idx := strings.IndexByte(p, ':'); idx >= 0 {
+			p = strings.TrimSpace(p[idx+1:])
+		}
+		lp := strings.ToLower(p)
+		for _, pref := range []string{"request.", "req.", "httpreq.", "http_req."} {
+			lp = strings.TrimPrefix(lp, pref)
+		}
+		lpBare := strings.TrimPrefix(lp, "body.")
+		lpBare = strings.TrimPrefix(lpBare, "query.")
+		if lp == target || lpBare == bare || strings.HasSuffix(bare, "."+lpBare) {
+			return true
+		}
 	}
 	return false
 }
@@ -73,7 +371,7 @@ func anyMockMayHaveMaskedURL(pool []*models.Mock) bool {
 // "email: request.header.X"), so this fails open (returns true) unless every
 // listed entry is a known non-URL location.
 func mockMayHaveMaskedURL(m *models.Mock) bool {
-	if !mockMadeWithPIIMasking(m) {
+	if m == nil || !models.MockHasPIIMaskedValues(m) || !mockMadeWithPIIMasking(m) {
 		return false
 	}
 	fields := strings.TrimSpace(m.Spec.Metadata[piiFieldsMetadataKey])

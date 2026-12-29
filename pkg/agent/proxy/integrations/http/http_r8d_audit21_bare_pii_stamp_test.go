@@ -130,11 +130,11 @@ func buildAuditCountedEnv(
 	return mm, &fullScans
 }
 
-// TestHTTP_R8d_Audit21_BarePIIStamp_QuickIndexStaysOn verifies INBOX 04:57 #2
-// (AUDIT 21): enterprise PII masking writes the bare stamp
-// Metadata["keployPII"] = "v1:hash" onto EVERY recording of a masked run even
-// when nothing was masked in that recording (no Noise, no keployPIIFields, no
-// keployRedaction).
+// TestHTTP_R8d_Audit21_BarePIIStamp_QuickIndexStaysOn verifies that enterprise
+// PII masking's bare stamp (Metadata["keployPII"] = "v1:hash", written onto
+// every recording of a masked run even when nothing was masked in that
+// recording — no Noise, no keployPIIFields, no keployRedaction) keeps quick
+// indexes active:
 //
 // Across BOTH scalar (GET query, POST lookup) AND array (single-element &
 // multi-element POST JSON list) routes with 300 outside recordings (>256):
@@ -604,8 +604,8 @@ func TestHTTP_R8d_Audit21_BarePIIStamp_QuickIndexStaysOn(t *testing.T) {
 	})
 }
 
-// TestHTTP_R8d_Q17_StampParity verifies INBOX 05:03 #3 (AUDIT 22 — STAMP PARITY):
-// The same seeded random calls against the same recordings across:
+// TestHTTP_R8d_Q17_StampParity verifies stamp parity across seeded random calls
+// against identical recordings in five masking variants:
 //
 //	(i)   without stamp
 //	(ii)  with bare stamp (keployPII: "v1:0123456789abcdef01234567", no Noise, no keployPIIFields)
@@ -614,18 +614,23 @@ func TestHTTP_R8d_Audit21_BarePIIStamp_QuickIndexStaysOn(t *testing.T) {
 //	       keployPIIFields: "email: response.body.email",
 //	       Noise: ["^masked_resp_email@example\\.com$"],
 //	       where "masked_resp_email@example.com" is inside HTTPResp.Body and NOT in HTTPReq)
+//	(iv)  with redacted Authorization header
+//	      (keployRedaction: "v1:secret", Authorization: "Bearer [REDACTED]",
+//	       Noise: ["^\\[REDACTED\\]$"])
+//	(v)   with real-default obfuscated Bearer token
+//	      (Authorization: "Bearer <tok>", Noise: ["^Bearer <tok>$"], no keployRedaction)
 //
 // Covers pool=80 and pool=300, between-tests AND open-test, 1 caller AND 200
 // concurrent callers, across never-recorded customer, recorded customer,
-// app-made UUID, list read, and write routes.
+// app-made UUID, list read, write, and own-find routes.
 //
 // Asserts:
-//  1. Verdict and served recording name are IDENTICAL across (i), (ii), and (iii)
+//  1. Verdict and served recording name are IDENTICAL across all five variants
 //     for every call.
 //  2. Never-recorded customer is REFUSED 502 (never gets another customer's row)
-//     in all three variants (i), (ii), (iii) — both 1 caller and 200 concurrent.
-//  3. On pool=300, quick path stays ON (builds == 1, slowPath == 0) for both
-//     bare stamp (ii) and answer-only mask (iii).
+//     in all five variants - both 1 caller and 200 concurrent.
+//  3. On pool=300, quick path stays ON (builds == 1, slowPath == 0) across all
+//     five variants.
 func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 	provenswitch.Pin(false)
 	t.Cleanup(provenswitch.Unpin)
@@ -638,6 +643,8 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 		numPauses  = 5
 		bareStampV = "v1:0123456789abcdef01234567"
 		respEmail  = "masked_resp_email@example.com"
+		recBearer  = "Bearer ddx8Yn6yRz4JwB9aKd2NeAk8ZnAz9Zm5"
+		liveBearer = "Bearer liveBearerToken999999999999999"
 	)
 
 	type stampVariant int
@@ -646,12 +653,14 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 		variantBareStamp
 		variantAnswerOnlyMask
 		variantRedactedAuth
+		variantObfuscatedBearer
 	)
 	allVariants := []stampVariant{
 		variantUnstamped,
 		variantBareStamp,
 		variantAnswerOnlyMask,
 		variantRedactedAuth,
+		variantObfuscatedBearer,
 	}
 	variantName := func(v stampVariant) string {
 		switch v {
@@ -663,15 +672,21 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 			return "answer_only_mask"
 		case variantRedactedAuth:
 			return "redacted_auth"
+		case variantObfuscatedBearer:
+			return "obfuscated_bearer"
 		default:
 			return "unknown"
 		}
 	}
 	liveAuthFor := func(v stampVariant) string {
-		if v == variantRedactedAuth {
+		switch v {
+		case variantRedactedAuth:
 			return "Bearer live-secret-token-xyz"
+		case variantObfuscatedBearer:
+			return liveBearer
+		default:
+			return ""
 		}
-		return ""
 	}
 
 	applyVariant := func(mocks []*models.Mock, v stampVariant) {
@@ -706,6 +721,17 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 					m.Spec.HTTPReq.Header["Authorization"] = "Bearer [REDACTED]"
 				}
 				m.Noise = []string{`^\[REDACTED\]$`}
+			case variantObfuscatedBearer:
+				delete(m.Spec.Metadata, "keployPII")
+				delete(m.Spec.Metadata, "keployPIIFields")
+				delete(m.Spec.Metadata, "keployRedaction")
+				if m.Spec.HTTPReq != nil {
+					if m.Spec.HTTPReq.Header == nil {
+						m.Spec.HTTPReq.Header = make(map[string]string)
+					}
+					m.Spec.HTTPReq.Header["Authorization"] = recBearer
+				}
+				m.Noise = []string{"^" + recBearer + "$"}
 			}
 		}
 	}
@@ -726,6 +752,7 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 		urlAppMade   = "http://127.0.0.1:8097/api/q17/appmade"
 		urlListRead  = "http://127.0.0.1:8097/api/q17/list/find"
 		urlWriteData = "http://127.0.0.1:8097/api/q17/events"
+		urlOwnFind   = "http://127.0.0.1:8097/api/q17/own/find"
 	)
 
 	mkCustGETURL := func(uid, day string) string {
@@ -742,6 +769,12 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 	}
 	mkWriteBody := func(uid, day string) string {
 		return fmt.Sprintf(`{"id":%q,"day":%q,"kind":"evt"}`, uid, day)
+	}
+	mkOwnFindBody := func(reqID, custID, day string) string {
+		return fmt.Sprintf(
+			`{"request_id":%q,"customer":%q,"filters":[{"field":"created_at","op":"gte","value":%q},{"field":"status","op":"eq","value":"open"}]}`,
+			reqID, custID, day,
+		)
 	}
 	mkRespBody := func(tag string) string {
 		return fmt.Sprintf(`{"value":%q,"email":%q}`, tag, respEmail)
@@ -794,6 +827,12 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 						urlWriteData, "", mkWriteBody(mkUUID("b5000001", seq), recDay),
 						mkRespBody(fmt.Sprintf("wr-%d", seq)), pauseTS(p, j), false,
 					)
+				case "own":
+					m = makeR5ProdMock(
+						fmt.Sprintf("own-p%d-%03d", p, j), http.MethodPost,
+						urlOwnFind, "", mkOwnFindBody(mkUUID("a6000001", seq), mkUUID("b6000001", seq), recDay),
+						mkRespBody(fmt.Sprintf("own-%d", seq)), pauseTS(p, j), false,
+					)
 				default:
 					t.Fatalf("unknown route %q", route)
 				}
@@ -801,13 +840,24 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 			}
 		}
 		var own []*models.Mock
-		if openTest && route == "app_made" {
-			for j := 0; j < 3; j++ {
-				own = append(own, makeR5ProdMock(
-					fmt.Sprintf("am-own-%d", j), http.MethodPost,
-					urlAppMade, "", mkAppMadeBody(mkUUID("d3000001", j+1), recDay),
-					mkRespBody(fmt.Sprintf("am-own-%d", j)), t4OwnTS(j), true,
-				))
+		if openTest {
+			switch route {
+			case "app_made":
+				for j := 0; j < 3; j++ {
+					own = append(own, makeR5ProdMock(
+						fmt.Sprintf("am-own-%d", j), http.MethodPost,
+						urlAppMade, "", mkAppMadeBody(mkUUID("d3000001", j+1), recDay),
+						mkRespBody(fmt.Sprintf("am-own-%d", j)), t4OwnTS(j), true,
+					))
+				}
+			case "own":
+				for j := 0; j < 3; j++ {
+					own = append(own, makeR5ProdMock(
+						fmt.Sprintf("own-own-%d", j), http.MethodPost,
+						urlOwnFind, "", mkOwnFindBody(mkUUID("c6000001", j+1), mkUUID("d6000001", j+1), recDay),
+						mkRespBody(fmt.Sprintf("own-own-%d", j)), t4OwnTS(j), true,
+					))
+				}
 			}
 		}
 		applyVariant(out, v)
@@ -912,15 +962,45 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 					})
 				}
 			}
+		case "own":
+			stride := perPause / 3
+			if stride < 1 {
+				stride = 1
+			}
+			for i := 0; i < 3; i++ {
+				seq := p3Base + i*stride + rng.Intn(stride)
+				calls = append(calls, callSpec{
+					label: fmt.Sprintf("rec_%d", i), method: http.MethodPost,
+					urlStr: urlOwnFind,
+					body:   mkOwnFindBody(mkUUID("e6100001", i+1), mkUUID("b6000001", seq), liveDay),
+				})
+			}
+			if openTest {
+				for j := 0; j < 3; j++ {
+					calls = append(calls, callSpec{
+						label: fmt.Sprintf("own_%d", j), method: http.MethodPost,
+						urlStr: urlOwnFind,
+						body:   mkOwnFindBody(mkUUID("e6200001", j+1), mkUUID("d6000001", j+1), liveDay),
+					})
+				}
+			}
+			for i := 0; i < 3; i++ {
+				calls = append(calls, callSpec{
+					label: fmt.Sprintf("unrec_%d", i), method: http.MethodPost,
+					urlStr: urlOwnFind,
+					body:   mkOwnFindBody(mkUUID("e6300001", i+1), mkUUID("e6000001", 100+i), liveDay),
+					unrec:  true,
+				})
+			}
 		}
 		return calls
 	}
 
-	routes := []string{"cust_get", "cust_post", "app_made", "list_read", "write"}
+	routes := []string{"cust_get", "cust_post", "app_made", "list_read", "write", "own"}
 
 	// Part 1: 1-caller seeded parity across pool={80, 300}, state={between, open},
-	// all 5 routes, and all 3 variants (unstamped, bare_stamp, answer_only_mask),
-	// PLUS builds==1 & slowPath==0 on pool=300.
+	// all 6 routes, and all 5 variants (unstamped, bare_stamp, answer_only_mask,
+	// redacted_auth, obfuscated_bearer), PLUS builds==1 & slowPath==0 on pool=300.
 	for _, poolSize := range []int{80, 300} {
 		for _, openTest := range []bool{false, true} {
 			state := "between"
@@ -947,21 +1027,26 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 						}
 						results[v] = out
 
-						// Never-recorded customer MUST be refused 502 in every variant.
+						// Never-recorded customer MUST be refused 502 in every variant,
+						// and recorded / own hits MUST return 200 with a served mock name.
 						for i, cs := range calls {
 							if cs.unrec && out[i].code != http.StatusBadGateway {
-								t.Errorf("[%s/%s] call %s (never-recorded) LEAKED another row: code=%d mock=%q body=%q (want 502)",
+								t.Errorf("[%s/%s] call %s (never-recorded) leaked another row: code=%d mock=%q body=%q (want 502)",
+									subName, variantName(v), cs.label, out[i].code, out[i].mock, out[i].body)
+							}
+							if !cs.unrec && (out[i].code != http.StatusOK || out[i].mock == "") {
+								t.Errorf("[%s/%s] call %s (expected hit) failed: code=%d mock=%q body=%q (want 200 with mock name)",
 									subName, variantName(v), cs.label, out[i].code, out[i].mock, out[i].body)
 							}
 						}
 
 						// On pool=300, quick path MUST stay ON (builds==1, slowPath==0)
-						// for unstamped, bare_stamp, AND answer_only_mask!
-						if poolSize == 300 && v != variantRedactedAuth {
+						// across all five variants.
+						if poolSize == 300 {
 							slow := httpparser.HTTPShapeBucketSlowPathCount()
 							qCalls := httpparser.HTTPShapeBucketQueryCount()
 							scans := fullScans.Load()
-							if route == "list_read" {
+							if route == "list_read" || route == "own" {
 								arrB, _, _ := httpparser.HTTPArrayRouteIndexStatsForTest()
 								if arrB != 1 || scans != 1 || slow != 0 {
 									t.Errorf("[%s/%s] pool=300 array quick path degraded: arrBuilds=%d fullScans=%d slowPath=%d (want 1/1/0)",
@@ -976,16 +1061,16 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 						}
 					}
 
-					// Parity: verdict + served recording name MUST be identical across (i), (ii), (iii), (iv).
-					base := results[variantUnstamped]
-					for _, v := range []stampVariant{variantBareStamp, variantAnswerOnlyMask, variantRedactedAuth} {
+					// Parity: verdict + served recording name MUST be identical across all variants.
+					baseOut := results[variantUnstamped]
+					for _, v := range allVariants[1:] {
 						got := results[v]
 						for i, cs := range calls {
-							if got[i].code != base[i].code || got[i].mock != base[i].mock || got[i].body != base[i].body {
-								t.Errorf("[%s] STAMP PARITY MISMATCH on %s (%s vs unstamped): got=(%d %q %q) want=(%d %q %q)",
+							if got[i].code != baseOut[i].code || got[i].mock != baseOut[i].mock || got[i].body != baseOut[i].body {
+								t.Errorf("[%s] stamp parity mismatch on %s (%s vs unstamped): got=(%d %q %q) want=(%d %q %q)",
 									subName, cs.label, variantName(v),
 									got[i].code, got[i].mock, got[i].body,
-									base[i].code, base[i].mock, base[i].body)
+									baseOut[i].code, baseOut[i].mock, baseOut[i].body)
 							}
 						}
 					}
@@ -995,19 +1080,33 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 	}
 
 	// Part 2: 200 concurrent callers with never-recorded customer UUIDs across
-	// pool={80, 300}, state={between, open}, scalar GET & scalar POST & list POST,
-	// and all 3 variants (i), (ii), (iii): 0/200 answered, 200/200 refused 502,
-	// and builds==1 / slowPath==0 on pool=300!
+	// pool={80, 300}, state={between, open}, all routes (cust_get, cust_post,
+	// list_read, write, own), and all 5 variants: 0 outside leaks, exact own-row
+	// and refusal count parity across all variants, and builds==1 / slowPath==0
+	// on pool=300.
 	const burstN = 200
+	type burstSummary struct {
+		refused   int32
+		ownServed int32
+		leaked    int32
+		other     int32
+		ownMocks  map[string]int
+	}
 	for _, poolSize := range []int{80, 300} {
 		for _, openTest := range []bool{false, true} {
 			state := "between"
 			if openTest {
 				state = "open"
 			}
-			for _, route := range []string{"cust_get", "cust_post", "list_read"} {
+			for _, route := range []string{"cust_get", "cust_post", "list_read", "write", "own"} {
 				subName := fmt.Sprintf("200c_unrec_pool%d_%s_%s", poolSize, state, route)
 				t.Run(subName, func(t *testing.T) {
+					expectedOwn := int32(0)
+					if route == "own" && openTest {
+						expectedOwn = 3
+					}
+					expectedRef := int32(burstN) - expectedOwn
+					summaries := make([]burstSummary, len(allVariants))
 					for _, v := range allVariants {
 						db, fullScans := buildRouteEnv(t, route, poolSize, openTest, v)
 						h := httpparser.New(zap.NewNop())
@@ -1017,7 +1116,9 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 
 						liveAuth := liveAuthFor(v)
 						var wg sync.WaitGroup
-						var refCnt, leakCnt, otherCnt atomic.Int32
+						var refCnt, ownCnt, leakCnt, otherCnt atomic.Int32
+						var ownMu sync.Mutex
+						ownMocks := make(map[string]int)
 						firstLeak := make(chan string, 1)
 						start := make(chan struct{})
 						for i := 0; i < burstN; i++ {
@@ -1034,15 +1135,26 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 									code, mk, rb = sendR5HTTP(t, h, db, http.MethodPost, urlCustPOST, liveAuth, mkCustPOSTBody(mkUUID("f8000001", cid+1), liveDay))
 								case "list_read":
 									code, mk, rb = sendR5HTTP(t, h, db, http.MethodPost, urlListRead, liveAuth, mkListReadBody(mkUUID("f9000001", cid+1), liveDay))
+								case "write":
+									code, mk, rb = sendR5HTTP(t, h, db, http.MethodPost, urlWriteData, liveAuth, mkWriteBody(mkUUID("fa000001", cid+1), liveDay))
+								case "own":
+									code, mk, rb = sendR5HTTP(t, h, db, http.MethodPost, urlOwnFind, liveAuth, mkOwnFindBody(mkUUID("eb000001", cid+1), mkUUID("fb000001", cid+1), liveDay))
 								}
 								switch code {
 								case http.StatusBadGateway:
 									refCnt.Add(1)
 								case http.StatusOK:
-									leakCnt.Add(1)
-									select {
-									case firstLeak <- fmt.Sprintf("cid=%d mock=%q body=%q", cid, mk, strings.TrimSpace(rb)):
-									default:
+									if expectedOwn > 0 && strings.HasPrefix(mk, "own-own-") {
+										ownCnt.Add(1)
+										ownMu.Lock()
+										ownMocks[mk]++
+										ownMu.Unlock()
+									} else {
+										leakCnt.Add(1)
+										select {
+										case firstLeak <- fmt.Sprintf("cid=%d mock=%q body=%q", cid, mk, strings.TrimSpace(rb)):
+										default:
+										}
 									}
 								default:
 									otherCnt.Add(1)
@@ -1056,20 +1168,40 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 						close(start)
 						wg.Wait()
 
-						if refCnt.Load() != burstN || leakCnt.Load() != 0 || otherCnt.Load() != 0 {
+						summaries[v] = burstSummary{
+							refused:   refCnt.Load(),
+							ownServed: ownCnt.Load(),
+							leaked:    leakCnt.Load(),
+							other:     otherCnt.Load(),
+							ownMocks:  ownMocks,
+						}
+						if refCnt.Load() != expectedRef || ownCnt.Load() != expectedOwn || leakCnt.Load() != 0 || otherCnt.Load() != 0 {
 							detail := ""
 							select {
 							case detail = <-firstLeak:
 							default:
 							}
-							t.Errorf("[%s/%s] 200c never-recorded customer leak: refused=%d leaked=%d other=%d (want %d/0/0) first=%s",
-								subName, variantName(v), refCnt.Load(), leakCnt.Load(), otherCnt.Load(), burstN, detail)
+							t.Errorf("[%s/%s] 200c never-recorded customer mismatch: refused=%d ownServed=%d leaked=%d other=%d (want %d/%d/0/0) ownMocks=%v first=%s",
+								subName, variantName(v), refCnt.Load(), ownCnt.Load(), leakCnt.Load(), otherCnt.Load(), expectedRef, expectedOwn, ownMocks, detail)
 						}
-						if poolSize == 300 && v != variantRedactedAuth {
+						if expectedOwn > 0 {
+							if len(ownMocks) != int(expectedOwn) {
+								t.Errorf("[%s/%s] 200c unique own mocks served=%d, want %d (%v)",
+									subName, variantName(v), len(ownMocks), expectedOwn, ownMocks)
+							}
+							for j := 0; j < int(expectedOwn); j++ {
+								name := fmt.Sprintf("own-own-%d", j)
+								if ownMocks[name] != 1 {
+									t.Errorf("[%s/%s] 200c own mock %q served %d times, want 1",
+										subName, variantName(v), name, ownMocks[name])
+								}
+							}
+						}
+						if poolSize == 300 {
 							slow := httpparser.HTTPShapeBucketSlowPathCount()
 							qCalls := httpparser.HTTPShapeBucketQueryCount()
 							scans := fullScans.Load()
-							if route == "list_read" {
+							if route == "list_read" || route == "own" {
 								arrB, _, _ := httpparser.HTTPArrayRouteIndexStatsForTest()
 								if arrB != 1 || scans != 1 || slow != 0 {
 									t.Errorf("[%s/%s] 200c pool=300 array quick path degraded: arrBuilds=%d fullScans=%d slowPath=%d (want 1/1/0)",
@@ -1081,20 +1213,40 @@ func TestHTTP_R8d_Q17_StampParity(t *testing.T) {
 							}
 						}
 					}
+
+					// Parity across all five variants for 200c refusal and own-row counts.
+					baseSum := summaries[variantUnstamped]
+					for _, v := range allVariants[1:] {
+						got := summaries[v]
+						if got.refused != baseSum.refused || got.ownServed != baseSum.ownServed ||
+							got.leaked != baseSum.leaked || got.other != baseSum.other ||
+							len(got.ownMocks) != len(baseSum.ownMocks) {
+							t.Errorf("[%s] 200c stamp parity mismatch (%s vs unstamped): got=(ref=%d own=%d leak=%d other=%d ownMocks=%v) want=(ref=%d own=%d leak=%d other=%d ownMocks=%v)",
+								subName, variantName(v),
+								got.refused, got.ownServed, got.leaked, got.other, got.ownMocks,
+								baseSum.refused, baseSum.ownServed, baseSum.leaked, baseSum.other, baseSum.ownMocks)
+						}
+						for mkName, wantCnt := range baseSum.ownMocks {
+							if got.ownMocks[mkName] != wantCnt {
+								t.Errorf("[%s] 200c served own mock parity mismatch (%s vs unstamped) for %q: got=%d want=%d",
+									subName, variantName(v), mkName, got.ownMocks[mkName], wantCnt)
+							}
+						}
+					}
 				})
 			}
 		}
 	}
 }
 
-// TestHTTP_R8d_Audit24_BearerTokenFixture_One3kCustQL reproduces the exact
-// prbatch real-default obfuscated Bearer token fixture shape
-// (handoff/prbatch/fixtures-token-1229/http.yaml: Authorization: Bearer <tok>,
+// TestHTTP_R8d_Audit24_BearerTokenFixture_One3kCustQL reproduces the real-default
+// obfuscated Bearer token fixture shape (Authorization: Bearer <tok>,
 // Noise: ["^Bearer <tok>$"], no keployRedaction, POST /own/find with filters
-// array) and proves both between-tests and open-test states keep the array
-// quick path ON (arrBuilds=1, fullScans=1, slowPath=0), return all recorded
-// customer hits (200 right answer, never dropped to 0), and refuse all 200
-// concurrent never-recorded customer calls (0 leaked).
+// array, both plain and with ReqBodyNoise) and proves both between-tests and
+// open-test states keep the array quick path ON (arrBuilds=1, fullScans=1,
+// slowPath=0), return all recorded customer and own hits with identical served
+// mock names to the unstamped baseline, and refuse all 200 concurrent
+// never-recorded customer calls (0 leaked).
 func TestHTTP_R8d_Audit24_BearerTokenFixture_One3kCustQL(t *testing.T) {
 	provenswitch.Pin(false)
 	t.Cleanup(func() {
@@ -1124,130 +1276,186 @@ func TestHTTP_R8d_Audit24_BearerTokenFixture_One3kCustQL(t *testing.T) {
 		)
 	}
 
+	type hitRec struct {
+		label string
+		code  int
+		mock  string
+		body  string
+	}
+
+	shapes := []struct {
+		name             string
+		withReqBodyNoise bool
+	}{
+		{name: "plain", withReqBodyNoise: false},
+		{name: "req_body_noise", withReqBodyNoise: true},
+	}
+
 	for _, openTest := range []bool{false, true} {
 		stateName := "between"
 		if openTest {
 			stateName = "open"
 		}
 		t.Run(stateName, func(t *testing.T) {
-			buildEnv := func(withToken bool) (*proxy.MockManager, *atomic.Int64) {
-				out := make([]*models.Mock, 0, numPauses*perPause)
-				for p := 1; p <= numPauses; p++ {
-					for j := 0; j < perPause; j++ {
-						seq := (p-1)*perPause + j + 1
-						cust := mkUUID("679ca37c", seq)
-						reqID := mkUUID("75a004fd", seq)
-						ts := base.Add(time.Duration((p-1)*60+45)*time.Second + time.Duration(j)*2*time.Millisecond)
-						m := makeR5ProdMock(
-							fmt.Sprintf("tok-out-p%d-%03d", p, j), http.MethodPost, urlFind, "",
-							mkBody(reqID, cust, recDay), "own-"+cust, ts, false,
-						)
+			for _, shape := range shapes {
+				t.Run(shape.name, func(t *testing.T) {
+					buildEnv := func(withToken bool) (*proxy.MockManager, *atomic.Int64) {
+						out := make([]*models.Mock, 0, numPauses*perPause)
+						for p := 1; p <= numPauses; p++ {
+							for j := 0; j < perPause; j++ {
+								seq := (p-1)*perPause + j + 1
+								cust := mkUUID("679ca37c", seq)
+								reqID := mkUUID("75a004fd", seq)
+								ts := base.Add(time.Duration((p-1)*60+45)*time.Second + time.Duration(j)*2*time.Millisecond)
+								m := makeR5ProdMock(
+									fmt.Sprintf("tok-out-p%d-%03d", p, j), http.MethodPost, urlFind, "",
+									mkBody(reqID, cust, recDay), "own-"+cust, ts, false,
+								)
+								if shape.withReqBodyNoise && j < 4 {
+									m.Spec.ReqBodyNoise = map[string][]string{"body.request_id": {}}
+								}
+								if withToken {
+									m.Spec.HTTPReq.Header["Authorization"] = recBearer
+									m.Noise = []string{"^" + recBearer + "$"}
+								}
+								out = append(out, m)
+							}
+						}
+						var own []*models.Mock
+						if openTest {
+							for j := 0; j < 5; j++ {
+								cust := mkUUID("679ca399", j+1)
+								reqID := mkUUID("75a00499", j+1)
+								ts := base.Add(time.Duration(2*60+22)*time.Second + time.Duration(j)*5*time.Millisecond)
+								m := makeR5ProdMock(
+									fmt.Sprintf("tok-own-%d", j), http.MethodPost, urlFind, "",
+									mkBody(reqID, cust, recDay), "own-"+cust, ts, true,
+								)
+								if shape.withReqBodyNoise {
+									m.Spec.ReqBodyNoise = map[string][]string{"body.request_id": {}}
+								}
+								if withToken {
+									m.Spec.HTTPReq.Header["Authorization"] = recBearer
+									m.Noise = []string{"^" + recBearer + "$"}
+								}
+								own = append(own, m)
+							}
+						}
+						return buildAuditCountedEnv(t, base, liveMoved, numPauses, out, own, 3, openTest)
+					}
+
+					modeHits := make([][]hitRec, 2)
+					for modeIdx, withToken := range []bool{false, true} {
+						mode := "no_token"
 						if withToken {
-							m.Spec.HTTPReq.Header["Authorization"] = recBearer
-							m.Noise = []string{"^" + recBearer + "$"}
+							mode = "bearer_obfuscated"
 						}
-						out = append(out, m)
-					}
-				}
-				var own []*models.Mock
-				if openTest {
-					for j := 0; j < 5; j++ {
-						cust := mkUUID("679ca399", j+1)
-						reqID := mkUUID("75a00499", j+1)
-						ts := base.Add(time.Duration(2*60+22)*time.Second + time.Duration(j)*5*time.Millisecond)
-						m := makeR5ProdMock(
-							fmt.Sprintf("tok-own-%d", j), http.MethodPost, urlFind, "",
-							mkBody(reqID, cust, recDay), "own-"+cust, ts, true,
-						)
+						authHdr := ""
 						if withToken {
-							m.Spec.HTTPReq.Header["Authorization"] = recBearer
-							m.Noise = []string{"^" + recBearer + "$"}
+							authHdr = liveBearer
 						}
-						own = append(own, m)
-					}
-				}
-				return buildAuditCountedEnv(t, base, liveMoved, numPauses, out, own, 3, openTest)
-			}
+						db, fullScans := buildEnv(withToken)
+						h := httpparser.New(zap.NewNop())
+						httpparser.ResetHTTPShapeBucketCounters()
+						httpparser.ResetHTTPArrayRouteIndexStatsForTest()
+						fullScans.Store(0)
 
-			for _, withToken := range []bool{false, true} {
-				mode := "no_token"
-				if withToken {
-					mode = "bearer_obfuscated"
-				}
-				authHdr := ""
-				if withToken {
-					authHdr = liveBearer
-				}
-				db, fullScans := buildEnv(withToken)
-				h := httpparser.New(zap.NewNop())
-				httpparser.ResetHTTPShapeBucketCounters()
-				httpparser.ResetHTTPArrayRouteIndexStatsForTest()
-				fullScans.Store(0)
+						// 1. Recorded outside hits + open-test own hits must ALL return 200
+						// with exact own row and identical served mock name across modes.
+						// Probe indexed outside hits (k=5..20), then own hits (consuming own
+						// rows in open state), then ReqBodyNoise-covered outside hits (k=1..4).
+						baseSeq := (numPauses - 1) * perPause
+						if openTest {
+							baseSeq = perPause
+						}
+						var hits []hitRec
+						probeOutside := func(k int) {
+							seq := baseSeq + k
+							cust := mkUUID("679ca37c", seq)
+							liveReqID := mkUUID("88000001", k)
+							c, mk, rb := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
+							want := "own-" + cust
+							if c != http.StatusOK || strings.TrimSpace(rb) != want || mk == "" {
+								t.Fatalf("[%s/%s/%s] recorded customer #%d got (%d %q %q), want (200 non-empty-mock %q)",
+									mode, stateName, shape.name, k, c, mk, strings.TrimSpace(rb), want)
+							}
+							hits = append(hits, hitRec{label: fmt.Sprintf("rec_%d", k), code: c, mock: mk, body: strings.TrimSpace(rb)})
+						}
+						for k := 5; k <= 20; k++ {
+							probeOutside(k)
+						}
+						if openTest {
+							for j := 0; j < 5; j++ {
+								cust := mkUUID("679ca399", j+1)
+								liveReqID := mkUUID("88000099", j+1)
+								c, mk, rb := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
+								want := "own-" + cust
+								if c != http.StatusOK || strings.TrimSpace(rb) != want || mk == "" {
+									t.Fatalf("[%s/%s/%s] own customer #%d got (%d %q %q), want (200 non-empty-mock %q)",
+										mode, stateName, shape.name, j, c, mk, strings.TrimSpace(rb), want)
+								}
+								hits = append(hits, hitRec{label: fmt.Sprintf("own_%d", j), code: c, mock: mk, body: strings.TrimSpace(rb)})
+							}
+						}
+						for k := 1; k <= 4; k++ {
+							probeOutside(k)
+						}
+						modeHits[modeIdx] = hits
 
-				// 1. 20 recorded customer hits from the visible pause (Pause 3 in
-				// gap-3 between; Pause 2 in tc3 open) must ALL return 200 with exact
-				// own row.
-				baseSeq := (numPauses - 1) * perPause
-				if openTest {
-					baseSeq = perPause
-				}
-				for k := 1; k <= 20; k++ {
-					seq := baseSeq + k
-					cust := mkUUID("679ca37c", seq)
-					liveReqID := mkUUID("88000001", k)
-					c, _, rb := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
-					want := "own-" + cust
-					if c != http.StatusOK || strings.TrimSpace(rb) != want {
-						t.Fatalf("[%s/%s] recorded customer #%d got (%d %q), want (200 %q)", mode, stateName, k, c, strings.TrimSpace(rb), want)
-					}
-				}
-				if openTest {
-					for j := 0; j < 5; j++ {
-						cust := mkUUID("679ca399", j+1)
-						liveReqID := mkUUID("88000099", j+1)
-						c, _, rb := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
-						want := "own-" + cust
-						if c != http.StatusOK || strings.TrimSpace(rb) != want {
-							t.Fatalf("[%s/%s] own customer #%d got (%d %q), want (200 %q)", mode, stateName, j, c, strings.TrimSpace(rb), want)
+						// 2. 200 concurrent never-recorded customer calls (must ALL refuse 502, 0 leaked).
+						var refCnt, leakCnt atomic.Int32
+						var wg sync.WaitGroup
+						start := make(chan struct{})
+						for i := 0; i < burstN; i++ {
+							wg.Add(1)
+							go func(cid int) {
+								defer wg.Done()
+								<-start
+								cust := mkUUID("99990001", cid+1)
+								liveReqID := mkUUID("88990001", cid+1)
+								c, _, _ := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
+								if c == http.StatusBadGateway {
+									refCnt.Add(1)
+								} else {
+									leakCnt.Add(1)
+								}
+							}(i)
+						}
+						close(start)
+						wg.Wait()
+
+						arrB, _, _ := httpparser.HTTPArrayRouteIndexStatsForTest()
+						slow := httpparser.HTTPShapeBucketSlowPathCount()
+						scans := fullScans.Load()
+						t.Logf("[%s/%s/%s] %d hits OK, 200c unrec refused=%d leaked=%d arrBuilds=%d fullScans=%d slowPath=%d",
+							mode, stateName, shape.name, len(hits), refCnt.Load(), leakCnt.Load(), arrB, scans, slow)
+						if refCnt.Load() != burstN || leakCnt.Load() != 0 {
+							t.Fatalf("[%s/%s/%s] 200c never-recorded want %d/0, got refused=%d leaked=%d",
+								mode, stateName, shape.name, burstN, refCnt.Load(), leakCnt.Load())
+						}
+						if arrB != 1 || scans != 1 || slow != 0 {
+							t.Errorf("[%s/%s/%s] quick path degraded: arrBuilds=%d fullScans=%d slowPath=%d (want 1/1/0)",
+								mode, stateName, shape.name, arrB, scans, slow)
 						}
 					}
-				}
 
-				// 2. 200 concurrent never-recorded customer calls (must ALL refuse 502, 0 leaked).
-				var refCnt, leakCnt atomic.Int32
-				var wg sync.WaitGroup
-				start := make(chan struct{})
-				for i := 0; i < burstN; i++ {
-					wg.Add(1)
-					go func(cid int) {
-						defer wg.Done()
-						<-start
-						cust := mkUUID("99990001", cid+1)
-						liveReqID := mkUUID("88990001", cid+1)
-						c, _, _ := sendR5HTTP(t, h, db, http.MethodPost, urlFind, authHdr, mkBody(liveReqID, cust, liveDay))
-						if c == http.StatusBadGateway {
-							refCnt.Add(1)
-						} else {
-							leakCnt.Add(1)
+					// 3. Served-name and response parity between unstamped (no_token) and
+					// bearer_obfuscated across every recorded outside and own hit.
+					baseHits := modeHits[0]
+					tokHits := modeHits[1]
+					if len(tokHits) != len(baseHits) {
+						t.Fatalf("[%s/%s] hit count mismatch: bearer_obfuscated=%d no_token=%d",
+							stateName, shape.name, len(tokHits), len(baseHits))
+					}
+					for i := range baseHits {
+						if tokHits[i].code != baseHits[i].code || tokHits[i].mock != baseHits[i].mock || tokHits[i].body != baseHits[i].body {
+							t.Errorf("[%s/%s] served-name parity mismatch on %s (bearer_obfuscated vs no_token): got=(%d %q %q) want=(%d %q %q)",
+								stateName, shape.name, baseHits[i].label,
+								tokHits[i].code, tokHits[i].mock, tokHits[i].body,
+								baseHits[i].code, baseHits[i].mock, baseHits[i].body)
 						}
-					}(i)
-				}
-				close(start)
-				wg.Wait()
-
-				arrB, _, _ := httpparser.HTTPArrayRouteIndexStatsForTest()
-				slow := httpparser.HTTPShapeBucketSlowPathCount()
-				scans := fullScans.Load()
-				t.Logf("[%s/%s] 20/20 hits OK, 200c unrec refused=%d leaked=%d arrBuilds=%d fullScans=%d slowPath=%d",
-					mode, stateName, refCnt.Load(), leakCnt.Load(), arrB, scans, slow)
-				if refCnt.Load() != burstN || leakCnt.Load() != 0 {
-					t.Fatalf("[%s/%s] 200c never-recorded want %d/0, got refused=%d leaked=%d",
-						mode, stateName, burstN, refCnt.Load(), leakCnt.Load())
-				}
-				if arrB != 1 || scans != 1 || slow != 0 {
-					t.Errorf("[%s/%s] quick path degraded: arrBuilds=%d fullScans=%d slowPath=%d (want 1/1/0)",
-						mode, stateName, arrB, scans, slow)
-				}
+					}
+				})
 			}
 		})
 	}

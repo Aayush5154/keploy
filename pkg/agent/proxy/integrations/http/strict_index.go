@@ -976,8 +976,7 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				firstFitOwn = own != nil && own(m)
 				firstFitSame = sameDestination(live, recordedDestination(m))
 				firstFitCan = firstFitOwn && m.TestModeInfo.Consume != models.ConsumeCursorSaturate &&
-					!httpMockHasRequestNoise(m) && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0 &&
-					(!hasURLRedaction() || !httpMockHasRequestNoise(m))
+					!httpMockHasRequestNoise(m) && len(m.Spec.Clocks) == 0 && len(m.Spec.ReqBodyNoise) == 0
 				// Unbeatable fit: open test's own, same host, non-cursor, non-redacted
 				// URL, and bidirectional exact header match (no missing, changed, or
 				// extra live headers including login/non-meaning headers) ->

@@ -816,7 +816,7 @@ func strictDiffMode(ctx context.Context, input *req, live destination, m *models
 				k.liveRawPath = input.url.EscapedPath()
 			}
 		}
-		if recPath != livePath || len(k.n.url) > 0 || len(m.Noise) > 0 {
+		if recPath != livePath || len(k.n.url) > 0 || (hasURLRedaction() && pathHasRedactedSegment(m)) {
 			if len(k.pathDiffs(recPath, livePath)) > 0 {
 				return boolOnlyMismatch
 			}

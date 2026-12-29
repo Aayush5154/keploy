@@ -2489,7 +2489,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 
 			var diffs []strictField
 			var candMarks markedFieldChecker
-			candHasMarks := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
+			candHasMarks := httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 ||
 				len(marks.callKindNoise) > 0 || !marks.userBody.Empty() ||
 				len(marks.userURL) > 0 || len(marks.userHeader) > 0 || len(marks.userHeaderPats) > 0
 			if baseOpts.MockReplay && !candHasMarks {
@@ -2784,15 +2784,25 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			// Concurrent recordings of the same test still tie-break by ViewIndex
 			// among equal-leaf ties, so keep scanning proposals at the same
 			// nonDateEqualLeaves count, but stop before evaluating strictly
-			// lower-equal-leaf (e.g. 0-leaf filler) proposals. Gate out
-			// datedShortNum, time diffs, and pre-window mocks so a later mock
-			// winning on inWin or datedShortNumDist is never cut off.
+			// lower-equal-leaf (e.g. 0-leaf filler) proposals. Guard against
+			// pre-maxEqual tie-breakers (datedShortNum, time diffs, pre-window
+			// mocks, live date leaves, and marked moved-date effDiff) so
+			// ON-vs-OFF choice stays identical.
 			if !testDisableLargeBodyFastPaths.Load() && m.TestModeInfo.Concurrent && sourceELB != nil && isOwn && cand.equalLeaves > 0 && cand.diffCount <= 1 &&
 				!cand.hasDatedShortNum && !cand.hasTimeDiff &&
 				canUnbeatableStopCore(m, isOwn, cursorUnserved, cand.diffCount, sourceELB, true) {
 				winStart, winEnd, hasWin := httpActiveRecordedWindow(mockDb)
 				if !hasWin || httpMockInRecordedWindow(m, winStart, winEnd) {
-					if cand.equalLeaves > bestConcurrentEq {
+					markedDateSafe := marks.isEmpty() || !urlPathHasClockDateOrTime(livePath)
+					if markedDateSafe {
+						for _, lh := range getLiveLeaves() {
+							if lh&equalLeafDateBit != 0 {
+								markedDateSafe = false
+								break
+							}
+						}
+					}
+					if markedDateSafe && cand.equalLeaves > bestConcurrentEq {
 						bestConcurrentEq = cand.equalLeaves
 					}
 				}
@@ -3024,6 +3034,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 								return remErr
 							}
 							if remELB != nil {
+								// Reset bestConcurrentEq per ELB because remELB has its own
+								// ubiquity table and nonDateEqualLeaves scale.
+								bestConcurrentEq = 0
 								remSkipped := false
 								remEligible := func(m *models.Mock, reqUnserved bool) bool {
 									if seen != nil {
@@ -5465,6 +5478,7 @@ func judgeDifferent(reason dynRefusalReason, place string) dynJudgeResult {
 
 type dynamicEvalState struct {
 	ctx                     context.Context
+	mock                    *models.Mock
 	allowUnclear            bool
 	isWrite                 bool
 	isReadLookup            bool
@@ -7448,6 +7462,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 	listElemMovedDates := httpListElementMovedDatesFromDiffs(diffs)
 	st := dynamicEvalState{
 		ctx:                ctx,
+		mock:               m,
 		allowUnclear:       !opts.MockReplay,
 		isWrite:            input != nil && isStrictHTTPWriteMethod(input.method),
 		isReadLookup:       input != nil && isReadOnlyOrLookupHTTPInput(input),
@@ -7566,7 +7581,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, allowUnclear: st.allowUnclear, isWrite: st.isWrite, isReadLookup: st.isReadLookup, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, listElemMovedDates: st.listElemMovedDates, marks: st.marks, colMatch: st.colMatch}
+			scratch = dynamicEvalState{ctx: st.ctx, mock: st.mock, allowUnclear: st.allowUnclear, isWrite: st.isWrite, isReadLookup: st.isReadLookup, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, listElemMovedDates: st.listElemMovedDates, marks: st.marks, colMatch: st.colMatch}
 			target = &scratch
 		}
 		var jsonRPCChecked, jsonRPCBoth bool
@@ -8086,7 +8101,8 @@ func (s *dynamicEvalState) evalQueryDiffs(
 			continue
 		}
 		if !okVal {
-			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 {
+			if len(queryDiffs) == 1 && s.piiMaskSlotsLeft > 0 && !hasSigParam && f.diff.Expected != "" && f.diff.Actual != "" && len(liveQuery[qKey]) == 1 &&
+				s.piiMaskedURLSlotProven(nil, qKey, f.diff.Expected) {
 				s.piiMaskSlotsLeft--
 				s.refusalReason = refuseNone
 				s.refusalPlace = ""
@@ -8098,6 +8114,69 @@ func (s *dynamicEvalState) evalQueryDiffs(
 		}
 	}
 	return true
+}
+
+// piiMaskedURLSlotProven reports whether a differing URL query value (when
+// queryKey != "") or path segment (when queryKey == "") is proven masked on
+// s.mock. Modern recordings carry Mock.Noise and must match recVal directly;
+// legacy recordings without Mock.Noise must carry explicit keployPIIFields
+// evidence naming the URL, path, or matching query slot so an unmasked
+// clear-text parameter is never excused because another field was masked.
+func (s *dynamicEvalState) piiMaskedURLSlotProven(k *strictKnown, queryKey, recVal string) bool {
+	if s.mock == nil || recVal == "" {
+		return false
+	}
+	if len(s.mock.Noise) > 0 {
+		var nc *util.NoiseChecker
+		if k != nil && k.values != nil {
+			nc = k.values
+		} else {
+			nc = util.NewNoiseChecker(s.mock.Noise)
+		}
+		return nc != nil && (nc.IsNoisy(recVal) || nc.IsNoisyWithin(recVal))
+	}
+	fields := strings.TrimSpace(s.mock.Spec.Metadata[piiFieldsMetadataKey])
+	if fields == "" {
+		return false
+	}
+	lq := strings.ToLower(strings.TrimSpace(queryKey))
+	for _, part := range strings.Split(fields, ",") {
+		f := strings.ToLower(strings.TrimSpace(part))
+		if f == "" {
+			continue
+		}
+		if idx := strings.IndexByte(f, ':'); idx >= 0 {
+			f = strings.TrimSpace(f[idx+1:])
+		}
+		if f == "" || isKnownNonURLPIIField(f) {
+			continue
+		}
+		for _, pre := range []string{"request.", "req.", "httpreq.", "http_req."} {
+			if strings.HasPrefix(f, pre) {
+				f = f[len(pre):]
+				break
+			}
+		}
+		if f == "url" {
+			return true
+		}
+		if lq != "" {
+			if f == "url.query" || f == "query" {
+				return true
+			}
+			if strings.HasPrefix(f, "url.query.") && f[len("url.query."):] == lq {
+				return true
+			}
+			if strings.HasPrefix(f, "query.") && f[len("query."):] == lq {
+				return true
+			}
+		} else {
+			if f == "url.path" || f == "path" || strings.HasPrefix(f, "url.path.") || strings.HasPrefix(f, "path.") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // urlNoiseClassMismatch reports whether any user-configured URL regex noise
@@ -8370,7 +8449,8 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
 		}
 		if !s.evalDynamicSegment(fieldPath, recSegs[i], liveSegs[i], opts, bindings) {
-			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 {
+			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 &&
+				s.piiMaskedURLSlotProven(k, "", recSegs[i]) {
 				s.piiMaskSlotsLeft--
 				s.refusalReason = refuseNone
 				s.refusalPlace = ""

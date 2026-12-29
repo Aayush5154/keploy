@@ -816,7 +816,7 @@ func (h *HTTP) tryGiantExactOutsideFastWithBucket(
 		}
 
 		if !bailToFull && (liveHasLogin || mockHasOutsideLoginHeader(picked)) {
-			exactLogin := sameOutsideLoginAndCredHeaders(liveH, picked.Spec.HTTPReq.Header)
+			exactLogin := sameOutsideLoginAndCredHeaders(liveH, picked)
 			loginOK := exactLogin
 			if !loginOK && !hasNonWallCredHeader(liveH, picked.Spec.HTTPReq.Header) {
 				inCohort, auth := httpCohortContainsLiveLogin(mockDb, coarseWinKey, liveH)
@@ -1006,9 +1006,14 @@ func hasAnyHTTPMockMatchingOrOpaqueMethodPath(mocks []*models.Mock, own func(*mo
 }
 
 // sameOutsideLoginAndCredHeaders reports whether every login-wall and
-// outside-credential header matches verbatim between liveH and recHdr in both
-// directions.
-func sameOutsideLoginAndCredHeaders(liveH map[string]string, recHdr map[string]string) bool {
+// outside-credential header matches verbatim between liveH and m's recorded
+// headers in both directions, skipping value mismatches on headers whose
+// recorded value was redacted or masked on m.
+func sameOutsideLoginAndCredHeaders(liveH map[string]string, m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	recHdr := m.Spec.HTTPReq.Header
 	recLower := make(map[string]string, 2)
 	for hk, rv := range recHdr {
 		lk := strings.ToLower(hk)
@@ -1016,7 +1021,11 @@ func sameOutsideLoginAndCredHeaders(liveH map[string]string, recHdr map[string]s
 			continue
 		}
 		recLower[lk] = rv
-		if lv, ok := liveH[lk]; !ok || lv != rv {
+		lv, ok := liveH[lk]
+		if !ok {
+			return false
+		}
+		if lv != rv && !httpLoginHeaderRedactedForMock(m, lk, rv) {
 			return false
 		}
 	}
@@ -1024,7 +1033,11 @@ func sameOutsideLoginAndCredHeaders(liveH map[string]string, recHdr map[string]s
 		if !models.IsLoginWallHeader(lk) && !isOutsideWriteCredentialHeader(lk) {
 			continue
 		}
-		if rv, ok := recLower[lk]; !ok || rv != lv {
+		rv, ok := recLower[lk]
+		if !ok {
+			return false
+		}
+		if rv != lv && !httpLoginHeaderRedactedForMock(m, lk, rv) {
 			return false
 		}
 	}

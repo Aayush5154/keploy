@@ -491,7 +491,7 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, false
 	}
 	maskedDiffs := strictDiff(ctx, input, live, m, n)
-	hasMarks := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 || hasGlobalNoiseMarkings(n)
+	hasMarks := httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || hasGlobalNoiseMarkings(n)
 	if hasMarks {
 		unmaskedDiffs := strictDiff(ctx, input, live, m, unmaskedStrictNoise(n))
 		if len(unmaskedDiffs) == 0 {
@@ -3402,11 +3402,8 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	if len(diffs) == 0 || allDiffsAreNonEntityEphemeral(diffs) {
 		return true
 	}
-	if mockMayHaveMaskedURL(m) || (provenswitch.On() && mockHasRedactedURLSlot(m)) {
-		if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
-			return true
-		}
-		return !provenswitch.On()
+	if mockMayHaveMaskedURL(m) && strictMaskedPathMatchesMock(ctx, input, live, m, n) {
+		return true
 	}
 	for _, d := range diffs {
 		if strings.HasPrefix(d.diff.Path, "body.") && isOutsideWriteProtectedBodyKey(d.diff.Path) {

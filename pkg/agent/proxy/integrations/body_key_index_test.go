@@ -137,13 +137,6 @@ func (s *bodyKeyTestStore) StagingGenerationByKind(models.Kind) uint64 {
 
 func (s *bodyKeyTestStore) MockSpent(name string) bool { return s.isSpent(name) }
 
-func (s *bodyKeyTestStore) consumeBump() {
-	s.mu.Lock()
-	s.stageGen++
-	s.outsideRev++
-	s.mu.Unlock()
-}
-
 func (s *bodyKeyTestStore) OutsidePoolRevision(models.Kind) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -572,7 +565,7 @@ func TestBodyKeyIndex_TableSizesShapesCollisionAndCap(t *testing.T) {
 				}
 				live := []byte(`{"request_id":"req-live-999","status":"open"}`)
 				kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), live, BodyKeyJSONOpts{})
-				res := idx.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, nil, nil, nil)
+				res := idx.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, store.isSpent, nil, nil)
 				if res.Fallback || !res.HitPrimary {
 					t.Fatalf("expected primary hit, got %+v", res)
 				}
@@ -1522,7 +1515,7 @@ func TestBodyKeyIndex_R3_UsedPollStateNumbersFixAlongsAndParity(t *testing.T) {
 				if e.matchKey != matchKey {
 					continue
 				}
-				tier := 3
+				var tier int
 				isUsed := spent[m.Name]
 				inCur := e.pauseIdx == curPause
 				switch {
@@ -1788,6 +1781,367 @@ func TestBodyKeyIndex_R3_UsedPollStateNumbersFixAlongsAndParity(t *testing.T) {
 		}
 		if !AllowAnyPauseReceiptWrite(storeP1, receiptWrite, false, true) {
 			t.Fatalf("bare-receipt write differing only by request ID must be allowed from later pause")
+		}
+	})
+}
+
+func TestBodyKeyIndex_R3b_SessionIDOutOfOrderAndNilUsedFallback(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("session_id_70_out_of_order_distinct_rows", func(t *testing.T) {
+		// Non-request-id stripped fields (session_id, sid, sign, mac, *_token)
+		// must enter DateWeekdayHash so distinct values stay distinct in >64
+		// buckets, while true per-call request/trace/span/correlation/idempotency/
+		// nonce fields stay absent from DateWeekdayHash.
+		for _, field := range []string{"session_id", "sid", "sign", "mac", "auth_token"} {
+			k1 := ComputeCanonicalJSONBodyKey([]byte("POST:/sess"), []byte(fmt.Sprintf(`{"%s":"val-aaa-1111111111111111"}`, field)), BodyKeyJSONOpts{})
+			k2 := ComputeCanonicalJSONBodyKey([]byte("POST:/sess"), []byte(fmt.Sprintf(`{"%s":"val-bbb-2222222222222222"}`, field)), BodyKeyJSONOpts{})
+			if !k1.OK || !k2.OK {
+				t.Fatalf("field %s parse failed", field)
+			}
+			if k1.DateWeekdayHash == k2.DateWeekdayHash {
+				t.Fatalf("field %s must be hashed into DateWeekdayHash so distinct values do not collapse", field)
+			}
+		}
+		for _, field := range []string{"request_id", "trace_id", "span_id", "correlation_id", "idempotency_key", "nonce"} {
+			k1 := ComputeCanonicalJSONBodyKey([]byte("POST:/req"), []byte(fmt.Sprintf(`{"%s":"req-111","status":"open"}`, field)), BodyKeyJSONOpts{})
+			k2 := ComputeCanonicalJSONBodyKey([]byte("POST:/req"), []byte(fmt.Sprintf(`{"%s":"req-222","status":"open"}`, field)), BodyKeyJSONOpts{})
+			if !k1.OK || !k2.OK {
+				t.Fatalf("field %s parse failed", field)
+			}
+			if k1.PrimaryKey != k2.PrimaryKey || k1.DateWeekdayHash != k2.DateWeekdayHash {
+				t.Fatalf("per-call field %s should normalize in both PrimaryKey and DateWeekdayHash", field)
+			}
+		}
+
+		// Case A: 70 distinct session_ids in one pause, called out of order.
+		store := newBodyKeyTestStore()
+		mocks := make([]*models.Mock, 0, 70)
+		for i := 0; i < 70; i++ {
+			sid := fmt.Sprintf("11111111-2222-4333-8444-%012d", i+1)
+			mk := makeBodyKeyMock(
+				fmt.Sprintf("sess-%02d", i),
+				fmt.Sprintf(`{"session_id":"%s"}`, sid),
+				baseTime.Add(time.Duration(i)*time.Second),
+			)
+			mocks = append(mocks, mk)
+			store.byName[mk.Name] = mk
+		}
+		idx, ok, err := LoadBodyKeyIndex(ctx, store, BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/session/get",
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: extractTestJSONBodyKey,
+		})
+		if err != nil || !ok || idx == nil {
+			t.Fatalf("LoadBodyKeyIndex(session70): ok=%v err=%v", ok, err)
+		}
+		// All 70 sessions called out of order must get Fallback=true (70 > 21
+		// template groups) and never hide any session behind first/last.
+		for step := 0; step < 70; step++ {
+			i := (step*37 + 13) % 70
+			sid := fmt.Sprintf("11111111-2222-4333-8444-%012d", i+1)
+			wantName := fmt.Sprintf("sess-%02d", i)
+			kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), []byte(fmt.Sprintf(`{"session_id":"%s"}`, sid)), BodyKeyJSONOpts{})
+			res := idx.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, store.isSpent, nil, nil)
+			if res.Fallback {
+				// Full scan finds own row.
+				continue
+			}
+			found := false
+			for _, nm := range res.CandidateNames {
+				if nm == wantName {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("session %d (%s) hidden in >64 bucket with Fallback=false: candidates=%v", i, wantName, res.CandidateNames)
+			}
+		}
+
+		// Case B: 70 recordings across 10 session_ids (7 each), called out of order
+		// without Fallback: each session surfaces its own unused recording in order.
+		store10 := newBodyKeyTestStore()
+		mocks10 := make([]*models.Mock, 0, 70)
+		for i := 0; i < 70; i++ {
+			sIdx := i % 10
+			sid := fmt.Sprintf("aaaaaaaa-bbbb-4ccc-8ddd-%012d", sIdx+1)
+			mk := makeBodyKeyMock(
+				fmt.Sprintf("s%02d-r%02d", sIdx, i/10),
+				fmt.Sprintf(`{"session_id":"%s","request_id":"req-%02d"}`, sid, i),
+				baseTime.Add(time.Duration(i)*time.Second),
+			)
+			mocks10 = append(mocks10, mk)
+			store10.byName[mk.Name] = mk
+		}
+		idx10, ok10, err10 := LoadBodyKeyIndex(ctx, store10, BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/session/get10",
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range mocks10 {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: extractTestJSONBodyKey,
+		})
+		if err10 != nil || !ok10 || idx10 == nil {
+			t.Fatalf("LoadBodyKeyIndex(session10): ok=%v err=%v", ok10, err10)
+		}
+		for round := 0; round < 7; round++ {
+			for step := 0; step < 10; step++ {
+				sIdx := (step*7 + 3) % 10
+				sid := fmt.Sprintf("aaaaaaaa-bbbb-4ccc-8ddd-%012d", sIdx+1)
+				wantName := fmt.Sprintf("s%02d-r%02d", sIdx, round)
+				kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), []byte(fmt.Sprintf(`{"session_id":"%s","request_id":"live-%d-%d"}`, sid, round, sIdx)), BodyKeyJSONOpts{})
+				res := idx10.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, store10.isSpent, nil, nil)
+				if res.Fallback || !res.HitPrimary {
+					t.Fatalf("10-session bucket round %d s=%d want non-fallback hit, got %+v", round, sIdx, res)
+				}
+				found := false
+				for _, nm := range res.CandidateNames {
+					if nm == wantName {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("10-session round %d s=%d missing own unused %s in %v", round, sIdx, wantName, res.CandidateNames)
+				}
+				store10.markSpent(wantName)
+			}
+		}
+	})
+
+	t.Run("nil_used_on_large_bucket_forces_fallback", func(t *testing.T) {
+		store := newBodyKeyTestStore()
+		mocks := make([]*models.Mock, 0, 70)
+		for i := 0; i < 70; i++ {
+			mocks = append(mocks, makeBodyKeyMock(
+				fmt.Sprintf("big-%02d", i),
+				fmt.Sprintf(`{"request_id":"req-%02d","status":"open"}`, i),
+				baseTime.Add(time.Duration(i)*time.Second),
+			))
+		}
+		idx, ok, err := LoadBodyKeyIndex(ctx, store, BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/nil-used-big",
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range mocks {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: extractTestJSONBodyKey,
+		})
+		if err != nil || !ok || idx == nil {
+			t.Fatalf("LoadBodyKeyIndex(nil-used): ok=%v err=%v", ok, err)
+		}
+		kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), []byte(`{"request_id":"live","status":"open"}`), BodyKeyJSONOpts{})
+		res := idx.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, nil, nil, nil)
+		if !res.Fallback {
+			t.Fatalf("Lookup with used==nil on >64 bucket must return Fallback=true, got %+v", res)
+		}
+	})
+
+	t.Run("parity_raw_hash_session_id_and_AAB_sequence", func(t *testing.T) {
+		windows := []models.TestWindow{
+			{TestCase: "t1", Start: baseTime.Add(10 * time.Second), End: baseTime.Add(20 * time.Second)},
+			{TestCase: "t2", Start: baseTime.Add(200 * time.Second), End: baseTime.Add(210 * time.Second)},
+		}
+		sched := models.NewWindowSchedule(windows)
+		store := newBodyKeyTestStore()
+		store.sched = sched
+		store.curPause = 1
+
+		var cohort []*models.Mock
+		add := func(name, body, resp string, ts time.Time) {
+			mk := makeBodyKeyMock(name, body, ts)
+			mk.Spec.HTTP2Resp = &models.HTTP2Resp{StatusCode: 200, Body: resp}
+			cohort = append(cohort, mk)
+			store.byName[mk.Name] = mk
+		}
+		// 1) A, A, B sequence inside a >64 bucket (68 A + 1 B across same key,
+		//    identical request body so RawHash also matches!).
+		aabBody := `{"job":"aab-job","status":"poll"}`
+		for i := 0; i < 68; i++ {
+			add(fmt.Sprintf("aab-A-%02d", i), aabBody, `{"ans":"A"}`, baseTime.Add(25*time.Second+time.Duration(i)*10*time.Millisecond))
+		}
+		add("aab-B-68", aabBody, `{"ans":"B"}`, baseTime.Add(26*time.Second))
+		// Also exact RawHash copies in pause 2 so cross-pause RawHash is tested.
+		for i := 0; i < 3; i++ {
+			add(fmt.Sprintf("aab-p2-%02d", i), aabBody, `{"ans":"P2"}`, baseTime.Add(220*time.Second+time.Duration(i)*10*time.Millisecond))
+		}
+
+		// 2) Dropped session_id recordings in a >64 bucket (8 sessions x 9 recs = 72).
+		for i := 0; i < 72; i++ {
+			sIdx := i % 8
+			sid := fmt.Sprintf("22222222-3333-4444-8555-%012d", sIdx+1)
+			body := fmt.Sprintf(`{"session_id":"%s","request_id":"sr-%02d"}`, sid, i)
+			add(fmt.Sprintf("sid%02d-%02d", sIdx, i/8), body, fmt.Sprintf(`{"owner":%d}`, sIdx), baseTime.Add(30*time.Second+time.Duration(i)*10*time.Millisecond))
+		}
+
+		idx, ok, err := LoadBodyKeyIndex(ctx, store, BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/f3-parity",
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				for _, m := range cohort {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: extractTestJSONBodyKey,
+		})
+		if err != nil || !ok || idx == nil {
+			t.Fatalf("LoadBodyKeyIndex(f3): ok=%v err=%v", ok, err)
+		}
+
+		// Real body matcher: compares exact JSON fields after ignoring request_id.
+		matchesBody := func(recBody, liveBody string) bool {
+			krRec := ComputeCanonicalJSONBodyKey([]byte("m"), []byte(recBody), BodyKeyJSONOpts{})
+			krLive := ComputeCanonicalJSONBodyKey([]byte("m"), []byte(liveBody), BodyKeyJSONOpts{})
+			return krRec.OK && krLive.OK && krRec.PrimaryKey == krLive.PrimaryKey && krRec.DateWeekdayHash == krLive.DateWeekdayHash
+		}
+		// Full linear walk: earliest unused in curPause -> earliest unused any pause ->
+		// latest used in curPause -> latest used any pause.
+		pickLinear := func(cands []*models.Mock, liveBody string, curPause int, spent map[string]bool) *models.Mock {
+			var unusedCur, unusedAny, usedCur, usedAny *models.Mock
+			for _, m := range cands {
+				if !matchesBody(m.Spec.HTTP2Req.Body, liveBody) {
+					continue
+				}
+				pIdx, _ := RecordingPauseIndex(sched, m)
+				inCur := pIdx == curPause
+				isUsed := spent[m.Name]
+				if !isUsed {
+					if inCur {
+						if unusedCur == nil || bodyKeyEarlierUnix(m.Spec.ReqTimestampMock.UnixNano(), unusedCur.Spec.ReqTimestampMock.UnixNano(), m.Name, unusedCur.Name) {
+							unusedCur = m
+						}
+					} else {
+						if unusedAny == nil || bodyKeyEarlierUnix(m.Spec.ReqTimestampMock.UnixNano(), unusedAny.Spec.ReqTimestampMock.UnixNano(), m.Name, unusedAny.Name) {
+							unusedAny = m
+						}
+					}
+				} else {
+					if inCur {
+						if usedCur == nil || bodyKeyEarlierUnix(usedCur.Spec.ReqTimestampMock.UnixNano(), m.Spec.ReqTimestampMock.UnixNano(), usedCur.Name, m.Name) {
+							usedCur = m
+						}
+					} else {
+						if usedAny == nil || bodyKeyEarlierUnix(usedAny.Spec.ReqTimestampMock.UnixNano(), m.Spec.ReqTimestampMock.UnixNano(), usedAny.Name, m.Name) {
+							usedAny = m
+						}
+					}
+				}
+			}
+			for _, c := range []*models.Mock{unusedCur, unusedAny, usedCur, usedAny} {
+				if c != nil {
+					return c
+				}
+			}
+			return nil
+		}
+
+		spentFull := make(map[string]bool)
+		spentIdx := make(map[string]bool)
+		runStep := func(stepLabel, liveBody string, useRawHash bool, curPause int) *models.Mock {
+			store.mu.Lock()
+			store.curPause = curPause
+			store.mu.Unlock()
+
+			want := pickLinear(cohort, liveBody, curPause, spentFull)
+
+			kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), []byte(liveBody), BodyKeyJSONOpts{})
+			q := BodyKeyQuery{PrimaryKey: kr.PrimaryKey}
+			if useRawHash {
+				sum := sha256.Sum256([]byte(liveBody))
+				q.HasRawHash = true
+				q.RawHash = binary.LittleEndian.Uint64(sum[:8])
+			}
+			res := idx.Lookup(q, func(nm string) bool { return spentIdx[nm] }, nil, nil)
+			if res.Fallback || !res.HitPrimary {
+				t.Fatalf("%s: expected non-fallback hit, got %+v", stepLabel, res)
+			}
+			pos := res.CandidatePositions
+			if useRawHash && len(res.ExactCandidatePositions) > 0 {
+				pos = res.ExactCandidatePositions
+			}
+			loaded, truncated, lErr := LoadBodyKeyCandidates(ctx, store, idx, pos, BodyKeyLoadOpts{
+				Limit:             MaxBodyKeyLoadLimit,
+				PresentPauseFirst: true,
+			})
+			if lErr != nil || truncated {
+				t.Fatalf("%s: load failed truncated=%v err=%v", stepLabel, truncated, lErr)
+			}
+			got := pickLinear(loaded, liveBody, curPause, spentIdx)
+			if (want == nil) != (got == nil) || (want != nil && got.Name != want.Name) {
+				t.Fatalf("%s: index %v != full walk %v", stepLabel, got, want)
+			}
+			if want != nil {
+				spentFull[want.Name] = true
+				spentIdx[want.Name] = true
+			}
+			return got
+		}
+
+		// Sequence 1: A, A, ..., A (68x), then B, then pause-2 P2 (3x), then repeats (latest used = B in curPause 1!).
+		for i := 0; i < 68; i++ {
+			got := runStep(fmt.Sprintf("aab-A-%d", i), aabBody, true, 1)
+			if got.Spec.HTTP2Resp.Body != `{"ans":"A"}` {
+				t.Fatalf("call %d want A, got %s (%s)", i, got.Name, got.Spec.HTTP2Resp.Body)
+			}
+		}
+		gotB := runStep("aab-B-68", aabBody, true, 1)
+		if gotB.Name != "aab-B-68" || gotB.Spec.HTTP2Resp.Body != `{"ans":"B"}` {
+			t.Fatalf("call 68 want aab-B-68 (B), got %s (%s)", gotB.Name, gotB.Spec.HTTP2Resp.Body)
+		}
+		// Next 3 calls drain pause-2 unused exact matches (RawHash across pauses >64!).
+		for i := 0; i < 3; i++ {
+			gotP2 := runStep(fmt.Sprintf("aab-p2-%d", i), aabBody, true, 1)
+			if gotP2.Name != fmt.Sprintf("aab-p2-%02d", i) {
+				t.Fatalf("pause-2 call %d want aab-p2-%02d, got %s", i, i, gotP2.Name)
+			}
+		}
+		// After all exhausted, repeats in pause 1 must keep returning latest used in pause 1 (aab-B-68 = "B")!
+		for rep := 0; rep < 2; rep++ {
+			gotRep := runStep(fmt.Sprintf("aab-rep-%d", rep), aabBody, true, 1)
+			if gotRep.Name != "aab-B-68" || gotRep.Spec.HTTP2Resp.Body != `{"ans":"B"}` {
+				t.Fatalf("repeat %d want aab-B-68 (B), got %s", rep, gotRep.Name)
+			}
+		}
+
+		// Sequence 2: 8 dropped session_ids called out of order with new request_ids.
+		for round := 0; round < 9; round++ {
+			for step := 0; step < 8; step++ {
+				sIdx := (step*5 + 3) % 8
+				sid := fmt.Sprintf("22222222-3333-4444-8555-%012d", sIdx+1)
+				body := fmt.Sprintf(`{"session_id":"%s","request_id":"live-%d-%d"}`, sid, round, sIdx)
+				got := runStep(fmt.Sprintf("sid-r%d-s%d", round, sIdx), body, false, 1)
+				wantName := fmt.Sprintf("sid%02d-%02d", sIdx, round)
+				if got.Name != wantName {
+					t.Fatalf("session parity round %d s=%d want %s, got %s", round, sIdx, wantName, got.Name)
+				}
+			}
 		}
 	})
 }

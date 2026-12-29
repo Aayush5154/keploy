@@ -419,12 +419,17 @@ func (idx *BodyKeyIndex) collectExactCandidates(span bodyKeyBucket, rawHash uint
 }
 
 // Lookup returns candidate recording positions and names for q.
-// Callers should pass used (reporting whether a recording name has already been
-// consumed in this replay) so large buckets (>64) return the earliest unused
-// recording per (pause, template) group alongside both the earliest and latest
-// representatives (keeping <=64 total candidates and preserving terminal poll
-// answers once all recordings are spent).
-// When res.Fallback is true the caller must run its normal scan path without
+// Callers must pass a non-nil used predicate for large buckets (>64); passing
+// nil forces Fallback=true on buckets >64 so unused recordings are never hidden.
+// used must return true for any recording the caller would skip (already
+// consumed, in-flight, excluded, or belonging to another user) so concurrent
+// pollers do not advance past pending entries early.
+// On large uniform buckets (>64), Lookup returns the earliest representative,
+// latest representative, and earliest unused recording per (pause, template)
+// group (<=63 total candidates). When all matching recordings are spent, the
+// latest representative remains present so terminal poll responses stay visible.
+// When res.Fallback is true, or when every returned candidate is rejected by
+// the caller's full comparison, the caller must run its normal scan path without
 // refusing. A plain miss (!res.HitPrimary && !res.Fallback) likewise requires
 // the caller's normal scan path unless the caller proves a miss is definitive
 // for its protocol.
@@ -476,23 +481,10 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, used func(name string) bool, sta
 		res.HitPrimary = true
 		res.BucketCount = int(span.count)
 
-		if q.HasRawHash {
-			exactIdxs := idx.collectExactCandidates(span, q.RawHash, used)
-			if len(exactIdxs) > 0 {
-				res.ExactCandidatePositions = exactIdxs
-				res.ExactCandidateNames = make([]string, 0, len(exactIdxs))
-				for _, ri := range exactIdxs {
-					if nm := idx.RecName(ri); nm != "" {
-						res.ExactCandidateNames = append(res.ExactCandidateNames, nm)
-					}
-				}
-			}
-		}
-
 		var candIdxs []uint32
 		if span.count <= bodyKeySmallBucketCap {
 			candIdxs = idx.postings[span.off : span.off+span.count]
-		} else if span.flags&bodyKeyBucketUniformOverflow == 0 && span.repCount > 0 {
+		} else if used != nil && span.flags&bodyKeyBucketUniformOverflow == 0 && span.repCount > 0 {
 			groups := idx.repGroups[span.repOff : span.repOff+uint32(span.repCount)]
 			picked := make([]uint32, 0, len(groups)*3)
 			for _, g := range groups {
@@ -506,15 +498,13 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, used func(name string) bool, sta
 				if lastRep != firstRep {
 					picked = append(picked, lastRep)
 				}
-				if used != nil {
-					for _, ri := range grp {
-						nm := idx.RecName(ri)
-						if nm != "" && !used(nm) {
-							if ri != firstRep && ri != lastRep {
-								picked = append(picked, ri)
-							}
-							break
+				for _, ri := range grp {
+					nm := idx.RecName(ri)
+					if nm != "" && !used(nm) {
+						if ri != firstRep && ri != lastRep {
+							picked = append(picked, ri)
 						}
+						break
 					}
 				}
 			}
@@ -531,16 +521,30 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, used func(name string) bool, sta
 			}
 			n := idx.fallbacks.Add(1)
 			if logger != nil && bodyKeyShouldLogCount(n) {
-				logger.Debug("body-key index large non-uniform bucket fallback",
+				logger.Debug("body-key index large bucket fallback",
 					zap.String("kind", string(idx.Kind)),
 					zap.String("route_hash", bodyKeyRouteHashHex(idx.Kind, idx.RouteKey)),
 					zap.Int("bucket_count", int(span.count)),
+					zap.Bool("used_nil", used == nil),
 					zap.Int64("hits", idx.hits.Load()),
 					zap.Int64("misses", idx.misses.Load()),
 					zap.Int64("fallbacks", n),
 				)
 			}
 			return res
+		}
+
+		if q.HasRawHash {
+			exactIdxs := idx.collectExactCandidates(span, q.RawHash, used)
+			if len(exactIdxs) > 0 {
+				res.ExactCandidatePositions = exactIdxs
+				res.ExactCandidateNames = make([]string, 0, len(exactIdxs))
+				for _, ri := range exactIdxs {
+					if nm := idx.RecName(ri); nm != "" {
+						res.ExactCandidateNames = append(res.ExactCandidateNames, nm)
+					}
+				}
+			}
 		}
 
 		if len(candIdxs) > 0 {
@@ -1691,6 +1695,9 @@ func bodyKeyEarlierUnix(aUnix, bUnix int64, aName, bName string) bool {
 
 // BodyKeyJSONOpts customizes canonical JSON hashing for protocol-specific
 // dynamic-value classification while supplying safe defaults.
+// IsDateValue, IsWeekdayValue, and IsCounterValue receive the dotted JSON
+// field path (for example, "order.created_at"). IsDynamicKey is checked with
+// the dotted path first and, for non-"state" fields, also with the leaf key.
 type BodyKeyJSONOpts struct {
 	IsDynamicKey   func(key string) bool
 	IsDateValue    func(fieldName, val string) bool
@@ -1713,6 +1720,54 @@ func defaultBodyKeyDynamicKey(fieldPath, leaf string) bool {
 	return dynamicval.IsOpaqueTokenFieldName(fieldPath) ||
 		dynamicval.IsCredentialFieldName(fieldPath) ||
 		HasLockOwnerOrTimeField(leaf)
+}
+
+// isBodyKeyPerCallRequestIDKey reports whether leaf is a true per-call
+// request, trace, span, correlation, idempotency, or nonce field whose literal
+// value may disappear from both PrimaryKey and DateWeekdayHash. Every other
+// stripped dynamic field (such as session_id, sid, sign, mac, or *_token) is
+// folded into DateWeekdayHash so distinct values stay distinguishable in large
+// buckets.
+func isBodyKeyPerCallRequestIDKey(leaf string) bool {
+	low := strings.ToLower(strings.TrimSpace(leaf))
+	switch low {
+	case "request_id", "request-id", "requestid", "req_id", "reqid",
+		"x-request-id", "x_request_id", "x-amzn-requestid", "x-amz-request-id",
+		"trace_id", "trace-id", "traceid", "x-trace-id", "x-b3-traceid", "traceparent", "tracestate",
+		"span_id", "span-id", "spanid", "x-span-id", "x-b3-spanid",
+		"correlation_id", "correlation-id", "correlationid", "x-correlation-id",
+		"idempotency_key", "idempotency-key", "idempotencykey", "x-idempotency-key",
+		"nonce", "csrf", "xsrf", "jti":
+		return true
+	}
+	return false
+}
+
+func writeDroppedScalarToDWHash(dwHash hash.Hash, tag byte, fieldPath string, child any) {
+	if dwHash == nil {
+		return
+	}
+	_, _ = dwHash.Write([]byte{tag})
+	_, _ = dwHash.Write([]byte(fieldPath))
+	_, _ = dwHash.Write([]byte{0})
+	switch v := child.(type) {
+	case nil:
+		_, _ = dwHash.Write([]byte{'N', 0})
+	case bool:
+		if v {
+			_, _ = dwHash.Write([]byte{'T', 0})
+		} else {
+			_, _ = dwHash.Write([]byte{'F', 0})
+		}
+	case json.Number:
+		_, _ = dwHash.Write([]byte{'#'})
+		_, _ = dwHash.Write([]byte(bodyKeyCanonicalNumber(v.String())))
+		_, _ = dwHash.Write([]byte{0})
+	case string:
+		_, _ = dwHash.Write([]byte{'V'})
+		_, _ = dwHash.Write([]byte(strings.TrimSpace(v)))
+		_, _ = dwHash.Write([]byte{0})
+	}
 }
 
 func bodyKeyLooksLikeTokenValue(s string) bool {
@@ -2029,25 +2084,22 @@ func writeCanonicalJSONNode(
 				if allowStateDrop {
 					if strVal, okStr := child.(string); okStr && bodyKeyLooksLikeTokenValue(strVal) {
 						_, _ = h.Write([]byte{'X', 0})
-						if dwHash != nil {
-							_, _ = dwHash.Write([]byte{'S'})
-							_, _ = dwHash.Write([]byte(childPath))
-							_, _ = dwHash.Write([]byte{0})
-							_, _ = dwHash.Write([]byte(strings.TrimSpace(strVal)))
-							_, _ = dwHash.Write([]byte{0})
-						}
+						writeDroppedScalarToDWHash(dwHash, 'S', childPath, strVal)
 						continue
 					}
 				}
 			} else {
 				isDyn := defaultBodyKeyDynamicKey(childPath, k)
 				if !isDyn && opts.IsDynamicKey != nil {
-					isDyn = opts.IsDynamicKey(k)
+					isDyn = opts.IsDynamicKey(childPath) || (childPath != k && opts.IsDynamicKey(k))
 				}
 				if isDyn {
 					switch child.(type) {
 					case nil, bool, json.Number, string:
 						_, _ = h.Write([]byte{'X', 0})
+						if !isBodyKeyPerCallRequestIDKey(k) {
+							writeDroppedScalarToDWHash(dwHash, 'X', childPath, child)
+						}
 						continue
 					}
 				}

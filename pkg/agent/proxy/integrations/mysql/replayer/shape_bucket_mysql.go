@@ -3621,6 +3621,82 @@ func mysqlExtractCompoundSlotString(m *models.Mock, slotIdx int) (string, bool) 
 	return "", false
 }
 
+type mysqlCompoundWaveSlot struct {
+	raw    string
+	ok     bool
+	pairs  [][2]string
+	capped bool
+}
+
+type mysqlCompoundWaveRec struct {
+	mu    sync.Mutex
+	refs  int
+	slots map[int]mysqlCompoundWaveSlot
+}
+
+var mysqlCompoundWaveRecCache = struct {
+	mu sync.RWMutex
+	m  map[*models.Mock]*mysqlCompoundWaveRec
+}{
+	m: make(map[*models.Mock]*mysqlCompoundWaveRec, 8),
+}
+
+// mysqlCompoundWaveRecSlot extracts and caches a recording's compound slot
+// string and identity UUID pairs once per wave across all concurrent callers.
+// Entries live strictly for the duration of visit(m) in batchedStream and are
+// deleted on return (zero persistent memory retained).
+func mysqlCompoundWaveRecSlot(m *models.Mock, slotIdx int) (mysqlCompoundWaveSlot, bool) {
+	mysqlCompoundWaveRecCache.mu.RLock()
+	entry := mysqlCompoundWaveRecCache.m[m]
+	mysqlCompoundWaveRecCache.mu.RUnlock()
+	if entry == nil {
+		return mysqlCompoundWaveSlot{}, false
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.slots != nil {
+		if sl, ok := entry.slots[slotIdx]; ok {
+			return sl, true
+		}
+	}
+	raw, ok := mysqlExtractCompoundSlotString(m, slotIdx)
+	sl := mysqlCompoundWaveSlot{raw: raw, ok: ok}
+	if ok {
+		sl.pairs, sl.capped = mysqlExtractAllJSONIdentityUUIDsForWave(raw)
+	}
+	if entry.slots == nil {
+		entry.slots = make(map[int]mysqlCompoundWaveSlot, 2)
+	}
+	entry.slots[slotIdx] = sl
+	return sl, true
+}
+
+func mysqlMatchUUIDPairsForKey(pairs [][2]string, wantKey, wantUUID string, isArr bool) (matched bool, firstRec string, ok bool) {
+	if isArr {
+		for _, p := range pairs {
+			if p[0] != wantKey {
+				continue
+			}
+			ok = true
+			if firstRec == "" {
+				firstRec = p[1]
+			}
+			if strings.EqualFold(p[1], wantUUID) {
+				matched = true
+				return matched, firstRec, ok
+			}
+		}
+		return matched, firstRec, ok
+	}
+	for _, p := range pairs {
+		if p[0] != wantKey {
+			continue
+		}
+		return strings.EqualFold(p[1], wantUUID), p[1], true
+	}
+	return false, "", false
+}
+
 func mysqlRunCompoundJSONBatchedFallback(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3645,6 +3721,7 @@ func mysqlRunCompoundJSONBatchedFallback(
 		slotIdx int
 		key     string
 		uuid    string
+		isArr   bool
 	}
 	var liveReqs []liveJSONUUIDReq
 	for _, p := range compoundSlots {
@@ -3652,7 +3729,12 @@ func mysqlRunCompoundJSONBatchedFallback(
 			continue
 		}
 		for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(strings.TrimSpace(liveSlots[p].Value)) {
-			liveReqs = append(liveReqs, liveJSONUUIDReq{slotIdx: p, key: kv[0], uuid: kv[1]})
+			liveReqs = append(liveReqs, liveJSONUUIDReq{
+				slotIdx: p,
+				key:     kv[0],
+				uuid:    kv[1],
+				isArr:   strings.Contains(kv[0], "[]"),
+			})
 		}
 	}
 	if len(liveReqs) == 0 {
@@ -3660,7 +3742,28 @@ func mysqlRunCompoundJSONBatchedFallback(
 	}
 
 	batchedStream := func(bctx context.Context, visit func(m *models.Mock) bool) error {
-		return streamFn(bctx, shapeKey, hasRedaction, visit)
+		return streamFn(bctx, shapeKey, hasRedaction, func(m *models.Mock) bool {
+			if m == nil {
+				return visit(m)
+			}
+			mysqlCompoundWaveRecCache.mu.Lock()
+			entry := mysqlCompoundWaveRecCache.m[m]
+			if entry == nil {
+				entry = &mysqlCompoundWaveRec{}
+				mysqlCompoundWaveRecCache.m[m] = entry
+			}
+			entry.refs++
+			mysqlCompoundWaveRecCache.mu.Unlock()
+			defer func() {
+				mysqlCompoundWaveRecCache.mu.Lock()
+				entry.refs--
+				if entry.refs <= 0 {
+					delete(mysqlCompoundWaveRecCache.m, m)
+				}
+				mysqlCompoundWaveRecCache.mu.Unlock()
+			}()
+			return visit(m)
+		})
 	}
 
 	// Each caller's matchFn is invoked sequentially by the single leader
@@ -3700,23 +3803,29 @@ func mysqlRunCompoundJSONBatchedFallback(
 			return true
 		}
 		var cachedSlotIdx = -1
-		var cachedSlotRaw string
-		var cachedSlotOK bool
+		var cachedSlot mysqlCompoundWaveSlot
 		anyConflict := false
 		for i, lr := range liveReqs {
 			if cachedSlotIdx != lr.slotIdx {
 				cachedSlotIdx = lr.slotIdx
-				cachedSlotRaw, cachedSlotOK = mysqlExtractCompoundSlotString(m, lr.slotIdx)
+				if sl, hit := mysqlCompoundWaveRecSlot(m, lr.slotIdx); hit {
+					cachedSlot = sl
+				} else {
+					raw, ok := mysqlExtractCompoundSlotString(m, lr.slotIdx)
+					cachedSlot = mysqlCompoundWaveSlot{raw: raw, ok: ok, capped: true}
+				}
 			}
-			if !cachedSlotOK {
+			if !cachedSlot.ok {
 				continue
 			}
 			var recU string
 			var okU, matchedU bool
-			if strings.Contains(lr.key, "[]") {
-				matchedU, recU, okU = mysqlMatchJSONArrayIdentityUUIDForKey(cachedSlotRaw, lr.key, lr.uuid)
+			if !cachedSlot.capped {
+				matchedU, recU, okU = mysqlMatchUUIDPairsForKey(cachedSlot.pairs, lr.key, lr.uuid, lr.isArr)
+			} else if lr.isArr {
+				matchedU, recU, okU = mysqlMatchJSONArrayIdentityUUIDForKey(cachedSlot.raw, lr.key, lr.uuid)
 			} else {
-				_, recU, okU = mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlotRaw, lr.key)
+				_, recU, okU = mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlot.raw, lr.key)
 				matchedU = okU && strings.EqualFold(recU, lr.uuid)
 			}
 			if !okU || recU == "" {
@@ -4781,7 +4890,14 @@ func mysqlRunScalarWindowBatchedFallback(
 	return hydrateResult(batchRes.CandidateNames)
 }
 
-func isMySQLUnsafeJSONUUIDKey(key string) bool {
+const maxMySQLUnsafeJSONUUIDKeyCache = 4096
+
+var (
+	mysqlUnsafeJSONUUIDKeyCache      sync.Map // string -> bool
+	mysqlUnsafeJSONUUIDKeyCacheCount atomic.Int32
+)
+
+func isMySQLUnsafeJSONUUIDKeyUncached(key string) bool {
 	if key == "" {
 		return true
 	}
@@ -4800,6 +4916,24 @@ func isMySQLUnsafeJSONUUIDKey(key string) bool {
 		return true
 	}
 	return false
+}
+
+func isMySQLUnsafeJSONUUIDKey(key string) bool {
+	if key == "" {
+		return true
+	}
+	if v, ok := mysqlUnsafeJSONUUIDKeyCache.Load(key); ok {
+		return v.(bool)
+	}
+	unsafe := isMySQLUnsafeJSONUUIDKeyUncached(key)
+	if mysqlUnsafeJSONUUIDKeyCacheCount.Add(1) <= maxMySQLUnsafeJSONUUIDKeyCache {
+		if _, loaded := mysqlUnsafeJSONUUIDKeyCache.LoadOrStore(key, unsafe); loaded {
+			mysqlUnsafeJSONUUIDKeyCacheCount.Add(-1)
+		}
+	} else {
+		mysqlUnsafeJSONUUIDKeyCacheCount.Add(-1)
+	}
+	return unsafe
 }
 
 // appendMySQLCompoundJSONUUIDSlots appends a fixed-arity group of 3 virtual
@@ -5105,6 +5239,23 @@ func mysqlExtractCanonicalJSONIdentityUUIDs(s string) (pairs [][2]string, multiA
 		return nil, true
 	}
 	return pairs, false
+}
+
+// mysqlExtractAllJSONIdentityUUIDsForWave extracts up to 64 identity UUID
+// pairs in one pass for transient wave-level reuse across concurrent callers.
+// If more than 64 identity UUIDs are present, capped is true so callers fall
+// back directly to key-targeted walking with zero parity drift.
+func mysqlExtractAllJSONIdentityUUIDsForWave(s string) (pairs [][2]string, capped bool) {
+	const maxWavePairs = 64
+	mysqlWalkJSONTopLevelIdentityUUIDs(s, "", func(k, v string) bool {
+		if len(pairs) >= maxWavePairs {
+			capped = true
+			return false
+		}
+		pairs = append(pairs, [2]string{k, v})
+		return true
+	})
+	return pairs, capped
 }
 
 // mysqlExtractAllJSONTopLevelIdentityUUIDs scans top-level "key":"value" pairs,

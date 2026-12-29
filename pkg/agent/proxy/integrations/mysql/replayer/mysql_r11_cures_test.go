@@ -4726,15 +4726,20 @@ func TestMySQL_R23_B2_RowB_MarkedUUIDSiblingAnswers(t *testing.T) {
 				mm.ServeExactTest("T4", []*models.Mock{})
 			}
 
+			callDay := liveDay
+			if state == "open" {
+				// INBOX 22:23 / 22:33 #1: open test preserves 081567c1 behaviour.
+				callDay = recDay
+			}
 			req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(77)},
 				{Type: uint16(mysql.FieldTypeVarString), Value: uuid2},
-				{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+				{Type: uint16(mysql.FieldTypeVarString), Value: callDay},
 			})
 			dc.Database = "shop"
 			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 			if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
-				t.Fatalf("%s: (77, uuid-2, liveDay) MUST answer own-77 despite (78, uuid-2) in pause 4 and (79, uuid-2) in T1; got ok=%v err=%v miss=%s", state, ok, err, miss)
+				t.Fatalf("%s: (77, uuid-2, %s) MUST answer own-77 despite (78, uuid-2) in pause 4 and (79, uuid-2) in T1; got ok=%v err=%v miss=%s", state, callDay, ok, err, miss)
 			}
 		})
 	}
@@ -4866,16 +4871,16 @@ func TestMySQL_R23_B2_SmallShapeMovedDateRowAStepsAside(t *testing.T) {
 					mm.ServeExactTest("T4", []*models.Mock{})
 				}
 
-				callID := func(id int64) (*mysql.Response, bool, error) {
+				callID := func(id int64, day string) (*mysql.Response, bool, error) {
 					var req mysql.Request
 					var dc *wire.DecodeContext
 					if form == "exec" {
 						req, dc = mkPauseExecLive(prepSQL, []mysql.Parameter{
 							{Type: uint16(mysql.FieldTypeLongLong), Value: id},
-							{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+							{Type: uint16(mysql.FieldTypeVarString), Value: day},
 						})
 					} else {
-						req, dc = mkPauseQueryLive(fmt.Sprintf("SELECT value FROM small_marked WHERE id=%d AND made<'%s'", id, liveDay))
+						req, dc = mkPauseQueryLive(fmt.Sprintf("SELECT value FROM small_marked WHERE id=%d AND made<'%s'", id, day))
 					}
 					dc.Database = "shop"
 					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
@@ -4884,15 +4889,17 @@ func TestMySQL_R23_B2_SmallShapeMovedDateRowAStepsAside(t *testing.T) {
 
 				// Pause-4 id=43 and closed-T1 id=44 with today's moved date MUST NOT get marked own-42.
 				for _, recID := range []int64{43, 44} {
-					resp, ok, err := callID(recID)
+					resp, ok, err := callID(recID, liveDay)
 					if err == nil && ok && resp != nil && firstRowString(resp) == "own-42" {
 						t.Fatalf("%s/%s small shape: recorded id=%d + liveDay got marked row own-42, must step aside", form, state, recID)
 					}
 				}
-				// Control: brand-new id=9999 still answers own-42.
-				resp, ok, err := callID(9999)
-				if err != nil || !ok || resp == nil || firstRowString(resp) != "own-42" {
-					t.Fatalf("%s/%s small shape control: brand-new id=9999 MUST answer own-42; got ok=%v err=%v", form, state, ok, err)
+				// Control in gap (INBOX 22:23 / 22:33 #1: between tests brand-new id=9999 answers own-42).
+				if state == "gap" {
+					resp, ok, err := callID(9999, liveDay)
+					if err != nil || !ok || resp == nil || firstRowString(resp) != "own-42" {
+						t.Fatalf("%s/%s small shape control: brand-new id=9999 MUST answer own-42; got ok=%v err=%v", form, state, ok, err)
+					}
 				}
 			})
 		}
@@ -5053,6 +5060,430 @@ func TestMySQL_R23_Audit9_TwoWorkerViewsReadWriteIsolated(t *testing.T) {
 			call(view2, q2, "svc2-ans")
 			// 4. view1 read -> written-1 (NOT rewound to old-1!)
 			call(view1, q1, "written-1")
+		})
+	}
+}
+
+// TestMySQL_R24_2233_200NewIDsOneMarkedRead_SingleSharedDecode verifies INBOX
+// 22:33 #2: with 200 concurrent callers sending 200 distinct brand-new IDs in
+// gap against an off-heap >256 cohort containing ONE marked read, all 200
+// callers are answered using ONE shared marked candidate slice (<= 2 disk
+// decodes after index build, never 200 per-caller decodes, 0 slow-path walks).
+func TestMySQL_R24_2233_200NewIDsOneMarkedRead_SingleSharedDecode(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	recDay := "2026-12-27"
+	liveDay := "2026-12-28"
+	const prepSQL = "SELECT value FROM mark_shared_200c WHERE id=? AND made<?"
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(70 * time.Second), End: t0.Add(75 * time.Second)},
+		{TestCase: "T4", Start: t0.Add(100 * time.Second), End: t0.Add(105 * time.Second)},
+	}
+	pauseAt := []time.Time{
+		t0.Add(20 * time.Second),
+		t0.Add(50 * time.Second),
+		t0.Add(80 * time.Second),
+		t0.Add(110 * time.Second),
+	}
+
+	var allMocks []*models.Mock
+	var poolP1to3 []string
+	var seq int64 = 1
+	add := func(name string, id int64, row string, ts time.Time, marked, inP1to3 bool) {
+		m := mkCountedSelectExecMock(name, prepSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeLongLong), Value: id},
+			{Type: uint16(mysql.FieldTypeVarString), Value: recDay},
+		}, row, ts, seq)
+		seq++
+		if marked {
+			m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		}
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		allMocks = append(allMocks, m)
+		if inP1to3 {
+			poolP1to3 = append(poolP1to3, name)
+		}
+	}
+	for i := 0; i < 300; i++ {
+		p := i % 4
+		id := int64(5100 + i)
+		add(fmt.Sprintf("sh-%03d", i), id, fmt.Sprintf("own-%d", id), pauseAt[p].Add(time.Duration(i)*time.Millisecond), false, p < 3)
+	}
+	add("sh-p3-marked", 42, "own-42-marked", pauseAt[2].Add(500*time.Millisecond), true, true)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(64 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range allMocks {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add: %v", err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	var diskLoads atomic.Int64
+	disk.SetOnLoad(func(*models.Mock) {
+		diskLoads.Add(1)
+	})
+	var shapeRangeKeyCalls atomic.Int64
+	countedRangeKeys := func(kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, k := range keys {
+			if strings.HasPrefix(k, "my:s:") || strings.HasPrefix(k, "my:c:") {
+				shapeRangeKeyCalls.Add(1)
+				break
+			}
+		}
+		return disk.RangeKeys(kind, keys, visit)
+	}
+
+	// 1-byte RAM cap forces every uncached hydration to decode from disk.
+	pw, err := proxy.NewExactPoolWindow(disk, 1, poolP1to3, false, t0, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetExactPoolWindow(pw)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordingSource(countedRangeKeys)
+	mm.SetAppStartRecordingSource(countedRangeKeys)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+	for _, tc := range []struct {
+		name string
+		end  time.Time
+	}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+		mm.ServeExactTest(tc.name, nil)
+		mm.ReleaseExactTest(tc.name, tc.end)
+	}
+	mm.ServeExactPool("gap3", poolP1to3)
+
+	// Prime the ShapeBucketIndex once with a single new-ID call.
+	req0, dc0 := mkPauseExecLive(prepSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8888000)},
+		{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+	})
+	dc0.Database = "shop"
+	if resp0, ok0, miss0, err0 := replayer.MatchForTest(ctx, zap.NewNop(), req0, mm, dc0); err0 != nil || !ok0 || resp0 == nil || firstRowString(resp0) != "own-42-marked" {
+		t.Fatalf("prime call want own-42-marked, got ok=%v err=%v miss=%s", ok0, err0, miss0)
+	}
+
+	// Now launch 200 concurrent callers with 200 distinct new IDs and count
+	// both disk decodes and shape-level RangeKeys scans (must be 0 after prime).
+	loadsBefore := diskLoads.Load()
+	rangeBefore := shapeRangeKeyCalls.Load()
+	slowBefore := replayer.MySQLShapeBucketSlowPathCallsForTest()
+	var wg sync.WaitGroup
+	var ok200 atomic.Int64
+	start := make(chan struct{})
+	for c := 0; c < 200; c++ {
+		wg.Add(1)
+		go func(ci int) {
+			defer wg.Done()
+			<-start
+			req, dc := mkPauseExecLive(prepSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8889000 + ci)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: liveDay},
+			})
+			dc.Database = "shop"
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil && firstRowString(resp) == "own-42-marked" {
+				ok200.Add(1)
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+
+	extraLoads := diskLoads.Load() - loadsBefore
+	extraRangeKeys := shapeRangeKeyCalls.Load() - rangeBefore
+	slowDelta := replayer.MySQLShapeBucketSlowPathCallsForTest() - slowBefore
+	t.Logf("200 concurrent new IDs on 1 marked read: ok=%d/200 extraDiskDecodes=%d extraShapeRangeKeys=%d slowPath=%d", ok200.Load(), extraLoads, extraRangeKeys, slowDelta)
+	if ok200.Load() != 200 {
+		t.Fatalf("want 200/200 answered own-42-marked, got %d/200", ok200.Load())
+	}
+	if extraLoads > 2 {
+		t.Fatalf("200 concurrent callers triggered %d disk decodes (want <= 2; ONE shared candidate list per shape)", extraLoads)
+	}
+	if extraRangeKeys != 0 {
+		t.Fatalf("200 concurrent callers triggered %d shape-level RangeKeys scans (want 0; no per-caller 30k scan)", extraRangeKeys)
+	}
+	if slowDelta != 0 {
+		t.Fatalf("200 concurrent callers triggered %d slowPath walks (want 0)", slowDelta)
+	}
+}
+
+// TestMySQL_R24_2247_PollK1AndK3_200Callers_50Rounds_PresentPauseNeverOld
+// reproduces INBOX 22:47 (pollk1-mysql-5daf1a7d case 2): with 20 old answers
+// in pause 1, 20 old answers in pause 2, and K (1 or 3) answers in the present
+// pause 3 (none later), every exact read in pause 3 (between tests and with
+// test 4 open) must follow the order:
+//
+//	unused present -> last used present -> older
+//
+// with claim and fallback under one lock, across small (match.go), big
+// (shape_bucket_mysql.go / tryMySQLExactKeyBeforeShapeBucket), and giant
+// (giant_exact_bucket.go) paths, both plain COM_QUERY and prepared
+// COM_STMT_EXECUTE, including 50 rounds x 200 concurrent callers for K=1.
+func TestMySQL_R24_2247_PollK1AndK3_200Callers_50Rounds_PresentPauseNeverOld(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(12 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(32 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(50 * time.Second), End: t0.Add(52 * time.Second)},
+		{TestCase: "T4", Start: t0.Add(90 * time.Second), End: t0.Add(92 * time.Second)},
+	}
+
+	const pollSQL = "SELECT status FROM poll_jobs_r24 WHERE id = 42"
+	const pollPrepSQL = "SELECT status FROM poll_jobs_r24 WHERE id = ?"
+	pollParams := []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(42)}}
+
+	buildPollSet := func(t *testing.T, k int, oldPerPause int, shapeFillers int, prepared bool, openT4 bool, ramCap int64) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		makeMock := func(name, ans string, ts time.Time, sortOrd int64) *models.Mock {
+			var m *models.Mock
+			if prepared {
+				m = mkCountedSelectExecMock(name, pollPrepSQL, pollParams, ans, ts, sortOrd)
+			} else {
+				m = r11QueryMock(name, pollSQL, ans, ts, sortOrd)
+			}
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			return m
+		}
+
+		poolNames := make([]string, 0, oldPerPause*2+k+shapeFillers)
+		sortOrd := int64(1)
+		// Pause 1 (between T1 and T2): old answers
+		for i := 0; i < oldPerPause; i++ {
+			m := makeMock(fmt.Sprintf("p1-old-%04d", i), "old-p1", t0.Add(15*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add p1: %v", err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		// Pause 2 (between T2 and T3): old answers
+		for i := 0; i < oldPerPause; i++ {
+			m := makeMock(fmt.Sprintf("p2-old-%04d", i), "old-p2", t0.Add(35*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add p2: %v", err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		// Pause 3 (between T3 and T4): K present-pause answers
+		for i := 0; i < k; i++ {
+			m := makeMock(fmt.Sprintf("p3-cur-%04d", i), fmt.Sprintf("present-b%d", i+1), t0.Add(55*time.Second+time.Duration(i)*time.Millisecond), sortOrd)
+			sortOrd++
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add p3: %v", err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		// Optional shape fillers to cross >256 big-shape threshold
+		for i := 0; i < shapeFillers; i++ {
+			var m *models.Mock
+			ts := t0.Add(16*time.Second + time.Duration(i)*time.Millisecond)
+			if prepared {
+				m = mkCountedSelectExecMock(fmt.Sprintf("fill-%04d", i), pollPrepSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeLongLong), Value: int64(10000 + i)}}, "other", ts, sortOrd)
+			} else {
+				m = r11QueryMock(fmt.Sprintf("fill-%04d", i), fmt.Sprintf("SELECT status FROM poll_jobs_r24 WHERE id = %d", 10000+i), "other", ts, sortOrd)
+			}
+			sortOrd++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add fill: %v", err)
+			}
+			poolNames = append(poolNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, ramCap, poolNames, false, t0, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		for _, tc := range []struct {
+			name string
+			end  time.Time
+		}{{"T1", windows[0].End}, {"T2", windows[1].End}, {"T3", windows[2].End}} {
+			mm.ServeExactTest(tc.name, nil)
+			mm.ReleaseExactTest(tc.name, tc.end)
+		}
+		if openT4 {
+			mm.ServeExactWorker(poolNames)
+			mm.ServeExactTest("T4", nil)
+		} else {
+			mm.ServeExactPool("gap3", poolNames)
+		}
+		return mm
+	}
+
+	callOne := func(mm *proxy.MockManager, prepared bool) (string, bool, string, error) {
+		var req mysql.Request
+		var dc *wire.DecodeContext
+		if prepared {
+			req, dc = mkPauseExecLive(pollPrepSQL, pollParams)
+		} else {
+			req, dc = mkPauseQueryLive(pollSQL)
+		}
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			return "", ok, miss, err
+		}
+		return firstRowString(resp), true, "", nil
+	}
+
+	// 1. K=1, 200 concurrent callers, 50 rounds (gap + open, plain + prepared, small + big)
+	for _, tc := range []struct {
+		name     string
+		prepared bool
+		openT4   bool
+		fillers  int
+		ramCap   int64
+	}{
+		{name: "small_plain_gap_K1_50x200", prepared: false, openT4: false, fillers: 0, ramCap: 64 << 20},
+		{name: "small_prep_gap_K1_50x200", prepared: true, openT4: false, fillers: 0, ramCap: 64 << 20},
+		{name: "small_plain_open_K1_50x200", prepared: false, openT4: true, fillers: 0, ramCap: 64 << 20},
+		{name: "small_prep_open_K1_50x200", prepared: true, openT4: true, fillers: 0, ramCap: 64 << 20},
+		{name: "big_prep_gap_K1_50x200", prepared: true, openT4: false, fillers: 350, ramCap: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var totalOld atomic.Int64
+			var totalMiss atomic.Int64
+			for round := 0; round < 50; round++ {
+				mm := buildPollSet(t, 1, 20, tc.fillers, tc.prepared, tc.openT4, tc.ramCap)
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for c := 0; c < 200; c++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						<-start
+						ans, ok, _, err := callOne(mm, tc.prepared)
+						if err != nil || !ok {
+							totalMiss.Add(1)
+							return
+						}
+						if ans != "present-b1" {
+							totalOld.Add(1)
+						}
+					}()
+				}
+				close(start)
+				wg.Wait()
+				if totalOld.Load() > 0 || totalMiss.Load() > 0 {
+					t.Fatalf("round %d: old=%d miss=%d (want 0 old and 0 miss across 50x200 callers)", round, totalOld.Load(), totalMiss.Load())
+				}
+			}
+		})
+	}
+
+	// 2. K=3 sequential 5 calls (must advance b1->b2->b3->b3->b3) + 200 callers
+	// across small, big (>256), and giant (>512 same-key) in both gap & open.
+	for _, tc := range []struct {
+		name        string
+		prepared    bool
+		openT4      bool
+		oldPerPause int
+		fillers     int
+		ramCap      int64
+	}{
+		{name: "small_plain_gap_K3", prepared: false, openT4: false, oldPerPause: 20, fillers: 0, ramCap: 64 << 20},
+		{name: "small_plain_open_K3", prepared: false, openT4: true, oldPerPause: 20, fillers: 0, ramCap: 64 << 20},
+		{name: "small_prep_gap_K3", prepared: true, openT4: false, oldPerPause: 20, fillers: 0, ramCap: 64 << 20},
+		{name: "small_prep_open_K3", prepared: true, openT4: true, oldPerPause: 20, fillers: 0, ramCap: 64 << 20},
+		{name: "big_prep_gap_K3", prepared: true, openT4: false, oldPerPause: 20, fillers: 350, ramCap: 1},
+		{name: "big_plain_open_K3", prepared: false, openT4: true, oldPerPause: 20, fillers: 350, ramCap: 1},
+		{name: "giant_prep_gap_K3", prepared: true, openT4: false, oldPerPause: 260, fillers: 0, ramCap: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Sequential 5 calls: b1, b2, b3, b3, b3
+			mmSeq := buildPollSet(t, 3, tc.oldPerPause, tc.fillers, tc.prepared, tc.openT4, tc.ramCap)
+			wantSeq := []string{"present-b1", "present-b2", "present-b3", "present-b3", "present-b3"}
+			for i, want := range wantSeq {
+				got, ok, miss, err := callOne(mmSeq, tc.prepared)
+				if err != nil || !ok {
+					t.Fatalf("seq call %d: want %q, got ok=%v err=%v miss=%s", i+1, want, ok, err, miss)
+				}
+				if got != want {
+					t.Fatalf("seq call %d: got %q, want %q", i+1, got, want)
+				}
+			}
+			// 200 concurrent callers: 0 old, 0 miss, all present-b1..b3
+			mmPar := buildPollSet(t, 3, tc.oldPerPause, tc.fillers, tc.prepared, tc.openT4, tc.ramCap)
+			var wg sync.WaitGroup
+			var oldCnt, missCnt atomic.Int64
+			start := make(chan struct{})
+			for c := 0; c < 200; c++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					got, ok, _, err := callOne(mmPar, tc.prepared)
+					if err != nil || !ok {
+						missCnt.Add(1)
+						return
+					}
+					if got != "present-b1" && got != "present-b2" && got != "present-b3" {
+						oldCnt.Add(1)
+					}
+				}()
+			}
+			close(start)
+			wg.Wait()
+			if oldCnt.Load() != 0 || missCnt.Load() != 0 {
+				t.Fatalf("200 concurrent callers: old=%d miss=%d (want 0)", oldCnt.Load(), missCnt.Load())
+			}
 		})
 	}
 }

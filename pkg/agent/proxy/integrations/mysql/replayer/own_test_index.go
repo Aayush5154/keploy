@@ -3299,6 +3299,9 @@ func mysqlSetHasUnmarkedMovedDateMatch(ctx context.Context, mockDb integrations.
 	if !hasDateSlot {
 		return false
 	}
+	if isMySQLShapeBigForMovedDateCheck(mockDb, shapeKey) {
+		return false
+	}
 	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
 	liveDB = strings.ToLower(strings.TrimSpace(liveDB))
 	checkDB := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB) && !mysqlSQLAllTablesSchemaQualified(liveSQL)
@@ -3394,6 +3397,7 @@ func mysqlSetHasUnmarkedMovedDateMatch(ctx context.Context, mockDb integrations.
 			return keyCount <= maxSmallShapeScan
 		})
 		if countErr == nil && counted && keyCount > maxSmallShapeScan {
+			markMySQLShapeBigForMovedDateCheck(mockDb, shapeKey)
 			return false
 		}
 		usedIdx, _ = integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, visit)
@@ -3402,6 +3406,67 @@ func mysqlSetHasUnmarkedMovedDateMatch(ctx context.Context, mockDb integrations.
 		_, _ = integrations.RangeAllRecordedSet(mockDb, visit)
 	}
 	return found
+}
+
+// mysqlMarkedExecFitsUnmarkedParamsAndClock checks whether a noise-marked
+// COM_STMT_EXECUTE candidate fits req on every unmarked parameter (exact equal
+// for non-date values; calendar dates/times by the clock rule using AppClockNow
+// only, never invoking newMySQLDynamicValBaseOpts or set-wide scans).
+func mysqlMarkedExecFitsUnmarkedParamsAndClock(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	cand *models.Mock,
+	req mysql.Request,
+) bool {
+	if cand == nil || len(cand.Spec.MySQLRequests) == 0 || req.Header == nil || req.Header.Type != comStmtExecute {
+		return false
+	}
+	liveEP, okL := req.Message.(*mysql.StmtExecutePacket)
+	recEP, okR := cand.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+	if !okL || !okR || liveEP == nil || recEP == nil || len(liveEP.Parameters) != len(recEP.Parameters) {
+		return false
+	}
+	now := integrations.AppClockNow(mockDb, time.Now())
+	appZone := integrations.AppZoneOf(ctx)
+	recAt := models.PlaceOf(cand)
+	for k := range liveEP.Parameters {
+		rv, rNull, _, rOK := mysqlExtractParamSlotRaw(recEP.Parameters[k].Value)
+		lv, lNull, _, lOK := mysqlExtractParamSlotRaw(liveEP.Parameters[k].Value)
+		if !rOK || !lOK {
+			return false
+		}
+		if mysqlMockSlotMarkedNoiseWithVal(cand, false, k, rv, rv) {
+			continue
+		}
+		if rNull != lNull {
+			return false
+		}
+		if rNull {
+			continue
+		}
+		rTrim := strings.TrimSpace(rv)
+		lTrim := strings.TrimSpace(lv)
+		if strings.EqualFold(rTrim, lTrim) {
+			continue
+		}
+		if mysqlValueLooksLikeClockDateOrTime(rTrim) || mysqlValueLooksLikeClockDateOrTime(lTrim) {
+			if recAt.IsZero() || now.IsZero() {
+				return false
+			}
+			v, _, _ := dynamicval.MatchFieldValueVerdict("", rTrim, lTrim, dynamicval.Options{
+				Now:                  now,
+				AppZone:              appZone,
+				RecordedAt:           recAt,
+				ClockZonePinReadOnly: true,
+			})
+			if v == dynamicval.VerdictDifferent {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // mysqlMockHasNonDateReqNoiseForReq reports whether m carries a noise mark on a

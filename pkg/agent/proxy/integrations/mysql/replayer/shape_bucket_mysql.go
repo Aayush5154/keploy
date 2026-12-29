@@ -222,12 +222,41 @@ func mysqlMockBelongsToOtherTestForDB(mockDb integrations.MockMemDb, m *models.M
 
 type mysqlClosedTestUUIDSlot struct{}
 
+type mysqlMarkedHydrateKey struct {
+	viewRev  [2]uint64
+	shapeKey string
+	curPause int
+	outside  bool
+	name     string
+}
+
+type mysqlMarkedHydrateFlight struct {
+	done chan struct{}
+	m    *models.Mock
+	err  error
+}
+
+type mysqlMarkedSliceKey struct {
+	viewRev   [2]uint64
+	shapeKey  string
+	curPause  int
+	outside   bool
+	firstName string
+	lastName  string
+	count     int
+}
+
 type mysqlClosedTestUUIDState struct {
-	mu            sync.RWMutex
-	armed         bool
-	builtKey      uint64
-	byShapeTuple  map[string]map[[32]byte]struct{}
-	markedByShape map[string]map[string]struct{}
+	mu                 sync.RWMutex
+	armed              bool
+	builtKey           uint64
+	byShapeTuple       map[string]map[[32]byte]struct{}
+	markedByShape      map[string]map[string]struct{}
+	bigShapeMovedDate  map[string]struct{}
+	markedHydrateRev   [2]uint64
+	markedHydrated     map[mysqlMarkedHydrateKey]*models.Mock
+	markedHydrateFly   map[mysqlMarkedHydrateKey]*mysqlMarkedHydrateFlight
+	markedSharedSlices map[mysqlMarkedSliceKey][]*models.Mock
 }
 
 func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb) {
@@ -244,8 +273,237 @@ func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb
 		s.builtKey = 0
 		s.byShapeTuple = nil
 		s.markedByShape = nil
+		s.bigShapeMovedDate = nil
+		s.markedHydrateRev = [2]uint64{}
+		s.markedHydrated = nil
+		s.markedHydrateFly = nil
+		s.markedSharedSlices = nil
 		s.mu.Unlock()
 	})
+}
+
+func isMySQLShapeBigForMovedDateCheck(mockDb integrations.MockMemDb, shapeKey string) bool {
+	if mockDb == nil || shapeKey == "" {
+		return false
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return false
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return false
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	st.mu.RLock()
+	if curOK && curKey != 0 && st.builtKey != 0 && st.builtKey != curKey {
+		st.mu.RUnlock()
+		return false
+	}
+	_, ok := st.bigShapeMovedDate[shapeKey]
+	st.mu.RUnlock()
+	return ok
+}
+
+func markMySQLShapeBigForMovedDateCheck(mockDb integrations.MockMemDb, shapeKey string) {
+	if mockDb == nil || shapeKey == "" {
+		return
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	shouldArm := false
+	st.mu.Lock()
+	if curOK && curKey != 0 && st.builtKey != curKey {
+		st.byShapeTuple = nil
+		st.markedByShape = nil
+		st.bigShapeMovedDate = nil
+		st.markedHydrated = nil
+		st.markedSharedSlices = nil
+		st.builtKey = curKey
+		shouldArm = true
+	}
+	if st.bigShapeMovedDate == nil {
+		st.bigShapeMovedDate = make(map[string]struct{}, 4)
+	}
+	st.bigShapeMovedDate[shapeKey] = struct{}{}
+	st.mu.Unlock()
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
+}
+
+// hydrateMySQLShapeMarkedShared hydrates a noise-marked recording at most once
+// per (windowRevision, shapeKey, curPause, outside, name) using single-flight
+// so 200 concurrent callers with 200 new IDs decode the marked recording once
+// instead of 200 times.
+func hydrateMySQLShapeMarkedShared(
+	mockDb integrations.MockMemDb,
+	shapeKey string,
+	curPause int,
+	outside bool,
+	name string,
+	hydrateOne func(string) (*models.Mock, error),
+) (*models.Mock, error) {
+	if mockDb == nil || shapeKey == "" || name == "" || hydrateOne == nil {
+		if hydrateOne == nil {
+			return nil, nil
+		}
+		return hydrateOne(name)
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return hydrateOne(name)
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return hydrateOne(name)
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	if !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
+		return hydrateOne(name)
+	}
+	viewRev := mysqlWindowRevision(mockDb)
+	key := mysqlMarkedHydrateKey{
+		viewRev:  viewRev,
+		shapeKey: shapeKey,
+		curPause: curPause,
+		outside:  outside,
+		name:     name,
+	}
+	st.mu.Lock()
+	if st.builtKey != curKey {
+		st.byShapeTuple = nil
+		st.markedByShape = nil
+		st.bigShapeMovedDate = nil
+		st.markedHydrateRev = viewRev
+		st.markedHydrated = nil
+		st.markedSharedSlices = nil
+		st.builtKey = curKey
+	} else if st.markedHydrateRev != viewRev {
+		st.markedHydrateRev = viewRev
+		st.markedHydrated = nil
+		st.markedSharedSlices = nil
+	}
+	if st.markedHydrated != nil {
+		if cached, ok := st.markedHydrated[key]; ok {
+			st.mu.Unlock()
+			return cached, nil
+		}
+	}
+	if fl := st.markedHydrateFly[key]; fl != nil {
+		st.mu.Unlock()
+		<-fl.done
+		if fl.err != nil {
+			return nil, fl.err
+		}
+		return fl.m, nil
+	}
+	if st.markedHydrateFly == nil {
+		st.markedHydrateFly = make(map[mysqlMarkedHydrateKey]*mysqlMarkedHydrateFlight, 4)
+	}
+	fl := &mysqlMarkedHydrateFlight{done: make(chan struct{})}
+	st.markedHydrateFly[key] = fl
+	st.mu.Unlock()
+
+	m, err := hydrateOne(name)
+	fl.m, fl.err = m, err
+	st.mu.Lock()
+	delete(st.markedHydrateFly, key)
+	if err == nil && st.builtKey == curKey && st.markedHydrateRev == viewRev {
+		if st.markedHydrated == nil {
+			st.markedHydrated = make(map[mysqlMarkedHydrateKey]*models.Mock, 8)
+		}
+		if len(st.markedHydrated) < 512 {
+			st.markedHydrated[key] = m
+		}
+	}
+	close(fl.done)
+	st.mu.Unlock()
+	return m, err
+}
+
+// shareMySQLMarkedReadSlice interns a read-only marked candidate slice per
+// (windowRevision, shapeKey, curPause, outside) so 200 concurrent callers share
+// ONE slice with cap == len instead of allocating per caller.
+func shareMySQLMarkedReadSlice(
+	mockDb integrations.MockMemDb,
+	shapeKey string,
+	curPause int,
+	outside bool,
+	cands []*models.Mock,
+) []*models.Mock {
+	if mockDb == nil || shapeKey == "" || len(cands) == 0 {
+		return cands
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return cands
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return cands
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	if !curOK || curKey == 0 || !integrations.KeptGeneration(curKey) {
+		return cands
+	}
+	viewRev := mysqlWindowRevision(mockDb)
+	key := mysqlMarkedSliceKey{
+		viewRev:   viewRev,
+		shapeKey:  shapeKey,
+		curPause:  curPause,
+		outside:   outside,
+		firstName: cands[0].Name,
+		lastName:  cands[len(cands)-1].Name,
+		count:     len(cands),
+	}
+	st.mu.RLock()
+	if st.builtKey == curKey && st.markedHydrateRev == viewRev && st.markedSharedSlices != nil {
+		if existing, ok := st.markedSharedSlices[key]; ok && len(existing) == len(cands) {
+			same := true
+			for i := range cands {
+				if existing[i] != cands[i] {
+					same = false
+					break
+				}
+			}
+			if same {
+				st.mu.RUnlock()
+				return existing
+			}
+		}
+	}
+	st.mu.RUnlock()
+
+	shared := make([]*models.Mock, len(cands))
+	copy(shared, cands)
+	shared = shared[:len(shared):len(shared)]
+	st.mu.Lock()
+	if st.builtKey == curKey && st.markedHydrateRev == viewRev {
+		if st.markedSharedSlices == nil {
+			st.markedSharedSlices = make(map[mysqlMarkedSliceKey][]*models.Mock, 4)
+		}
+		if len(st.markedSharedSlices) < 256 {
+			st.markedSharedSlices[key] = shared
+		}
+	}
+	st.mu.Unlock()
+	return shared
 }
 
 func recordMySQLShapeMarkedName(mockDb integrations.MockMemDb, shapeKey, mockName string) {
@@ -1717,6 +1975,7 @@ func mysqlRunShapeBucketQuery(
 	if !okIdx {
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
+	markMySQLShapeBigForMovedDateCheck(mockDb, shapeKey)
 
 	now := integrations.AppClockNow(mockDb, time.Now())
 	curPause, sched, hasCurPause, hasOpenWin, openWin := mysqlCurrentOpenTestWindow(mockDb, outside)
@@ -2062,7 +2321,13 @@ func mysqlRunShapeBucketQuery(
 				if name == "" {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
-				m, herr := hydrateOne(name)
+				var m *models.Mock
+				var herr error
+				if !atAppStart && isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+					m, herr = hydrateMySQLShapeMarkedShared(mockDb, shapeKey, curPause, outside, name, hydrateOne)
+				} else {
+					m, herr = hydrateOne(name)
+				}
 				if herr != nil {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
@@ -2142,6 +2407,9 @@ func mysqlRunShapeBucketQuery(
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 				}
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
+			if !anyUnmarked && !atAppStart {
+				out = shareMySQLMarkedReadSlice(mockDb, shapeKey, curPause, outside, out)
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: out}
 		}
@@ -2326,7 +2594,13 @@ func mysqlRunShapeBucketQuery(
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 			}
-			m, herr := hydrateOne(name)
+			var m *models.Mock
+			var herr error
+			if !isWrite && !atAppStart && isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+				m, herr = hydrateMySQLShapeMarkedShared(mockDb, shapeKey, curPause, outside, name, hydrateOne)
+			} else {
+				m, herr = hydrateOne(name)
+			}
 			if herr != nil {
 				return integrations.ShapeBucketClaimStop, herr
 			}
@@ -2566,6 +2840,9 @@ func mysqlRunShapeBucketQuery(
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
 				}
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
+			if !atAppStart {
+				candsOut = shareMySQLMarkedReadSlice(mockDb, shapeKey, curPause, outside, candsOut)
 			}
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: candsOut}
 		}
@@ -3721,6 +3998,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			return nil
 		}
 		var (
+			curGapMocks  []*models.Mock
 			curGapUnused *models.Mock
 			anyGapUnused *models.Mock
 			curGapSpent  *models.Mock
@@ -3734,34 +4012,43 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			if herr != nil || !validExactMock(m) {
 				continue
 			}
-			if !isUsed(m.Name) {
-				if hasCurPause && curPause > 0 && sched != nil {
-					if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
+			inCurPause := hasCurPause && curPause > 0 && sched != nil
+			if inCurPause {
+				rp, okRP := integrations.RecordingPauseIndex(sched, m)
+				inCurPause = okRP && rp == curPause
+			}
+			if inCurPause {
+				curGapMocks = append(curGapMocks, m)
+				if !isUsed(m.Name) {
+					if curGapUnused == nil {
 						curGapUnused = m
-						break
 					}
-					if anyGapUnused == nil {
-						anyGapUnused = m
-					}
-				} else {
+				} else if curGapSpent == nil || !m.Spec.ReqTimestampMock.Before(curGapSpent.Spec.ReqTimestampMock) {
+					curGapSpent = m
+				}
+				continue
+			}
+			if !isUsed(m.Name) {
+				if anyGapUnused == nil {
 					anyGapUnused = m
+				}
+				if !hasCurPause || curPause <= 0 || sched == nil {
 					break
 				}
-			} else {
-				if hasCurPause && curPause > 0 && sched != nil {
-					if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
-						curGapSpent = m
-					}
-				}
+			} else if lastSpent == nil || !m.Spec.ReqTimestampMock.Before(lastSpent.Spec.ReqTimestampMock) {
 				lastSpent = m
 			}
 		}
+		if len(curGapMocks) > 1 {
+			return curGapMocks
+		}
+		// Strict K+1 order: unused present -> last used present -> unused older -> last used older.
 		found := curGapUnused
 		if found == nil {
-			found = anyGapUnused
+			found = curGapSpent
 		}
 		if found == nil {
-			found = curGapSpent
+			found = anyGapUnused
 		}
 		if found == nil {
 			found = lastSpent

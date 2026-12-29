@@ -1741,7 +1741,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					return 0
 				}
 				if known && outsideWindowIdx > 0 && gap == outsideWindowIdx-1 {
-					return 1
+					return 2
 				}
 				if known && gap >= 0 {
 					return 4
@@ -1749,7 +1749,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				return 6
 			}
 			if known && gap == outsideWindowIdx {
-				return 2
+				return 1
 			}
 			if known && outsideWindowIdx > 0 && gap == outsideWindowIdx-1 {
 				return 3
@@ -1761,13 +1761,55 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		if exactServing && isReadCmd && hasCurPause && curPauseSched != nil && mk != nil {
 			pr := exactReadPauseRank(mk)
-			if !used {
-				return pr
+			if pr == 0 {
+				if !used {
+					return 0
+				}
+				return 1
 			}
-			return 2 + pr
+			if !used {
+				return 2
+			}
+			return 3
 		}
 		if used {
 			return 3
+		}
+		return outsideGapRank(mk)
+	}
+	isPresentExactRead := func(mk *models.Mock) bool {
+		if !isReadCmd || mk == nil {
+			return false
+		}
+		if pastFirstTest && gapsKnown && outside {
+			gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock)
+			return known && gap == outsideWindowIdx
+		}
+		if exactServing && hasCurPause && curPauseIdx > 0 && curPauseSched != nil {
+			rp, okRP := integrations.RecordingPauseIndex(curPauseSched, mk)
+			return okRP && rp == curPauseIdx
+		}
+		return false
+	}
+	olderExactReadPauseRank := func(mk *models.Mock) int {
+		if mk == nil {
+			return 3
+		}
+		if pastFirstTest && gapsKnown && outside {
+			gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock)
+			if known && outsideWindowIdx > 0 && gap == outsideWindowIdx-1 {
+				return 0
+			}
+			if known && gap >= 0 {
+				return 1
+			}
+			return 2
+		}
+		if exactServing && hasCurPause && curPauseIdx > 0 && curPauseSched != nil {
+			if rp, okRP := integrations.RecordingPauseIndex(curPauseSched, mk); okRP && rp == curPauseIdx-1 {
+				return 0
+			}
+			return 1
 		}
 		return outsideGapRank(mk)
 	}
@@ -1787,15 +1829,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if curBest == nil {
 			return true
 		}
-		if curUsed != candUsed {
-			return curUsed && !candUsed
-		}
 		if exactServing && isReadCmd && hasCurPause && curPauseSched != nil {
 			curPR := exactReadPauseRank(curBest)
 			candPR := exactReadPauseRank(cand)
 			if candPR != curPR {
 				return candPR < curPR
 			}
+		}
+		if curUsed != candUsed {
+			return curUsed && !candUsed
 		}
 		if curUsed && isReadCmd {
 			return cand.Spec.ReqTimestampMock.After(curBest.Spec.ReqTimestampMock)
@@ -3639,8 +3681,28 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// walk without exact serving, and keploy test's before its first test.
 	execDecided := false
 	decidedGapRank := 2
-	if gapsKnown {
+	if gapsKnown || (exactServing && isReadCmd && hasCurPause) {
 		decidedGapRank = 0
+	}
+	var (
+		exactReadCands        []*models.Mock
+		exactReadClaimRelease func(committed bool)
+		exactReadClaimedMock  *models.Mock
+		exactReadCommitted    bool
+		exactReadRepeat       bool
+	)
+	defer func() {
+		if exactReadClaimRelease != nil {
+			exactReadClaimRelease(exactReadCommitted)
+		}
+	}()
+	addExactReadCand := func(mk *models.Mock) {
+		if mk == nil || !isReadCmd {
+			return
+		}
+		if len(exactReadCands) < 256 || isPresentExactRead(mk) {
+			exactReadCands = append(exactReadCands, mk)
+		}
 	}
 	betterWaiting := func(curMock *models.Mock, curOnBound, curTxOk bool, curRank, curAuthRank int, candOnBound, candTxOk bool, candRank, candAuthRank int) bool {
 		if curMock == nil {
@@ -3934,6 +3996,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				}()
 				matchedMock = pickMock
 				matchedResp = pickResp
+				if pickRelease == nil && isReadCmd {
+					exactReadRepeat = true
+				}
 				if req.Header.Type == sCOM_QUERY {
 					queryMatched = true
 				} else {
@@ -4315,6 +4380,22 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								matchedResp, matchedMock, queryMatched = queryAuthFallbackResp, queryAuthFallbackMock, true
 								break
 							}
+							if isReadCmd && opts.probed == nil {
+								addExactReadCand(mock)
+								if exactReadClaimedMock == nil && isPresentExactRead(mock) {
+									if claimed, alreadyUsed, rel := tryClaimMySQLExactRead(mockDb, req, decodeCtx, mock, true, hasCurPause, curPauseIdx, outsideWindowIdx, true); claimed {
+										exactReadClaimRelease, exactReadClaimedMock = rel, mock
+										queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, 0
+										matchedResp, matchedMock, queryMatched = &mock.Spec.MySQLResponses[0], mock, true
+										break
+									} else if alreadyUsed {
+										if betterOutsideGapPick(queryExactMock, queryExactRank, mock, 1) {
+											queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, 1
+										}
+										break
+									}
+								}
+							}
 							if rank := outsideGapEffRank(mock); betterOutsideGapPick(queryExactMock, queryExactRank, mock, rank) {
 								queryExactResp, queryExactMock, queryExactRank = &mock.Spec.MySQLResponses[0], mock, rank
 							}
@@ -4338,6 +4419,22 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							// bound transaction the test's own exact match
 							// that waited for the bound connection outranks
 							// it (the connection rule).
+							if isReadCmd && opts.probed == nil {
+								addExactReadCand(mock)
+								if exactReadClaimedMock == nil && isPresentExactRead(mock) && queryWaitingMock == nil {
+									if claimed, alreadyUsed, rel := tryClaimMySQLExactRead(mockDb, req, decodeCtx, mock, false, hasCurPause, curPauseIdx, outsideWindowIdx, true); claimed {
+										exactReadClaimRelease, exactReadClaimedMock = rel, mock
+										queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, false
+										queryUnowned = true
+										break
+									} else if alreadyUsed {
+										if betterUnownedExactPick(queryExactMock, queryExactUsed, mock, true) {
+											queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, true
+										}
+										break
+									}
+								}
+							}
 							candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name)
 							if betterUnownedExactPick(queryExactMock, queryExactUsed, mock, candUsed) {
 								queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
@@ -4947,15 +5044,50 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								continue
 							}
 							if exactServing && !testsOwn(mock) {
+								if isReadCmd && opts.probed == nil {
+									addExactReadCand(mock)
+									if exactReadClaimedMock == nil && isPresentExactRead(mock) && execWaitingMock == nil {
+										if claimed, alreadyUsed, rel := tryClaimMySQLExactRead(mockDb, req, decodeCtx, mock, false, hasCurPause, curPauseIdx, outsideWindowIdx, true); claimed {
+											exactReadClaimRelease, exactReadClaimedMock = rel, mock
+											defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, false
+											execDecided = decidesOnDefinitive
+											break
+										} else if alreadyUsed {
+											if betterUnownedExactPick(defExecMock, defExecUsed, mock, true) {
+												defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, true
+											}
+											break
+										}
+									}
+								}
 								candUsed := mysqlOutsideSnapshotUsed(mockDb, mock.Name)
 								if betterUnownedExactPick(defExecMock, defExecUsed, mock, candUsed) {
 									defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 								}
 								execDecided = decidesOnDefinitive && !candUsed && exactReadPauseRank(mock) == 0
-							} else if rank := outsideGapEffRank(mock); betterOutsideGapPick(defExecMock, defExecRank, mock, rank) {
-								defExecResp, defExecMock, defExecRank = &mock.Spec.MySQLResponses[0], mock, rank
-								defExecUsed = outside && isMySQLOutsideMockUsed(mockDb, mock.Name)
-								execDecided = decidesOnDefinitive && rank <= decidedGapRank
+							} else {
+								if isReadCmd && outside && opts.probed == nil {
+									addExactReadCand(mock)
+									if exactReadClaimedMock == nil && isPresentExactRead(mock) {
+										if claimed, alreadyUsed, rel := tryClaimMySQLExactRead(mockDb, req, decodeCtx, mock, true, hasCurPause, curPauseIdx, outsideWindowIdx, true); claimed {
+											exactReadClaimRelease, exactReadClaimedMock = rel, mock
+											defExecResp, defExecMock, defExecRank, defExecUsed = &mock.Spec.MySQLResponses[0], mock, 0, false
+											execDecided = decidesOnDefinitive
+											break
+										} else if alreadyUsed {
+											if betterOutsideGapPick(defExecMock, defExecRank, mock, 1) {
+												defExecResp, defExecMock, defExecRank = &mock.Spec.MySQLResponses[0], mock, 1
+												defExecUsed = true
+											}
+											break
+										}
+									}
+								}
+								if rank := outsideGapEffRank(mock); betterOutsideGapPick(defExecMock, defExecRank, mock, rank) {
+									defExecResp, defExecMock, defExecRank = &mock.Spec.MySQLResponses[0], mock, rank
+									defExecUsed = outside && isMySQLOutsideMockUsed(mockDb, mock.Name)
+									execDecided = decidesOnDefinitive && rank <= decidedGapRank
+								}
 							}
 						}
 					} else {
@@ -5673,6 +5805,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		fallbacks.reset()
 		defExecResp, defExecMock, defExecRank, defExecUsed = nil, nil, 0, false
 		defExecRespTest, defExecMockTest, defExecTestUsed = nil, nil, false
+		if exactReadClaimRelease != nil {
+			exactReadClaimRelease(false)
+			exactReadClaimRelease, exactReadClaimedMock = nil, nil
+		}
+		exactReadRepeat = false
+		exactReadCands = exactReadCands[:0]
 		paramsOnlyRespWindow, paramsOnlyMockWindow = nil, nil
 		paramsOnlyResp, paramsOnlyMock = nil, nil
 		lostExactOwnResp, lostExactOwnMock, lostExactOwnCount = nil, nil, 0
@@ -5715,6 +5853,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			testsOwn(noiseQueryFallbackMock) && !testsOwn(queryExactMock) &&
 			!mysqlMockBelongsToNoTestSetWide(mockDb, queryExactMock) && !isQueryNoTestExact()
 		if !ownMarkedBeatsOtherExact {
+			if isReadCmd && opts.probed == nil && exactReadClaimedMock == nil && len(exactReadCands) > 0 && (outside || (exactServing && !testsOwn(queryExactMock))) {
+				if resolved, rep, rel := resolveMySQLExactReadUnderLock(mockDb, req, decodeCtx, exactReadCands, outside, hasCurPause, curPauseIdx, outsideWindowIdx, isPresentExactRead, olderExactReadPauseRank, opts.refused); resolved != nil {
+					exactReadClaimRelease, exactReadClaimedMock, exactReadRepeat = rel, resolved, rep
+					queryExactMock, queryExactResp = resolved, &resolved.Spec.MySQLResponses[0]
+				}
+			}
 			matchedResp, matchedMock, queryMatched = queryExactResp, queryExactMock, true
 		}
 	}
@@ -6173,21 +6317,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 						excLogger = nil
 					}
-					var markedExcCands []*models.Mock
-					markedReadBlocked := false
 					if !live.isDML && !knownWrite && len(excCands) > 0 {
 						hasNonDateMarked := false
 						for _, c := range excCands {
 							if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
 								!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
-								markedExcCands = append(markedExcCands, c)
 								if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStatement, decodeCtx) {
 									hasNonDateMarked = true
 								}
 							}
 						}
 						if hasNonDateMarked && (mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) || mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx)) {
-							markedReadBlocked = true
 							unmarkedOnly := make([]*models.Mock, 0, len(excCands))
 							for _, c := range excCands {
 								if c != nil && !mysqlMockHasNonDateReqNoiseForReq(c, req, liveStatement, decodeCtx) {
@@ -6206,11 +6346,6 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 								}
 							}
-						}
-					}
-					if matchedMock == nil && !markedReadBlocked && len(markedExcCands) > 0 {
-						if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedExcCands, excOwn, liveStatement, req, false, true, opts.probed != nil, true); m != nil {
-							matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 						}
 					}
 					if matchedMock == nil && !outside && !mysqlCommandIsWrite(req, decodeCtx) {
@@ -6719,7 +6854,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 		if opts.outsideSecondLook || outside {
-			if chosenMock == nil && defExecMock != nil && defExecUsed && defExecMockTest != nil && !defExecTestUsed {
+			if isReadCmd && opts.probed == nil && exactReadClaimedMock == nil && len(exactReadCands) > 0 && defExecMock != nil {
+				if resolved, rep, rel := resolveMySQLExactReadUnderLock(mockDb, req, decodeCtx, exactReadCands, outside, hasCurPause, curPauseIdx, outsideWindowIdx, isPresentExactRead, olderExactReadPauseRank, opts.refused); resolved != nil {
+					exactReadClaimRelease, exactReadClaimedMock, exactReadRepeat = rel, resolved, rep
+					defExecMock, defExecResp = resolved, &resolved.Spec.MySQLResponses[0]
+				}
+			}
+			if chosenMock == nil && defExecMock != nil && defExecUsed && defExecMockTest != nil && !defExecTestUsed &&
+				(!isReadCmd || !isPresentExactRead(defExecMock) || isPresentExactRead(defExecMockTest)) {
 				chosenResp, chosenMock = defExecRespTest, defExecMockTest
 			}
 			if chosenMock == nil && defExecMock != nil {
@@ -6730,6 +6872,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		} else if sameStatementOnly && defExecMock != nil && mysqlMockBelongsToNoTestSetWide(mockDb, defExecMock) {
 			if chosenMock == nil {
+				if isReadCmd && opts.probed == nil && exactReadClaimedMock == nil && len(exactReadCands) > 0 {
+					if resolved, rep, rel := resolveMySQLExactReadUnderLock(mockDb, req, decodeCtx, exactReadCands, false, hasCurPause, curPauseIdx, outsideWindowIdx, isPresentExactRead, olderExactReadPauseRank, opts.refused); resolved != nil {
+						exactReadClaimRelease, exactReadClaimedMock, exactReadRepeat = rel, resolved, rep
+						defExecMock, defExecResp = resolved, &resolved.Spec.MySQLResponses[0]
+					}
+				}
 				chosenResp, chosenMock = defExecResp, defExecMock
 			}
 		}
@@ -6765,7 +6913,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				chosenResp, inWindow = recordedResponse(chosenMock), chosenMock != nil
 			}
 		}
-		if chosenMock == nil && defExecMock != nil && defExecUsed && defExecMockTest != nil && !defExecTestUsed {
+		if chosenMock == nil && defExecMock != nil && isReadCmd && opts.probed == nil && exactReadClaimedMock == nil && len(exactReadCands) > 0 && (outside || (exactServing && !testsOwn(defExecMock))) {
+			if resolved, rep, rel := resolveMySQLExactReadUnderLock(mockDb, req, decodeCtx, exactReadCands, outside, hasCurPause, curPauseIdx, outsideWindowIdx, isPresentExactRead, olderExactReadPauseRank, opts.refused); resolved != nil {
+				exactReadClaimRelease, exactReadClaimedMock, exactReadRepeat = rel, resolved, rep
+				defExecMock, defExecResp = resolved, &resolved.Spec.MySQLResponses[0]
+			}
+		}
+		if chosenMock == nil && defExecMock != nil && defExecUsed && defExecMockTest != nil && !defExecTestUsed &&
+			(!isReadCmd || !isPresentExactRead(defExecMock) || isPresentExactRead(defExecMockTest)) {
 			chosenResp, chosenMock = defExecRespTest, defExecMockTest
 		}
 		if chosenMock == nil && defExecMock != nil {
@@ -6931,15 +7086,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					var markedOsl []*models.Mock
 					for _, cand := range oslCands {
 						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
-							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
+							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) &&
+							mysqlMarkedExecFitsUnmarkedParamsAndClock(ctx, mockDb, cand, req) {
 							markedOsl = append(markedOsl, cand)
 						}
 					}
-					if len(markedOsl) > 0 {
-						if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedOsl, nil, liveStmtQuery, req, false, true, opts.probed != nil, true); m != nil {
-							chosenResp, chosenMock = recordedResponse(m), m
-							matchedExecUsedMask = true
-						}
+					if picked := pickMySQLOutsideMaskedRead(mockDb, markedOsl); picked != nil {
+						chosenResp, chosenMock = recordedResponse(picked), picked
+						matchedExecUsedMask = true
 					}
 				}
 			}
@@ -7180,19 +7334,17 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 									excLogger = nil
 								}
-								var markedExcCands []*models.Mock
-								markedExecBlocked := blockNoiseForKnownExec
 								if !knownWrite && !mysqlCommandIsWrite(req, decodeCtx) && len(excCands) > 0 {
 									hasNonDateMarked := false
 									for _, c := range excCands {
 										if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
 											!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
-											markedExcCands = append(markedExcCands, c)
 											if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStmtQuery, decodeCtx) {
 												hasNonDateMarked = true
 											}
 										}
 									}
+									markedExecBlocked := blockNoiseForKnownExec
 									if hasNonDateMarked && !markedExecBlocked &&
 										(mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) || mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStmtQuery, decodeCtx)) {
 										markedExecBlocked = true
@@ -7213,11 +7365,6 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 										if outside && pick.verdict != dynamicval.VerdictAppMinted {
 											noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 										}
-									}
-								}
-								if matchedMock == nil && !markedExecBlocked && len(markedExcCands) > 0 {
-									if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedExcCands, excOwn, liveStmtQuery, req, false, true, opts.probed != nil, true); m != nil {
-										matchedResp, matchedMock = recordedResponse(m), m
 									}
 								}
 								if matchedMock == nil && !outside && !mysqlCommandIsWrite(req, decodeCtx) && defExecMockTest == nil {
@@ -8158,6 +8305,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
 			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
 		}
+	} else if !reclaimed && exactReadRepeat && isReadCmd && matchedMock != nil &&
+		mysqlOutsideMockRepeatableReadKnown(mockDb, req, decodeCtx, matchedMock, false) {
+		if !isMockReplay && matchedMock.Name != "" {
+			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
+		}
 	} else if !reclaimed {
 		if ctx != nil && ctx.Err() != nil {
 			if outsideWriteClaimed && matchedMock != nil {
@@ -8205,6 +8357,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			liveGuard = nil
 		}
 		giantExactCommitted = true
+		if exactReadClaimedMock != nil && matchedMock == exactReadClaimedMock {
+			exactReadCommitted = true
+		}
 		if opts.probed == nil && exactServing && sameStatementOnly && matchedMock != nil && testsOwn(matchedMock) {
 			markMySQLOwnTestIndexConsumed(mockDb, matchedMock.Name)
 		}

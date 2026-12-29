@@ -301,6 +301,8 @@ func TestMySQL_MaskedAnswer_PreparedLeftOutTwiceWithSpentSelect(t *testing.T) {
 	if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), reqExtra, mm, dcExtra); err != nil || ok || resp != nil {
 		t.Fatalf("3rd prepared INSERT must refuse, got ok=%v id=%v err=%v", ok, okLastIDOf(resp), err)
 	}
+}
+
 // TestMySQL_MaskedAnswer_NullFieldsRecordedOrderAndLargeSet proves SQL NULL
 // writes after a masked answer in both COM_STMT_EXECUTE and COM_QUERY (small
 // and large ShapeBucketIndex-pruned sets):

@@ -85,7 +85,7 @@ type httpMaskedClearValSlot struct{}
 
 var maxHTTPMaskedClearValEntries = 250000
 
-const maxHTTPMaskedJSONArrayItems = 64
+const maxHTTPMaskedJSONArrayItems = 512
 
 type httpMaskedClearValState struct {
 	mu        sync.Mutex
@@ -211,7 +211,12 @@ func getOrBuildHTTPMaskedClearValLookup(
 					}
 					msig := httpShapeSignatureOfMock(m)
 					mKey := msig.indexKey()
-					for _, e := range extractHTTPClearValuesFromMock(m) {
+					vals, valsOK := extractHTTPClearValuesFromMockChecked(m)
+					if !valsOK {
+						cleanBuild = false
+						return
+					}
+					for _, e := range vals {
 						if e.Field == "" || e.Value == "" {
 							continue
 						}
@@ -337,7 +342,12 @@ func getOrBuildHTTPMaskedClearValLookup(
 			if !httpMockMatchesShape(mockDb, m, live, liveShape, fakes) {
 				return
 			}
-			for _, e := range extractHTTPClearValuesFromMock(m) {
+			vals, valsOK := extractHTTPClearValuesFromMockChecked(m)
+			if !valsOK {
+				failClosed = true
+				return
+			}
+			for _, e := range vals {
 				if e.Field != "" && e.Value != "" {
 					poolSet[e] = struct{}{}
 				}
@@ -363,6 +373,9 @@ func getOrBuildHTTPMaskedClearValLookup(
 	return func(field, val string) bool {
 		if field == "" || val == "" {
 			return false
+		}
+		if failClosed {
+			return true
 		}
 		if setHashes != nil {
 			_, hit := setHashes[httpMaskedClearValHash(shapeKey, field, val)]
@@ -430,8 +443,11 @@ func (h *HTTP) strictMaskedOwnFallbackServe(
 		return nil, false, nil
 	}
 
+	liveIDs, liveIDsOK := extractHTTPClearValuesFromInputChecked(input)
+	if !liveIDsOK {
+		return nil, false, nil
+	}
 	lookupRecorded := getOrBuildHTTPMaskedClearValLookup(ctx, mockDb, pool, live, liveShape, fakes)
-	liveIDs := extractHTTPClearValuesFromInput(input)
 	picked, ok := integrations.SelectOwnMaskedShapeFallbackWithLookup(
 		mockDb,
 		liveIDs,
@@ -472,6 +488,7 @@ type httpCallShapeSig struct {
 	hasBody        bool
 	jsonKeys       []string
 	isJSON         bool
+	isJSONArray    bool
 	meaningHeaders map[string]string
 	tenantHeaders  map[string]string
 }
@@ -510,8 +527,15 @@ func (s httpCallShapeSig) indexKey() string {
 	b.WriteString(s.method)
 	b.WriteByte('|')
 	fmt.Fprintf(&b, "%d|", len(s.pathSegs))
-	if len(s.pathSegs) >= 2 {
-		b.WriteString(s.pathSegs[0])
+	for i, seg := range s.pathSegs {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		if httpPathSegmentIsDynamic(seg) || isClockDateOrTimeToken(seg) || normalizeDatedPathSegment(seg) != "" {
+			b.WriteByte('*')
+		} else {
+			b.WriteString(seg)
+		}
 	}
 	b.WriteByte('|')
 	b.WriteString(strings.Join(s.queryKeys, ","))
@@ -522,6 +546,8 @@ func (s httpCallShapeSig) indexKey() string {
 	b.WriteByte('|')
 	if s.isJSON {
 		b.WriteString("<json>")
+	} else if s.isJSONArray {
+		b.WriteString("<json-array>")
 	} else if s.hasBody {
 		b.WriteString("<raw>")
 	}
@@ -622,10 +648,14 @@ func httpShapeSignatureOfInput(input *req, live destination) httpCallShapeSig {
 			sort.Strings(sig.queryKeys)
 		}
 	}
+	trimmedBody := strings.TrimSpace(string(input.body))
+	sig.hasBody = len(trimmedBody) > 0
 	if sig.hasBody {
-		if keys, ok := topLevelJSONKeys(input.body); ok {
+		if keys, ok := topLevelJSONKeys([]byte(trimmedBody)); ok {
 			sig.isJSON = true
 			sig.jsonKeys = keys
+		} else if strings.HasPrefix(trimmedBody, "[") {
+			sig.isJSONArray = true
 		}
 	}
 	sig.meaningHeaders, sig.tenantHeaders = extractShapeHeadersFromHTTPHeader(input.header)
@@ -652,6 +682,8 @@ func httpShapeSignatureOfMock(m *models.Mock) httpCallShapeSig {
 		if keys, ok := topLevelJSONKeys([]byte(recBody)); ok {
 			sig.isJSON = true
 			sig.jsonKeys = keys
+		} else if strings.HasPrefix(recBody, "[") {
+			sig.isJSONArray = true
 		}
 	}
 	sig.meaningHeaders, sig.tenantHeaders = extractShapeHeadersFromMap(m.Spec.HTTPReq.Header)
@@ -673,45 +705,59 @@ func httpMockMatchesShape(mockDb integrations.MockMemDb, m *models.Mock, live de
 	if len(recSegs) != len(sig.pathSegs) {
 		return false
 	}
-	// Require matching static path structure:
-	//   - When len >= 2, the leading resource segment (seg 0) must match
-	//     literally unless that segment itself is a delivered/recorded fake or
-	//     app-minted dynamic value.
-	//   - App-minted segments (e.g. /users/{new UUID}/orders/{new UUID}) are
-	//     decided by dynamicval and never count against the static path diff
-	//     allowance; at most one remaining non-fake, non-app-minted segment
-	//     (such as a cut/derived fake) may differ across the path.
-	nonFakeSegDiffs := 0
+	// Require exact static path structure: zero static route words may differ
+	// at any segment position (including the first segment). A path segment
+	// may differ only when it is a dated folder run, holds a delivered,
+	// recorded, or derived fake, is a single-segment date token, or is an
+	// app-minted dynamic value (UUID/ULID/ObjectID/KSUID/etc.).
 	var dvOpts dynamicval.Options
 	dvOptsInit := false
-	for i := range recSegs {
+	for i := 0; i < len(recSegs); i++ {
+		if runLen, _, _, _, ok := matchDatedFolderRun(recSegs, sig.pathSegs, i); ok {
+			i += runLen - 1
+			continue
+		}
 		if recSegs[i] == sig.pathSegs[i] {
 			continue
 		}
-		isFakeSeg := (fakes != nil && fakes.ContainsLiveFake(sig.pathSegs[i])) ||
+		isFakeSeg := (fakes != nil && (fakes.ContainsLiveFake(sig.pathSegs[i]) || fakes.MatchDiff(recSegs[i], sig.pathSegs[i], m))) ||
 			mocknoise.MockMatchesRecordedFake(m, recSegs[i])
-		isAppMintedSeg := false
-		if !isFakeSeg {
-			if !dvOptsInit {
-				dvOpts = integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
-				if dvOpts.Now.IsZero() {
-					dvOpts.Now = integrations.AppClockNow(mockDb, time.Now())
-				}
-				dvOptsInit = true
-			}
-			if v, _, _ := dynamicval.MatchValueVerdict(recSegs[i], sig.pathSegs[i], dvOpts); v == dynamicval.VerdictAppMinted {
-				isAppMintedSeg = true
-			}
+		if isFakeSeg {
+			continue
 		}
-		if i == 0 && len(recSegs) >= 2 && !isFakeSeg && !isAppMintedSeg {
-			return false
+		isDateSeg := (isClockDateOrTimeToken(recSegs[i]) || normalizeDatedPathSegment(recSegs[i]) != "") &&
+			(isClockDateOrTimeToken(sig.pathSegs[i]) || normalizeDatedPathSegment(sig.pathSegs[i]) != "")
+		if isDateSeg {
+			continue
 		}
-		if !isFakeSeg && !isAppMintedSeg {
-			nonFakeSegDiffs++
-			if nonFakeSegDiffs > 1 {
-				return false
+		// Pure numeric entity ID path segments after the leading resource segment
+		// (e.g. /users/1001/profile vs /users/2002/profile) are never static route
+		// words; SelectOwnMaskedShapeFallbackWithLookup still guards against
+		// reusing any recorded clear-text ID belonging to another customer.
+		if i > 0 && isAllASCIIDigits(recSegs[i]) && isAllASCIIDigits(sig.pathSegs[i]) {
+			continue
+		}
+		if !dvOptsInit {
+			dvOpts = integrations.DynamicValOptions(mockDb, recordedTimestampOf(m))
+			if dvOpts.Now.IsZero() {
+				dvOpts.Now = integrations.AppClockNow(mockDb, time.Now())
 			}
+			dvOptsInit = true
 		}
+		v, _, _ := dynamicval.MatchValueVerdict(recSegs[i], sig.pathSegs[i], dvOpts)
+		if v == dynamicval.VerdictAppMinted {
+			continue
+		}
+		// Shape-similarity check only: when the origin index is unavailable,
+		// allow structured ID segments to pass shape grouping because
+		// SelectOwnMaskedShapeFallbackWithLookup independently enforces the
+		// full recorded-set clear-text ID check (failing closed on overflow).
+		if v == dynamicval.VerdictUnclear && dvOpts.IndexIncomplete &&
+			(dynamicval.IsUUID(recSegs[i]) || dynamicval.IsUUIDNoDash(recSegs[i]) || dynamicval.IsULID(recSegs[i]) || dynamicval.IsObjectID(recSegs[i]) || dynamicval.IsKSUID(recSegs[i])) &&
+			(dynamicval.IsUUID(sig.pathSegs[i]) || dynamicval.IsUUIDNoDash(sig.pathSegs[i]) || dynamicval.IsULID(sig.pathSegs[i]) || dynamicval.IsObjectID(sig.pathSegs[i]) || dynamicval.IsKSUID(sig.pathSegs[i])) {
+			continue
+		}
+		return false
 	}
 	if len(rq) != len(sig.queryKeys) {
 		return false
@@ -747,6 +793,8 @@ func httpMockMatchesShape(mockDb integrations.MockMemDb, m *models.Mock, live de
 		if !isSortedSubset(sig.jsonKeys, mJSONKeys) {
 			return false
 		}
+	} else if sig.isJSONArray != strings.HasPrefix(recBody, "[") {
+		return false
 	}
 	return true
 }
@@ -786,28 +834,36 @@ func topLevelJSONKeys(raw []byte) ([]string, bool) {
 	return keys, true
 }
 
-func extractHTTPClearValuesFromInput(input *req) []integrations.ClearIDEntry {
+func extractHTTPClearValuesFromInputChecked(input *req) ([]integrations.ClearIDEntry, bool) {
 	var out []integrations.ClearIDEntry
 	if input == nil {
-		return out
+		return out, true
 	}
 	if input.url != nil {
 		out = addPathClearValues(out, input.url.Path)
 		out = addQueryClearValues(out, input.url.Query())
 	}
-	out = addJSONClearValues(out, input.body)
+	return addJSONClearValuesChecked(out, input.body)
+}
+
+func extractHTTPClearValuesFromInput(input *req) []integrations.ClearIDEntry {
+	out, _ := extractHTTPClearValuesFromInputChecked(input)
 	return out
 }
 
-func extractHTTPClearValuesFromMock(m *models.Mock) []integrations.ClearIDEntry {
+func extractHTTPClearValuesFromMockChecked(m *models.Mock) ([]integrations.ClearIDEntry, bool) {
 	var out []integrations.ClearIDEntry
 	if m == nil || m.Spec.HTTPReq == nil {
-		return out
+		return out, true
 	}
 	rp, rq := recordedStrictURL(m)
 	out = addPathClearValues(out, rp)
 	out = addQueryClearValues(out, rq)
-	out = addJSONClearValues(out, []byte(m.Spec.HTTPReq.Body))
+	return addJSONClearValuesChecked(out, []byte(m.Spec.HTTPReq.Body))
+}
+
+func extractHTTPClearValuesFromMock(m *models.Mock) []integrations.ClearIDEntry {
+	out, _ := extractHTTPClearValuesFromMockChecked(m)
 	return out
 }
 
@@ -835,36 +891,43 @@ func addQueryClearValues(out []integrations.ClearIDEntry, q url.Values) []integr
 	return out
 }
 
-func addJSONClearValues(out []integrations.ClearIDEntry, raw []byte) []integrations.ClearIDEntry {
+func addJSONClearValuesChecked(out []integrations.ClearIDEntry, raw []byte) ([]integrations.ClearIDEntry, bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
-		return out
+		return out, true
 	}
 	dec := json.NewDecoder(strings.NewReader(trimmed))
 	dec.UseNumber()
 	var doc any
 	if err := dec.Decode(&doc); err != nil {
-		return out
+		return out, true
 	}
-	return collectJSONClearValues(out, "body", doc, 0)
+	return collectJSONClearValuesChecked(out, "body", doc, 0)
 }
 
-func collectJSONClearValues(out []integrations.ClearIDEntry, prefix string, v any, depth int) []integrations.ClearIDEntry {
+func collectJSONClearValuesChecked(out []integrations.ClearIDEntry, prefix string, v any, depth int) ([]integrations.ClearIDEntry, bool) {
 	if depth > 4 || v == nil {
-		return out
+		return out, true
 	}
 	switch x := v.(type) {
 	case map[string]any:
 		for k, val := range x {
-			out = collectJSONClearValues(out, prefix+"."+k, val, depth+1)
+			var ok bool
+			out, ok = collectJSONClearValuesChecked(out, prefix+"."+k, val, depth+1)
+			if !ok {
+				return out, false
+			}
 		}
 	case []any:
-		limit := len(x)
-		if limit > maxHTTPMaskedJSONArrayItems {
-			limit = maxHTTPMaskedJSONArrayItems
+		if len(x) > maxHTTPMaskedJSONArrayItems {
+			return out, false
 		}
-		for i := 0; i < limit; i++ {
-			out = collectJSONClearValues(out, prefix+"[]", x[i], depth+1)
+		for i := 0; i < len(x); i++ {
+			var ok bool
+			out, ok = collectJSONClearValuesChecked(out, prefix+"[]", x[i], depth+1)
+			if !ok {
+				return out, false
+			}
 		}
 	case string:
 		if x != "" {
@@ -883,5 +946,5 @@ func collectJSONClearValues(out []integrations.ClearIDEntry, prefix string, v an
 			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: "false"})
 		}
 	}
-	return out
+	return out, true
 }

@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	nethttp "net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
@@ -239,4 +240,241 @@ func TestHTTPMaskedClearValLookup_HashIndexVsPoolParity(t *testing.T) {
 				tc.name, gI, okI, gP, okP)
 		}
 	}
+}
+
+func TestHTTPMockMatchesShape_NoStaticRouteWordDiff(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("live.alice@example.com")
+	db := &parityRecordedSetStore{fakes: df}
+
+	mk := func(method, rawURL string, noise []string, meta map[string]string) *models.Mock {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", rawURL, err)
+		}
+		return &models.Mock{
+			Name:  "rec-" + method + "-" + u.Path,
+			Kind:  models.HTTP,
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method(method),
+					URL:    rawURL,
+					Header: map[string]string{"Host": u.Host},
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+			},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		recMethod string
+		recURL    string
+		recNoise  []string
+		recMeta   map[string]string
+		liveMeth  string
+		liveURL   string
+		want      bool
+	}{
+		{
+			name:      "static_v1_health_vs_profile_refused",
+			recMethod: "GET",
+			recURL:    "http://auth.local/v1/health",
+			liveMeth:  "GET",
+			liveURL:   "http://auth.local/v1/profile",
+			want:      false,
+		},
+		{
+			name:      "static_v1_cfg_h_vs_other_h_header_pii_refused",
+			recMethod: "GET",
+			recURL:    "http://pii.local/v1/cfg-h",
+			recMeta:   map[string]string{"keployPII": "v1:1", "keployPIIFields": "email: request.header.X"},
+			liveMeth:  "GET",
+			liveURL:   "http://pii.local/v1/other-h",
+			want:      false,
+		},
+		{
+			name:      "static_trailing_orders_vs_invoices_refused",
+			recMethod: "GET",
+			recURL:    "http://api.local/users/11111111-1111-4111-8111-111111111111/orders",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/users/22222222-2222-4222-8222-222222222222/invoices",
+			want:      false,
+		},
+		{
+			name:      "static_first_segment_diff_refused",
+			recMethod: "GET",
+			recURL:    "http://api.local/v1/orders",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/v2/orders",
+			want:      false,
+		},
+		{
+			name:      "segment_count_diff_refused",
+			recMethod: "GET",
+			recURL:    "http://api.local/v1/users/11111111-1111-4111-8111-111111111111",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/v1/users/11111111-1111-4111-8111-111111111111/orders",
+			want:      false,
+		},
+		{
+			name:      "different_host_refused",
+			recMethod: "GET",
+			recURL:    "http://svc-a.local/v1/orders",
+			liveMeth:  "GET",
+			liveURL:   "http://svc-b.local/v1/orders",
+			want:      false,
+		},
+		{
+			name:      "different_method_refused",
+			recMethod: "GET",
+			recURL:    "http://api.local/v1/orders",
+			liveMeth:  "POST",
+			liveURL:   "http://api.local/v1/orders",
+			want:      false,
+		},
+		{
+			name:      "id_segment_with_recorded_masked_value_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/users/masked.alice@example.com/orders",
+			recNoise:  []string{`^masked\.alice@example\.com$`},
+			recMeta:   map[string]string{"keployPII": "v1:1", "keployPIIFields": "email: request.url"},
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/users/live.bob@example.com/orders",
+			want:      true,
+		},
+		{
+			name:      "id_segment_with_delivered_live_fake_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/users/rec.user@example.com/orders",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/users/live.alice@example.com/orders",
+			want:      true,
+		},
+		{
+			name:      "id_segment_with_app_minted_uuid_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/users/f47ac10b-58cc-4372-a567-0e02b2c3d479/orders",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/users/9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d/orders",
+			want:      true,
+		},
+		{
+			name:      "id_segment_with_numeric_entity_id_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/users/1001/profile",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/users/2002/profile",
+			want:      true,
+		},
+		{
+			name:      "date_segment_iso_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/reports/2026-12-24/summary",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/reports/2026-12-25/summary",
+			want:      true,
+		},
+		{
+			name:      "date_folder_run_allowed",
+			recMethod: "GET",
+			recURL:    "http://api.local/bucket/2026/12/24/report.json",
+			liveMeth:  "GET",
+			liveURL:   "http://api.local/bucket/2026/12/25/report.json",
+			want:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := mk(tc.recMethod, tc.recURL, tc.recNoise, tc.recMeta)
+			liveU, err := url.Parse(tc.liveURL)
+			if err != nil {
+				t.Fatalf("url.Parse(%q): %v", tc.liveURL, err)
+			}
+			in := &req{
+				method: tc.liveMeth,
+				url:    liveU,
+				header: nethttp.Header{"Host": {liveU.Host}},
+			}
+			dest := destination{host: liveU.Host}
+			sig := httpShapeSignatureOfInput(in, dest)
+			got := httpMockMatchesShape(db, rec, dest, sig, df)
+			if got != tc.want {
+				t.Fatalf("%s: httpMockMatchesShape(%s %s vs %s %s) = %v, want %v",
+					tc.name, tc.recMethod, tc.recURL, tc.liveMeth, tc.liveURL, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("json_array_never_matches_json_object", func(t *testing.T) {
+		recObj := mk("POST", "http://api.local/v1/items", nil, nil)
+		recObj.Spec.HTTPReq.Body = `{"id":"u1"}`
+		liveU, _ := url.Parse("http://api.local/v1/items")
+		inArr := &req{
+			method: "POST",
+			url:    liveU,
+			header: nethttp.Header{"Host": {"api.local"}},
+			body:   []byte(`[{"id":"u1"}]`),
+		}
+		dest := destination{host: "api.local"}
+		if httpMockMatchesShape(db, recObj, dest, httpShapeSignatureOfInput(inArr, dest), df) {
+			t.Fatal("JSON array live body must not match recorded JSON object body")
+		}
+		recArr := mk("POST", "http://api.local/v1/items", nil, nil)
+		recArr.Spec.HTTPReq.Body = `[{"id":"u1"}]`
+		if !httpMockMatchesShape(db, recArr, dest, httpShapeSignatureOfInput(inArr, dest), df) {
+			t.Fatal("JSON array live body must match recorded JSON array body")
+		}
+		inObj := &req{
+			method: "POST",
+			url:    liveU,
+			header: nethttp.Header{"Host": {"api.local"}},
+			body:   []byte(`{"id":"u1"}`),
+		}
+		if httpMockMatchesShape(db, recArr, dest, httpShapeSignatureOfInput(inObj, dest), df) {
+			t.Fatal("JSON object live body must not match recorded JSON array body")
+		}
+	})
+
+	t.Run("json_array_cap_fails_closed_above_limit", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteByte('[')
+		for i := 0; i < 70; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"id":"cust-%03d"}`, i)
+		}
+		sb.WriteByte(']')
+		vals, ok := addJSONClearValuesChecked(nil, []byte(sb.String()))
+		if !ok {
+			t.Fatal("70-item JSON array should scan completely within limit")
+		}
+		found69 := false
+		for _, v := range vals {
+			if v.Value == "cust-069" {
+				found69 = true
+				break
+			}
+		}
+		if !found69 {
+			t.Fatal("70-item JSON array missed element 69 clear ID")
+		}
+
+		sb.Reset()
+		sb.WriteByte('[')
+		for i := 0; i < maxHTTPMaskedJSONArrayItems+1; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"id":"cust-%04d"}`, i)
+		}
+		sb.WriteByte(']')
+		if _, ok := addJSONClearValuesChecked(nil, []byte(sb.String())); ok {
+			t.Fatalf("JSON array exceeding %d items must fail closed", maxHTTPMaskedJSONArrayItems)
+		}
+	})
 }

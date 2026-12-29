@@ -2578,16 +2578,13 @@ func decideMySQLOutsidePauseMock(
 }
 
 // isMySQLOutsideStrictBypassed reports whether strict mock-window containment
-// is switched off or relaxed after a masked answer, so outside owner filtering
-// only orders candidates and never refuses a call.
+// is switched off so outside owner filtering only orders candidates and never
+// refuses a call.
 func isMySQLOutsideStrictBypassed(db integrations.MockMemDb) bool {
 	if db == nil {
 		return false
 	}
 	if c, ok := db.(integrations.StrictMockWindowOptOutChecker); ok && c.StrictMockWindowOptedOut() {
-		return true
-	}
-	if sup, ok := db.(integrations.ExactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
 		return true
 	}
 	return false

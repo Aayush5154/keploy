@@ -366,19 +366,19 @@ func TestAllowOutsideRecordingChangedValueWithKind_Contract(t *testing.T) {
 		t.Fatal("strictMockWindow opt-out must bypass AllowSingleRecordedOutsideValue")
 	}
 
-	// After a PII-masked answer relaxes exact matching for the current test
-	// (ExactMatchingSuppressed() == true), the entrance also steps aside so
-	// the test's remaining calls are decided as in v3.13.23.
+	// Serving a masked answer NEVER disables exact matching or bypasses the
+	// outside-recording guard (even if a legacy test double returns true from
+	// ExactMatchingSuppressed).
 	suppressedInTestDB := inTestDB
 	suppressedInTestDB.suppressed = true
-	if !AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, outsidePG, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
-		t.Fatal("ExactMatchingSuppressed must bypass entrance for in-test outside read")
+	if AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, outsidePG, dynamicval.VerdictDifferent, dynamicval.KindNone, false, false) {
+		t.Fatal("ExactMatchingSuppressed must NOT bypass entrance for in-test outside read")
 	}
-	if !AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, otherTestOwn, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
-		t.Fatal("ExactMatchingSuppressed must bypass entrance for another test's recording")
+	if AllowOutsideRecordingChangedValueWithKind(suppressedInTestDB, otherTestOwn, dynamicval.VerdictDifferent, dynamicval.KindNone, false, true) {
+		t.Fatal("ExactMatchingSuppressed must NOT bypass entrance for another test's recording")
 	}
-	if !AllowSingleRecordedOutsideValue(suppressedInTestDB, outsidePG) {
-		t.Fatal("ExactMatchingSuppressed must bypass AllowSingleRecordedOutsideValue")
+	if AllowSingleRecordedOutsideValue(suppressedInTestDB, outsidePG) {
+		t.Fatal("ExactMatchingSuppressed must NOT bypass AllowSingleRecordedOutsideValue")
 	}
 
 	// Strictly before the first test, another test's recording (!own && !outside)

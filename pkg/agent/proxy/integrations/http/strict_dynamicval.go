@@ -32,6 +32,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/authid"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/bodydigest"
@@ -2155,6 +2156,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	servedTracker := servedInReplayFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
 	marks := h.buildMarkedFieldChecker(mockDb, input, pool, n)
+	deliveredFakes := integrations.DeliveredPIIMaskedFakes(mockDb)
+	if deliveredFakes != nil {
+		ctx = withHTTPDeliveredFakes(ctx, deliveredFakes)
+	}
 
 	var livePath, liveRawQuery string
 	var liveQuery url.Values
@@ -2492,7 +2497,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			candHasMarks := httpMockHasRequestNoise(m) || len(m.Spec.ReqBodyNoise) > 0 ||
 				len(marks.callKindNoise) > 0 || !marks.userBody.Empty() ||
 				len(marks.userURL) > 0 || len(marks.userHeader) > 0 || len(marks.userHeaderPats) > 0
-			if baseOpts.MockReplay && !candHasMarks {
+			if baseOpts.MockReplay && !candHasMarks && deliveredFakes == nil {
 				return false, nil
 			}
 			if !candHasMarks {
@@ -5519,6 +5524,8 @@ type dynamicEvalState struct {
 	listElemMovedDates      map[string]time.Time
 	marks                   markedFieldChecker
 	colMatch                *httpWriteColMatcher
+	deliveredFakes          *mocknoise.DeliveredFakes
+	recMock                 *models.Mock
 	hasMarkedNoiseExcuse    bool
 	maskedURLUnclearCount   int
 	workloadClaimDiffs      int
@@ -6975,6 +6982,10 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 			return true
 		}
 	}
+	if s.deliveredFakes != nil && s.deliveredFakes.MatchDiff(recVal, liveVal, s.recMock) {
+		s.addField(fieldPath, recVal)
+		return true
+	}
 	if strings.HasPrefix(recVal, "http://") || strings.HasPrefix(recVal, "https://") ||
 		strings.HasPrefix(liveVal, "http://") || strings.HasPrefix(liveVal, "https://") {
 		return s.evalURLValue(fieldPath, recVal, liveVal, opts, bindings)
@@ -7472,6 +7483,8 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		listElemMovedDates: listElemMovedDates,
 		marks:              marks,
 		colMatch:           httpWriteColMatcherFrom(ctx),
+		deliveredFakes:     httpDeliveredFakesFrom(ctx),
+		recMock:            m,
 	}
 	refusalRes := func(fallback dynRefusalReason, place string) (dynamicMatchCandidate, dynJudgeResult) {
 		if st.refusalReason != refuseNone {
@@ -7537,6 +7550,10 @@ func evalCandidateDynamicDiffsWithMarksResult(
 					continue
 				}
 			}
+			if st.deliveredFakes != nil && st.deliveredFakes.MatchDiff(f.diff.Expected, f.diff.Actual, m) {
+				st.addField(path, f.diff.Expected)
+				continue
+			}
 			// The remaining request-meaning headers and guarded headers stay equal-only.
 			return refusalRes(refuseMeaningHeader, path)
 		case path == "path":
@@ -7581,7 +7598,7 @@ func evalCandidateDynamicDiffsWithMarksResult(
 		target := &st
 		var scratch dynamicEvalState
 		if needRawBodyEval {
-			scratch = dynamicEvalState{ctx: st.ctx, mock: st.mock, allowUnclear: st.allowUnclear, isWrite: st.isWrite, isReadLookup: st.isReadLookup, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, listElemMovedDates: st.listElemMovedDates, marks: st.marks, colMatch: st.colMatch}
+			scratch = dynamicEvalState{ctx: st.ctx, mock: st.mock, allowUnclear: st.allowUnclear, isWrite: st.isWrite, isReadLookup: st.isReadLookup, liveMovedDate: st.liveMovedDate, hasLiveMovedDate: st.hasLiveMovedDate, listElemMovedDates: st.listElemMovedDates, marks: st.marks, colMatch: st.colMatch, deliveredFakes: st.deliveredFakes, recMock: st.recMock}
 			target = &scratch
 		}
 		var jsonRPCChecked, jsonRPCBoth bool
@@ -8447,6 +8464,11 @@ func (s *dynamicEvalState) evalPathSegmentsAt(ctx context.Context, fieldPath, re
 		}
 		if isAfterDateFolderSegment(recSegs, i) && isAllASCIIDigits(recSegs[i]) && isAllASCIIDigits(liveSegs[i]) && len(recSegs[i]) == 2 && len(liveSegs[i]) == 2 {
 			return s.refuse(refuseDynamicValDifferent, fieldPath)
+		}
+		if s.deliveredFakes != nil && s.deliveredFakes.MatchDiff(recSegs[i], liveSegs[i], s.recMock) {
+			s.addField(fieldPath, recSegs[i])
+			matchedAny = true
+			continue
 		}
 		if !s.evalDynamicSegment(fieldPath, recSegs[i], liveSegs[i], opts, bindings) {
 			if k != nil && totalPathDiffs == 1 && s.piiMaskSlotsLeft > 0 &&

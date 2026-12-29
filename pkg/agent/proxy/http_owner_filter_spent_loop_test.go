@@ -179,8 +179,8 @@ func TestHTTP_OwnerFilter_SpentRepeatLoop_TwoSecondDeadline(t *testing.T) {
 		mm.ServeExactTest("tc-2", []*models.Mock{mMask})
 
 		stM, _, err := sendDynamicRawHTTPWithDeadline(t, h, mm, makeRawReq(http.MethodGet, "api.local", "/me", "", "", nil), 2*time.Second)
-		if err != nil || stM != http.StatusOK || !mm.ExactMatchingSuppressed() {
-			t.Fatalf("masked serve failed: status=%d err=%v suppressed=%v", stM, err, mm.ExactMatchingSuppressed())
+		if err != nil || stM != http.StatusOK || mm.ExactMatchingSuppressed() || !mm.ExactMatchingArmed() {
+			t.Fatalf("masked serve failed: status=%d err=%v suppressed=%v armed=%v", stM, err, mm.ExactMatchingSuppressed(), mm.ExactMatchingArmed())
 		}
 
 		for _, c := range []struct {

@@ -538,15 +538,17 @@ func (s *genericDynamicEchoState) getOrBuildPoolNameMap(
 		return nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
 	n, first, mid, last := sliceEdges(pool)
 	key := sharedRuleAPoolMetaKey{
-		epoch:  echoEpoch,
-		hasRev: hasRev,
-		rev:    rev,
-		n:      n,
-		first:  first,
-		mid:    mid,
-		last:   last,
+		epoch:    echoEpoch,
+		hasRev:   hasRev,
+		rev:      rev,
+		stageGen: stageGen,
+		n:        n,
+		first:    first,
+		mid:      mid,
+		last:     last,
 	}
 	s.poolNameMu.Lock()
 	if s.poolNameCache != nil {
@@ -3011,15 +3013,17 @@ func (s *genericDynamicEchoState) getOrBuildSharedMarkedReads(
 		return nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
 	n, first, mid, last := sliceEdges(allMocks)
 	key := sharedRuleAPoolMetaKey{
-		epoch:  echoEpoch,
-		hasRev: hasRev,
-		rev:    rev,
-		n:      n,
-		first:  first,
-		mid:    mid,
-		last:   last,
+		epoch:    echoEpoch,
+		hasRev:   hasRev,
+		rev:      rev,
+		stageGen: stageGen,
+		n:        n,
+		first:    first,
+		mid:      mid,
+		last:     last,
 	}
 	s.markedReadMu.Lock()
 	if s.markedReadCache != nil {

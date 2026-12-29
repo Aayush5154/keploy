@@ -4214,3 +4214,158 @@ func TestTDSPoll40_OpenTest_Call5RepeatsPresentPause(t *testing.T) {
 		}
 	}
 }
+
+// windowUsedReorderPollDB mirrors MockManager's open-test OutsideCallRead
+// consumption (exact.go:3355-3465, 3559-3562, 10545 + mockmanager.go:2115):
+// MarkMockAsUsed moves the consumed read into the descending-timestamp
+// usedNonWrites tail (preserving len, first, and the earliest startup mock at
+// last) and increments StagingGeneration (m.staged) WITHOUT bumping
+// OutsidePoolRevision.
+type windowUsedReorderPollDB struct {
+	*sharedWriteScanKeptMockDB
+	usedTail []*models.Mock
+}
+
+func (d *windowUsedReorderPollDB) MarkMockAsUsed(m models.Mock) bool {
+	if m.Name == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.usedNames == nil {
+		d.usedNames = make(map[string]bool)
+	}
+	if d.usedNames[m.Name] {
+		return true
+	}
+	d.usedNames[m.Name] = true
+	for i, existing := range d.unfiltered {
+		if existing != nil && existing.Name == m.Name {
+			d.unfiltered = append(d.unfiltered[:i], d.unfiltered[i+1:]...)
+			d.usedTail = append(d.usedTail, existing)
+			// Sort usedTail descending by ReqTimestampMock (exact.go:3448-3465)
+			// so the earliest startup read stays at the very end (cands[n-1]).
+			for j := len(d.usedTail) - 1; j > 0; j-- {
+				if d.usedTail[j].Spec.ReqTimestampMock.After(d.usedTail[j-1].Spec.ReqTimestampMock) {
+					d.usedTail[j], d.usedTail[j-1] = d.usedTail[j-1], d.usedTail[j]
+				}
+			}
+			// bumpWindowOrder: bumps StagingGeneration, NOT OutsidePoolRevision.
+			d.stageGen++
+			break
+		}
+	}
+	return true
+}
+
+func (d *windowUsedReorderPollDB) GetSessionMocks() ([]*models.Mock, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]*models.Mock, 0, len(d.filtered)+len(d.unfiltered)+len(d.usedTail))
+	out = append(out, d.filtered...)
+	out = append(out, d.unfiltered...)
+	out = append(out, d.usedTail...)
+	return out, nil
+}
+
+// TestTDSPoll40_OpenTest_WindowUsedReorderInvalidatesSharedBgFastIndex
+// reproduces the exact huntg4 live failure (INBOX 22:52): when open-test
+// OutsideCallRead consumption reorders bgUnf via windowUsed (bumping
+// StagingGeneration while leaving OutsidePoolRevision, len, first, mid, and
+// last unchanged), getOrBuildSharedBgFastIndex MUST NOT reuse stale []int
+// indices against the shifted slice (which caused call 4 of 10 unused pause-3
+// polls to miss pause 3 and serve pause 1's own-ced3789a).
+func TestTDSPoll40_OpenTest_WindowUsedReorderInvalidatesSharedBgFastIndex(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 29, 2, 22, 40, 0, time.UTC)
+	windows := make([]models.TestWindow, 5)
+	for i := 0; i < 5; i++ {
+		st := recTS.Add(time.Duration(i*20+10) * time.Second)
+		windows[i] = models.TestWindow{
+			TestCase: fmt.Sprintf("get-t-by-id-%d", i+1),
+			Start:    st,
+			End:      st.Add(10 * time.Second),
+		}
+	}
+	sched := models.NewWindowSchedule(windows)
+	sqlSel := "SELECT value FROM own WHERE id = @p1"
+	paramDecl := "@p1 nvarchar(36)"
+	pollUUID := "ced3789a-a51f-4fb8-a3c9-5fe1e901eac3"
+
+	const total = 1600
+	p1Slots := []int{11, 14, 17, 20, 23, 26, 29, 32, 35, 38}
+	p2Slots := []int{418, 421, 424, 427, 430, 433, 436, 439, 442, 445}
+	// Exact huntg4 pause-3 slot offsets (all > total/2=800, with a +2 gap at 847->849).
+	p3Slots := []int{825, 828, 831, 834, 837, 840, 843, 847, 849, 853}
+	p4Slots := []int{1232, 1235, 1238, 1241, 1244, 1247, 1250, 1253, 1256, 1259}
+
+	slotPoll := make(map[int]struct {
+		pause int
+		idx   int
+	}, 40)
+	for i, s := range p1Slots {
+		slotPoll[s] = struct{ pause, idx int }{1, i}
+	}
+	for i, s := range p2Slots {
+		slotPoll[s] = struct{ pause, idx int }{2, i}
+	}
+	for i, s := range p3Slots {
+		slotPoll[s] = struct{ pause, idx int }{3, i}
+	}
+	for i, s := range p4Slots {
+		slotPoll[s] = struct{ pause, idx int }{4, i}
+	}
+
+	pool := make([]*models.Mock, 0, total)
+	bgNames := make(map[string]bool, total+1)
+	for i := 0; i < total; i++ {
+		if sp, ok := slotPoll[i]; ok {
+			req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{pollUUID})
+			req[1] |= 0x08
+			ans := []byte("own-ced3789a\n")
+			if sp.pause >= 3 {
+				ans = []byte("own-b601f651\n")
+			}
+			ts := recTS.Add(time.Duration(sp.pause*20+1)*time.Second + time.Duration(sp.idx*4)*time.Millisecond)
+			nm := fmt.Sprintf("mock-p%d-%02d", sp.pause, sp.idx)
+			m := makeBinaryGenericMock(nm, req, ans, ts)
+			m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+			pool = append(pool, m)
+			bgNames[nm] = true
+			continue
+		}
+		uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+		req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{uid})
+		req[1] |= 0x08
+		nm := fmt.Sprintf("mock-fill-%04d", i)
+		ts := recTS.Add(time.Duration(1+i/400)*20*time.Second + time.Duration(i%400)*time.Millisecond)
+		m := makeBinaryGenericMock(nm, req, []byte("own-fill\n"), ts)
+		pool = append(pool, m)
+		bgNames[nm] = true
+	}
+	// Earlier startup read already in usedNonWrites so it remains at cands[n-1].
+	startupReq := buildTDSSpExecuteSQLListWriteRPC("SELECT 1", "", nil)
+	startupMock := makeBinaryGenericMock("mock-startup-0", startupReq, []byte("ok\n"), recTS.Add(1*time.Millisecond))
+	bgNames[startupMock.Name] = true
+
+	base := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 3, false)
+	base.now = recTS
+	db := &windowUsedReorderPollDB{
+		sharedWriteScanKeptMockDB: base,
+		usedTail:                  []*models.Mock{startupMock},
+	}
+
+	for call := 1; call <= 12; call++ {
+		live := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{pollUUID})
+		live[1] |= 0x08
+		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{live}, db)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("call %d: ok=%v err=%v", call, ok, err)
+		}
+		raw, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+		if string(raw) != "own-b601f651\n" {
+			t.Fatalf("call %d: got %q, want own-b601f651 (stale sharedBgFastIndex indices after windowUsed reorder)", call, string(raw))
+		}
+	}
+}

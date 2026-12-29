@@ -538,6 +538,7 @@ type sharedOutsideReadIndexKey struct {
 	epoch     uint64
 	hasRev    bool
 	rev       uint64
+	stageGen  uint64
 	curPause  int
 	hasSched  bool
 	spentLen  int
@@ -658,6 +659,7 @@ func makeSharedOutsideReadIndexKey(
 ) sharedOutsideReadIndexKey {
 	ep := outsideNoticeEpoch(root)
 	rev, hasRev := integrations.OutsidePoolRevision(root, models.GENERIC)
+	stageGen, _ := integrations.StagingGenerationOf(mockDb, models.GENERIC)
 	spentBg := integrations.SpentBackground(mockDb, models.GENERIC)
 	var spentLast *models.Mock
 	if len(spentBg) > 0 {
@@ -669,6 +671,7 @@ func makeSharedOutsideReadIndexKey(
 		epoch:     ep,
 		hasRev:    hasRev,
 		rev:       rev,
+		stageGen:  stageGen,
 		curPause:  curPause,
 		hasSched:  hasSched,
 		spentLen:  len(spentBg),
@@ -1191,6 +1194,7 @@ type sharedTDSDynIndexKey struct {
 	epoch        uint64
 	hasRev       bool
 	rev          uint64
+	stageGen     uint64
 	n            int
 	first        *models.Mock
 	mid          *models.Mock
@@ -1287,14 +1291,17 @@ func (s *genericDynamicEchoState) getOrBuildSharedTDSDynIndex(
 		return nil
 	}
 	rev, hasRev := uint64(0), false
+	stageGen := uint64(0)
 	if db != nil {
 		rev, hasRev = integrations.OutsidePoolRevision(db, models.GENERIC)
+		stageGen, _ = integrations.StagingGenerationOf(db, models.GENERIC)
 	}
 	n, first, mid, last := sliceEdges(tcsMocks)
 	key := sharedTDSDynIndexKey{
 		epoch:        echoEpoch,
 		hasRev:       hasRev,
 		rev:          rev,
+		stageGen:     stageGen,
 		n:            n,
 		first:        first,
 		mid:          mid,
@@ -1507,6 +1514,7 @@ type sharedBgFastIndexKey struct {
 	epoch       uint64
 	hasRev      bool
 	rev         uint64
+	stageGen    uint64
 	outsideView bool
 	exactMode   bool
 	n           int
@@ -1541,11 +1549,13 @@ func (s *genericDynamicEchoState) getOrBuildSharedBgFastIndex(
 		return nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
 	n, first, mid, last := sliceEdges(cands)
 	key := sharedBgFastIndexKey{
 		epoch:       echoEpoch,
 		hasRev:      hasRev,
 		rev:         rev,
+		stageGen:    stageGen,
 		outsideView: integrations.OutsideTestView(db),
 		exactMode:   genericExactMatching(db),
 		n:           n,
@@ -1761,13 +1771,14 @@ func findBgExactMatchFast(
 // --- Shared Singleflight Rule A Pool Meta Cache (outsideRuleASecondLook) ---
 
 type sharedRuleAPoolMetaKey struct {
-	epoch  uint64
-	hasRev bool
-	rev    uint64
-	n      int
-	first  *models.Mock
-	mid    *models.Mock
-	last   *models.Mock
+	epoch    uint64
+	hasRev   bool
+	rev      uint64
+	stageGen uint64
+	n        int
+	first    *models.Mock
+	mid      *models.Mock
+	last     *models.Mock
 }
 
 type sharedRuleAPoolMetaCall struct {
@@ -1785,15 +1796,17 @@ func (s *genericDynamicEchoState) getOrBuildSharedRuleAPoolMeta(
 		return nil
 	}
 	rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC)
+	stageGen, _ := integrations.StagingGenerationOf(db, models.GENERIC)
 	n, first, mid, last := sliceEdges(allCands)
 	key := sharedRuleAPoolMetaKey{
-		epoch:  echoEpoch,
-		hasRev: hasRev,
-		rev:    rev,
-		n:      n,
-		first:  first,
-		mid:    mid,
-		last:   last,
+		epoch:    echoEpoch,
+		hasRev:   hasRev,
+		rev:      rev,
+		stageGen: stageGen,
+		n:        n,
+		first:    first,
+		mid:      mid,
+		last:     last,
 	}
 	s.ruleAMetaMu.Lock()
 	if s.ruleAMetaCache != nil {

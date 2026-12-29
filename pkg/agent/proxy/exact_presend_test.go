@@ -53,9 +53,9 @@ func TestPreSendBlocksGapCallsFromTakingOpeningTestsRecordings(t *testing.T) {
 	if !integrations.OutsideTestView(held) {
 		t.Fatalf("pre-send OutsideTestView = false, want true")
 	}
-	filtered, err := held.GetFilteredMocks()
+	filtered, err := held.GetPerTestMocksInWindow()
 	if err != nil {
-		t.Fatalf("pre-send held.GetFilteredMocks error: %v", err)
+		t.Fatalf("pre-send held.GetPerTestMocksInWindow error: %v", err)
 	}
 	for _, mk := range filtered {
 		if mk.Name == t2Own.Name {
@@ -123,9 +123,9 @@ func TestPreSendBlocksGapCallsFromTakingOpeningTestsRecordings(t *testing.T) {
 		t.Fatalf("post-release MarkCallRound.InTest() = false, want true")
 	}
 	heldAfter, _ := mm.HoldToRound(callAfter)
-	afterFiltered, err := heldAfter.GetFilteredMocks()
+	afterFiltered, err := heldAfter.GetPerTestMocksInWindow()
 	if err != nil {
-		t.Fatalf("post-release GetFilteredMocks error: %v", err)
+		t.Fatalf("post-release GetPerTestMocksInWindow error: %v", err)
 	}
 	foundOwn := false
 	for _, mk := range afterFiltered {
@@ -173,7 +173,7 @@ func TestPreSendNotBeforeBlocksTrackerAheadAndReclaimsPreCutoffTake(t *testing.T
 	if !integrations.OutsideTestView(heldGap) {
 		t.Fatalf("TrackerAhead gap call before cutoff OutsideTestView = false, want true")
 	}
-	gapMocks, err := heldGap.GetFilteredMocks()
+	gapMocks, err := heldGap.GetPerTestMocksInWindow()
 	if err != nil {
 		t.Fatalf("gapMocks error: %v", err)
 	}

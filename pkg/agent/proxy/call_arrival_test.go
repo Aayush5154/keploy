@@ -1023,7 +1023,7 @@ func TestCallArrivalTimestampAttribution(t *testing.T) {
 					t.Fatalf("dial record proxy: %v", err)
 				}
 				defer func() { _ = raw.Close() }()
-				var clientConn net.Conn = raw
+				clientConn := raw
 				if useTLS {
 					tc := tls.Client(raw, &tls.Config{
 						InsecureSkipVerify: true, //nolint:gosec // local test proxy CA

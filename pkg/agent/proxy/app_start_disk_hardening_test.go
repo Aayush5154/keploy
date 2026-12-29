@@ -1258,7 +1258,7 @@ type claimThenDriftWrapper struct {
 }
 
 func (w *claimThenDriftWrapper) RangeAppStartByKeys(_ integrations.MockMemDb, kind models.Kind, keys []string, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
-	return w.MockManager.rangeAppStartByKeys(kind, keys, visit)
+	return w.rangeAppStartByKeys(kind, keys, visit)
 }
 func (w *claimThenDriftWrapper) RangeRecordedSet(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
 	return w.MockManager.RangeRecordedSet(kind, visit)
@@ -1269,7 +1269,7 @@ func (w *claimThenDriftWrapper) ClaimAppStartDiskMock(mk *models.Mock, unusedOnl
 		w.drifted = true
 		// Advance stagingEpoch right after r1 is claimed so RangeAppStartByKeys's
 		// post-walk drift check returns usedIndex=false.
-		w.MockManager.stagingEpoch.Add(1)
+		w.stagingEpoch.Add(1)
 	}
 	return claimed, firstUse, refused
 }
@@ -1364,7 +1364,7 @@ func (l *lateStartupWrapper) MarkCallRound() integrations.CallRound {
 	return l.bootRound
 }
 func (l *lateStartupWrapper) RangeAppStartByKeys(_ integrations.MockMemDb, kind models.Kind, keys []string, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
-	return l.MockManager.rangeAppStartByKeys(kind, keys, visit)
+	return l.rangeAppStartByKeys(kind, keys, visit)
 }
 func (l *lateStartupWrapper) RangeRecordedSet(kind models.Kind, visit func(string, func() (*models.Mock, error)) bool) (bool, error) {
 	return l.MockManager.RangeRecordedSet(kind, visit)

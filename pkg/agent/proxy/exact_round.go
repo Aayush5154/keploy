@@ -1557,7 +1557,7 @@ func (h *heldScope) SequenceView() (integrations.SequenceView, bool) {
 		return h.seq, true
 	}
 	if v := h.exactView(); v != nil && v.isBeforeReqSent(h.callAtOrNow()) {
-		return h.MockManager.sequenceViewOf(v.preSendPool), true
+		return h.sequenceViewOf(v.preSendPool), true
 	}
 	return h.MockManager.SequenceView()
 }
@@ -1643,7 +1643,7 @@ func (h *heldScope) MappedToOtherTest(mockName string) bool {
 	if h.g.at.Epoch != 0 && h.moved() {
 		return true
 	}
-	return h.MockManager.mappedToOtherTestInView(h.readView(), mockName)
+	return h.mappedToOtherTestInView(h.readView(), mockName)
 }
 
 var _ integrations.MappedOwnerReader = (*heldScope)(nil)

@@ -422,7 +422,10 @@ func TestPerTestOutsideSpend_TwoEqualReadsInOneTestBothAnswered(t *testing.T) {
 			}
 			mm.ServeExactTest("test-5", nil)
 			for _, r := range reads {
-				if !consume(r) || !consume(r) {
+				if !consume(r) {
+					t.Fatalf("test-5 first read of %s was refused", r.Name)
+				}
+				if !consume(r) {
 					t.Fatalf("test-5 repeated reads of %s were refused", r.Name)
 				}
 			}
@@ -1631,7 +1634,10 @@ func TestPerTestOutsideSpend_ReadRegistrationAndUnknownNotice(t *testing.T) {
 
 		// All 10 read/unknown POSTs (including plain POST /orders and AWS Execute/Start/AdminInitiate) answer twice in one test without refusal.
 		for _, mk := range []*models.Mock{chSelect, ethRPC, soapRates, cognitoRead, qdrantScroll, firebaseLookup, plainOrder, awsExecStmt, awsStartQuery, awsAdminInitAuth} {
-			if !mm.DeleteFilteredMock(*mk) || !mm.DeleteFilteredMock(*mk) {
+			if !mm.DeleteFilteredMock(*mk) {
+				t.Fatalf("%s first call in one test was refused", mk.Name)
+			}
+			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("%s must answer twice in one test without refusal", mk.Name)
 			}
 		}
@@ -1696,7 +1702,10 @@ func TestPerTestOutsideSpend_ReadRegistrationAndUnknownNotice(t *testing.T) {
 		mm.ServeExactTest("test-1", nil)
 
 		for _, mk := range []*models.Mock{introspect, completions, jsonrpc} {
-			if !mm.DeleteFilteredMock(*mk) || !mm.DeleteFilteredMock(*mk) {
+			if !mm.DeleteFilteredMock(*mk) {
+				t.Fatalf("%s first call in one test was refused", mk.Name)
+			}
+			if !mm.DeleteFilteredMock(*mk) {
 				t.Fatalf("%s must answer twice in one test without refusal", mk.Name)
 			}
 		}

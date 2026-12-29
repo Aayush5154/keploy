@@ -706,7 +706,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 	}
 	var resIdx *appStartResidentKindIndex
 	var staged []*models.Mock
-	needResidentTail := (src != nil || diskSrc != nil) && !(diskSrc != nil && allOnDisk)
+	needResidentTail := (src != nil || diskSrc != nil) && (diskSrc == nil || !allOnDisk)
 	if needResidentTail {
 		resIdx = m.lookupCachedResidentIndex(kind, epoch, setGen)
 		if resIdx == nil {
@@ -1268,7 +1268,7 @@ func (h *heldScope) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (cla
 	if h == nil || h.MockManager == nil || h.moved() || h.refuses(mk) {
 		return false, false, true
 	}
-	claimed, firstUse, refused = h.MockManager.claimAppStartDiskMock(mk, unusedOnly, h, h.MarkMockAsUsed)
+	claimed, firstUse, refused = h.claimAppStartDiskMock(mk, unusedOnly, h, h.MarkMockAsUsed)
 	if refused {
 		h.settled(false)
 	}
@@ -1317,7 +1317,7 @@ func (s *roundScope) ClaimAppStartDiskMock(mk *models.Mock, unusedOnly bool) (cl
 	if s == nil || s.MockManager == nil {
 		return false, false, true
 	}
-	return s.MockManager.claimAppStartDiskMock(mk, unusedOnly, s, s.MarkMockAsUsed)
+	return s.claimAppStartDiskMock(mk, unusedOnly, s, s.MarkMockAsUsed)
 }
 
 // RangeRecordedSetByKeys forwards complete keyed recorded-set lookup on

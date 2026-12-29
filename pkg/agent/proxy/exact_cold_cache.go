@@ -1870,7 +1870,7 @@ func (h *heldScope) coldCacheView() *exactView {
 		return h.heldIn
 	}
 	if h.MockManager != nil {
-		return h.MockManager.exactView()
+		return h.exactView()
 	}
 	return nil
 }
@@ -1881,14 +1881,14 @@ func (h *heldScope) RecordColdCacheRead(kind models.Kind, callShape, ownerTest, 
 	if h == nil || h.MockManager == nil || h.moved() || h.g.moved != "" {
 		return false
 	}
-	return h.MockManager.recordColdCacheReadFor(h.coldCacheView(), "", kind, callShape, ownerTest, mockName)
+	return h.recordColdCacheReadFor(h.coldCacheView(), "", kind, callShape, ownerTest, mockName)
 }
 
 func (h *heldScope) recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
 	if h == nil || h.MockManager == nil || h.moved() || h.g.moved != "" {
 		return false
 	}
-	return h.MockManager.recordColdCacheReadFor(h.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
+	return h.recordColdCacheReadFor(h.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
 }
 
 // ColdCacheReadPool on roundScope guards against lookups after the round moved.
@@ -1911,7 +1911,7 @@ func (s *roundScope) coldCacheView() *exactView {
 		return s.g.readIn
 	}
 	if s.MockManager != nil {
-		return s.MockManager.exactView()
+		return s.exactView()
 	}
 	return nil
 }
@@ -1921,14 +1921,14 @@ func (s *roundScope) RecordColdCacheRead(kind models.Kind, callShape, ownerTest,
 	if s == nil || s.MockManager == nil || s.g.moved != "" {
 		return false
 	}
-	return s.MockManager.recordColdCacheReadFor(s.coldCacheView(), "", kind, callShape, ownerTest, mockName)
+	return s.recordColdCacheReadFor(s.coldCacheView(), "", kind, callShape, ownerTest, mockName)
 }
 
 func (s *roundScope) recordColdCacheReadScoped(openTest string, kind models.Kind, callShape, ownerTest, mockName string) bool {
 	if s == nil || s.MockManager == nil || s.g.moved != "" {
 		return false
 	}
-	return s.MockManager.recordColdCacheReadFor(s.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
+	return s.recordColdCacheReadFor(s.coldCacheView(), openTest, kind, callShape, ownerTest, mockName)
 }
 
 var (

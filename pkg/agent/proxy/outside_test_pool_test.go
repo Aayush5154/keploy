@@ -203,7 +203,10 @@ func TestOutsideTestPool_AppStartExposesAllSetRecordingsAndAllowsConsume(t *test
 		if !ok || !outsidePoolHasName(pool, "t3-sess") {
 			t.Fatalf("app-start session bootOffered pool = %v (ok=%v); want t3-sess", mockNamesOf(pool), ok)
 		}
-		if !mm.MarkMockAsUsed(*t3Sess) || !mm.MarkMockAsUsed(*t3Sess) {
+		if !mm.MarkMockAsUsed(*t3Sess) {
+			t.Fatal("app-start: LifetimeSession bootOffered mock first MarkMockAsUsed refused")
+		}
+		if !mm.MarkMockAsUsed(*t3Sess) {
 			t.Fatal("app-start: LifetimeSession bootOffered mock must remain reusable across MarkMockAsUsed calls")
 		}
 		upd := t3Sess.ShallowCopy()
@@ -536,7 +539,10 @@ func TestOutsideTestPool_StartupRestoredAtNextStaging(t *testing.T) {
 		mmUsage.ArmSetFence()
 		mmUsage.SetMocksWithWindow([]*models.Mock{bootEarly, gapLate, t1Rec}, nil, models.BaseTime, time.Now())
 		mmUsage.ServeExactPool(models.PoolKeyNone, []string{"boot-early", "gap-late"})
-		if !mmUsage.MarkMockAsUsed(*bootEarly) || !mmUsage.MarkMockAsUsed(*bootEarly) {
+		if !mmUsage.MarkMockAsUsed(*bootEarly) {
+			t.Fatal("precondition: keeping-door MarkMockAsUsed at boot first call refused")
+		}
+		if !mmUsage.MarkMockAsUsed(*bootEarly) {
 			t.Fatal("precondition: keeping-door MarkMockAsUsed at boot must never refuse")
 		}
 		midPool, _, ok := integrations.OutsideTestPool(mmUsage, models.GRPC_EXPORT)
@@ -1783,7 +1789,10 @@ func TestOutsideTestPool_ScopedMockReplay_AtomicSingleServeAndRevision(t *testin
 			t.Fatalf("distinct worker views collided or kept: w1=%d w2=%d", revSrc0, revSrcOther)
 		}
 		// Keeping door never refuses outside test; delete door spends once.
-		if !scopedSrc.MarkMockAsUsed(*r1) || !scopedSrc.MarkMockAsUsed(*r1) {
+		if !scopedSrc.MarkMockAsUsed(*r1) {
+			t.Fatal("scopedSrc keeping MarkMockAsUsed outside test first call refused")
+		}
+		if !scopedSrc.MarkMockAsUsed(*r1) {
 			t.Fatal("scopedSrc keeping MarkMockAsUsed outside test must not refuse")
 		}
 		if !scopedSrc.DeleteFilteredMock(*r1) {

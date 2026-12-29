@@ -2915,10 +2915,6 @@ func (m *MockManager) restoreStartupOutsideLocked() {
 // records usage in st.between so GetSessionMocks advances through startup and
 // per-test recordings in recorded order and repeats the last answer. It fails
 // closed when outside state is absent or does not match mk's kind/timestamps.
-func (m *MockManager) checkOutsideKeeping(mk *models.Mock, atAppStart bool) (verdict exactVerdict, commit func(advanceGapOrder bool) bool) {
-	return m.checkOutsideKeepingSeq(mk, atAppStart, false, 0)
-}
-
 func (m *MockManager) checkOutsideKeepingSeq(mk *models.Mock, atAppStart, hasCallerSeq bool, callerSeq uint64) (verdict exactVerdict, commit func(advanceGapOrder bool) bool) {
 	st := m.outsideNow()
 	if st == nil || mk == nil || mk.Name == "" {
@@ -3183,10 +3179,6 @@ func (st *outsideState) classifyOutside(mk *models.Mock) models.OutsideCallClass
 	cls := models.ClassifyOutsideCall(mk)
 	c.by.Store(mk, cls)
 	return cls
-}
-
-func (v *exactView) orderUsedLast(in []*models.Mock, includeKept bool) []*models.Mock {
-	return v.orderUsedLastWithCursorHint(in, includeKept, true)
 }
 
 func (v *exactView) orderUsedLastWithCursorHint(in []*models.Mock, includeKept bool, mayHaveCursor bool) []*models.Mock {
@@ -3498,12 +3490,6 @@ const (
 	// continue to answer.
 	outsideWindowRead
 )
-
-// isOutsideReadMock reports whether a start-up or worker recording mk is
-// recognized as a read-only call (delegating to models.ClassifyOutsideCall).
-func isOutsideReadMock(mk *models.Mock) bool {
-	return models.ClassifyOutsideCall(mk) == models.OutsideCallRead
-}
 
 // isGraphQLReadBody reports whether an HTTP POST body is a single GraphQL
 // query document (delegating to models.IsGraphQLReadBody).
@@ -7994,7 +7980,7 @@ func (v *exactView) showsTo(mk *models.Mock, windowed bool) bool {
 	if mk == nil {
 		return false
 	}
-	return !((v.test == "" || windowed) && v.spentIn(mk.Name)) && !v.spentOutsideIn(mk.Name, windowed) && v.showsStaticTo(mk, windowed)
+	return ((v.test != "" && !windowed) || !v.spentIn(mk.Name)) && !v.spentOutsideIn(mk.Name, windowed) && v.showsStaticTo(mk, windowed)
 }
 
 // inBackgroundPool reports whether mk, consumed in an open test, is one of
@@ -10500,7 +10486,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	if target != nil {
 		checkView = target
 	}
-	if !checkView.showsTo(mk, windowed) && !(!windowed && m.bootStagedVisible(v, mk)) {
+	if !checkView.showsTo(mk, windowed) && (windowed || !m.bootStagedVisible(v, mk)) {
 		// Unconsumed carry-over mocks (models.RegisterCarryOver, e.g. delayed
 		// Pulsar SEND follow-ups) filed when an earlier exact test closed stay
 		// consumable once across later tests and gaps while held in m.carry.
@@ -11212,7 +11198,7 @@ func (c viewCursor) MockCursorIndex(key string, n int) int {
 func (c viewCursor) AdvanceMockCursor(key string, servedIdx, n int) {
 	c.m.advanceCursorAt(cursorSlotIn(c.v, key), servedIdx, n)
 	if c.v != nil && c.v.atAppStart {
-		c.m.advanceCursorAt(windowsCursor{m: c.m, v: c.v}.slot(key), servedIdx, n)
+		c.m.advanceCursorAt(windowsCursor(c).slot(key), servedIdx, n)
 	}
 }
 

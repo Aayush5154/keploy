@@ -231,7 +231,10 @@ func TestExactServing_CuratedWritesAndDeliveriesFailClosedOneShot(t *testing.T) 
 	// Window 1: readOnlyGET repeats; writes and deliveries answer once and
 	// refuse a second equal consume in the same test.
 	mm.ServeExactTest("test-1", []*models.Mock{own1})
-	if !mm.DeleteFilteredMock(*readOnlyGET) || !mm.DeleteFilteredMock(*readOnlyGET) {
+	if !mm.DeleteFilteredMock(*readOnlyGET) {
+		t.Fatal("test-1: expected read-only curated GET first call to succeed")
+	}
+	if !mm.DeleteFilteredMock(*readOnlyGET) {
 		t.Fatal("test-1: expected read-only curated GET to repeat within test")
 	}
 	for _, mk := range unsafeMocks {

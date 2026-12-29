@@ -1027,8 +1027,9 @@ func TestHTTPOutsidePause_TwoSetsSameMockNamesResetOnRestage(t *testing.T) {
 
 	runSet := func(setNum int, tag string, idBase int, restage bool) {
 		t.Helper()
-		tMocks, pMocks := set1Test, set1Pool
+		tMocks := set1Test
 		if restage {
+			var pMocks []*models.Mock
 			tMocks, pMocks = makeSet(tag, idBase)
 			mm.ResetForReplaySession()
 			mm.ArmSetFence()

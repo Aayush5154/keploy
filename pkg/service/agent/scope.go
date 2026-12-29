@@ -654,6 +654,16 @@ func (a *Agent) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (i
 	return n, timedOut, true
 }
 
+// WakeProxyIdleWaits wakes active idle dependency-time waits on the proxy
+// whose remaining delay falls within delta right before a monotonic clock jump.
+func (a *Agent) WakeProxyIdleWaits(delta time.Duration) int {
+	w, ok := a.Proxy.(coreAgent.ProxyIdleJumpWaker)
+	if !ok {
+		return 0
+	}
+	return w.WakeIdleWaitsForJump(delta)
+}
+
 type scopeMeta struct {
 	dir     string
 	suite   bool

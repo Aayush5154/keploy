@@ -233,14 +233,14 @@ func TestRequestPlaceMatcher_BlankedDroppedAndLegacyInDoubt(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy v3.13.23 without Noise disables per-place indexing but still rejects clear customer mismatch", func(t *testing.T) {
+	t.Run("legacy v3.13.23 with complete named keployPIIFields allows per-place indexing and rejects clear customer mismatch", func(t *testing.T) {
 		m := mkPlaceTestMock("legacy-1", map[string]string{
 			PIIMetadataKey:       "v1:legacy",
 			PIIFieldsMetadataKey: "email: mysql.email",
 		}, nil, nil, "cust-1", "masked@example.invalid")
 		rpm := NewRequestPlaceMatcher(m)
-		if rpm.AllowsPerPlaceIndexing() {
-			t.Fatal("legacy unnoised recording must return AllowsPerPlaceIndexing=false")
+		if !rpm.AllowsPerPlaceIndexing() {
+			t.Fatal("complete non-truncated named keployPIIFields must allow per-place indexing")
 		}
 		s := rpm.ComparePlaces([]RequestPlace{
 			{Path: "customer", Recorded: "cust-1", Live: "cust-2"},
@@ -1079,7 +1079,7 @@ func TestRequestPlaceMatcher_RemaskOnlyOnMaskedAndAfterDetector(t *testing.T) {
 }
 
 func TestRequestPlaceMatcher_AllowsPerPlaceIndexing_LegacyMixedAndTruncated(t *testing.T) {
-	t.Run("v3_13_23_mixed_secret_noise_and_unnoised_pii_field", func(t *testing.T) {
+	t.Run("v3_13_23_mixed_secret_noise_and_named_pii_field", func(t *testing.T) {
 		m := mkPlaceTestMock(
 			"mixed-legacy-1",
 			map[string]string{
@@ -1093,8 +1093,14 @@ func TestRequestPlaceMatcher_AllowsPerPlaceIndexing_LegacyMixedAndTruncated(t *t
 			"zqxkw@example.com",
 		)
 		rpm := NewRequestPlaceMatcher(m)
-		if rpm.AllowsPerPlaceIndexing() {
-			t.Fatal("v3.13.23 mixed recording (secret Noise + unnoised PII email) must return AllowsPerPlaceIndexing=false")
+		if !rpm.AllowsPerPlaceIndexing() {
+			t.Fatal("complete named keployPIIFields with redaction Noise must allow per-place indexing")
+		}
+		if rpm.IsPlaceMasked("customer", "cust-1") {
+			t.Fatal("clear customer must stay unmasked")
+		}
+		if !rpm.IsPlaceMasked("email", "zqxkw@example.com") {
+			t.Fatal("named email must be marked masked")
 		}
 	})
 
@@ -1177,19 +1183,22 @@ func TestRequestPlaceMatcher_AllowsPerPlaceIndexing_LegacyMixedAndTruncated(t *t
 		}
 	})
 
-	t.Run("ambiguous_kinds_without_key_fail_closed_even_without_redaction_stamp", func(t *testing.T) {
-		failClosed := []struct {
+	t.Run("complete_named_kinds_without_key_allow_per_place_indexing", func(t *testing.T) {
+		namedCases := []struct {
 			name   string
 			fields string
 			noise  []string
+			maskK  string
 		}{
-			{"custom_secret_noise", "custom: postgresv3.merchant_name", []string{`^redacted-api-key$`}},
-			{"bank_account_secret_noise", "bank_account: mysql.acct", []string{`^redacted-api-key$`}},
-			{"phone_digits_noise", "phone: mysql.phone", []string{`^1234567890$`}},
-			{"name_secret_noise", "name: mysql.full_name", []string{`^redacted-api-key$`}},
-			{"ip_dot_non_ip_noise", "ip: mysql.client_ip", []string{`^not-an-ip\.token$`}},
+			{"custom_secret_noise", "custom: postgresv3.merchant_name", []string{`^redacted-api-key$`}, "merchant_name"},
+			{"bank_account_secret_noise", "bank_account: mysql.acct", []string{`^redacted-api-key$`}, "acct"},
+			{"phone_digits_noise", "phone: mysql.phone", []string{`^1234567890$`}, "phone"},
+			{"name_secret_noise", "name: mysql.full_name", []string{`^redacted-api-key$`}, "full_name"},
+			{"ip_dot_non_ip_noise", "ip: mysql.client_ip", []string{`^not-an-ip\.token$`}, "client_ip"},
+			{"valid_ipv4", "ip: mysql.client_ip", []string{`^192\.0\.2\.1$`}, "client_ip"},
+			{"valid_uuid", "uuid: mysql.token_id", []string{`^11111111-2222-4333-8444-555555555555$`}, "token_id"},
 		}
-		for _, tc := range failClosed {
+		for _, tc := range namedCases {
 			m := mkPlaceTestMock(
 				tc.name,
 				map[string]string{
@@ -1201,34 +1210,15 @@ func TestRequestPlaceMatcher_AllowsPerPlaceIndexing_LegacyMixedAndTruncated(t *t
 				"cust-1",
 				"val",
 			)
-			if NewRequestPlaceMatcher(m).AllowsPerPlaceIndexing() {
-				t.Fatalf("%s (%q with %v) must fail closed (AllowsPerPlaceIndexing=false)", tc.name, tc.fields, tc.noise)
+			rpm := NewRequestPlaceMatcher(m)
+			if !rpm.AllowsPerPlaceIndexing() {
+				t.Fatalf("%s (%q with %v) must allow per-place indexing", tc.name, tc.fields, tc.noise)
 			}
-		}
-
-		// Strictly validated IP and UUID literals without keployPIINoise still allow indexing.
-		validCases := []struct {
-			name   string
-			fields string
-			noise  []string
-		}{
-			{"valid_ipv4", "ip: mysql.client_ip", []string{`^192\.0\.2\.1$`}},
-			{"valid_uuid", "uuid: mysql.token_id", []string{`^11111111-2222-4333-8444-555555555555$`}},
-		}
-		for _, tc := range validCases {
-			m := mkPlaceTestMock(
-				tc.name,
-				map[string]string{
-					PIIMetadataKey:       "v1:deadbeef",
-					PIIFieldsMetadataKey: tc.fields,
-				},
-				tc.noise,
-				nil,
-				"cust-1",
-				"val",
-			)
-			if !NewRequestPlaceMatcher(m).AllowsPerPlaceIndexing() {
-				t.Fatalf("%s (%q with %v) should allow per-place indexing", tc.name, tc.fields, tc.noise)
+			if rpm.IsPlaceMasked("customer_id", "cust-1") {
+				t.Fatalf("%s: clear customer_id must stay unmasked", tc.name)
+			}
+			if !rpm.IsPlaceMasked(tc.maskK, "val") {
+				t.Fatalf("%s: named field %q must be marked masked", tc.name, tc.maskK)
 			}
 		}
 	})
@@ -1869,8 +1859,8 @@ func TestRequestPlaceMatcher_CompoundBoundaries_GapSeparators_EmptyJSON_AndHygie
 			"zqxk@wmbp.com",
 		)
 		rpm := NewRequestPlaceMatcher(m)
-		if rpm.AllowsPerPlaceIndexing() {
-			t.Fatal("v3.13.23 positional recording without Noise must fail closed on AllowsPerPlaceIndexing")
+		if !rpm.AllowsPerPlaceIndexing() {
+			t.Fatal("complete named keployPIIFields must allow per-place indexing")
 		}
 		sumOwn := rpm.ComparePlaces([]RequestPlace{
 			{Path: "bind.0", Recorded: "cust-1", Live: "cust-1"},
@@ -2141,4 +2131,231 @@ func TestDecideMaskedRequestCandidates_SixRowContractAndStartup3000(t *testing.T
 				servedOwn, refused, ownTotal, totalCallers-ownTotal)
 		}
 	})
+}
+
+func TestRequestPlaceMatcher_AllowsPerPlaceIndexing_NamedPlacesAndAnswerOnly(t *testing.T) {
+	allowCases := []struct {
+		name   string
+		meta   map[string]string
+		noise  []string
+		clearK string
+		maskK  string
+	}{
+		{
+			name: "answer_only_no_key_no_noise",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: response.email",
+			},
+			noise:  nil,
+			clearK: "customer_id",
+			maskK:  "email",
+		},
+		{
+			name: "answer_only_protocol_prefixed_no_key_no_noise",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: mongo.response.body.email, phone: grpcresp.phone",
+			},
+			noise:  nil,
+			clearK: "customer_id",
+			maskK:  "email",
+		},
+		{
+			name: "complete_named_place_without_key_or_noise",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: mongo.email",
+			},
+			noise:  nil,
+			clearK: "customer_id",
+			maskK:  "email",
+		},
+		{
+			name: "complete_named_multi_kinds_without_key",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "phone: sqs.phone, name: sqs.full_name, custom: sqs.merchant_name, bank_account: sqs.acct",
+			},
+			noise:  []string{`^redacted-val$`},
+			clearK: "customer_id",
+			maskK:  "phone",
+		},
+		{
+			name: "complete_named_place_with_redaction_and_noise",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:legacy",
+				PIIFieldsMetadataKey: "email: mysql.email",
+				RedactionMetadataKey: "v1",
+			},
+			noise:  []string{`^resp-secret-tok-999$`},
+			clearK: "customer_id",
+			maskK:  "email",
+		},
+		{
+			name: "uncompared_auth_header_only_without_key",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "token: request.header.authorization",
+			},
+			noise:  nil,
+			clearK: "customer_id",
+			maskK:  "header.authorization",
+		},
+	}
+
+	for _, tc := range allowCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			m := mkPlaceTestMock("allow-"+tc.name, tc.meta, tc.noise, nil, "cust-1001", "zqxkw@example.com")
+			rpm := NewRequestPlaceMatcher(m)
+			if !rpm.AllowsPerPlaceIndexing() {
+				t.Fatalf("%s: expected AllowsPerPlaceIndexing()=true (meta=%v noise=%v)", tc.name, tc.meta, tc.noise)
+			}
+			if rpm.IsPlaceMasked(tc.clearK, "cust-1001") {
+				t.Fatalf("%s: clear sibling %q must stay unmasked for O(1) indexing", tc.name, tc.clearK)
+			}
+			if !rpm.IsPlaceMasked(tc.maskK, "zqxkw@example.com") {
+				t.Fatalf("%s: named place %q must be marked masked", tc.name, tc.maskK)
+			}
+		})
+	}
+
+	refuseCases := []struct {
+		name         string
+		meta         map[string]string
+		noise        []string
+		reqBodyNoise map[string][]string
+	}{
+		{
+			name: "truncated_and_more",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: mongo.email, and more",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "response_only_plus_and_more_is_truncated",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: response.email, and more",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "front_ellipsis_ascii",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: ...deep.email",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "front_ellipsis_unicode",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: \u2026deep.email",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "generic_a_field",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: a field",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "unreadable_wildcard",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: body.*",
+			},
+		},
+		{
+			name: "unreadable_positional_only",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: [0]",
+			},
+		},
+		{
+			name: "unreadable_comma_only_with_noise",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: ", ,",
+			},
+			noise: []string{`^zqxkw@example\.com$`},
+		},
+		{
+			name: "unreadable_empty_path",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: ",
+			},
+		},
+		{
+			name: "unreadable_unknown",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: unknown",
+			},
+		},
+		{
+			name: "unreadable_whitespace_in_path",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: some field name",
+			},
+		},
+		{
+			name: "unnoised_redaction_with_named_pii",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: mongo.email",
+				RedactionMetadataKey: "v1",
+			},
+			noise: nil,
+		},
+		{
+			name: "unnoised_redaction_only",
+			meta: map[string]string{
+				RedactionMetadataKey: "v1",
+			},
+			noise: nil,
+		},
+		{
+			name: "blanked_stamp",
+			meta: map[string]string{
+				PIIMetadataKey:       PIIBlankedStamp,
+				PIIFieldsMetadataKey: "email: mongo.email",
+			},
+		},
+		{
+			name: "dropped_request_part",
+			meta: map[string]string{
+				PIIMetadataKey:         "v1:deadbeef",
+				PIIFieldsMetadataKey:   "email: mongo.email",
+				piiUnmaskedMetadataKey: "body-unreadable-dropped",
+			},
+		},
+		{
+			name: "req_body_noise_present",
+			meta: map[string]string{
+				PIIMetadataKey:       "v1:deadbeef",
+				PIIFieldsMetadataKey: "email: mongo.email",
+			},
+			reqBodyNoise: map[string][]string{"body.email": {}},
+		},
+	}
+
+	for _, tc := range refuseCases {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			m := mkPlaceTestMock("refuse-"+tc.name, tc.meta, tc.noise, tc.reqBodyNoise, "cust-1001", "zqxkw@example.com")
+			if NewRequestPlaceMatcher(m).AllowsPerPlaceIndexing() {
+				t.Fatalf("%s: expected AllowsPerPlaceIndexing()=false (meta=%v noise=%v)", tc.name, tc.meta, tc.noise)
+			}
+		})
+	}
 }

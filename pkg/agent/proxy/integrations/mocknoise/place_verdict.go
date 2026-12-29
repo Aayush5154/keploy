@@ -3,7 +3,6 @@ package mocknoise
 import (
 	"bytes"
 	"encoding/json"
-	"net"
 	"regexp"
 	"regexp/syntax"
 	"sort"
@@ -252,6 +251,7 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 	}
 
 	md := m.Spec.Metadata
+	piiResponseOnly := false
 	if len(md) > 0 {
 		if hasDroppedRequestUnmasked(md[piiUnmaskedMetadataKey]) {
 			rpm.wholeReqUnclear = true
@@ -261,7 +261,7 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 			rpm.wholeReqReason = "blanked"
 		}
 		rpm.hasPIINoiseProof = strings.TrimSpace(md[PIINoiseMetadataKey]) != ""
-		rpm.piiFields, rpm.piiTruncated = parsePlacePIIFields(md[PIIFieldsMetadataKey])
+		rpm.piiFields, rpm.piiTruncated, piiResponseOnly = parsePlacePIIFields(md[PIIFieldsMetadataKey])
 		rpm.hasRedaction = hasRedactionStamp(md)
 	}
 
@@ -313,17 +313,18 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 		}
 	}
 
-	// Per-place indexing (allowing both positional value-based indexers and
-	// named-field indexers to mark ONLY masked slots unsafe while keeping clear
+	// Per-place indexing (marking ONLY masked slots unsafe while keeping clear
 	// sibling IDs O(1)-indexed) is safe when:
 	//   - the recording carries no mask metadata at all (plain or bare stamp), OR
 	//   - the request is neither blanked nor dropped, has no ReqBodyNoise, AND:
 	//     * keployPIINoise proof is present (every PII-masked value is in
 	//       Mock.Noise) with no unnoised keployRedaction, OR
-	//     * keployPIIFields is not truncated ("and more", ellipsis, "a field")
-	//       and Mock.Noise gives 1-to-1 unambiguous kind-compatible literal
-	//       coverage for every keployPIIFields entry (and leaves room for
-	//       keployRedaction when present).
+	//     * without keployPIINoise, there is no unnoised keployRedaction AND:
+	//       - either no PII mask is present (Noise/redaction-only with Mock.Noise), OR
+	//       - keployPIIFields is a complete, non-truncated, readable list of named
+	//         places (or strictly answer-side / uncompared-header places).
+	// Truncated ("and more", "...", "\u2026", "a field") or unreadable
+	// keployPIIFields without keployPIINoise still fail closed (false).
 	if !rpm.hasAnyMaskMeta {
 		rpm.allowPerPlaceIdx = true
 	} else if !rpm.wholeReqUnclear && !rpm.hasReqBodyNoise {
@@ -331,8 +332,10 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 			if !rpm.hasRedaction || rpm.hasNonEmptyNoise {
 				rpm.allowPerPlaceIdx = true
 			}
-		} else if rpm.hasNonEmptyNoise && !rpm.piiTruncated {
-			if !hasPIIMasked || piiEntriesCoveredByNoisePatterns(rpm.piiFields, nonEmptyNoise, rpm.hasRedaction) {
+		} else if !rpm.hasRedaction || rpm.hasNonEmptyNoise {
+			if !hasPIIMasked && !rpm.piiTruncated {
+				rpm.allowPerPlaceIdx = rpm.hasNonEmptyNoise
+			} else if !rpm.piiTruncated && (len(rpm.piiFields) > 0 || piiResponseOnly) {
 				rpm.allowPerPlaceIdx = true
 			}
 		}
@@ -393,14 +396,16 @@ func (rpm *RequestPlaceMatcher) IsWholeRequestUnclear() bool {
 	return rpm != nil && rpm.wholeReqUnclear
 }
 
-// AllowsPerPlaceIndexing reports whether positional and named-field index
-// builders (ShapeBucketIndex, BodyKeyIndex, repeat-UUID write guards) may
-// safely classify individual places via IsPlaceMasked and keep clear sibling
-// places O(1)-indexed. When false (blanked, dropped, ReqBodyNoise, truncated
-// keployPIIFields without keployPIINoise, or legacy v3.13.23 unnoised/mixed
-// recordings), positional index builders must fail closed for the recording
-// and let the shared batched pass evaluate places; named-field EvalPlace still
-// limits doubt strictly to places named in keployPIIFields.
+// AllowsPerPlaceIndexing reports whether index builders (ShapeBucketIndex,
+// BodyKeyIndex, repeat-UUID write guards) may safely classify individual
+// places via IsPlaceMasked and keep clear sibling places O(1)-indexed.
+// Returns true for plain/bare-stamp recordings, recordings with keployPIINoise
+// proof (without unnoised keployRedaction), and recordings without
+// keployPIINoise that carry a complete, non-truncated, readable list of named
+// places in keployPIIFields or a mask strictly in the answer (without unnoised
+// keployRedaction). Returns false (fail closed) for blanked/dropped requests,
+// ReqBodyNoise, unnoised keployRedaction, or truncated/unreadable
+// keployPIIFields without keployPIINoise.
 func (rpm *RequestPlaceMatcher) AllowsPerPlaceIndexing() bool {
 	return rpm != nil && rpm.allowPerPlaceIdx
 }
@@ -1160,21 +1165,71 @@ func (rpm *RequestPlaceMatcher) CompareCommandArgsWithJudge(cmdPrefix string, re
 // parsePlacePIIFields parses Spec.Metadata[keployPIIFields] into normalized
 // side-agnostic field entries and reports whether any entry was truncated or
 // dropped ("and more", ellipsis, empty path, or generic "a field").
-func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
+func stripSingleProtocolPrefix(lp string) string {
+	for _, prefix := range []string{
+		"mongo.", "mysql.", "postgres.", "postgresv3.",
+		"http.", "http2.", "grpc.", "redis.", "kafka.",
+		"pulsar.", "sqs.", "generic.", "memcached.", "couchbase.",
+		"aerospike.", "zk.", "zookeeper.",
+	} {
+		if strings.HasPrefix(lp, prefix) {
+			return strings.TrimPrefix(lp, prefix)
+		}
+	}
+	return lp
+}
+
+func isResponseOrUncomparedPlacePath(rawPath string) bool {
+	lp := stripSingleProtocolPrefix(strings.ToLower(strings.TrimSpace(rawPath)))
+	if lp == "" {
+		return false
+	}
+	if lp == "response" || lp == "resp" || lp == "httpresp" || lp == "http_resp" || lp == "http2resp" || lp == "http2_resp" || lp == "grpcresp" || lp == "grpc_resp" ||
+		hasAnyPrefix(lp, "response.", "resp.", "httpresp.", "http_resp.", "http2resp.", "http2_resp.", "grpcresp.", "grpc_resp.") {
+		return true
+	}
+	if hdr, isHdr := extractRequestHeaderFieldName(lp); isHdr {
+		return hdr != "" && !isComparedRequestHeader(hdr)
+	}
+	return false
+}
+
+func hasReadablePlaceFieldName(leaf string) bool {
+	if leaf == "" {
+		return false
+	}
+	if strings.EqualFold(leaf, "a field") || strings.EqualFold(leaf, "unknown") ||
+		strings.EqualFold(leaf, "other") || strings.EqualFold(leaf, "redacted") {
+		return false
+	}
+	for i := 0; i < len(leaf); i++ {
+		c := leaf[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func parsePlacePIIFields(raw string) ([]placePIIEntry, bool, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return nil, false
+		return nil, false, false
 	}
 	parts := strings.Split(raw, ",")
 	out := make([]placePIIEntry, 0, len(parts))
 	truncated := false
+	allRespOrUncompared := true
+	count := 0
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
+		count++
 		if strings.EqualFold(p, "and more") {
 			truncated = true
+			allRespOrUncompared = false
 			continue
 		}
 		kind := "pii"
@@ -1183,22 +1238,36 @@ func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
 			kind = strings.TrimSpace(k)
 			path = strings.TrimSpace(rest)
 		}
-		if path == "" || path == "a field" || strings.Contains(path, "...") || strings.Contains(path, "\u2026") {
+		if !isResponseOrUncomparedPlacePath(path) {
+			allRespOrUncompared = false
+		}
+		if path == "" ||
+			strings.EqualFold(path, "a field") ||
+			strings.EqualFold(path, "unknown") ||
+			strings.EqualFold(path, "other") ||
+			strings.EqualFold(path, "redacted") ||
+			strings.Contains(path, "...") ||
+			strings.Contains(path, "\u2026") ||
+			strings.ContainsAny(path, "*?<> \t\r\n") {
 			truncated = true
 			continue
 		}
 		norm := normalizePlaceFieldPath(path)
-		if norm == "" {
+		leaf := lastPathSegment(norm)
+		if norm == "" || !hasReadablePlaceFieldName(leaf) {
 			truncated = true
 			continue
 		}
 		out = append(out, placePIIEntry{
 			kind: strings.ToLower(kind),
 			path: norm,
-			leaf: lastPathSegment(norm),
+			leaf: leaf,
 		})
 	}
-	return out, truncated
+	if count == 0 {
+		return nil, true, false
+	}
+	return out, truncated, allRespOrUncompared && !truncated
 }
 
 // normalizePlaceFieldPath strips side (request/response) and protocol envelope
@@ -1559,109 +1628,6 @@ func indexClearSegment(haystack, needle string, fold bool) int {
 		}
 	}
 	return -1
-}
-
-// piiEntriesCoveredByNoisePatterns reports whether every parsed keployPIIFields
-// entry can be paired 1-to-1 with a distinct kind-compatible non-empty
-// Mock.Noise pattern (and leaves room for at least one secret-redaction pattern
-// when keployRedaction is also set).
-func piiEntriesCoveredByNoisePatterns(entries []placePIIEntry, patterns []string, hasRedaction bool) bool {
-	if len(entries) == 0 {
-		return !hasRedaction || len(patterns) > 0
-	}
-	if len(patterns) < len(entries) {
-		return false
-	}
-	if hasRedaction && len(patterns) <= len(entries) {
-		return false
-	}
-	type patInfo struct {
-		raw   string
-		lit   string
-		isLit bool
-	}
-	infos := make([]patInfo, len(patterns))
-	for i, pat := range patterns {
-		lit, isLit := extractAnchoredLiteral(pat)
-		infos[i] = patInfo{raw: pat, lit: lit, isLit: isLit}
-	}
-	// Maximum bipartite matching (Kuhn's algorithm): entries <= 50.
-	matchPat := make([]int, len(infos))
-	for i := range matchPat {
-		matchPat[i] = -1
-	}
-	var dfs func(ei int, visited []bool) bool
-	dfs = func(ei int, visited []bool) bool {
-		kind := entries[ei].kind
-		for pi := range infos {
-			if visited[pi] {
-				continue
-			}
-			if !noisePatternCompatibleWithPIIKind(kind, infos[pi].raw, infos[pi].lit, infos[pi].isLit) {
-				continue
-			}
-			visited[pi] = true
-			if matchPat[pi] < 0 || dfs(matchPat[pi], visited) {
-				matchPat[pi] = ei
-				return true
-			}
-		}
-		return false
-	}
-	for ei := range entries {
-		visited := make([]bool, len(infos))
-		if !dfs(ei, visited) {
-			return false
-		}
-	}
-	return true
-}
-
-func noisePatternCompatibleWithPIIKind(kind, _, lit string, isLit bool) bool {
-	if !isLit || strings.TrimSpace(lit) == "" {
-		return false
-	}
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "email", "e-mail":
-		if strings.ContainsAny(lit, " \t\r\n") {
-			return false
-		}
-		at := strings.IndexByte(lit, '@')
-		return at > 0 && at < len(lit)-1 && strings.ContainsRune(lit[at+1:], '.')
-	case "ip", "ipv4", "ipv6":
-		if net.ParseIP(lit) != nil {
-			return true
-		}
-		_, _, err := net.ParseCIDR(lit)
-		return err == nil
-	case "uuid":
-		return isStrictUUIDLiteral(lit)
-	default:
-		// Without keployPIINoise, free-form or digit/word kinds (custom,
-		// bank_account, passport, phone, ssn, card, pan, name, password, etc.)
-		// cannot be unambiguously distinguished from a secret-only Mock.Noise
-		// entry; fail closed so positional indexers use the shared pass.
-		return false
-	}
-}
-
-func isStrictUUIDLiteral(s string) bool {
-	if len(s) != 36 {
-		return false
-	}
-	for i := 0; i < 36; i++ {
-		c := s[i]
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			if c != '-' {
-				return false
-			}
-			continue
-		}
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return false
-		}
-	}
-	return true
 }
 
 func looksLikeJSONContainer(s string) bool {

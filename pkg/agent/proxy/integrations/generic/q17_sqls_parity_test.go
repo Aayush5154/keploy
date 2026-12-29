@@ -148,7 +148,7 @@ type q17SQLSFixture struct {
 	pollCust     string
 	onewLine1    string
 	onewLine2    string
-	tOwn         []*models.Mock
+	tOwnByTest   [][]*models.Mock
 	pool         []*models.Mock
 	poolNames    []string
 	allNames     []string
@@ -194,14 +194,45 @@ func q17BuildSQLSFixture(extraOpenJSONRecs int) *q17SQLSFixture {
 		seq++
 	}
 
-	// Test-owned mocks for tests 1, 2, 3 (including a background-health SQL read owned by test 2).
+	// Test-owned mocks for tests 1, 2, 3.
+	// Tests 2 and 3 also own their own scalar and OPENJSON read recordings
+	// (INBOX 04:52 #1-#2: brand-new live customer UUID not in the outside pool
+	// while the open test owns its own recording of that shape).
+	fx.tOwnByTest = make([][]*models.Mock, 3)
 	for ti := 1; ti <= 3; ti++ {
 		nm := fmt.Sprintf("q17-own-t%d", ti)
 		req := q17BuildSQLSBgHealthReadRPC(fmt.Sprintf("test-shard-%d", ti), "pod-rec-01")
 		resp := q17BuildTDSTaggedRowResp(uint16(10+ti), fmt.Sprintf("OWN-T%d", ti))
 		tm := mkFinalReviewBinMock(nm, req, resp, recTS.Add(testStarts[ti-1]+2*time.Second), models.LifetimePerTest)
-		fx.tOwn = append(fx.tOwn, tm)
+		fx.tOwnByTest[ti-1] = append(fx.tOwnByTest[ti-1], tm)
 		fx.allNames = append(fx.allNames, nm)
+
+		if ti >= 2 {
+			nmScalar := fmt.Sprintf("q17-own-scalar-t%d", ti)
+			reqScalar := q17BuildSQLSScalarReadRPC(
+				r29MakeUUID("39000001", ti),
+				r29MakeUUID("69000001", ti),
+				"pod-rec-01",
+				recDay,
+			)
+			respScalar := q17BuildTDSTaggedRowResp(uint16(110+ti), fmt.Sprintf("OWN-SCALAR-T%d", ti))
+			tmScalar := mkFinalReviewBinMock(nmScalar, reqScalar, respScalar, recTS.Add(testStarts[ti-1]+3*time.Second), models.LifetimePerTest)
+			fx.tOwnByTest[ti-1] = append(fx.tOwnByTest[ti-1], tmScalar)
+			fx.allNames = append(fx.allNames, nmScalar)
+
+			nmOJ := fmt.Sprintf("q17-own-openjson-t%d", ti)
+			reqOJ := q17BuildSQLSOpenJSONReadRPC(
+				ti == 3,
+				r29MakeUUID("69000002", ti),
+				r29MakeUUID("39000002", ti),
+				"pod-rec-01",
+				recDay,
+			)
+			respOJ := q17BuildTDSTaggedRowResp(uint16(120+ti), fmt.Sprintf("OWN-OPENJSON-T%d", ti))
+			tmOJ := mkFinalReviewBinMock(nmOJ, reqOJ, respOJ, recTS.Add(testStarts[ti-1]+4*time.Second), models.LifetimePerTest)
+			fx.tOwnByTest[ti-1] = append(fx.tOwnByTest[ti-1], tmOJ)
+			fx.allNames = append(fx.allNames, nmOJ)
+		}
 	}
 
 	// Door 8: Login / handshake / background heartbeat / ld_bg reads.
@@ -345,10 +376,15 @@ func q17CloneMocks(src []*models.Mock) []*models.Mock {
 	return out
 }
 
-func q17NewMockManager(t *testing.T, fx *q17SQLSFixture, liveNow time.Time) (*proxy.MockManager, []*models.Mock, []*models.Mock) {
+func q17NewMockManager(t *testing.T, fx *q17SQLSFixture, liveNow time.Time) (*proxy.MockManager, [][]*models.Mock, []*models.Mock) {
 	t.Helper()
 	logger := zap.NewNop()
-	tOwn := q17CloneMocks(fx.tOwn)
+	tOwnByTest := make([][]*models.Mock, len(fx.tOwnByTest))
+	var allOwn []*models.Mock
+	for i, grp := range fx.tOwnByTest {
+		tOwnByTest[i] = q17CloneMocks(grp)
+		allOwn = append(allOwn, tOwnByTest[i]...)
+	}
 	pool := q17CloneMocks(fx.pool)
 
 	mm := proxy.NewMockManager(nil, nil, logger)
@@ -356,10 +392,10 @@ func q17NewMockManager(t *testing.T, fx *q17SQLSFixture, liveNow time.Time) (*pr
 	mm.SetExactMatching(true)
 	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 	seedGenericPauseSchedule(mm, fx.recTS, fx.testStarts, fx.testDur)
-	seedRecordedAllForTest(mm, append(append([]*models.Mock(nil), tOwn...), pool...))
-	mm.SetMocksWithWindow(tOwn, pool, models.BaseTime, fx.recTS.Add(2*time.Hour))
+	seedRecordedAllForTest(mm, append(append([]*models.Mock(nil), allOwn...), pool...))
+	mm.SetMocksWithWindow(allOwn, pool, models.BaseTime, fx.recTS.Add(2*time.Hour))
 	mm.ServeExactPool("before-test-1", fx.poolNames)
-	return mm, tOwn, pool
+	return mm, tOwnByTest, pool
 }
 
 type q17ToggleMode struct {
@@ -368,7 +404,8 @@ type q17ToggleMode struct {
 }
 
 // TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity verifies INBOX 04:33 #2
-// (Q17 all-doors seeded random ON-vs-OFF parity) for SQL Server across:
+// and INBOX 04:52 #1-#2 (Q17 all-doors seeded random ON-vs-OFF parity) for
+// SQL Server across:
 //   - Both pool sizes (>64 and >256 recordings)
 //   - Both ON-vs-OFF granularities (BodyKeyIndex only, and all fast paths)
 //   - Both states (between tests / gap AND with a test open, across 3 tests)
@@ -377,7 +414,9 @@ type q17ToggleMode struct {
 //     new pod/host name, app-made key, moved date, masked read & write peers
 //     (20 unmasked + 1 masked), plain INSERT writes, OUTPUT INSERTED list
 //     writes (onew + neww + never-recorded customer), never-recorded customer
-//     reads, and background/login/handshake (Prelogin, Login7, SELECT 1, ld_bg).
+//     reads, new customer/account id when the open test has its OWN recording
+//     of that shape (served once each, then refused on subsequent calls), and
+//     background/login/handshake (Prelogin, Login7, SELECT 1, ld_bg).
 //
 // Asserts exact parity on answer (ok/err), exact recording served (unique
 // tagged response bytes), and exact consumed/used state (MockSpent,
@@ -447,6 +486,8 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 					answeredCalls   int
 					refusedCalls    int
 					allowed31323Ref int
+					ownShapeServed  int
+					ownShapeRefused int
 					doorHits        = make(map[string]int)
 				)
 
@@ -458,37 +499,42 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 					mmOff, tOwnOff, _ := q17NewMockManager(t, fx, liveNow)
 
 					// Enter true between-tests gap (after test-1) after app-start login handshake.
-					mmOn.ServeExactTest("test-1", []*models.Mock{tOwnOn[0]})
-					mmOff.ServeExactTest("test-1", []*models.Mock{tOwnOff[0]})
+					mmOn.ServeExactTest("test-1", tOwnOn[0])
+					mmOff.ServeExactTest("test-1", tOwnOff[0])
 					mmOn.ServeExactPool("after-test-1", fx.poolNames)
 					mmOff.ServeExactPool("after-test-1", fx.poolNames)
 
 					// State machine across tests 2, 3 and pauses (gap and open interleaved).
 					stateName := "gap-after-test-1"
 					isOpen := false
+					var curOpenOwnOn []*models.Mock
 					pollStep := 0
 
-					const stepsPerSeed = 84
+					const stepsPerSeed = 104
 					for step := 0; step < stepsPerSeed; step++ {
 						switch step {
-						case 14:
+						case 18:
 							stateName = "open-test-2"
 							isOpen = true
-							mmOn.ServeExactTest("test-2", []*models.Mock{tOwnOn[1]})
-							mmOff.ServeExactTest("test-2", []*models.Mock{tOwnOff[1]})
-						case 32:
+							curOpenOwnOn = tOwnOn[1]
+							mmOn.ServeExactTest("test-2", tOwnOn[1])
+							mmOff.ServeExactTest("test-2", tOwnOff[1])
+						case 42:
 							stateName = "gap-after-test-2"
 							isOpen = false
+							curOpenOwnOn = nil
 							mmOn.ServeExactPool("after-test-2", fx.poolNames)
 							mmOff.ServeExactPool("after-test-2", fx.poolNames)
-						case 50:
+						case 60:
 							stateName = "open-test-3"
 							isOpen = true
-							mmOn.ServeExactTest("test-3", []*models.Mock{tOwnOn[2]})
-							mmOff.ServeExactTest("test-3", []*models.Mock{tOwnOff[2]})
-						case 68:
+							curOpenOwnOn = tOwnOn[2]
+							mmOn.ServeExactTest("test-3", tOwnOn[2])
+							mmOff.ServeExactTest("test-3", tOwnOff[2])
+						case 86:
 							stateName = "gap-after-test-3"
 							isOpen = false
+							curOpenOwnOn = nil
 							mmOn.ServeExactPool("after-test-3", fx.poolNames)
 							mmOff.ServeExactPool("after-test-3", fx.poolNames)
 						}
@@ -510,120 +556,248 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 						}
 
 						var (
-							door       string
-							req        []byte
-							allow31323 string
+							door          string
+							req           []byte
+							allow31323    string
+							wantRespTag   string
+							wantSpentMock string
+							wantRefuse    bool
 						)
 
-						// Deterministic coverage of every required door and edge case
-						// in BOTH gap and open states, followed by seeded random mix.
-						choice := rng.Intn(14)
-						if step < 14 {
-							choice = step
-						} else if step >= 14 && step < 28 {
-							choice = step - 14
-						} else if step >= 32 && step < 46 {
-							choice = step - 32
-						}
-
-						switch choice {
-						case 0:
-							// Scalar read: recorded customer (any pause) with fresh request_id + moved date/pod.
-							door = "read_scalar_recorded"
-							cust := fx.scalarCusts[rng.Intn(len(fx.scalarCusts))]
-							req = q17BuildSQLSScalarReadRPC(cust, r29MakeUUID("91000001", callSeq), pod, day)
-						case 1:
-							// OPENJSON read with singular request_id, recorded customer across pauses.
-							door = "read_openjson_request_id"
-							cust := fx.openJSONCust[rng.Intn(len(fx.openJSONCust))]
-							req = q17BuildSQLSOpenJSONReadRPC(false, r29MakeUUID("92000001", callSeq), cust, pod, day)
-						case 2:
-							// OPENJSON read with plural request_ids:[...], recorded customer across pauses.
-							door = "read_openjson_request_ids_list"
-							cust := fx.openJSONCust[rng.Intn(len(fx.openJSONCust))]
-							req = q17BuildSQLSOpenJSONReadRPC(true, r29MakeUUID("92000002", callSeq), cust, pod, day)
-						case 3:
-							// Poll sequence (pending -> done) with fresh per-call request_id.
-							door = "read_poll_sequence"
-							pollStep++
-							req = q17BuildSQLSOpenJSONReadRPC(false, r29MakeUUID("93000001", callSeq*10+pollStep), fx.pollCust, "pod-rec-01", fx.recDay)
-						case 4:
-							// Shape recorded ONCE (singleton) with new pod/host name + app-made key + moved date.
-							door = "read_singleton_new_pod_moved_date"
-							req = q17BuildSQLSSingletonReadRPC(
-								r29MakeUUID("94000001", callSeq),
-								fmt.Sprintf("pod-live-%02d", callSeq%9+1),
-								fmt.Sprintf("node-live-%02d.internal", callSeq%5+1),
-								fmt.Sprintf("app-key-live-%s", r29MakeUUID("94000002", callSeq)),
+						// Deterministic coverage of INBOX 04:52 #1-#2 right when
+						// test-2 and test-3 open: brand-new live customer UUID
+						// not in the outside pool while the open test owns its
+						// own scalar & OPENJSON read recordings (served once
+						// each, then refused on subsequent calls).
+						handledOwnProbe := false
+						switch step {
+						case 18:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSScalarReadRPC(
+								r29MakeUUID("87000001", callSeq),
+								r29MakeUUID("9a000001", callSeq),
+								"pod-rec-01",
 								fx.movedDay,
 							)
-						case 5:
-							// Masked read peer (20 unmasked + 1 masked customer).
-							door = "read_masked_peer"
-							custTok := "unmasked-cust-01"
-							if rng.Intn(2) == 0 {
-								custTok = fmt.Sprintf("live-masked-cust-%02d", callSeq%4+1)
-							}
-							req = q17BuildSQLSMaskedReadRPC(r29MakeUUID("95000001", callSeq), custTok, day)
-						case 6:
-							// Never-recorded customer READ (scalar or OPENJSON).
-							door = "read_never_recorded_customer"
-							allow31323 = "never_recorded_customer_read_refused_in_3_13_23"
-							unkCust := r29MakeUUID("89990001", callSeq)
-							if rng.Intn(2) == 0 {
-								req = q17BuildSQLSOpenJSONReadRPC(rng.Intn(2) == 0, r29MakeUUID("96000001", callSeq), unkCust, pod, day)
-							} else {
-								req = q17BuildSQLSScalarReadRPC(unkCust, r29MakeUUID("96000002", callSeq), pod, day)
-							}
-						case 7:
-							// Plain INSERT write with app-made key, new pod, moved date.
-							door = "write_plain_insert_app_key"
-							req = q17BuildSQLSPlainWriteRPC(
-								r29MakeUUID("97000001", callSeq),
-								fmt.Sprintf("app-made-%s", r29MakeUUID("97000002", callSeq)),
-								pod,
-								day,
+							wantRespTag = "OWN-SCALAR-T2"
+							wantSpentMock = "q17-own-scalar-t2"
+						case 19:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSScalarReadRPC(
+								r29MakeUUID("87000001", callSeq),
+								r29MakeUUID("9a000001", callSeq),
+								"pod-rec-01",
+								fx.movedDay,
 							)
-						case 8:
-							// Masked write peer (20 unmasked + 1 masked).
-							door = "write_masked_peer"
-							tok := "unmasked-write-01"
-							if rng.Intn(2) == 0 {
-								tok = fmt.Sprintf("live-secret-%02d", callSeq%4+1)
-							}
-							req = q17BuildSQLSMaskedWriteRPC(r29MakeUUID("98000001", callSeq), tok, day)
-						case 9:
-							// OUTPUT INSERTED list write: onew repeating customer with fresh request_id.
-							door = "write_output_inserted_onew"
-							req = buildSQLSOrdersOutputInsertRPC(r29MakeUUID("99000001", callSeq), fx.onewLine1, fx.onewLine2, day)
-						case 10:
-							// OUTPUT INSERTED list write: neww / never-recorded customer (app-made keys).
-							door = "write_output_inserted_neww_never_recorded"
-							req = buildSQLSOrdersOutputInsertRPC(
-								r29MakeUUID("99000002", callSeq),
-								r29MakeUUID("88000001", callSeq),
-								r29MakeUUID("88000002", callSeq),
-								day,
+							wantRefuse = true
+						case 20:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSOpenJSONReadRPC(
+								false,
+								r29MakeUUID("9a000002", callSeq),
+								r29MakeUUID("87000002", callSeq),
+								"pod-rec-01",
+								fx.movedDay,
 							)
-						case 11:
-							// Background handshake / login (Prelogin 0x12 or Login7 0x10).
-							door = "bg_login_handshake"
-							if rng.Intn(2) == 0 {
-								req = q17BuildTDSPreloginPacket()
-							} else {
-								req = q17BuildTDSLogin7Packet("pod-rec-01")
+							wantRespTag = "OWN-OPENJSON-T2"
+							wantSpentMock = "q17-own-openjson-t2"
+						case 21:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSOpenJSONReadRPC(
+								false,
+								r29MakeUUID("9a000002", callSeq),
+								r29MakeUUID("87000002", callSeq),
+								"pod-rec-01",
+								fx.movedDay,
+							)
+							wantRefuse = true
+						case 60:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSOpenJSONReadRPC(
+								true,
+								r29MakeUUID("9a000002", callSeq),
+								r29MakeUUID("87000002", callSeq),
+								"pod-rec-01",
+								fx.recDay,
+							)
+							wantRespTag = "OWN-OPENJSON-T3"
+							wantSpentMock = "q17-own-openjson-t3"
+						case 61:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSOpenJSONReadRPC(
+								true,
+								r29MakeUUID("9a000002", callSeq),
+								r29MakeUUID("87000002", callSeq),
+								"pod-rec-01",
+								fx.recDay,
+							)
+							wantRefuse = true
+						case 62:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSScalarReadRPC(
+								r29MakeUUID("87000001", callSeq),
+								r29MakeUUID("9a000001", callSeq),
+								"pod-rec-01",
+								fx.recDay,
+							)
+							wantRespTag = "OWN-SCALAR-T3"
+							wantSpentMock = "q17-own-scalar-t3"
+						case 63:
+							handledOwnProbe = true
+							door = "read_new_customer_open_test_own_shape"
+							req = q17BuildSQLSScalarReadRPC(
+								r29MakeUUID("87000001", callSeq),
+								r29MakeUUID("9a000001", callSeq),
+								"pod-rec-01",
+								fx.recDay,
+							)
+							wantRefuse = true
+						}
+
+						if !handledOwnProbe {
+							// Deterministic coverage of every required door and edge case
+							// in BOTH gap and open states, followed by seeded random mix.
+							choice := rng.Intn(15)
+							if step < 15 {
+								choice = step
+							} else if step >= 22 && step < 37 {
+								choice = step - 22
+							} else if step >= 42 && step < 57 {
+								choice = step - 42
+							} else if step >= 64 && step < 79 {
+								choice = step - 64
 							}
-						case 12:
-							// Background heartbeat SELECT 1.
-							door = "bg_heartbeat_select1"
-							req = mkTDSSQLBatch("SELECT 1")
-						default:
-							// Background ld_bg read (session background or test-owned shard).
-							door = "bg_ldbg_health_read"
-							if rng.Intn(2) == 0 {
-								req = q17BuildSQLSBgHealthReadRPC(fmt.Sprintf("shard-%d", rng.Intn(4)), "pod-rec-01")
-							} else {
-								req = q17BuildSQLSBgHealthReadRPC(fmt.Sprintf("test-shard-%d", rng.Intn(3)+1), "pod-rec-01")
+
+							switch choice {
+							case 0:
+								// Scalar read: recorded customer (any pause) with fresh request_id + moved date/pod.
+								door = "read_scalar_recorded"
+								cust := fx.scalarCusts[rng.Intn(len(fx.scalarCusts))]
+								req = q17BuildSQLSScalarReadRPC(cust, r29MakeUUID("91000001", callSeq), pod, day)
+							case 1:
+								// OPENJSON read with singular request_id, recorded customer across pauses.
+								door = "read_openjson_request_id"
+								cust := fx.openJSONCust[rng.Intn(len(fx.openJSONCust))]
+								req = q17BuildSQLSOpenJSONReadRPC(false, r29MakeUUID("92000001", callSeq), cust, pod, day)
+							case 2:
+								// OPENJSON read with plural request_ids:[...], recorded customer across pauses.
+								door = "read_openjson_request_ids_list"
+								cust := fx.openJSONCust[rng.Intn(len(fx.openJSONCust))]
+								req = q17BuildSQLSOpenJSONReadRPC(true, r29MakeUUID("92000002", callSeq), cust, pod, day)
+							case 3:
+								// Poll sequence (pending -> done) with fresh per-call request_id.
+								door = "read_poll_sequence"
+								pollStep++
+								req = q17BuildSQLSOpenJSONReadRPC(false, r29MakeUUID("93000001", callSeq*10+pollStep), fx.pollCust, "pod-rec-01", fx.recDay)
+							case 4:
+								// Shape recorded ONCE (singleton) with new pod/host name + app-made key + moved date.
+								door = "read_singleton_new_pod_moved_date"
+								req = q17BuildSQLSSingletonReadRPC(
+									r29MakeUUID("94000001", callSeq),
+									fmt.Sprintf("pod-live-%02d", callSeq%9+1),
+									fmt.Sprintf("node-live-%02d.internal", callSeq%5+1),
+									fmt.Sprintf("app-key-live-%s", r29MakeUUID("94000002", callSeq)),
+									fx.movedDay,
+								)
+							case 5:
+								// Masked read peer (20 unmasked + 1 masked customer).
+								door = "read_masked_peer"
+								custTok := "unmasked-cust-01"
+								if rng.Intn(2) == 0 {
+									custTok = fmt.Sprintf("live-masked-cust-%02d", callSeq%4+1)
+								}
+								req = q17BuildSQLSMaskedReadRPC(r29MakeUUID("95000001", callSeq), custTok, day)
+							case 6:
+								// Never-recorded customer READ (scalar or OPENJSON).
+								door = "read_never_recorded_customer"
+								allow31323 = "never_recorded_customer_read_refused_in_3_13_23"
+								unkCust := r29MakeUUID("89990001", callSeq)
+								if rng.Intn(2) == 0 {
+									req = q17BuildSQLSOpenJSONReadRPC(rng.Intn(2) == 0, r29MakeUUID("96000001", callSeq), unkCust, pod, day)
+								} else {
+									req = q17BuildSQLSScalarReadRPC(unkCust, r29MakeUUID("96000002", callSeq), pod, day)
+								}
+							case 7:
+								// Plain INSERT write with app-made key, new pod, moved date.
+								door = "write_plain_insert_app_key"
+								req = q17BuildSQLSPlainWriteRPC(
+									r29MakeUUID("97000001", callSeq),
+									fmt.Sprintf("app-made-%s", r29MakeUUID("97000002", callSeq)),
+									pod,
+									day,
+								)
+							case 8:
+								// Masked write peer (20 unmasked + 1 masked).
+								door = "write_masked_peer"
+								tok := "unmasked-write-01"
+								if rng.Intn(2) == 0 {
+									tok = fmt.Sprintf("live-secret-%02d", callSeq%4+1)
+								}
+								req = q17BuildSQLSMaskedWriteRPC(r29MakeUUID("98000001", callSeq), tok, day)
+							case 9:
+								// OUTPUT INSERTED list write: onew repeating customer with fresh request_id.
+								door = "write_output_inserted_onew"
+								req = buildSQLSOrdersOutputInsertRPC(r29MakeUUID("99000001", callSeq), fx.onewLine1, fx.onewLine2, day)
+							case 10:
+								// OUTPUT INSERTED list write: neww / never-recorded customer (app-made keys).
+								door = "write_output_inserted_neww_never_recorded"
+								req = buildSQLSOrdersOutputInsertRPC(
+									r29MakeUUID("99000002", callSeq),
+									r29MakeUUID("88000001", callSeq),
+									r29MakeUUID("88000002", callSeq),
+									day,
+								)
+							case 11:
+								// Background handshake / login (Prelogin 0x12 or Login7 0x10).
+								door = "bg_login_handshake"
+								if rng.Intn(2) == 0 {
+									req = q17BuildTDSPreloginPacket()
+								} else {
+									req = q17BuildTDSLogin7Packet("pod-rec-01")
+								}
+							case 12:
+								// Background heartbeat SELECT 1.
+								door = "bg_heartbeat_select1"
+								req = mkTDSSQLBatch("SELECT 1")
+							case 13:
+								// Background ld_bg read (session background or test-owned shard).
+								door = "bg_ldbg_health_read"
+								if rng.Intn(2) == 0 {
+									req = q17BuildSQLSBgHealthReadRPC(fmt.Sprintf("shard-%d", rng.Intn(4)), "pod-rec-01")
+								} else {
+									req = q17BuildSQLSBgHealthReadRPC(fmt.Sprintf("test-shard-%d", rng.Intn(3)+1), "pod-rec-01")
+								}
+							default:
+								// Seeded random follow-up for INBOX 04:52 #1-#2: brand-new
+								// live customer UUID on the own scalar/OPENJSON shape
+								// (in gaps or after open test's own recordings are spent).
+								door = "read_new_customer_open_test_own_shape"
+								if !isOpen {
+									allow31323 = "never_recorded_customer_read_refused_in_3_13_23"
+								}
+								if rng.Intn(2) == 0 {
+									req = q17BuildSQLSScalarReadRPC(
+										r29MakeUUID("87000001", callSeq),
+										r29MakeUUID("9a000001", callSeq),
+										"pod-rec-01",
+										day,
+									)
+								} else {
+									req = q17BuildSQLSOpenJSONReadRPC(
+										rng.Intn(2) == 0,
+										r29MakeUUID("9a000002", callSeq),
+										r29MakeUUID("87000002", callSeq),
+										"pod-rec-01",
+										day,
+									)
+								}
 							}
 						}
 
@@ -647,7 +821,7 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 							if allow31323 != "" && !ansOn && errOn == nil && ansOff && errOff == nil {
 								var filt []*models.Mock
 								if isOpen {
-									filt = tOwnOn
+									filt = curOpenOwnOn
 								}
 								if !generic.ReleasedOutsideMatchForTest(filt, poolOn, [][]byte{req}) {
 									allowed31323Ref++
@@ -669,8 +843,30 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 								t.Fatalf("RECORDING MISMATCH [%s] seed=%d step=%d state=%s door=%s: ON=%q OFF=%q",
 									subName, seed, step, stateName, door, string(bOn), string(bOff))
 							}
+							if wantRefuse {
+								t.Fatalf("EXPECTED REFUSE AFTER OWN SPENT [%s] seed=%d step=%d state=%s door=%s: got resp=%q",
+									subName, seed, step, stateName, door, string(bOn))
+							}
+							if wantRespTag != "" {
+								if !bytes.Contains(bOn, []byte(wantRespTag)) {
+									t.Fatalf("OWN SHAPE TAG MISMATCH [%s] seed=%d step=%d state=%s door=%s: want tag %q in resp=%q",
+										subName, seed, step, stateName, door, wantRespTag, string(bOn))
+								}
+								if wantSpentMock != "" && (!mmOn.MockSpent(wantSpentMock) || !mmOff.MockSpent(wantSpentMock)) {
+									t.Fatalf("OWN SHAPE NOT SPENT [%s] seed=%d step=%d state=%s door=%s mock=%q: ON=%v OFF=%v",
+										subName, seed, step, stateName, door, wantSpentMock, mmOn.MockSpent(wantSpentMock), mmOff.MockSpent(wantSpentMock))
+								}
+								ownShapeServed++
+							}
 						} else {
 							refusedCalls++
+							if wantRespTag != "" {
+								t.Fatalf("EXPECTED OWN SHAPE SERVE [%s] seed=%d step=%d state=%s door=%s: want tag %q but both ON and OFF refused",
+									subName, seed, step, stateName, door, wantRespTag)
+							}
+							if wantRefuse {
+								ownShapeRefused++
+							}
 						}
 
 						// Verify exact used/consumed state across every mock.
@@ -703,15 +899,15 @@ func TestSQLServer_Q17_AllDoors_SeededRandom_ONvsOFF_Parity(t *testing.T) {
 				if st.Builds == 0 {
 					t.Fatalf("[%s] BodyKeyIndex never built on ON run (Builds=0)", subName)
 				}
-				if totalCalls == 0 || gapCalls == 0 || openCalls == 0 || answeredCalls == 0 || refusedCalls == 0 {
-					t.Fatalf("[%s] incomplete coverage: total=%d gap=%d open=%d answered=%d refused=%d",
-						subName, totalCalls, gapCalls, openCalls, answeredCalls, refusedCalls)
+				if totalCalls == 0 || gapCalls == 0 || openCalls == 0 || answeredCalls == 0 || refusedCalls == 0 || ownShapeServed == 0 || ownShapeRefused == 0 {
+					t.Fatalf("[%s] incomplete coverage: total=%d gap=%d open=%d answered=%d refused=%d own_shape_served=%d own_shape_refused=%d",
+						subName, totalCalls, gapCalls, openCalls, answeredCalls, refusedCalls, ownShapeServed, ownShapeRefused)
 				}
-				if len(doorHits) < 14 {
-					t.Fatalf("[%s] expected all 14 doors covered, got %d (%v)", subName, len(doorHits), doorHits)
+				if len(doorHits) < 15 {
+					t.Fatalf("[%s] expected all 15 doors covered, got %d (%v)", subName, len(doorHits), doorHits)
 				}
-				t.Logf("SQLS_Q17_PARITY [%s] pool=%d calls=%d gap=%d open=%d answered=%d refused=%d allowed_31323_refuse=%d doors=%d bk_builds=%d bk_hits=%d bk_misses=%d",
-					subName, len(fx.pool), totalCalls, gapCalls, openCalls, answeredCalls, refusedCalls, allowed31323Ref, len(doorHits), st.Builds, st.KeyHits, st.KeyMisses)
+				t.Logf("SQLS_Q17_PARITY [%s] pool=%d calls=%d gap=%d open=%d answered=%d refused=%d own_shape_served=%d own_shape_refused=%d allowed_31323_refuse=%d doors=%d bk_builds=%d bk_hits=%d bk_misses=%d",
+					subName, len(fx.pool), totalCalls, gapCalls, openCalls, answeredCalls, refusedCalls, ownShapeServed, ownShapeRefused, allowed31323Ref, len(doorHits), st.Builds, st.KeyHits, st.KeyMisses)
 			})
 		}
 	}

@@ -2280,7 +2280,7 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 			// on the wire (191.05 MB against 186.56 MB).
 			zw, err = zstd.NewWriter(out,
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
-				zstd.WithWindowSize(models.MockStreamZstdWindow),
+				zstd.WithWindowSize(storeMocksBatchZstdWindow),
 				zstd.WithEncoderConcurrency(1))
 			if err != nil {
 				_ = pw.CloseWithError(fmt.Errorf("start the zstd encoder: %w", err))
@@ -2323,9 +2323,11 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 				}
 				for _, whole := range hydrated {
 					if err := enc.Encode(whole); err != nil {
+						clear(hydrated)
 						return err
 					}
 				}
+				clear(hydrated)
 				pos += len(chunk)
 			}
 			return nil

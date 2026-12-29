@@ -537,9 +537,9 @@ func TestStoreMocksBatched_Large16MBMockDoesNotPinZstdEncoder(t *testing.T) {
 		t.Fatalf("expected 2 large payload loads, got %d", len(loads))
 	}
 	// At BOTH large-mock hydration points (after the pre-warmed small batch AND
-	// after the first 16 MiB batch), the 16 MiB zstd history buffer must NOT be
-	// pinned in live heap.
-	const maxPinnedDelta = 12 << 20 // 12 MiB ceiling (zstd fastBase.hist alone is 16 MiB)
+	// after the first 16 MiB batch), the zstd history buffer must NOT be pinned
+	// in live heap.
+	const maxPinnedDelta = 2 << 20 // 2 MiB ceiling (released delta is ~0.7 MiB)
 	for i, h := range loads {
 		var delta uint64
 		if h > baseMS.HeapAlloc {
@@ -548,7 +548,7 @@ func TestStoreMocksBatched_Large16MBMockDoesNotPinZstdEncoder(t *testing.T) {
 		t.Logf("large mock %d hydration live HeapAlloc delta = %.2f MiB (base=%.2f MiB, atLoad=%.2f MiB)",
 			i, float64(delta)/(1<<20), float64(baseMS.HeapAlloc)/(1<<20), float64(h)/(1<<20))
 		if delta > maxPinnedDelta {
-			t.Fatalf("zstd encoder buffer remained pinned before hydrating 16 MiB mock %d: live HeapAlloc delta = %.2f MiB > 12 MiB",
+			t.Fatalf("zstd encoder buffer remained pinned before hydrating 16 MiB mock %d: live HeapAlloc delta = %.2f MiB > 2 MiB",
 				i, float64(delta)/(1<<20))
 		}
 	}

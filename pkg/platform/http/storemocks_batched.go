@@ -25,6 +25,10 @@ import (
 const (
 	storeMocksBatchMaxMocks = 500
 	storeMocksBatchMaxBytes = 8 << 20 // 8 MiB uncompressed target per batch
+	// storeMocksBatchZstdWindow bounds the client zstd encoder sliding window
+	// so its reusable history buffer is ~1 MiB instead of 16 MiB (8 MiB window)
+	// while remaining well within the agent's models.MockStreamZstdWindow limit.
+	storeMocksBatchZstdWindow = 512 << 10
 	// storeMocksPrefetchMaxBatchBytes caps 1-batch-ahead pipelined preparation
 	// to small batches (<= 2 MiB uncompressed). Batches over 2 MiB are never
 	// prepared ahead while a prior batch is uploading and wait for their own
@@ -214,20 +218,20 @@ func estimateBatchBytes(chunk []*models.Mock) int {
 }
 
 // newStoreMocksBatchZstdWriter allocates one reusable zstd encoder for a
-// batched /storemocks upload so consecutive batches reuse its 16 MiB history
+// batched /storemocks upload so consecutive batches reuse its bounded history
 // buffer via Reset instead of allocating a fresh encoder per batch.
 func newStoreMocksBatchZstdWriter() (*zstd.Encoder, error) {
 	return zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithWindowSize(models.MockStreamZstdWindow),
+		zstd.WithWindowSize(storeMocksBatchZstdWindow),
 		zstd.WithEncoderConcurrency(1))
 }
 
 // encodeStoreMocksBatch encodes MockBatchHeader followed by mocks as a gob
 // stream, optionally zstd-compressed. When zw is non-nil it is reset and
-// reused across batches to avoid allocating a fresh 16 MiB zstd history buffer
-// per batch, while each batch gets its own fresh send buffer so an early HTTP
-// reply, retry, or timeout can never race a later batch's encoding.
+// reused across batches to avoid allocating a fresh zstd encoder per batch,
+// while each batch gets its own fresh send buffer so an early HTTP reply,
+// retry, or timeout can never race a later batch's encoding.
 func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, error) {
 	var wireBuf bytes.Buffer
 	var rawBytes atomic.Int64
@@ -241,7 +245,7 @@ func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *z
 			var err error
 			activeZW, err = zstd.NewWriter(&wireBuf,
 				zstd.WithEncoderLevel(zstd.SpeedFastest),
-				zstd.WithWindowSize(models.MockStreamZstdWindow),
+				zstd.WithWindowSize(storeMocksBatchZstdWindow),
 				zstd.WithEncoderConcurrency(1))
 			if err != nil {
 				return nil, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
@@ -396,6 +400,7 @@ func prepareStoreMocksBatch(
 	}
 
 	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
+	clear(hydrated)
 	if err != nil {
 		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}

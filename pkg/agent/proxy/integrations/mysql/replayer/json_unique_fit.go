@@ -114,8 +114,11 @@ type recJSONCacheKey struct {
 	path string
 }
 
+const maxMySQLRecJSONCacheBytes = 4 << 20
+
 type mysqlRecJSONCache struct {
 	mu       sync.Mutex
+	bytes    int
 	bodyMaps map[*models.Mock]map[string]any
 	jsonVals map[recJSONCacheKey]cachedJSONVal
 }
@@ -127,6 +130,14 @@ func newMySQLRecJSONCache() *mysqlRecJSONCache {
 	}
 }
 
+func approxMySQLRecJSONEntryBytes(rawBytes int) int {
+	est := rawBytes * 4
+	if est < 256 {
+		return 256
+	}
+	return est
+}
+
 func (c *mysqlRecJSONCache) getBodyMap(m *models.Mock) (map[string]any, bool) {
 	c.mu.Lock()
 	v, ok := c.bodyMaps[m]
@@ -134,8 +145,16 @@ func (c *mysqlRecJSONCache) getBodyMap(m *models.Mock) (map[string]any, bool) {
 	return v, ok
 }
 
-func (c *mysqlRecJSONCache) setBodyMap(m *models.Mock, v map[string]any) {
+func (c *mysqlRecJSONCache) setBodyMap(m *models.Mock, v map[string]any, rawBytes int) {
+	est := approxMySQLRecJSONEntryBytes(rawBytes)
 	c.mu.Lock()
+	if _, exists := c.bodyMaps[m]; !exists {
+		if c.bytes+est > maxMySQLRecJSONCacheBytes {
+			c.mu.Unlock()
+			return
+		}
+		c.bytes += est
+	}
 	c.bodyMaps[m] = v
 	c.mu.Unlock()
 }
@@ -147,8 +166,16 @@ func (c *mysqlRecJSONCache) getJSON(k recJSONCacheKey) (cachedJSONVal, bool) {
 	return v, ok
 }
 
-func (c *mysqlRecJSONCache) setJSON(k recJSONCacheKey, v cachedJSONVal) {
+func (c *mysqlRecJSONCache) setJSON(k recJSONCacheKey, v cachedJSONVal, rawBytes int) {
+	est := approxMySQLRecJSONEntryBytes(rawBytes)
 	c.mu.Lock()
+	if _, exists := c.jsonVals[k]; !exists {
+		if c.bytes+est > maxMySQLRecJSONCacheBytes {
+			c.mu.Unlock()
+			return
+		}
+		c.bytes += est
+	}
 	c.jsonVals[k] = v
 	c.mu.Unlock()
 }
@@ -2169,8 +2196,11 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 		}
 		if fv == dynamicval.VerdictUnclear {
 			if fr != "noise_mark" {
-				if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
-					return true, false, dynamicval.VerdictDifferent, "", ""
+				if lctx := g.getLearnedMarkCtx(); lctx != nil {
+					if lctx.blocksMarkedPath(mock, g.shapeNoise(), path) ||
+						lctx.blocksUnmarkedUnclearPath(mock, path, rs, ls) {
+						return true, false, dynamicval.VerdictDifferent, "", ""
+					}
 				}
 			}
 			if isMySQLStructuralUnclearReason(fr) {
@@ -2561,8 +2591,25 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 		}
 		if fv == dynamicval.VerdictUnclear {
 			if fr != "noise_mark" {
-				if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
-					return false, false
+				if lctx := g.getLearnedMarkCtx(); lctx != nil {
+					if lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
+						return false, false
+					}
+					if rTxt, rOK := mysqlScalarLeafText(rv); rOK {
+						if lTxt, lOK := mysqlScalarLeafText(lv); lOK {
+							if strings.HasPrefix(path, "body.query.literals.") {
+								if _, isStr := rv.(string); isStr {
+									rTxt = unquoteSQLLiteral(rTxt)
+								}
+								if _, isStr := lv.(string); isStr {
+									lTxt = unquoteSQLLiteral(lTxt)
+								}
+							}
+							if lctx.blocksUnmarkedUnclearPath(mock, path, rTxt, lTxt) {
+								return false, false
+							}
+						}
+					}
 				}
 			}
 			if isMySQLStructuralUnclearReason(fr) {

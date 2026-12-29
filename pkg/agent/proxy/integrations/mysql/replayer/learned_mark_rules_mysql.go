@@ -56,7 +56,8 @@ type mysqlLearnedMarkContext struct {
 	fakes               *mocknoise.DeliveredFakes
 	rule5               *integrations.LearnedMarkRule5Lookup
 	openIdx             *mysqlLearnedMarkOpenShapeIdx
-	extraFields         map[*models.Mock]map[string][]string
+	lastExtraMock       *models.Mock
+	lastExtraFields     map[string][]string
 	wholeSetExactLoaded bool
 	wholeSetExactAny    bool
 }
@@ -332,14 +333,12 @@ func (c *mysqlLearnedMarkContext) fieldsOf(m *models.Mock) map[string][]string {
 			return f
 		}
 	}
-	if c.extraFields == nil {
-		c.extraFields = make(map[*models.Mock]map[string][]string, 4)
-	}
-	if f, ok := c.extraFields[m]; ok {
-		return f
+	if c.lastExtraMock == m {
+		return c.lastExtraFields
 	}
 	f := mysqlClearEntriesByField(extractMySQLClearEntriesFromMock(m))
-	c.extraFields[m] = f
+	c.lastExtraMock = m
+	c.lastExtraFields = f
 	return f
 }
 
@@ -856,6 +855,37 @@ func (c *mysqlLearnedMarkContext) blocksMarkedPath(
 	single := map[string][]string{matchedKey: nil}
 	filtered := c.filterLearnedNoise(m, single)
 	return len(filtered) == 0
+}
+
+// blocksUnmarkedUnclearPath asks the shared open-test rule (RefusesField) on
+// an unmarked VerdictUnclear value inside an open test (never outside a test
+// and never overriding userBodyNoise or masked/derived-fake places).
+func (c *mysqlLearnedMarkContext) blocksUnmarkedUnclearPath(
+	m *models.Mock,
+	path string,
+	recVal, liveVal string,
+) bool {
+	if c == nil || m == nil || path == "" || recVal == liveVal || c.rule5 == nil {
+		return false
+	}
+	if integrations.IsOutsideTest(c.mockDb) {
+		return false
+	}
+	if mysqlUserNoiseCoversKey(c.userBodyNoise, path) {
+		return false
+	}
+	field, ok := mysqlNoiseKeyToClearField(c.reqType, path)
+	if !ok {
+		return false
+	}
+	if mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
+		return false
+	}
+	mockNC := mysqlMaskedNoiseChecker(m)
+	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, mockNC) {
+		return false
+	}
+	return c.rule5.RefusesField(m, field, recVal, liveVal)
 }
 
 // mysqlLearnedMarkBlocksOutsideSlot reports whether a learned ReqBodyNoise mark

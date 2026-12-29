@@ -256,6 +256,10 @@ func pickMySQLSoleUnusedOwnCall(
 		if mysqlSoleWriteValueKnownFromOrigin(mockDb, evalOpts, colName, recVal, liveVal) {
 			return nil
 		}
+		if lctx := newMySQLLearnedMarkContext(mockDb, req, liveSQL, liveSQL, len(liveParams), decodeCtx, nil); lctx != nil &&
+			lctx.blocksUnmarkedUnclearPath(cand, fieldPath, unquoteSQLLiteral(recVal), unquoteSQLLiteral(liveVal)) {
+			return nil
+		}
 		isOpaqueShort := isMySQLSoleCallOpaqueShortAlnum(recVal) && isMySQLSoleCallOpaqueShortAlnum(liveVal)
 		if !isOpaqueShort && (tracker.sawShortUnrecognizedCode ||
 			(len(recVal) <= maxMySQLSoleWriteShortCodeLen && len(liveVal) <= maxMySQLSoleWriteShortCodeLen &&

@@ -2721,6 +2721,14 @@ func mysqlRunShapeBucketQuery(
 		}
 	}
 	res := idx.Query(liveSlots, qOpts)
+	if res.NeverRecorded && atAppStart && !isWrite && qOpts.RefuseUnclear != integrations.ShapeBucketRefuseUnclearOff {
+		// At app start, a read carrying both a moved date and a changing
+		// non-UUID request ID must still narrow through the single-flight
+		// ShapeBucketIndex on its constant key slots rather than bouncing to
+		// the per-caller slow path.
+		qOpts.RefuseUnclear = integrations.ShapeBucketRefuseUnclearOff
+		res = idx.Query(liveSlots, qOpts)
+	}
 	if res.NeverRecorded && mysqlLiveSlotsHaveVirtualJSONScalar(liveSlots) {
 		// Virtual top-level JSON scalar slots ("jkeys:...") narrow matching
 		// recordings in O(1) (e.g. "customer":"c-042" beside an undecided
@@ -2803,6 +2811,40 @@ func mysqlRunShapeBucketQuery(
 				ctx, mockDb, idx, shapeKey, tag, now, appZone, isWrite, isQueryReq, outside,
 				scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, false, qOpts, streamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 			)
+		}
+		if atAppStart && !isWrite && idx.Complete && !idx.Truncated && hydrateOne != nil && idx.NumRecs >= 16 {
+			// Every slot in this app-start read shape is changing (e.g. a new
+			// request ID and another day). Probe a bounded prefix of Pause 0
+			// same-login recordings from the single-flight index so 12+
+			// concurrent startup callers avoid scanning all 1,000+ recordings
+			// per call; fall back to SlowPath only if none hydrate.
+			const appStartProbeCap = 16
+			narrowed := make([]*models.Mock, 0, appStartProbeCap)
+			for i := uint32(0); i < uint32(idx.NumRecs) && len(narrowed) < appStartProbeCap; i++ {
+				meta, okMeta := idx.RecMeta(i)
+				if okMeta {
+					if loginHash != 0 && meta.LoginHash != 0 && meta.LoginHash != loginHash {
+						continue
+					}
+					if hasCurPause && meta.PauseIdx >= 0 && int(meta.PauseIdx) != curPause {
+						continue
+					}
+				}
+				name := idx.RecName(i)
+				if name == "" || isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+					continue
+				}
+				m, herr := hydrateOne(name)
+				if herr != nil {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				}
+				if m != nil && !mysqlMockHasRequestMaskOrNoise(m) {
+					narrowed = append(narrowed, m)
+				}
+			}
+			if len(narrowed) > 0 {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: narrowed}
+			}
 		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
@@ -3272,8 +3314,10 @@ func mysqlRunShapeBucketQuery(
 					scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, res.OwnedByRecordedUUID, qOpts, streamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 				)
 			}
-			mysqlShapeBucketSlowPathCalls.Add(1)
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			if !atAppStart {
+				mysqlShapeBucketSlowPathCalls.Add(1)
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+			}
 		}
 		if isWrite && idx.AllAnswersHaveData && len(compoundSlots) > 0 && !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil {
 			bfRes := mysqlRunCompoundJSONBatchedFallback(
@@ -4205,7 +4249,7 @@ func mysqlGiantReadSlotIsCalendarOrBootUUID(
 	if v == "" {
 		return false
 	}
-	if atAppStart && (looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v)) {
+	if atAppStart && (sl.Class == integrations.ShapeBucketSlotUUID || looksLikeMySQLUUID36(v) || looksLikeMySQLRawBinary16(v)) {
 		return true
 	}
 	return mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, slotIdx, sl)

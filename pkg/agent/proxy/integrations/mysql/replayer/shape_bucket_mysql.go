@@ -223,11 +223,11 @@ func mysqlMockBelongsToOtherTestForDB(mockDb integrations.MockMemDb, m *models.M
 type mysqlClosedTestUUIDSlot struct{}
 
 type mysqlClosedTestUUIDState struct {
-	mu           sync.RWMutex
-	armed        bool
-	builtKey     uint64
-	byShape      map[string]map[string]struct{}
-	byShapeTuple map[string]map[[32]byte]struct{}
+	mu            sync.RWMutex
+	armed         bool
+	builtKey      uint64
+	byShapeTuple  map[string]map[[32]byte]struct{}
+	markedByShape map[string]map[string]struct{}
 }
 
 func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb) {
@@ -242,10 +242,73 @@ func (s *mysqlClosedTestUUIDState) armWhenRestaged(mockDb integrations.MockMemDb
 		s.mu.Lock()
 		s.armed = false
 		s.builtKey = 0
-		s.byShape = nil
 		s.byShapeTuple = nil
+		s.markedByShape = nil
 		s.mu.Unlock()
 	})
+}
+
+func recordMySQLShapeMarkedName(mockDb integrations.MockMemDb, shapeKey, mockName string) {
+	if mockDb == nil || shapeKey == "" || mockName == "" {
+		return
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	shouldArm := false
+	st.mu.Lock()
+	if curOK && curKey != 0 && st.builtKey != curKey {
+		st.byShapeTuple = nil
+		st.markedByShape = nil
+		st.builtKey = curKey
+		shouldArm = true
+	}
+	if st.markedByShape == nil {
+		st.markedByShape = make(map[string]map[string]struct{}, 4)
+	}
+	dst := st.markedByShape[shapeKey]
+	if dst == nil {
+		dst = make(map[string]struct{}, 8)
+		st.markedByShape[shapeKey] = dst
+	}
+	dst[mockName] = struct{}{}
+	st.mu.Unlock()
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
+}
+
+func isMySQLShapeMarkedName(mockDb integrations.MockMemDb, shapeKey, mockName string) bool {
+	if mockDb == nil || shapeKey == "" || mockName == "" {
+		return false
+	}
+	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
+		return &mysqlClosedTestUUIDState{}
+	})
+	if !kept {
+		return false
+	}
+	st, _ := v.(*mysqlClosedTestUUIDState)
+	if st == nil {
+		return false
+	}
+	curKey, curOK := mysqlKnownSetKey(mockDb)
+	st.mu.RLock()
+	if curOK && curKey != 0 && st.builtKey != 0 && st.builtKey != curKey {
+		st.mu.RUnlock()
+		return false
+	}
+	_, ok := st.markedByShape[shapeKey][mockName]
+	st.mu.RUnlock()
+	return ok
 }
 
 func mysqlNonDateSlotTupleHash(vals []string, isDate []bool) ([32]byte, bool) {
@@ -305,6 +368,8 @@ func recordMySQLClosedTestMockUUIDs(mockDb integrations.MockMemDb, shapeKey stri
 		for _, p := range ep.Parameters {
 			if rv, isN, _, ok := mysqlExtractParamSlotRaw(p.Value); ok && !isN {
 				vals = append(vals, rv)
+			} else {
+				vals = append(vals, "")
 			}
 		}
 		if recSQL := strings.TrimSpace(req.StoredQuery()); recSQL != "" {
@@ -317,23 +382,8 @@ func recordMySQLClosedTestMockUUIDs(mockDb integrations.MockMemDb, shapeKey stri
 	default:
 		return
 	}
-	var uuids []string
-	for _, raw := range vals {
-		tr := strings.TrimSpace(raw)
-		if looksLikeMySQLUUID36(tr) {
-			uuids = append(uuids, strings.ToLower(tr))
-		} else if looksLikeMySQLRawBinary16(raw) {
-			uuids = append(uuids, strings.ToLower(mysqlFormatRawBinary16UUID([]byte(raw))))
-		} else if mysqlSlotValueIsListOrCompound(tr) {
-			for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(tr) {
-				if kv[1] != "" {
-					uuids = append(uuids, strings.ToLower(kv[1]))
-				}
-			}
-		}
-	}
 	tupleKey, hasTuple := mysqlNonDateSlotTupleHash(vals, nil)
-	if len(uuids) == 0 && !hasTuple {
+	if !hasTuple {
 		return
 	}
 	v, kept := integrations.Keep(mockDb, mysqlClosedTestUUIDSlot{}, func() any {
@@ -350,35 +400,20 @@ func recordMySQLClosedTestMockUUIDs(mockDb integrations.MockMemDb, shapeKey stri
 	shouldArm := false
 	st.mu.Lock()
 	if curOK && curKey != 0 && st.builtKey != curKey {
-		st.byShape = nil
 		st.byShapeTuple = nil
+		st.markedByShape = nil
 		st.builtKey = curKey
 		shouldArm = true
 	}
-	if len(uuids) > 0 {
-		if st.byShape == nil {
-			st.byShape = make(map[string]map[string]struct{}, 4)
-		}
-		dst := st.byShape[shapeKey]
-		if dst == nil {
-			dst = make(map[string]struct{}, len(uuids))
-			st.byShape[shapeKey] = dst
-		}
-		for _, u := range uuids {
-			dst[u] = struct{}{}
-		}
+	if st.byShapeTuple == nil {
+		st.byShapeTuple = make(map[string]map[[32]byte]struct{}, 4)
 	}
-	if hasTuple {
-		if st.byShapeTuple == nil {
-			st.byShapeTuple = make(map[string]map[[32]byte]struct{}, 4)
-		}
-		tdst := st.byShapeTuple[shapeKey]
-		if tdst == nil {
-			tdst = make(map[[32]byte]struct{}, 8)
-			st.byShapeTuple[shapeKey] = tdst
-		}
-		tdst[tupleKey] = struct{}{}
+	tdst := st.byShapeTuple[shapeKey]
+	if tdst == nil {
+		tdst = make(map[[32]byte]struct{}, 8)
+		st.byShapeTuple[shapeKey] = tdst
 	}
+	tdst[tupleKey] = struct{}{}
 	st.mu.Unlock()
 	if shouldArm {
 		st.armWhenRestaged(mockDb)
@@ -405,49 +440,42 @@ func mysqlShapeClosedTestHasLiveUUID(mockDb integrations.MockMemDb, shapeKey str
 		st.mu.RUnlock()
 		return false
 	}
-	dst := st.byShape[shapeKey]
 	tdst := st.byShapeTuple[shapeKey]
-	if len(dst) == 0 && len(tdst) == 0 {
+	if len(tdst) == 0 {
 		st.mu.RUnlock()
 		return false
 	}
-	if len(tdst) > 0 {
-		vals := make([]string, len(liveSlots))
-		isDate := make([]bool, len(liveSlots))
-		for i, sl := range liveSlots {
-			if sl.IsNullOrAbsent {
-				continue
-			}
-			if sl.Class == integrations.ShapeBucketSlotDate {
-				isDate[i] = true
-				continue
-			}
-			vals[i] = sl.Value
-		}
-		if tk, okTK := mysqlNonDateSlotTupleHash(vals, isDate); okTK {
-			if _, ok := tdst[tk]; ok {
-				st.mu.RUnlock()
-				return true
-			}
-		}
-	}
+	totalCompound := 0
 	for _, sl := range liveSlots {
-		if len(dst) == 0 || sl.IsNullOrAbsent || sl.Value == "" {
+		if sl.IsNullOrAbsent {
 			continue
 		}
 		tr := strings.TrimSpace(sl.Value)
-		if sl.Class == integrations.ShapeBucketSlotUUID || looksLikeMySQLUUID36(tr) {
-			if _, ok := dst[strings.ToLower(tr)]; ok {
-				st.mu.RUnlock()
-				return true
-			}
-		} else if mysqlSlotValueIsListOrCompound(tr) {
-			for _, kv := range mysqlExtractAllJSONTopLevelIdentityUUIDs(tr) {
-				if _, ok := dst[strings.ToLower(kv[1])]; ok {
-					st.mu.RUnlock()
-					return true
-				}
-			}
+		if !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
+			totalCompound++
+		}
+	}
+	baseN := len(liveSlots) - 3*totalCompound
+	if baseN <= 0 {
+		baseN = len(liveSlots)
+	}
+	vals := make([]string, baseN)
+	isDate := make([]bool, baseN)
+	for i := 0; i < baseN; i++ {
+		sl := liveSlots[i]
+		if sl.IsNullOrAbsent {
+			continue
+		}
+		if sl.Class == integrations.ShapeBucketSlotDate {
+			isDate[i] = true
+			continue
+		}
+		vals[i] = sl.Value
+	}
+	if tk, okTK := mysqlNonDateSlotTupleHash(vals, isDate); okTK {
+		if _, ok := tdst[tk]; ok {
+			st.mu.RUnlock()
+			return true
 		}
 	}
 	st.mu.RUnlock()
@@ -456,21 +484,11 @@ func mysqlShapeClosedTestHasLiveUUID(mockDb integrations.MockMemDb, shapeKey str
 
 func mysqlLiveUUIDRecordedElsewhere(
 	mockDb integrations.MockMemDb,
-	idx *integrations.ShapeBucketIndex,
+	_ *integrations.ShapeBucketIndex,
 	shapeKey string,
 	liveSlots []integrations.ShapeBucketSlot,
-	qOpts integrations.ShapeBucketQueryOpts,
+	_ integrations.ShapeBucketQueryOpts,
 ) bool {
-	if idx != nil {
-		if pres := idx.ProbeSlotValuePresence(liveSlots, qOpts); pres.Usable {
-			for p, st := range pres.States {
-				if st == integrations.ShapeBucketSlotPresencePresent && p < len(liveSlots) &&
-					liveSlots[p].Class == integrations.ShapeBucketSlotUUID && !liveSlots[p].IsNullOrAbsent {
-					return true
-				}
-			}
-		}
-	}
 	return mysqlShapeClosedTestHasLiveUUID(mockDb, shapeKey, liveSlots)
 }
 
@@ -1690,6 +1708,9 @@ func mysqlRunShapeBucketQuery(
 		StreamResident: residentStream,
 		IsHidden:       isHidden,
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+			if m != nil && m.Name != "" && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+				recordMySQLShapeMarkedName(mockDb, shapeKey, m.Name)
+			}
 			return extractMySQLShapeBucketRec(m, scope)
 		},
 	})
@@ -1827,7 +1848,9 @@ func mysqlRunShapeBucketQuery(
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
 				if m == nil {
-					sawUnwindowedWrite = true
+					if !isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+						sawUnwindowedWrite = true
+					}
 					continue
 				}
 				if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
@@ -1842,7 +1865,7 @@ func mysqlRunShapeBucketQuery(
 				}
 			}
 			if hasMarkedWriteCand {
-				recordedElsewhere := res.OwnedByRecordedUUID || len(unmarkedWriteCands) > 0 || sawUnwindowedWrite
+				recordedElsewhere := len(unmarkedWriteCands) > 0 || sawUnwindowedWrite
 				if !recordedElsewhere && !atAppStart {
 					recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
 				}
@@ -2050,7 +2073,9 @@ func mysqlRunShapeBucketQuery(
 					// non-exact (e.g. moved date); a byte-equal call must stay
 					// visible across pauses (INBOX 18:17 #2 / Rule 13 point 2).
 					if bigShapeNoWalk && mysqlReqIsNonExactForUnwindowed(mockDb, req, liveSQL, decodeCtx, idx, liveSlots) {
-						sawUnwindowed = true
+						if !isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+							sawUnwindowed = true
+						}
 						continue
 					}
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
@@ -2104,7 +2129,7 @@ func mysqlRunShapeBucketQuery(
 			// active pause window, or filtered out by an unfitting date). Strip
 			// non-date-marked peers whenever the ID is recorded elsewhere.
 			if hasMarkedNonDate {
-				recordedElsewhere := res.OwnedByRecordedUUID || len(unmarkedOut) > 0 || sawUnwindowed
+				recordedElsewhere := len(unmarkedOut) > 0 || sawUnwindowed
 				if !recordedElsewhere && !atAppStart {
 					recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
 				}
@@ -2306,7 +2331,9 @@ func mysqlRunShapeBucketQuery(
 				return integrations.ShapeBucketClaimStop, herr
 			}
 			if m == nil {
-				sawUnwindowed = true
+				if !isMySQLShapeMarkedName(mockDb, shapeKey, name) {
+					sawUnwindowed = true
+				}
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
 			if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
@@ -2526,7 +2553,7 @@ func mysqlRunShapeBucketQuery(
 			}
 			candsOut := markedReadCands
 			if hasMarkedNonDate {
-				recordedElsewhere := res.OwnedByRecordedUUID || sawUnwindowed
+				recordedElsewhere := sawUnwindowed
 				if !recordedElsewhere && !atAppStart {
 					recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
 				}
@@ -4078,7 +4105,7 @@ func mysqlRunScalarWindowBatchedFallback(
 				}
 			}
 			if hasMarkedNonDate {
-				recordedElsewhere := ownedByRecordedUUID || len(kept) > 0
+				recordedElsewhere := len(kept) > 0
 				if !recordedElsewhere {
 					recordedElsewhere = mysqlLiveUUIDRecordedElsewhere(mockDb, idx, shapeKey, liveSlots, qOpts)
 				}

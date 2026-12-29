@@ -1226,15 +1226,15 @@ type mysqlWindowRevReader interface {
 }
 
 func mysqlWindowRevision(mockDb integrations.MockMemDb) [2]uint64 {
-	root := unwrapMySQLRootMockDb(mockDb)
-	if root == nil {
-		root = mockDb
+	view := unwrapMySQLViewMockDb(mockDb)
+	if view == nil {
+		view = mockDb
 	}
 	var rev, outRev uint64
-	if rr, ok := root.(mysqlWindowRevReader); ok && rr != nil {
+	if rr, ok := view.(mysqlWindowRevReader); ok && rr != nil {
 		rev = rr.RevisionByKind(models.MySQL)
 	}
-	if r, ok := integrations.OutsidePoolRevision(root, models.MySQL); ok {
+	if r, ok := integrations.OutsidePoolRevision(view, models.MySQL); ok {
 		outRev = r
 	}
 	return [2]uint64{rev, outRev}
@@ -5755,11 +5755,25 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			matchedResp, matchedMock = nil, nil
 		} else {
 			var markedCands []*models.Mock
+			hasNonDateMarked := false
 			for _, cand := range outsideSecondLookQueryCands {
 				if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
-					!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
+					!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) &&
+					gate.allowsLiterals(cand) {
 					markedCands = append(markedCands, cand)
+					if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(cand, req, liveStatement, decodeCtx) {
+						hasNonDateMarked = true
+					}
 				}
+			}
+			if hasNonDateMarked && !live.isDML && mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx) {
+				dateOnly := make([]*models.Mock, 0, len(markedCands))
+				for _, cand := range markedCands {
+					if !mysqlMockHasNonDateReqNoiseForReq(cand, req, liveStatement, decodeCtx) {
+						dateOnly = append(dateOnly, cand)
+					}
+				}
+				markedCands = dateOnly
 			}
 			if markedQ := pickMySQLOutsideMaskedRead(mockDb, markedCands); markedQ != nil {
 				matchedResp, matchedMock, queryMatched = &markedQ.Spec.MySQLResponses[0], markedQ, true
@@ -5924,13 +5938,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	// INBOX 21:34 / 21:29: a noise-marked recording must never answer a read
-	// whose exact call is recorded elsewhere in the set (any pause, test, or
-	// disk), even when the query carries a calendar date.
+	// INBOX 21:34 / 21:39: a noise-marked recording must never answer a read
+	// whose exact or moved-date unmarked call is recorded elsewhere in the set
+	// (any pause, test, or disk).
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock != nil && (outside || sameStatementOnly) &&
 		!testsOwn(matchedMock) && !live.isDML &&
 		(matchedQueryUsedMask || len(matchedMock.Spec.ReqBodyNoise) > 0 || len(matchedMock.Noise) > 0) &&
-		mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) {
+		(mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) ||
+			(mysqlMockHasNonDateReqNoiseForReq(matchedMock, req, liveStatement, decodeCtx) &&
+				mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx))) {
 		matchedResp, matchedMock = nil, nil
 	}
 	// Known-recorded-call guard: when an exact matching recording for req
@@ -6157,6 +6173,30 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 						excLogger = nil
 					}
+					var markedExcCands []*models.Mock
+					markedReadBlocked := false
+					if !live.isDML && !knownWrite && len(excCands) > 0 {
+						hasNonDateMarked := false
+						for _, c := range excCands {
+							if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
+								!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
+								markedExcCands = append(markedExcCands, c)
+								if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStatement, decodeCtx) {
+									hasNonDateMarked = true
+								}
+							}
+						}
+						if hasNonDateMarked && (mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) || mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx)) {
+							markedReadBlocked = true
+							unmarkedOnly := make([]*models.Mock, 0, len(excCands))
+							for _, c := range excCands {
+								if c != nil && !mysqlMockHasNonDateReqNoiseForReq(c, req, liveStatement, decodeCtx) {
+									unmarkedOnly = append(unmarkedOnly, c)
+								}
+							}
+							excCands = unmarkedOnly
+						}
+					}
 					if len(excCands) > 0 {
 						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
 							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
@@ -6166,6 +6206,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 								}
 							}
+						}
+					}
+					if matchedMock == nil && !markedReadBlocked && len(markedExcCands) > 0 {
+						if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedExcCands, excOwn, liveStatement, req, false, true, opts.probed != nil, true); m != nil {
+							matchedResp, matchedMock, queryMatched = &m.Spec.MySQLResponses[0], m, true
 						}
 					}
 					if matchedMock == nil && !outside && !mysqlCommandIsWrite(req, decodeCtx) {
@@ -6187,7 +6232,10 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 		if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && noiseQueryFallbackMock != nil && !writeRepeatRefused &&
-			!isQueryNoTestExact() {
+			!isQueryNoTestExact() &&
+			(mysqlCommandIsWrite(req, decodeCtx) ||
+				!mysqlMockHasNonDateReqNoiseForReq(noiseQueryFallbackMock, req, liveStatement, decodeCtx) ||
+				!mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStatement, decodeCtx)) {
 			outsideWriteNoise := outside && mysqlCommandIsWrite(req, decodeCtx)
 			var bestNoiseMock *models.Mock
 			if outside && !outsideWriteNoise {
@@ -6641,6 +6689,34 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				blockNoiseForInTestNoTestExec = true
 				blockNoiseForKnownExec = true
 			}
+			if !blockNoiseForKnownExec && !mysqlCommandIsWrite(req, decodeCtx) {
+				hasNonDateMarkedExec := false
+				for _, cand := range outsideExecMaskedCands {
+					if mysqlMockHasNonDateReqNoiseForReq(cand, req, liveStmtQuery, decodeCtx) {
+						hasNonDateMarkedExec = true
+						break
+					}
+				}
+				if !hasNonDateMarkedExec {
+					for _, mc := range maskedExecPoolCands {
+						if mysqlMockHasNonDateReqNoiseForReq(mc.mock, req, liveStmtQuery, decodeCtx) {
+							hasNonDateMarkedExec = true
+							break
+						}
+					}
+				}
+				if !hasNonDateMarkedExec && opts.outsideSecondLook {
+					for i := range fallbacks.list {
+						if mysqlMockHasNonDateReqNoiseForReq(fallbacks.list[i].mock, req, liveStmtQuery, decodeCtx) {
+							hasNonDateMarkedExec = true
+							break
+						}
+					}
+				}
+				if hasNonDateMarkedExec && mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStmtQuery, decodeCtx) {
+					blockNoiseForKnownExec = true
+				}
+			}
 		}
 		if opts.outsideSecondLook || outside {
 			if chosenMock == nil && defExecMock != nil && defExecUsed && defExecMockTest != nil && !defExecTestUsed {
@@ -6851,12 +6927,18 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						chosenResp, chosenMock = recordedResponse(picked), picked
 						matchedExecUsedMask = true
 					}
-				} else {
+				} else if len(oslCands) > 0 && !mysqlCommandIsWrite(req, decodeCtx) {
+					var markedOsl []*models.Mock
 					for _, cand := range oslCands {
 						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && (len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0) &&
 							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) {
-							chosenResp, chosenMock = recordedResponse(cand), cand
-							break
+							markedOsl = append(markedOsl, cand)
+						}
+					}
+					if len(markedOsl) > 0 {
+						if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedOsl, nil, liveStmtQuery, req, false, true, opts.probed != nil, true); m != nil {
+							chosenResp, chosenMock = recordedResponse(m), m
+							matchedExecUsedMask = true
 						}
 					}
 				}
@@ -7098,12 +7180,44 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									excCands = filterMySQLOutsideUnownedCands(mockDb, orderedCands)
 									excLogger = nil
 								}
+								var markedExcCands []*models.Mock
+								markedExecBlocked := blockNoiseForKnownExec
+								if !knownWrite && !mysqlCommandIsWrite(req, decodeCtx) && len(excCands) > 0 {
+									hasNonDateMarked := false
+									for _, c := range excCands {
+										if c != nil && (len(c.Spec.ReqBodyNoise) > 0 || len(c.Noise) > 0) &&
+											!mysqlMockBelongsToOtherTestForDB(mockDb, c, outside) {
+											markedExcCands = append(markedExcCands, c)
+											if !hasNonDateMarked && mysqlMockHasNonDateReqNoiseForReq(c, req, liveStmtQuery, decodeCtx) {
+												hasNonDateMarked = true
+											}
+										}
+									}
+									if hasNonDateMarked && !markedExecBlocked &&
+										(mysqlSetHasExactRecordedCall(mockDb, req, decodeCtx) || mysqlSetHasUnmarkedMovedDateMatch(ctx, mockDb, req, liveStmtQuery, decodeCtx)) {
+										markedExecBlocked = true
+									}
+									if markedExecBlocked && hasNonDateMarked {
+										unmarkedOnly := make([]*models.Mock, 0, len(excCands))
+										for _, c := range excCands {
+											if c != nil && !mysqlMockHasNonDateReqNoiseForReq(c, req, liveStmtQuery, decodeCtx) {
+												unmarkedOnly = append(unmarkedOnly, c)
+											}
+										}
+										excCands = unmarkedOnly
+									}
+								}
 								if len(excCands) > 0 {
 									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || allowAppStartOrdinary) {
 										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
 										if outside && pick.verdict != dynamicval.VerdictAppMinted {
 											noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
 										}
+									}
+								}
+								if matchedMock == nil && !markedExecBlocked && len(markedExcCands) > 0 {
+									if m := pickMySQLClockDistanceMockWithOutsideCore(ctx, mockDb, gate, markedExcCands, excOwn, liveStmtQuery, req, false, true, opts.probed != nil, true); m != nil {
+										matchedResp, matchedMock = recordedResponse(m), m
 									}
 								}
 								if matchedMock == nil && !outside && !mysqlCommandIsWrite(req, decodeCtx) && defExecMockTest == nil {

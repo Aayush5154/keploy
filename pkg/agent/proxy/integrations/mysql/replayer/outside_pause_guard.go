@@ -440,11 +440,26 @@ func isMySQLPlainOKStatusInfo(info string) bool {
 
 type mysqlOpenTestStartWriteSlot struct{}
 
-type mysqlOpenTestStartWriteState struct {
-	mu      sync.Mutex
+type mysqlOpenTestStartWriteViewState struct {
 	testKey mysqlMaskedTestKey
 	claimed map[string]struct{}
-	armed   bool
+}
+
+type mysqlOpenTestStartWriteState struct {
+	mu     sync.Mutex
+	byView map[uint64]*mysqlOpenTestStartWriteViewState
+	armed  bool
+}
+
+func mysqlOpenTestStartWriteViewKey(mockDb integrations.MockMemDb) (integrations.MockMemDb, uint64) {
+	view := unwrapMySQLViewMockDb(mockDb)
+	if view == nil {
+		return nil, 0
+	}
+	if rev, ok := integrations.OutsidePoolRevision(view, models.MySQL); ok && rev != 0 && !integrations.KeptGeneration(rev) {
+		return view, rev
+	}
+	return view, 0
 }
 
 // tryClaimMySQLStartWriteInOpenTest tracks per-open-test claims for
@@ -460,11 +475,11 @@ func tryClaimMySQLStartWriteInOpenTest(mockDb integrations.MockMemDb, mockName s
 	if !okKey {
 		return false
 	}
-	root := unwrapMySQLRootMockDb(mockDb)
-	if root == nil {
+	view, viewKey := mysqlOpenTestStartWriteViewKey(mockDb)
+	if view == nil {
 		return false
 	}
-	v, ok := integrations.Keep(root, mysqlOpenTestStartWriteSlot{}, func() any {
+	v, ok := integrations.Keep(view, mysqlOpenTestStartWriteSlot{}, func() any {
 		return &mysqlOpenTestStartWriteState{}
 	})
 	if !ok {
@@ -475,25 +490,31 @@ func tryClaimMySQLStartWriteInOpenTest(mockDb integrations.MockMemDb, mockName s
 		return false
 	}
 	st.mu.Lock()
-	if st.testKey != testKey {
-		st.testKey = testKey
-		st.claimed = make(map[string]struct{}, 4)
+	if st.byView == nil {
+		st.byView = make(map[uint64]*mysqlOpenTestStartWriteViewState, 2)
 	}
-	if _, already := st.claimed[mockName]; already {
+	vst := st.byView[viewKey]
+	if vst == nil || vst.testKey != testKey {
+		vst = &mysqlOpenTestStartWriteViewState{
+			testKey: testKey,
+			claimed: make(map[string]struct{}, 4),
+		}
+		st.byView[viewKey] = vst
+	}
+	if _, already := vst.claimed[mockName]; already {
 		st.mu.Unlock()
 		return false
 	}
-	st.claimed[mockName] = struct{}{}
+	vst.claimed[mockName] = struct{}{}
 	shouldArm := !st.armed
 	if shouldArm {
 		st.armed = true
 	}
 	st.mu.Unlock()
 	if shouldArm {
-		integrations.WhenRestaged(root, mysqlOpenTestStartWriteSlot{}, func() {
+		integrations.WhenRestaged(view, mysqlOpenTestStartWriteSlot{}, func() {
 			st.mu.Lock()
-			st.testKey = mysqlMaskedTestKey{}
-			st.claimed = nil
+			st.byView = nil
 			st.armed = false
 			st.mu.Unlock()
 		})
@@ -505,11 +526,11 @@ func releaseMySQLStartWriteInOpenTest(mockDb integrations.MockMemDb, mockName st
 	if mockDb == nil || mockName == "" || isProbeMockDb(mockDb) {
 		return
 	}
-	root := unwrapMySQLRootMockDb(mockDb)
-	if root == nil {
+	view, viewKey := mysqlOpenTestStartWriteViewKey(mockDb)
+	if view == nil {
 		return
 	}
-	v, ok := integrations.Keep(root, mysqlOpenTestStartWriteSlot{}, func() any {
+	v, ok := integrations.Keep(view, mysqlOpenTestStartWriteSlot{}, func() any {
 		return &mysqlOpenTestStartWriteState{}
 	})
 	if !ok {
@@ -520,7 +541,9 @@ func releaseMySQLStartWriteInOpenTest(mockDb integrations.MockMemDb, mockName st
 		return
 	}
 	st.mu.Lock()
-	delete(st.claimed, mockName)
+	if vst := st.byView[viewKey]; vst != nil {
+		delete(vst.claimed, mockName)
+	}
 	st.mu.Unlock()
 }
 

@@ -2367,6 +2367,31 @@ func unwrapMySQLRootMockDb(db integrations.MockMemDb) integrations.MockMemDb {
 	return cur
 }
 
+// unwrapMySQLViewMockDb unwraps round-holding scopes (such as *heldScope)
+// while stopping at any per-connection or per-worker view (such as
+// *scopedMockDb) whose OutsidePoolRevision is a non-kept per-view generation,
+// so sibling WorkerViewForTest views on one MockManager stay isolated.
+func unwrapMySQLViewMockDb(db integrations.MockMemDb) integrations.MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		if rev, ok := integrations.OutsidePoolRevision(cur, models.MySQL); ok && rev != 0 && !integrations.KeptGeneration(rev) {
+			return cur
+		}
+		u, ok := cur.(interface {
+			RootMockMemDb() integrations.MockMemDb
+		})
+		if !ok {
+			break
+		}
+		next := u.RootMockMemDb()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
 func (s *mysqlSetExactReadsState) invalidateIfStale(db integrations.MockMemDb) bool {
 	cur, ok := mysqlKnownSetKey(db)
 	s.mu.Lock()
@@ -3204,6 +3229,214 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 func mysqlSetHasExactRecordedCall(mockDb integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {
 	anyMatch, _ := mysqlSetExactRecordedMatchForDB(mockDb, req, decodeCtx)
 	return anyMatch
+}
+
+// mysqlSetHasUnmarkedMovedDateMatch reports whether ANY unmarked recording of
+// the same SQL shape in a small (<=256) cohort fits the whole live call without
+// a mark (every non-date slot equal, every calendar date slot fitting the clock
+// rule). Larger cohorts (>256) are already handled by ShapeBucketIndex.
+func mysqlSetHasUnmarkedMovedDateMatch(ctx context.Context, mockDb integrations.MockMemDb, req mysql.Request, liveSQL string, decodeCtx *wire.DecodeContext) bool {
+	if mockDb == nil || req.Header == nil {
+		return false
+	}
+	if req.Header.Type != comQuery && req.Header.Type != comStmtExecute {
+		return false
+	}
+	if liveSQL == "" {
+		switch req.Header.Type {
+		case comQuery:
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				liveSQL = qp.Query
+			}
+		case comStmtExecute:
+			if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil && decodeCtx != nil {
+				liveSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+			}
+			if liveSQL == "" {
+				liveSQL = req.StoredQuery()
+			}
+		}
+	}
+	if !mysqlReqHasClockDateOrTime(req, liveSQL) {
+		return false
+	}
+	liveParams := -1
+	if req.Header.Type == comStmtExecute {
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			liveParams = len(ep.Parameters)
+		}
+	}
+	shapeKey, okKey := mysqlShapeBucketKeyForLive(req, liveSQL, liveParams, false, false)
+	if !okKey || shapeKey == "" {
+		return false
+	}
+	scope := mysqlShapeBucketScope{}
+	liveSlots, _, liveOK := extractMySQLShapeBucketLive(req, liveSQL, liveParams, decodeCtx, false, scope)
+	if !liveOK || len(liveSlots) == 0 {
+		return false
+	}
+	totalCompound := 0
+	for _, sl := range liveSlots {
+		if sl.IsNullOrAbsent {
+			continue
+		}
+		tr := strings.TrimSpace(sl.Value)
+		if !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
+			totalCompound++
+		}
+	}
+	baseSlotCount := len(liveSlots) - 3*totalCompound
+	if baseSlotCount <= 0 {
+		baseSlotCount = len(liveSlots)
+	}
+	hasDateSlot := false
+	for p := 0; p < baseSlotCount; p++ {
+		if liveSlots[p].Class == integrations.ShapeBucketSlotDate {
+			hasDateSlot = true
+			break
+		}
+	}
+	if !hasDateSlot {
+		return false
+	}
+	liveDB, _ := mysqlLiveDBAndUser(decodeCtx)
+	liveDB = strings.ToLower(strings.TrimSpace(liveDB))
+	checkDB := liveDB != "" && mysqlSetHasRecordedDB(mockDb, liveDB) && !mysqlSQLAllTablesSchemaQualified(liveSQL)
+	now := integrations.AppClockNow(mockDb, time.Now())
+	baseOpts := dynamicval.Options{
+		Now:     now,
+		AppZone: integrations.AppZoneOf(ctx),
+	}
+
+	found := false
+	sameShapeSeen := 0
+	const maxSmallShapeScan = 256
+	seen := make(map[string]struct{}, 32)
+	visit := func(name string, load func() (*models.Mock, error)) bool {
+		if found {
+			return false
+		}
+		if name != "" {
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.MySQL {
+			return true
+		}
+		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+			return true
+		}
+		rk, ok := mysqlShapeBucketKeyForRec(m, false)
+		if !ok || rk != shapeKey {
+			return true
+		}
+		sameShapeSeen++
+		if sameShapeSeen > maxSmallShapeScan {
+			return false
+		}
+		if checkDB {
+			recDB, _ := mysqlRecordedDBAndUser(m)
+			recDB = strings.ToLower(strings.TrimSpace(recDB))
+			if recDB != "" && recDB != liveDB {
+				return true
+			}
+		}
+		recEx := extractMySQLShapeBucketRec(m, scope)
+		if recEx.Undecided || len(recEx.Slots) < baseSlotCount {
+			return true
+		}
+		for p := 0; p < baseSlotCount; p++ {
+			ls := liveSlots[p]
+			rs := recEx.Slots[p]
+			if ls.IsNullOrAbsent != rs.IsNullOrAbsent {
+				return true
+			}
+			if ls.IsNullOrAbsent {
+				continue
+			}
+			rv := strings.TrimSpace(rs.Value)
+			lv := strings.TrimSpace(ls.Value)
+			if strings.EqualFold(rv, lv) {
+				continue
+			}
+			if ls.Class == integrations.ShapeBucketSlotDate || rs.Class == integrations.ShapeBucketSlotDate {
+				recAt := models.PlaceOf(m)
+				if recAt.IsZero() || baseOpts.Now.IsZero() {
+					return true
+				}
+				cOpts := baseOpts
+				cOpts.RecordedAt = recAt
+				cOpts.FieldName = ls.FieldName
+				cOpts.ClockZonePinReadOnly = true
+				v, _, _ := dynamicval.MatchFieldValueVerdict(cOpts.FieldName, rv, lv, cOpts)
+				if v == dynamicval.VerdictDifferent {
+					return true
+				}
+				continue
+			}
+			return true
+		}
+		found = true
+		return false
+	}
+
+	lookupKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
+	usedIdx := false
+	if len(lookupKeys) > 0 {
+		// 0-load cardinality guard: shapes >256 are already handled by
+		// ShapeBucketIndex, so never hydrate disk mocks on big cohorts.
+		keyCount := 0
+		counted, countErr := integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, func(_ string, _ func() (*models.Mock, error)) bool {
+			keyCount++
+			return keyCount <= maxSmallShapeScan
+		})
+		if countErr == nil && counted && keyCount > maxSmallShapeScan {
+			return false
+		}
+		usedIdx, _ = integrations.RangeAllRecordedSetByKeys(mockDb, models.MySQL, lookupKeys, visit)
+	}
+	if !usedIdx && !found {
+		_, _ = integrations.RangeAllRecordedSet(mockDb, visit)
+	}
+	return found
+}
+
+// mysqlMockHasNonDateReqNoiseForReq reports whether m carries a noise mark on a
+// non-date slot (or whole body/query) for req. Date-only marks already compare
+// every non-date field strictly and must not be stripped by unmarked-fit checks.
+func mysqlMockHasNonDateReqNoiseForReq(m *models.Mock, req mysql.Request, liveSQL string, decodeCtx *wire.DecodeContext) bool {
+	if m == nil || (len(m.Spec.ReqBodyNoise) == 0 && len(m.Noise) == 0) || req.Header == nil {
+		return false
+	}
+	if liveSQL == "" {
+		switch req.Header.Type {
+		case comQuery:
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				liveSQL = qp.Query
+			}
+		case comStmtExecute:
+			if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil && decodeCtx != nil {
+				liveSQL = decodeCtx.StmtIDToQuery[ep.StatementID]
+			}
+			if liveSQL == "" {
+				liveSQL = req.StoredQuery()
+			}
+		}
+	}
+	liveParams := -1
+	if req.Header.Type == comStmtExecute {
+		if ep, ok := req.Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+			liveParams = len(ep.Parameters)
+		}
+	}
+	liveSlots, _, liveOK := extractMySQLShapeBucketLive(req, liveSQL, liveParams, decodeCtx, false, mysqlShapeBucketScope{})
+	if !liveOK || len(liveSlots) == 0 {
+		return true
+	}
+	return mysqlMockHasNonDateReqNoise(m, req.Header.Type == comQuery, liveSlots)
 }
 
 type mysqlSetWriteColsSlot struct{}

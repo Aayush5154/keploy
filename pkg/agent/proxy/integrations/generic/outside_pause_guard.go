@@ -2150,6 +2150,15 @@ func matchOutsideChangedWritePool(
 				}
 			}
 		}
+		// INBOX 22:58 #1 + Audit 10(a): between tests (no date), never return
+		// an unmarked recording whose answer echoes a foreign recorded UUID
+		// (including UUIDs nested inside JSON lists) for a brand-new live UUID.
+		if !atAppStart && !inOpenTest && dec.AnswersHasData && chosen != nil && !reqBytesContainDateCandidate(liveRaw) {
+			if scCheck, okSC := scoredByMock[chosen]; okSC && !scCheck.byNoise && scCheck.res.dynCount > 0 &&
+				genericRespEchoesForeignRecordedUUID(chosen, liveRaw) {
+				return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+			}
+		}
 		if !inOpenTest && !fitSet[chosen] && echo != nil {
 			echo.markOutsideWriteServedNonFitting(genericRefusedKey(chosen))
 		}

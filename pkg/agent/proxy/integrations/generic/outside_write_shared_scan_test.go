@@ -4678,3 +4678,158 @@ func TestTDSPoll40_OpenTest_WindowUsedReorderInvalidatesSharedBgFastIndex(t *tes
 		}
 	}
 }
+
+// TestAudit10_ListDroppedIDsAndMarkedReadLoginKey covers INBOX 23:21 #2 Audit 10:
+//
+//	(a) 300 data-bearing writes of one shape where IDs exist ONLY inside a
+//	    2-item JSON list: recorded ID #150 (flipped list order) MUST serve
+//	    recording #150 (never #0's foreign answer), and a brand-new ID MUST
+//	    NOT borrow #0's echoed foreign answer (gap & open).
+//	(b) > 256 marked read recordings with two logins (loginA vs loginB) sending
+//	    identical liveRaw concurrently MUST NOT coalesce across LoginHash, and
+//	    two different bodies at the same moment MUST NOT share one answer.
+func TestAudit10_ListDroppedIDsAndMarkedReadLoginKey(t *testing.T) {
+	ctx := context.Background()
+	recTS := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "test-1", Start: recTS.Add(10 * time.Second), End: recTS.Add(20 * time.Second)},
+		{TestCase: "test-2", Start: recTS.Add(30 * time.Second), End: recTS.Add(40 * time.Second)},
+	})
+	baseOpts := dynamicval.Options{
+		RecordedAt: recTS.Add(21 * time.Second),
+		Now:        liveNow,
+		AppZone:    time.UTC,
+	}
+	mkUUID := func(prefix string, seq int) string {
+		node := (uint64(seq)*0x9e3779b1 + 0x123456789abc) & 0xffffffffffff
+		return fmt.Sprintf("%s-%04x-4%03x-9%03x-%012x",
+			prefix, (seq*37+0x1a2b)&0xffff, (seq*13+0x3c4)&0xfff, (seq*29+0x5e6)&0xfff, node)
+	}
+
+	t.Run("a_list_only_ids_data_bearing_300", func(t *testing.T) {
+		mkReq := func(seq int, flipped bool) []byte {
+			a := fmt.Sprintf(`{"id":%q,"name":"alpha"}`, mkUUID("c94f82e1", seq*2+1))
+			b := fmt.Sprintf(`{"id":%q,"name":"beta"}`, mkUUID("7d2e61b4", seq*2+2))
+			items := a + "," + b
+			if flipped {
+				items = b + "," + a
+			}
+			return []byte(fmt.Sprintf(`WRITE orders {"op":"place","items":[%s]}`+"\n", items))
+		}
+		for _, outside := range []bool{true, false} {
+			state := "open"
+			if outside {
+				state = "gap"
+			}
+			t.Run(state, func(t *testing.T) {
+				pool := make([]*models.Mock, 0, 300)
+				bgNames := make(map[string]bool, 300)
+				for i := 0; i < 300; i++ {
+					nm := fmt.Sprintf("a10-list-%04d", i)
+					ans := fmt.Sprintf("wrote-%s\n", mkUUID("c94f82e1", i*2+1))
+					m := makePlainLineGenericMock(nm, string(mkReq(i, false)), ans, recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false)
+					pool = append(pool, m)
+					bgNames[nm] = true
+				}
+				db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 1, outside)
+				db.now = liveNow
+				claimFn := func(cand *models.Mock) bool {
+					db.mu.Lock()
+					defer db.mu.Unlock()
+					if db.usedNames[cand.Name] {
+						return false
+					}
+					db.usedNames[cand.Name] = true
+					return true
+				}
+
+				// 1. Recorded ID #150 with flipped list order (misses literal
+				// exact, enters ShapeBucketIndex): MUST serve a10-list-0150,
+				// NEVER a10-list-0000's foreign answer.
+				live150 := mkReq(150, true)
+				wCtx150, _ := withGenericShapeBucketStoreClaim(ctx, claimFn)
+				m150, _, ref150, _, _, _, _ := matchOutsideChangedWritePool(
+					wCtx150, zap.NewNop(), db, [][]byte{live150}, pool, !outside, "direct", "a10-150-"+state, nil, nil, baseOpts,
+				)
+				if ref150 || m150 == nil || m150.Name != "a10-list-0150" {
+					t.Fatalf("%s recorded #150 flipped: got m=%v ref=%v, want a10-list-0150 (Audit 10a)", state, m150, ref150)
+				}
+
+				// 2. Brand-new IDs inside the 2-item list: MUST refuse in open
+				// test (and in gap when answers echo the recorded UUID).
+				liveNew := mkReq(9999, false)
+				wCtxNew, _ := withGenericShapeBucketStoreClaim(ctx, claimFn)
+				mNew, _, refNew, _, _, _, _ := matchOutsideChangedWritePool(
+					wCtxNew, zap.NewNop(), db, [][]byte{liveNew}, pool, !outside, "direct", "a10-new-"+state, nil, nil, baseOpts,
+				)
+				if !refNew || mNew != nil {
+					t.Fatalf("%s new list ID: got m=%v ref=%v, want refused (Audit 10a)", state, mNew, refNew)
+				}
+			})
+		}
+	})
+
+	t.Run("b_marked_read_batched_exact_key_includes_login_and_body", func(t *testing.T) {
+		rawA := []byte("READ acct {\"op\":\"bal\",\"day\":\"2026-12-28\",\"seq\":\"s9001\"}\n")
+		rawB := []byte("READ acct {\"op\":\"bal\",\"day\":\"2026-12-28\",\"seq\":\"s9002\"}\n")
+		loginA := GenericShapeBucketLoginHash(map[string]string{"tenant": "tenantA"})
+		loginB := GenericShapeBucketLoginHash(map[string]string{"tenant": "tenantB"})
+		qGap := integrations.ShapeBucketQueryOpts{Now: liveNow, AppZone: time.UTC, CurPause: 1, HasCurPause: true, PresentPauseOnly: true}
+		qPause2 := integrations.ShapeBucketQueryOpts{Now: liveNow, AppZone: time.UTC, CurPause: 2, HasCurPause: true, PresentPauseOnly: true}
+
+		kA := genericMarkedReadBatchExactKey(rawA, loginA, qGap)
+		kB := genericMarkedReadBatchExactKey(rawA, loginB, qGap)
+		kP2 := genericMarkedReadBatchExactKey(rawA, loginA, qPause2)
+		kBodyB := genericMarkedReadBatchExactKey(rawB, loginA, qGap)
+		if kA == kB {
+			t.Fatalf("Audit 10b: marked read batched exactKey collided across differing LoginHash")
+		}
+		if kA == kP2 {
+			t.Fatalf("Audit 10b: marked read batched exactKey collided across differing CurPause")
+		}
+		if kA == kBodyB {
+			t.Fatalf("Audit 10b: marked read batched exactKey collided across differing body")
+		}
+
+		// Also verify F2/F3: 4 marked bare-receipt writes called K+1 times
+		// reuse the last fitting marked row after all unused are spent (and
+		// never jump ahead of an unused unmarked row in another pause).
+		poolF := make([]*models.Mock, 0, 270)
+		bgF := make(map[string]bool, 270)
+		for i := 0; i < 260; i++ {
+			nm := fmt.Sprintf("f3-unm-%04d", i)
+			req := fmt.Sprintf("WRITE hb {\"cust\":\"other\",\"id\":%q,\"day\":\"2026-12-27\"}\n", mkUUID("aa110000", i+1))
+			poolF = append(poolF, makePlainLineGenericMock(nm, req, "OK\n", recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
+			bgF[nm] = true
+		}
+		for j := 0; j < 4; j++ {
+			nm := fmt.Sprintf("f3-mk-%02d", j)
+			req := fmt.Sprintf("WRITE hb {\"cust\":\"markc\",\"id\":%q,\"day\":\"2026-12-27\"}\n", mkUUID("bb220000", j+1))
+			m := makePlainLineGenericMock(nm, req, "OK\n", recTS.Add(22*time.Second+time.Duration(j)*time.Millisecond), false)
+			m.Noise = []string{`markc`}
+			poolF = append(poolF, m)
+			bgF[nm] = true
+		}
+		dbF := newSharedWriteScanKeptMockDB(nil, poolF, bgF, sched, 1, true)
+		dbF.now = liveNow
+		claimF := func(cand *models.Mock) bool {
+			dbF.mu.Lock()
+			defer dbF.mu.Unlock()
+			if dbF.usedNames[cand.Name] {
+				return false
+			}
+			dbF.usedNames[cand.Name] = true
+			return true
+		}
+		for call := 0; call < 5; call++ {
+			live := []byte(fmt.Sprintf("WRITE hb {\"cust\":\"livec\",\"id\":%q,\"day\":\"2026-12-28\"}\n", mkUUID("cc330000", call+1)))
+			wCtx, _ := withGenericShapeBucketStoreClaim(ctx, claimF)
+			m, _, ref, _, _, _, _ := matchOutsideChangedWritePool(wCtx, zap.NewNop(), dbF, [][]byte{live}, poolF, false, "direct", "f3-reuse", nil, nil, baseOpts)
+			want := fmt.Sprintf("f3-mk-%02d", min(call, 3))
+			if ref || m == nil || m.Name != want {
+				t.Fatalf("F3 marked reuse call %d: got m=%v ref=%v, want %s", call+1, m, ref, want)
+			}
+		}
+	})
+}

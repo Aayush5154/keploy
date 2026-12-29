@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"hash/fnv"
 	"slices"
 	"sort"
@@ -772,24 +774,35 @@ func tryGenericShapeBucketOutsideWrite(
 			markedWrites = append(markedWrites, sm...)
 		}
 	}
-	markedWriteChecked := false
+	markedWriteUnusedChecked := false
+	markedWriteReuseChecked := false
 	sentReqEarly := newSentRequest(reqBuff)
 	enforceBareEarly := !isGenericOutsideBrokerProtocolWrite(liveRaw) &&
 		!isGenericOutsideHandshakeOrLogin(liveRaw)
-	tryMarkedWrite := func() (*models.Mock, []genericDynamicBinding) {
-		if markedWriteChecked || len(markedWrites) == 0 {
+	tryMarkedWrite := func(allowReuse bool) (*models.Mock, []genericDynamicBinding) {
+		if len(markedWrites) == 0 {
 			return nil, nil
 		}
-		markedWriteChecked = true
+		if allowReuse {
+			if markedWriteReuseChecked {
+				return nil, nil
+			}
+			markedWriteReuseChecked = true
+		} else {
+			if markedWriteUnusedChecked {
+				return nil, nil
+			}
+			markedWriteUnusedChecked = true
+		}
 		return matchGenericMarkedWrites(
 			ctx, mockDb, reqBuff, liveRaw, livePrep, sentReqEarly, live,
-			markedWrites, inOpenTest, atAppStart, enforceBareEarly,
+			markedWrites, inOpenTest, atAppStart, enforceBareEarly, allowReuse,
 			echo, echoEpoch, scopeKey, hasScope, baseOpts, refused,
 			eligible, isGloballySpent,
 		)
 	}
 	refuseOrMarkedWrite := func() (bool, *models.Mock, bool, []genericDynamicBinding) {
-		if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+		if wonM, bindsM := tryMarkedWrite(true); wonM != nil {
 			return true, wonM, false, bindsM
 		}
 		return true, nil, true, nil
@@ -798,6 +811,14 @@ func tryGenericShapeBucketOutsideWrite(
 	viewTag := formatGenericShapeBucketViewTag(tag, false, pool, spentBg)
 	idx, okIdx := getOrBuildGenericShapeBucketIndexMode(ctx, mockDb, viewTag, live, false, nil, pool, spentBg)
 	if !okIdx {
+		return false, nil, false, nil
+	}
+	// Audit 10(a): when a data-bearing write carries IDs/dates/epochs only
+	// inside a digested JSON list, treat the bucket digest as undecided so
+	// matchOutsideChangedWritePool compares the full body across candidates
+	// (serving the exact recorded ID #150 instead of #0 and refusing unknown
+	// echoed IDs) while keeping O(1) bare-receipt list writes intact.
+	if idx.AllAnswersHaveData && genericLiveHasDroppedListDynamic(live.Slots) {
 		return false, nil, false, nil
 	}
 	bigShape := idx.NumRecs > genericShapeBucketBigShapeThreshold && !atAppStart
@@ -820,7 +841,7 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	if resAll.NeverRecorded {
-		if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+		if wonM, bindsM := tryMarkedWrite(true); wonM != nil {
 			return true, wonM, false, bindsM
 		}
 		if idx.NumRecs == 0 || (atAppStart && !idx.AllAnswersHaveData && !isGenericOrTDSLockShape(liveRaw)) {
@@ -839,7 +860,7 @@ func tryGenericShapeBucketOutsideWrite(
 	if inOpenTest && idx.AllAnswersHaveData && idx.NumRecs >= 2 &&
 		genericLiveHasUUIDSlot(live.Slots) && !liveReadHasKnownRecordedUUID(live.Slots, baseOpts) &&
 		genericOpenTestAnsweredOwnShape(mockDb, live.ShapeKey) {
-		if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+		if wonM, bindsM := tryMarkedWrite(true); wonM != nil {
 			return true, wonM, false, bindsM
 		}
 		return true, nil, true, nil
@@ -857,7 +878,10 @@ func tryGenericShapeBucketOutsideWrite(
 			return false, nil, false, nil
 		}
 		if res.NeverRecorded {
-			if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+			// F2: before wrapping to other pauses on a bare-receipt write,
+			// try ONLY unused marked rows so a spent marked row never beats
+			// an unused unmarked row in another pause.
+			if wonM, bindsM := tryMarkedWrite(idx.AllAnswersHaveData); wonM != nil {
 				return true, wonM, false, bindsM
 			}
 			if !idx.AllAnswersHaveData {
@@ -1423,7 +1447,7 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	if err != nil || !claimRes.Won || wonMock == nil {
-		if wonM, bindsM := tryMarkedWrite(); wonM != nil {
+		if wonM, bindsM := tryMarkedWrite(true); wonM != nil {
 			return true, wonM, false, bindsM
 		}
 		if bigShape {
@@ -1432,6 +1456,15 @@ func tryGenericShapeBucketOutsideWrite(
 		return false, nil, false, nil
 	}
 	return true, wonMock, false, wonBindings
+}
+
+func genericLiveHasDroppedListDynamic(slots []integrations.ShapeBucketSlot) bool {
+	for _, sl := range slots {
+		if strings.HasSuffix(sl.FieldName, "[dyn]") {
+			return true
+		}
+	}
+	return false
 }
 
 // matchGenericMarkedWrites evaluates only the shape's noise-marked write
@@ -1449,6 +1482,7 @@ func matchGenericMarkedWrites(
 	inOpenTest bool,
 	atAppStart bool,
 	enforceBareReceiptAdmit bool,
+	allowReuse bool,
 	echo *genericDynamicEchoState,
 	echoEpoch uint64,
 	scopeKey genericDynamicScopeKey,
@@ -1532,12 +1566,14 @@ func matchGenericMarkedWrites(
 				return won, binds
 			}
 		}
-		// Match outside_pause_guard.go: once all fitting bare-receipt marked
-		// writes are spent, reuse the last fitting bare-receipt recording in
-		// reverse recorded order.
-		for i := len(marked) - 1; i >= 0; i-- {
-			if won, binds := evalEntry(marked[i], true); won != nil {
-				return won, binds
+		if allowReuse {
+			// Match outside_pause_guard.go: once all fitting bare-receipt marked
+			// writes are spent, reuse the last fitting bare-receipt recording in
+			// reverse recorded order.
+			for i := len(marked) - 1; i >= 0; i-- {
+				if won, binds := evalEntry(marked[i], true); won != nil {
+					return won, binds
+				}
 			}
 		}
 		return nil, nil
@@ -1603,6 +1639,9 @@ func matchGenericMarkedWrites(
 	}
 	if won, binds := runBatched("mw:", false); won != nil {
 		return won, binds
+	}
+	if !allowReuse {
+		return nil, nil
 	}
 	return runBatched("mwr:", true)
 }
@@ -3324,6 +3363,24 @@ func matchOneGenericMarkedRead(
 // in recorded order, once per call. Shapes with <= 256 marked recordings run
 // directly per call; shapes with > 256 marked recordings share ONE batched pass
 // across all concurrent callers via RunShapeBucketBatchedFallback.
+func genericMarkedReadBatchExactKey(liveRaw []byte, loginHash uint64, qOpts integrations.ShapeBucketQueryOpts) [32]byte {
+	h := sha256.New()
+	var meta [20]byte
+	binary.LittleEndian.PutUint64(meta[0:8], loginHash)
+	binary.LittleEndian.PutUint32(meta[8:12], uint32(qOpts.CurPause))
+	if qOpts.HasCurPause {
+		meta[12] = 1
+	}
+	if qOpts.PresentPauseOnly {
+		meta[13] = 1
+	}
+	_, _ = h.Write(meta[:])
+	_, _ = h.Write(liveRaw)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 func matchGenericMarkedReads(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3376,7 +3433,7 @@ func matchGenericMarkedReads(
 	}
 	var exactKey [32]byte
 	if len(refused) == 0 && len(liveRaw) > 0 {
-		exactKey = sha256.Sum256(liveRaw)
+		exactKey = genericMarkedReadBatchExactKey(liveRaw, live.LoginHash, qOpts)
 	}
 	var firstFit atomic.Pointer[models.Mock]
 	streamFn := func(sctx context.Context, visit func(*models.Mock) bool) error {
@@ -3449,9 +3506,8 @@ func tryGenericShapeBucketSharedReadFallback(
 	}
 	extraKey := viewTag
 	if len(liveRaw) > 0 {
-		h := fnv.New64a()
-		_, _ = h.Write(liveRaw)
-		extraKey = viewTag + ":" + strconv.FormatUint(h.Sum64(), 16)
+		sum := sha256.Sum256(liveRaw)
+		extraKey = viewTag + ":" + hex.EncodeToString(sum[:16])
 	}
 	fbOpts := integrations.ShapeBucketFallbackOpts{
 		LoginHash:        live.LoginHash,

@@ -396,8 +396,11 @@ func extractTDSShapeBucket(
 		// judges it (including reordered JSON lists) in O(1) via ClaimNext.
 		if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
 			if isWrite {
-				if sig, okSig := canonicalStaticJSONBlobSig(tv); okSig {
+				if sig, droppedDyn, okSig := canonicalStaticJSONBlobSig(tv); okSig {
 					rawSlots[i].val = sig
+					if droppedDyn {
+						rawSlots[i].fieldName += "[dyn]"
+					}
 					continue
 				}
 				rawSlots[i].forceUnsafe = true
@@ -644,9 +647,13 @@ func flattenGenericJSONObject(
 			if !allowUnsafeArrays {
 				return false
 			}
-			if sig, okSig := canonicalStaticJSONArraySig(tv); okSig {
+			if sig, droppedDyn, okSig := canonicalStaticJSONArraySigDetailed(tv); okSig {
+				fn := fullKey + "[len=" + strconv.Itoa(len(tv)) + "]"
+				if droppedDyn {
+					fn += "[dyn]"
+				}
 				*out = append(*out, rawGenericSlot{
-					fieldName: fullKey + "[len=" + strconv.Itoa(len(tv)) + "]",
+					fieldName: fn,
 					val:       sig,
 				})
 			} else {
@@ -1094,6 +1101,43 @@ func genericMarkedMockEchoesID(m *models.Mock, canonResp []byte) bool {
 	return ok && genericAnswerEchoesRequestID(canonResp, slots)
 }
 
+// genericRespEchoesForeignRecordedUUID reports whether cand's canonical answer
+// echoes a 36-char UUID that appeared in cand's recorded request (including
+// inside JSON lists or UTF-16LE TDS parameters) and is absent from liveRaw.
+func genericRespEchoesForeignRecordedUUID(cand *models.Mock, liveRaw []byte) bool {
+	if cand == nil || len(liveRaw) == 0 {
+		return false
+	}
+	canonResp := genericCanonicalAnswerBytesForPause(cand)
+	if len(canonResp) < 36 {
+		return false
+	}
+	recRaw, okRec := mockRecordedRawBounded(cand)
+	if !okRec || len(recRaw) == 0 {
+		return false
+	}
+	respLow := strings.ToLower(string(canonResp))
+	var recLow, liveLow string
+	for i := 0; i+36 <= len(respLow); i++ {
+		if respLow[i+8] != '-' || respLow[i+13] != '-' || respLow[i+18] != '-' || respLow[i+23] != '-' {
+			continue
+		}
+		candUUID := respLow[i : i+36]
+		if !dynamicval.IsUUID(candUUID) {
+			continue
+		}
+		if recLow == "" {
+			recLow = strings.ToLower(string(recRaw))
+			liveLow = strings.ToLower(string(liveRaw))
+		}
+		if strings.Contains(recLow, candUUID) && !strings.Contains(liveLow, candUUID) {
+			return true
+		}
+		i += 35
+	}
+	return false
+}
+
 func is24HexObjectID(s string) bool {
 	if len(s) != 24 {
 		return false
@@ -1228,7 +1272,7 @@ func encodeSafeStaticListWordDigest(sig string) string {
 	return string(out[:])
 }
 
-func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bool) {
+func canonicalStaticJSONValueSig(fieldName string, v any, depth int, droppedDyn *bool) (string, bool) {
 	if depth > 3 {
 		return "", false
 	}
@@ -1243,9 +1287,15 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 	case json.Number:
 		t := strings.TrimSpace(tv.String())
 		if isGenericEpochDigits(t) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<epoch>", true
 		}
 		if isGenericUnsafeFieldName(fieldName) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<dyn>", true
 		}
 		return "", false
@@ -1255,24 +1305,39 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 			return `""`, true
 		}
 		if isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<uuid>", true
 		}
 		if genericContainsEmbeddedUUID(t) {
 			return "", false
 		}
 		if pd := integrations.ParseShapeBucketDate(t, 0); !isGenericEpochDigits(t) && (pd.Kind == 1 || pd.Kind == 2) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<date>", true
 		}
 		if genericContainsEmbeddedCalendarDate(t) || reqBytesContainDateCandidate([]byte(t)) {
 			return "", false
 		}
 		if is24HexObjectID(t) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<oid>", true
 		}
 		if isGenericEpochDigits(t) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<epoch>", true
 		}
 		if isGenericUnsafeFieldName(fieldName) || dynamicval.IsMeasuredEqualValue(fieldName, t) {
+			if droppedDyn != nil {
+				*droppedDyn = true
+			}
 			return "<dyn>", true
 		}
 		if isPlainNumericWord(t) || isLikelyRandomJSONStaticToken(t) || dynamicval.IsWrappedOrBareStructuredID(t) {
@@ -1295,7 +1360,7 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 		var sb strings.Builder
 		sb.WriteByte('{')
 		for i, k := range keys {
-			sub, ok := canonicalStaticJSONValueSig(k, tv[k], depth+1)
+			sub, ok := canonicalStaticJSONValueSig(k, tv[k], depth+1, droppedDyn)
 			if !ok {
 				return "", false
 			}
@@ -1314,7 +1379,7 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 		}
 		elems := make([]string, len(tv))
 		for i, elem := range tv {
-			sub, ok := canonicalStaticJSONValueSig(fieldName, elem, depth+1)
+			sub, ok := canonicalStaticJSONValueSig(fieldName, elem, depth+1, droppedDyn)
 			if !ok {
 				return "", false
 			}
@@ -1336,12 +1401,18 @@ func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bo
 	}
 }
 
-func canonicalStaticJSONArraySig(arr []any) (string, bool) {
-	rawSig, ok := canonicalStaticJSONValueSig("", arr, 0)
+func canonicalStaticJSONArraySigDetailed(arr []any) (string, bool, bool) {
+	droppedDyn := false
+	rawSig, ok := canonicalStaticJSONValueSig("", arr, 0, &droppedDyn)
 	if !ok {
-		return "", false
+		return "", false, false
 	}
-	return encodeSafeStaticListWordDigest("arr:" + rawSig), true
+	return encodeSafeStaticListWordDigest("arr:" + rawSig), droppedDyn, true
+}
+
+func canonicalStaticJSONArraySig(arr []any) (string, bool) {
+	sig, _, ok := canonicalStaticJSONArraySigDetailed(arr)
+	return sig, ok
 }
 
 func jsonValueContainsArray(v any, depth int) bool {
@@ -1361,17 +1432,18 @@ func jsonValueContainsArray(v any, depth int) bool {
 	return false
 }
 
-func canonicalStaticJSONBlobSig(trimmed string) (string, bool) {
+func canonicalStaticJSONBlobSig(trimmed string) (string, bool, bool) {
 	if len(trimmed) < 2 || len(trimmed) > maxGenericDynamicValBytes {
-		return "", false
+		return "", false, false
 	}
 	dec, ok := decodeJSONUseNumber([]byte(trimmed))
 	if !ok || !jsonValueContainsArray(dec, 0) {
-		return "", false
+		return "", false, false
 	}
-	rawSig, okSig := canonicalStaticJSONValueSig("", dec, 0)
+	droppedDyn := false
+	rawSig, okSig := canonicalStaticJSONValueSig("", dec, 0, &droppedDyn)
 	if !okSig {
-		return "", false
+		return "", false, false
 	}
-	return encodeSafeStaticListWordDigest("blob:" + rawSig), true
+	return encodeSafeStaticListWordDigest("blob:" + rawSig), droppedDyn, true
 }

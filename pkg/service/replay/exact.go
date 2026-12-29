@@ -672,8 +672,7 @@ func (p *exactPlan) noteWindowOverlaps(testCases []*models.TestCase, stored ...[
 	for i := range nextStamp {
 		nextStamp[i] = i
 	}
-	var findNext func(int) int
-	findNext = func(i int) int {
+	findNext := func(i int) int {
 		for nextStamp[i] != i {
 			nextStamp[i] = nextStamp[nextStamp[i]]
 			i = nextStamp[i]

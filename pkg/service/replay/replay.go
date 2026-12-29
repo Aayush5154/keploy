@@ -3036,7 +3036,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	var backgroundExcludedSet map[string]struct{}
 	isMappingEnabled := !r.config.DisableMapping
 	r.resetExactForSet()
-	if !(r.instrument && cmdType == utils.DockerCompose) {
+	if !r.instrument || cmdType != utils.DockerCompose {
 		if err := r.resolveExactServingForSet(runTestSetCtx, testSetID, nil); err != nil {
 			r.markNotJudged(testSetID)
 			return models.TestSetStatusInternalErr, err
@@ -9373,7 +9373,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 				}
 
 				if uncertain := models.ReportUncertainAnswerCount(testReport); uncertain > 0 {
-					sb.WriteString(fmt.Sprintf("\tUncertain answers:  %s\n", models.FormatUncertainAnswersCount(uncertain)))
+					fmt.Fprintf(&sb, "\tUncertain answers:  %s\n", models.FormatUncertainAnswersCount(uncertain))
 					sb.WriteString(formatTerminalUncertainLines(testReport))
 				}
 

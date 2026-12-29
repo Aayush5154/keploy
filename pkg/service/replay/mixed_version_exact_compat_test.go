@@ -1565,7 +1565,7 @@ func TestAllReplayExactMatchingSitesReadPerSetDecision(t *testing.T) {
 						}
 						if d.prefix == "pkg/service/replay" {
 							if defFile, forbidden := forbiddenWrappers[node.Name]; forbidden {
-								if !(key == defFile && enclosingFn == node.Name) {
+								if key != defFile || enclosingFn != node.Name {
 									pos := fset.Position(node.Pos())
 									violations = append(violations, pos.String()+" in "+enclosingFn+" references standalone wrapper "+node.Name)
 								}

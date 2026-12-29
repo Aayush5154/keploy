@@ -288,7 +288,7 @@ func (f *managedAgent) UpdateMockParams(ctx context.Context, params models.MockF
 	at := params.AfterTime
 	if params.Exact != nil && params.Exact.Test != "" {
 		f.prInstr.mu.Lock()
-		at = f.prInstr.windowAfter
+		at = f.windowAfter
 		f.prInstr.mu.Unlock()
 	}
 	f.mu.Lock()

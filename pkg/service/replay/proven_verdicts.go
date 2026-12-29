@@ -545,10 +545,7 @@ func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
 		}
 		changing := isChangingQueryPlace(rawPath, norm, d, clockExact, clockShaped, varExact, varShaped)
 		if isQuery {
-			if !changing {
-				return false
-			}
-			return true
+			return changing
 		}
 		// On non-query payload fields, a tracked variable mismatch
 		// (DiffKindVariable or VariablePlaces) is a broken variable value,
@@ -600,10 +597,7 @@ func hasUnexcusedCounterpartValueDiff(c models.UnmatchedCall) bool {
 			return false
 		}
 	}
-	if !hasNonChangingValueDiff {
-		return false
-	}
-	return true
+	return hasNonChangingValueDiff
 }
 
 func isHTTPHeaderDiffPath(normPath string) bool {

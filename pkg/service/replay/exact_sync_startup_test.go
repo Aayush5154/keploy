@@ -152,10 +152,16 @@ func TestSyncRecordingPromotesStartupRecordingsAndServesOncePerTest(t *testing.T
 		if mm.DeleteFilteredMock(*bootToken) {
 			t.Fatalf("%s (idx %d): second equal POST /oauth/token in same test must be refused", tc.id, idx)
 		}
-		if !mm.MarkMockAsUsed(*bootDeclared) || !mm.MarkMockAsUsed(*bootDeclared) {
+		if !mm.MarkMockAsUsed(*bootDeclared) {
+			t.Fatalf("%s (idx %d): declared POST /oauth/declared-token first call refused", tc.id, idx)
+		}
+		if !mm.MarkMockAsUsed(*bootDeclared) {
 			t.Fatalf("%s (idx %d): declared POST /oauth/declared-token must answer repeatedly in one test", tc.id, idx)
 		}
-		if !mm.MarkMockAsUsed(*bootConfig) || !mm.MarkMockAsUsed(*bootConfig) {
+		if !mm.MarkMockAsUsed(*bootConfig) {
+			t.Fatalf("%s (idx %d): first GET /config in same test refused", tc.id, idx)
+		}
+		if !mm.MarkMockAsUsed(*bootConfig) {
 			t.Fatalf("%s (idx %d): repeated GET /config in same test refused", tc.id, idx)
 		}
 	}

@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -3549,8 +3550,8 @@ func extractMySQLCaseEReadLiveVals(req mysql.Request, liveSQL string, liveParams
 			if p.Value == nil {
 				return "", "", nil, false
 			}
-			sv, sOK := rawMySQLParamScalarText(p.Value)
-			if !sOK {
+			sv, isNull, _, sOK := mysqlExtractParamSlotRaw(p.Value)
+			if !sOK || isNull {
 				return "", "", nil, false
 			}
 			out[i] = sv
@@ -3561,66 +3562,165 @@ func extractMySQLCaseEReadLiveVals(req mysql.Request, liveSQL string, liveParams
 	}
 }
 
-func extractMySQLCaseEReadMockVals(m *models.Mock, reqType, wantShape string, wantSlots int) ([]string, bool) {
-	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+type mysqlCaseEPrepKey struct {
+	connID string
+	stmtID uint32
+}
+
+func loadMySQLCaseEPreparedStmtIDs(
+	ctx context.Context,
+	rootDb integrations.MockMemDb,
+	liveSQL string,
+	normShape string,
+) (map[mysqlCaseEPrepKey]struct{}, bool) {
+	if rootDb == nil || liveSQL == "" {
 		return nil, false
+	}
+	id := sqlStatementIdentity(liveSQL)
+	if id == "" {
+		return nil, false
+	}
+	var out map[mysqlCaseEPrepKey]struct{}
+	aborted := false
+	seen := make(map[string]struct{}, 8)
+	_, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, []string{mysqlPrepExactKeyPrefix + id}, func(name string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			aborted = true
+			return false
+		}
+		if name != "" {
+			if _, dup := seen[name]; dup {
+				return true
+			}
+			seen[name] = struct{}{}
+		}
+		m, lErr := load()
+		if lErr != nil {
+			aborted = true
+			return false
+		}
+		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || len(m.Spec.MySQLResponses) == 0 {
+			return true
+		}
+		r0 := &m.Spec.MySQLRequests[0]
+		if r0.Header == nil || r0.Header.Type != comStmtPrepare {
+			return true
+		}
+		pp, okP := r0.Message.(*mysql.StmtPreparePacket)
+		if !okP || pp == nil || pp.Query == "" {
+			return true
+		}
+		norm := fastSQLStatementIdentity(pp.Query)
+		if norm == "" || "E\x00"+foldKey(norm) != normShape || !sqlIsReadOnly(norm) {
+			return true
+		}
+		pr, okR := m.Spec.MySQLResponses[0].Message.(*mysql.StmtPrepareOkPacket)
+		if !okR || pr == nil || pr.StatementID == 0 {
+			return true
+		}
+		connID := ""
+		if m.Spec.Metadata != nil {
+			connID = m.Spec.Metadata["connID"]
+		}
+		if out == nil {
+			out = make(map[mysqlCaseEPrepKey]struct{}, 4)
+		}
+		out[mysqlCaseEPrepKey{connID: connID, stmtID: pr.StatementID}] = struct{}{}
+		return true
+	})
+	if rErr != nil || (ctx != nil && ctx.Err() != nil) {
+		aborted = true
+	}
+	return out, aborted
+}
+
+func extractMySQLCaseEReadMockVals(
+	m *models.Mock,
+	reqType, wantShape string,
+	wantSlots int,
+	prepIDs map[mysqlCaseEPrepKey]struct{},
+	knownNames map[string]struct{},
+) ([]string, bool, bool) {
+	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+		return nil, false, false
 	}
 	r0 := &m.Spec.MySQLRequests[0]
 	if r0.Header == nil || r0.Header.Type != reqType {
-		return nil, false
+		return nil, false, false
 	}
 	switch reqType {
 	case comQuery:
 		recSQL := queryMockSQL(m)
 		if recSQL == "" {
-			return nil, false
+			return nil, false, false
 		}
 		id := sqlStatementIdentity(recSQL)
 		if id == "" || !sqlIsReadOnly(id) {
-			return nil, false
+			return nil, false, false
 		}
 		rs := extractQueryShape(id)
-		if rs == nil || !rs.ok || "Q\x00"+rs.template+"\x00"+rs.comments != wantShape || len(rs.literals) != wantSlots {
-			return nil, false
+		if rs == nil || !rs.ok || "Q\x00"+rs.template+"\x00"+rs.comments != wantShape {
+			return nil, false, false
+		}
+		if len(rs.literals) != wantSlots {
+			return nil, false, true
 		}
 		out := make([]string, wantSlots)
 		for i, lit := range rs.literals {
 			if strings.EqualFold(strings.TrimSpace(lit), "NULL") {
-				return nil, false
+				return nil, false, true
 			}
 			out[i] = unquoteSQLLiteral(lit)
 		}
-		return out, true
+		return out, true, true
 	case comStmtExecute:
 		ep, okCast := r0.Message.(*mysql.StmtExecutePacket)
-		if !okCast || ep == nil || len(ep.Parameters) < wantSlots {
-			return nil, false
+		if !okCast || ep == nil {
+			return nil, false, false
 		}
 		recSQL := r0.StoredQuery()
-		if recSQL == "" {
-			return nil, false
-		}
-		norm := fastSQLStatementIdentity(recSQL)
-		if norm == "" || "E\x00"+foldKey(norm) != wantShape || !sqlIsReadOnly(norm) {
-			return nil, false
+		if recSQL != "" {
+			norm := fastSQLStatementIdentity(recSQL)
+			if norm == "" || "E\x00"+foldKey(norm) != wantShape || !sqlIsReadOnly(norm) {
+				return nil, false, false
+			}
+		} else {
+			matchedPrep := false
+			if m.Name != "" && knownNames != nil {
+				_, matchedPrep = knownNames[m.Name]
+			}
+			if !matchedPrep && len(prepIDs) > 0 {
+				connID := ""
+				if m.Spec.Metadata != nil {
+					connID = m.Spec.Metadata["connID"]
+				}
+				if _, ok := prepIDs[mysqlCaseEPrepKey{connID: connID, stmtID: ep.StatementID}]; ok {
+					matchedPrep = true
+				} else if connID != "" {
+					_, matchedPrep = prepIDs[mysqlCaseEPrepKey{connID: "", stmtID: ep.StatementID}]
+				}
+			}
+			if !matchedPrep {
+				return nil, false, false
+			}
 		}
 		if len(ep.Parameters) != wantSlots {
-			return nil, false
+			return nil, false, true
 		}
 		out := make([]string, wantSlots)
 		for i := 0; i < wantSlots; i++ {
 			if ep.Parameters[i].Value == nil {
-				return nil, false
+				return nil, false, true
 			}
-			sv, sOK := rawMySQLParamScalarText(ep.Parameters[i].Value)
-			if !sOK {
-				return nil, false
+			sv, isNull, _, sOK := mysqlExtractParamSlotRaw(ep.Parameters[i].Value)
+			if !sOK || isNull {
+				return nil, false, true
 			}
 			out[i] = sv
 		}
-		return out, true
+		return out, true, true
 	default:
-		return nil, false
+		return nil, false, false
 	}
 }
 
@@ -3660,6 +3760,25 @@ func buildMySQLReadEqualAnswerEntry(
 		seen[i] = make(map[string]struct{}, 16)
 	}
 
+	var prepIDs map[mysqlCaseEPrepKey]struct{}
+	var knownNames map[string]struct{}
+	if reqType == comStmtExecute {
+		var prepAborted bool
+		prepIDs, prepAborted = loadMySQLCaseEPreparedStmtIDs(ctx, rootDb, liveSQL, normShape)
+		if prepAborted {
+			incomplete = true
+			aborted = true
+		}
+		if len(fallbackCands) > 0 {
+			knownNames = make(map[string]struct{}, len(fallbackCands))
+			for _, fc := range fallbackCands {
+				if fc != nil && fc.Name != "" {
+					knownNames[fc.Name] = struct{}{}
+				}
+			}
+		}
+	}
+
 	observe := func(m *models.Mock) bool {
 		if ctx != nil && ctx.Err() != nil {
 			incomplete = true
@@ -3675,17 +3794,11 @@ func buildMySQLReadEqualAnswerEntry(
 			}
 			seenMockNames[m.Name] = struct{}{}
 		}
-		vals, matched := extractMySQLCaseEReadMockVals(m, reqType, normShape, numSlots)
+		vals, matched, sameShape := extractMySQLCaseEReadMockVals(m, reqType, normShape, numSlots, prepIDs, knownNames)
 		if !matched {
-			// Skip unrelated mocks sharing a coarse index key; fail closed if
-			// same-statement shape could not be decoded cleanly.
-			if len(m.Spec.MySQLRequests) > 0 && m.Spec.MySQLRequests[0].Header != nil && m.Spec.MySQLRequests[0].Header.Type == reqType {
-				if reqType == comStmtExecute {
-					if q := m.Spec.MySQLRequests[0].StoredQuery(); q != "" && "E\x00"+foldKey(fastSQLStatementIdentity(q)) == normShape {
-						incomplete = true
-						return false
-					}
-				}
+			if sameShape {
+				incomplete = true
+				return false
 			}
 			return true
 		}
@@ -3694,7 +3807,7 @@ func buildMySQLReadEqualAnswerEntry(
 			incomplete = true
 			return false
 		}
-		if mysqlMockHasRequestMaskOrNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || models.MockHasPIIMaskedValues(m) {
+		if models.MockHasPIIMaskedValues(m) || mocknoise.HasMaskedRequestValues(m) || placesOf(m).redactsAny() {
 			incomplete = true
 			return false
 		}
@@ -3861,10 +3974,15 @@ func pickMySQLAllDistinctEqualAnswerRead(
 	}
 
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
-	loginHash := mysqlShapeBucketLoginHash(liveDB, liveUser)
-	sample := entry.sampleByLogin[loginHash]
+	sample := entry.sampleByLogin[mysqlShapeBucketLoginHash(liveDB, liveUser)]
 	if sample == nil && liveUser != "" {
 		sample = entry.sampleByLogin[mysqlShapeBucketLoginHash(liveDB, "")]
+	}
+	if sample == nil && liveDB != "" {
+		sample = entry.sampleByLogin[mysqlShapeBucketLoginHash("", liveUser)]
+	}
+	if sample == nil && (liveDB != "" || liveUser != "") {
+		sample = entry.sampleByLogin[mysqlShapeBucketLoginHash("", "")]
 	}
 	if sample == nil || len(sample.Spec.MySQLResponses) == 0 {
 		return nil

@@ -939,3 +939,258 @@ func TestMySQL_WriteRepeatGuard_WholeShapeOnlyLoosens_RunAAndRunB(t *testing.T) 
 		}
 	})
 }
+
+// TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise reproduces
+// the live newid- failure on recordings made by v3.13.23:
+//   - COM_STMT_EXECUTE mocks have empty StoredQuery() (only COM_STMT_PREPARE
+//     carries the SQL text for (connID, stmtID))
+//   - legacy mocks omit database/user metadata
+//   - auto-replay attaches ReqBodyNoise on body.parameters.0.value (no PII mask)
+// Plus negative controls: cross-DB, differing answers, and PII-masked mocks
+// must still refuse.
+func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.T) {
+	ctx := context.Background()
+	const sqlText = "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?"
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+	}
+
+	mkPrep := func(name string, stmtID uint32, at time.Time, ord int64) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":   "config",
+					"connID": "c1",
+				},
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{PayloadLength: uint32(len(sqlText) + 1), SequenceID: 0},
+							Type:   mysql.CommandStatusToString(mysql.COM_STMT_PREPARE),
+						},
+						Message: &mysql.StmtPreparePacket{Command: 0x16, Query: sqlText},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{PayloadLength: 12, SequenceID: 1},
+							Type:   "COM_STMT_PREPARE_OK",
+						},
+						Message: &mysql.StmtPrepareOkPacket{
+							Status:      0,
+							StatementID: stmtID,
+							NumColumns:  1,
+							NumParams:   1,
+						},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:  models.LifetimeSession,
+				SortOrder: ord,
+			},
+		}
+	}
+
+	mkLegacyUnnamedExec := func(name string, stmtID uint32, val any, countVal int64, at time.Time, ord int64, recDB string, autoNoise, piiMasked bool) *models.Mock {
+		meta := map[string]string{"connID": "c1"}
+		if recDB != "" {
+			meta["database"] = recDB
+		}
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{PayloadLength: 64, SequenceID: 0},
+							Type:   mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE),
+						},
+						// No Meta[MetaQuery]: legacy v3.13.23 recording.
+						Message: &mysql.StmtExecutePacket{
+							Status:         0x17,
+							StatementID:    stmtID,
+							Flags:          0,
+							IterationCount: 1,
+							NewParamsBindFlag: 1,
+							ParameterCount: 1,
+							Parameters: []mysql.Parameter{{
+								Type:  uint16(mysql.FieldTypeVarString),
+								Value: val,
+							}},
+						},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header: &mysql.PacketInfo{
+							Header: &mysql.Header{PayloadLength: 32, SequenceID: 1},
+							Type:   "BinaryProtocolResultSet",
+						},
+						Message: &mysql.BinaryProtocolResultSet{
+							ColumnCount: 1,
+							Rows: []*mysql.BinaryRow{{
+								Values: []mysql.ColumnEntry{{
+									Type:  mysql.FieldTypeLongLong,
+									Name:  "COUNT(*)",
+									Value: countVal,
+								}},
+							}},
+						},
+					},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:  models.LifetimeSession,
+				SortOrder: ord,
+			},
+		}
+		if autoNoise {
+			m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+		}
+		if piiMasked {
+			m.Noise = []string{"^" + fmt.Sprint(val) + "$"}
+			m.Spec.Metadata["keployPII"] = "true"
+		}
+		return m
+	}
+
+	buildEnv := func(t *testing.T, recDB string, diffAns, autoNoise, piiMasked, byteParam bool) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		prep := mkPrep("prep-info-schema", 1, t0.Add(1*time.Second), 1)
+		if err := disk.Add(prep); err != nil {
+			t.Fatalf("disk.Add prep: %v", err)
+		}
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		p1Mocks = append(p1Mocks, prep)
+		p1Names = append(p1Names, prep.Name)
+		for i := 0; i < 20; i++ {
+			var v any = r11UUID(8500001 + i)
+			if byteParam {
+				v = []byte(r11UUID(8500001 + i))
+			}
+			cnt := int64(0)
+			if diffAns && i == 7 {
+				cnt = 1
+			}
+			at := t0.Add(20*time.Second + time.Duration(i)*100*time.Millisecond)
+			m := mkLegacyUnnamedExec(fmt.Sprintf("newid-exec-%02d", i), 1, v, cnt, at, int64(10+i), recDB, autoNoise && i%2 == 0, piiMasked && i == 0)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add exec %d: %v", i, err)
+			}
+			if i < 4 {
+				p1Mocks = append(p1Mocks, m)
+				p1Names = append(p1Names, m.Name)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	t.Run("legacy_unnamed_exec_with_autoreplay_noise_and_empty_db_confirms_in_pause", func(t *testing.T) {
+		mm := buildEnv(t, "", false, true, false, false)
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8590001)},
+		})
+		dc.Database = "shop"
+		dc.Username = "root"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("legacy 3.13.23 unnamed COM_STMT_EXECUTE newid read must confirm in pause, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("legacy_unnamed_exec_byte_slice_param_confirms_in_pause", func(t *testing.T) {
+		mm := buildEnv(t, "", false, false, false, true)
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: []byte(r11UUID(8590002))},
+		})
+		dc.Database = "shop"
+		dc.Username = "root"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("legacy unnamed COM_STMT_EXECUTE with []byte param must confirm in pause, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	t.Run("negative_legacy_unnamed_cross_db_refused", func(t *testing.T) {
+		mm := buildEnv(t, "other_db", false, false, false, false)
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8590003)},
+		})
+		dc.Database = "shop"
+		dc.Username = "root"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || ok || resp != nil {
+			t.Fatalf("cross-DB legacy unnamed exec must refuse, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+		}
+	})
+
+	t.Run("negative_legacy_unnamed_differing_answers_refused", func(t *testing.T) {
+		mm := buildEnv(t, "", true, false, false, false)
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8590004)},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || ok || resp != nil {
+			t.Fatalf("differing answers on legacy unnamed exec must refuse, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+		}
+	})
+
+	t.Run("negative_legacy_unnamed_pii_masked_refused", func(t *testing.T) {
+		mm := buildEnv(t, "", false, false, true, false)
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8590005)},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || ok || resp != nil {
+			t.Fatalf("PII-masked legacy unnamed exec must refuse, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+		}
+	})
+}

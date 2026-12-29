@@ -104,6 +104,9 @@ type capturedMockDrainer interface {
 type proxyInFlightWaiter interface {
 	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool, tracked bool)
 }
+type proxyIdleJumpWaker interface {
+	WakeProxyIdleWaits(delta time.Duration) int
+}
 
 // HandleScopeBegin marks the start of a named per-test scope.
 func (a *Agent) HandleScopeBegin(w http.ResponseWriter, r *http.Request) {
@@ -754,11 +757,17 @@ func (a *Agent) HandleServedMocks(w http.ResponseWriter, r *http.Request) {
 	render.JSON(w, r, served)
 }
 
-const maxProxyInFlightWait = 2 * time.Second
+const (
+	maxProxyInFlightWait = 2 * time.Second
+	maxProxyJumpDelta    = 24 * time.Hour
+)
 
 // HandleProxyInFlight waits until no accepted replay connection has an active
 // handshake or unanswered request (bounded by ?waitMs<=2000) and returns the
-// remaining in-flight count. Returns 0 immediately when the proxy is idle.
+// remaining in-flight count. When ?jumpDeltaMs>0 is provided, it first wakes
+// any active idle dependency-time waits whose remaining delay falls within
+// jumpDeltaMs so parsers write their recorded empty/delayed answers before the
+// clock jumps. Returns 0 immediately when the proxy is idle.
 func (a *Agent) HandleProxyInFlight(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	s, ok := a.svc.(proxyInFlightWaiter)
@@ -773,6 +782,17 @@ func (a *Agent) HandleProxyInFlight(w http.ResponseWriter, r *http.Request) {
 			wait = time.Duration(ms) * time.Millisecond
 			if wait > maxProxyInFlightWait {
 				wait = maxProxyInFlightWait
+			}
+		}
+	}
+	if raw := r.URL.Query().Get("jumpDeltaMs"); raw != "" {
+		if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+			delta := time.Duration(ms) * time.Millisecond
+			if ms > maxProxyJumpDelta.Milliseconds() {
+				delta = maxProxyJumpDelta
+			}
+			if waker, ok := a.svc.(proxyIdleJumpWaker); ok {
+				waker.WakeProxyIdleWaits(delta)
 			}
 		}
 	}

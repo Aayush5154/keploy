@@ -1737,6 +1737,14 @@ type ProxyInFlightWaiter interface {
 	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool)
 }
 
+// ProxyIdleJumpWaker is an optional extension on a proxy that synchronously
+// wakes active idle dependency-time waits (long polls, blocking reads, fault
+// delays) whose remaining delay falls within delta right before a monotonic
+// clock jump so parsers emit their recorded answers before the jump proceeds.
+type ProxyIdleJumpWaker interface {
+	WakeIdleWaitsForJump(delta time.Duration) int
+}
+
 // ExactAheadServer is an optional ExactServer capability: ServeExactPoolAhead
 // is ServeExactPool that also answers, while no test is open, the next test's
 // mocks that were in flight when it began (ahead, models.ExactServing.Ahead),

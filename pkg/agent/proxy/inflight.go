@@ -50,6 +50,12 @@ import (
 // returns bytes or ends the connection, a hold, a release, a mark or its
 // release, an accept, a close. A read that waited out its deadline with
 // nothing (a parser polling an idle connection) is no progress.
+type idleWaitEntry struct {
+	tc       *trackedConn
+	deadline time.Time
+	wake     func()
+}
+
 type inflight struct {
 	mu    sync.Mutex
 	conns map[*trackedConn]struct{}
@@ -59,6 +65,11 @@ type inflight struct {
 	progress atomic.Uint64
 	// ids numbers the connections kept, for PendingProgress.
 	ids atomic.Uint64
+	// idleWaits tracks active idle dependency-time waits (RegisterIdleWait) so
+	// WakeIdleWaitsForJump can synchronously wake those whose remaining delay
+	// falls within an upcoming monotonic clock jump.
+	idleWaitSeq uint64
+	idleWaits   map[uint64]idleWaitEntry
 }
 
 // trackedConn is an accepted connection inflight keeps: its reads tell when
@@ -237,6 +248,11 @@ type trackedConn struct {
 	// call immediately at the answer without waiting for the parser loop to
 	// re-enter Read.
 	answered atomic.Bool
+	// wakingForJump is true from the moment WakeIdleWaitsForJump wakes an
+	// active idle wait on c until c writes its answer (or fails/closes), so
+	// WaitProxyInFlight waits for the woken parser to emit its empty/delayed
+	// answer before the monotonic clock jumps.
+	wakingForJump atomic.Bool
 }
 
 func (c *trackedConn) attachRxTracker(a *arrivalTracker) {
@@ -320,8 +336,14 @@ func (t *inflight) forget(tc *trackedConn) {
 	if tc == nil || !tc.forgotten.CompareAndSwap(false, true) {
 		return
 	}
+	tc.wakingForJump.Store(false)
 	t.mu.Lock()
 	delete(t.conns, tc)
+	for id, e := range t.idleWaits {
+		if e.tc == tc {
+			delete(t.idleWaits, id)
+		}
+	}
 	t.mu.Unlock()
 	t.changed()
 }
@@ -601,8 +623,12 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if err != nil {
 		f.EndUntold()
+		if c.t != nil && c.wakingForJump.Swap(false) {
+			c.t.wake()
+		}
 	} else if n > 0 && c.t != nil {
-		if !c.answered.Swap(true) {
+		wasWaking := c.wakingForJump.Swap(false)
+		if !c.answered.Swap(true) || wasWaking {
 			c.t.wake()
 		}
 	}
@@ -727,6 +753,7 @@ func (c *trackedConn) returned(n int, eof bool) {
 	if n > 0 {
 		c.delivered.Add(uint64(n))
 		c.answered.Store(false)
+		c.wakingForJump.Store(false)
 		c.lastActiveAt.Store(time.Now().UnixNano())
 	}
 	if eof {
@@ -1424,16 +1451,93 @@ func (p *Proxy) InFlightPendingProgress(answers bool) map[uint64]uint64 {
 	return p.inflight.PendingProgress(answers)
 }
 
+// RegisterIdleWait implements integrations.IdleJumpWaiter: it records an
+// active idle wait expiring at deadline so WakeIdleWaitsForJump can wake the
+// parser right before a monotonic clock jump whose advance reaches deadline.
+func (c *trackedConn) RegisterIdleWait(deadline time.Time, wake func()) (unregister func()) {
+	if c == nil || c.t == nil || wake == nil || c.forgotten.Load() {
+		return func() {}
+	}
+	t := c.t
+	t.mu.Lock()
+	if c.forgotten.Load() {
+		t.mu.Unlock()
+		return func() {}
+	}
+	t.idleWaitSeq++
+	id := t.idleWaitSeq
+	if t.idleWaits == nil {
+		t.idleWaits = make(map[uint64]idleWaitEntry, 4)
+	}
+	t.idleWaits[id] = idleWaitEntry{tc: c, deadline: deadline, wake: wake}
+	t.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			delete(t.idleWaits, id)
+			t.mu.Unlock()
+		})
+	}
+}
+
+func (t *inflight) wakeIdleWaitsForJump(delta time.Duration) int {
+	if delta <= 0 {
+		return 0
+	}
+	now := time.Now()
+	t.mu.Lock()
+	var toWake []func()
+	for id, e := range t.idleWaits {
+		if e.tc == nil || e.tc.forgotten.Load() {
+			delete(t.idleWaits, id)
+			continue
+		}
+		if e.deadline.Sub(now) <= delta {
+			e.tc.wakingForJump.Store(true)
+			delete(t.idleWaits, id)
+			toWake = append(toWake, e.wake)
+		} else {
+			// Virtual time is advancing by delta: shift the remaining virtual
+			// deadline down so a subsequent jump wakes the wait before the
+			// application's own timeout expires cumulatively.
+			e.deadline = e.deadline.Add(-delta)
+			t.idleWaits[id] = e
+		}
+	}
+	t.mu.Unlock()
+	for _, fn := range toWake {
+		fn()
+	}
+	if len(toWake) > 0 {
+		t.wake()
+	}
+	return len(toWake)
+}
+
+// WakeIdleWaitsForJump implements agent.ProxyIdleJumpWaker: synchronously wakes
+// active idle dependency waits (SQS empty polls, Redis XREAD BLOCK, HTTP
+// FaultDelay, etc.) whose remaining delay falls within delta, keeping them
+// counted as clock in-flight until they write their answer before the jump.
+func (p *Proxy) WakeIdleWaitsForJump(delta time.Duration) int {
+	if delta <= 0 {
+		return 0
+	}
+	return p.inflight.wakeIdleWaitsForJump(delta) + p.clockInFlight.wakeIdleWaitsForJump(delta)
+}
+
 var (
-	_ agent.InFlightReader       = (*Proxy)(nil)
-	_ agent.InFlightScoper       = (*Proxy)(nil)
-	_ agent.InFlightWindower     = (*Proxy)(nil)
-	_ agent.ProxyInFlightWaiter  = (*Proxy)(nil)
-	_ integrations.RequestHolder = (*trackedConn)(nil)
-	_ integrations.UnknownMarker = (*trackedConn)(nil)
-	_ integrations.IdleMarker    = (*trackedConn)(nil)
-	_ syscall.Conn               = (*trackedConn)(nil)
-	_ util.HangUpTeller          = (*trackedConn)(nil)
+	_ agent.InFlightReader        = (*Proxy)(nil)
+	_ agent.InFlightScoper        = (*Proxy)(nil)
+	_ agent.InFlightWindower      = (*Proxy)(nil)
+	_ agent.ProxyInFlightWaiter   = (*Proxy)(nil)
+	_ agent.ProxyIdleJumpWaker    = (*Proxy)(nil)
+	_ integrations.RequestHolder  = (*trackedConn)(nil)
+	_ integrations.UnknownMarker  = (*trackedConn)(nil)
+	_ integrations.IdleMarker     = (*trackedConn)(nil)
+	_ integrations.IdleJumpWaiter = (*trackedConn)(nil)
+	_ syscall.Conn                = (*trackedConn)(nil)
+	_ util.HangUpTeller           = (*trackedConn)(nil)
 )
 
 // tracksClockInFlight reports whether accepted connections not kept in
@@ -1456,7 +1560,7 @@ func (c *trackedConn) clockBusyAt(v connView) bool {
 	if v.hangUpTold {
 		return false
 	}
-	if v.held > 0 || c.closing.Load() {
+	if v.held > 0 || c.closing.Load() || c.wakingForJump.Load() {
 		return true
 	}
 	if c.untaken(v) > 0 || c.hungUp(v) {

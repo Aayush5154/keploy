@@ -401,9 +401,9 @@ func generate10KHTTPMocks(base time.Time) []*models.Mock {
 			"Content-Type":    "application/json",
 		}
 		respHdr := map[string]string{
-			"Content-Type":  "application/json; charset=utf-8",
-			"Cache-Control": "no-cache, max-age=0",
-			"Connection":    "keep-alive",
+			"Content-Type":            "application/json; charset=utf-8",
+			"Cache-Control":           "no-cache, max-age=0",
+			"Connection":              "keep-alive",
 			timeHdrs[i%len(timeHdrs)]: "Sun, 27 Dec 2026 05:00:00 GMT",
 		}
 		// Exceed 256 distinct header values across the corpus while keeping

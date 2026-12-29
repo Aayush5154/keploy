@@ -1422,20 +1422,20 @@ func TestStrictHTTP_OutsideGapDiskSpilledNeighbourAndInsideGuard(t *testing.T) {
 				mm.SetMocksWithWindow(mocks, nil, models.BaseTime, t0.Add(10*time.Second))
 				mm.ServeExactTest("tc-after-masked", mocks)
 
-				// 1) Serve the PII-masked answer -> arms ExactMatchingSuppressed.
+				// 1) Serve the PII-masked answer -> exact matching stays armed, delivered fakes recorded.
 				stM, bM := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/me", "", "", nil)
 				if stM != http.StatusOK || !strings.Contains(bM, "REDACTED_EMAIL") {
 					t.Fatalf("masked answer want 200, got status=%d body=%q", stM, bM)
 				}
-				if !mm.ExactMatchingSuppressed() {
-					t.Fatalf("serving PII-masked answer must arm ExactMatchingSuppressed")
+				if mm.ExactMatchingSuppressed() || !mm.ExactMatchingArmed() {
+					t.Fatalf("serving masked answer must keep ExactMatchingArmed=true and ExactMatchingSuppressed=false")
 				}
-				// 2) Changed read after masked answer.
+				// 2) Changed read after masked answer (open test's own unused same-shape recording).
 				stR, bR := sendRawHTTPWithHeaders(t, h, mm, http.MethodGet, "api.local", "/users/2002/profile", "", "", nil)
 				if stR != http.StatusOK || !strings.Contains(bR, `"role":"member"`) {
 					t.Fatalf("changed read after masked answer want 200, got status=%d body=%q", stR, bR)
 				}
-				// 3) Changed write after masked answer.
+				// 3) Changed write after masked answer (open test's own unused same-shape recording).
 				stW, bW := sendRawHTTPWithHeaders(t, h, mm, http.MethodPost, "api.local", "/audit", "application/json", `{"actor":"alice@example.com","op":"login"}`, nil)
 				if stW != http.StatusOK || !strings.Contains(bW, `"saved":true`) {
 					t.Fatalf("changed write after masked answer want 200, got status=%d body=%q", stW, bW)

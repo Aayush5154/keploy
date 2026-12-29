@@ -840,6 +840,7 @@ func (m *MockManager) spendByKindAt(mk *models.Mock, g *roundGuard) (spent bool,
 		relaxed := ok && target != nil && m.isPIIMaskedAnswer(target, mk)
 		if relaxed {
 			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, mk)
 		}
 		piiTest := piiRelaxedTestName(relaxed, target)
 		m.exact.round.mu.Unlock()

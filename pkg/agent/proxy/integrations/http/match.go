@@ -1101,36 +1101,16 @@ func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool 
 	return false
 }
 
-// exactMatchingSuppressedReader matches stores that temporarily relax exact
-// request matching for the open test after serving a PII-masked recording.
-type exactMatchingSuppressedReader interface {
-	ExactMatchingSuppressed() bool
-}
-
-// httpExactMatchingSuppressed reports whether db has temporarily relaxed exact
-// request matching for the open test after serving a PII-masked recording.
-func httpExactMatchingSuppressed(db integrations.MockMemDb) bool {
-	if db == nil {
-		return false
-	}
-	sup, ok := db.(exactMatchingSuppressedReader)
-	return ok && sup.ExactMatchingSuppressed()
-}
-
 // httpStoreExactMatching reports whether strict exact matching is armed for db:
-//   - If db suppresses exact matching for the current test (for example after
-//     serving a PII-masked answer), returns false in both default and explicit
-//     proven mode.
 //   - If db implements integrations.ExactMatchingReader (such as MockManager or
 //     scopedMockDb), asks integrations.ExactMatching(db) so SetExactMatching(false)
 //     relaxes HTTP to released selection in every mode.
 //   - Otherwise (bare unit-test MockMemDb stubs that do not implement
 //     ExactMatchingReader), falls back to provenswitch.ExactMatching().
+//
+// Serving a masked dependency answer never disables exact matching.
 func httpStoreExactMatching(db integrations.MockMemDb) bool {
 	if db != nil {
-		if httpExactMatchingSuppressed(db) {
-			return false
-		}
 		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
 			return integrations.ExactMatching(db)
 		}
@@ -1479,7 +1459,6 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		}
 	}()
 	envActive := envrewrite.Active(ctx)
-	piiSuppressed := !exactMatch && httpExactMatchingSuppressed(mockDb)
 	attempts := 0
 	for {
 		attempts++
@@ -1769,7 +1748,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 				if matched {
 					return true, served, nil, nil
 				}
-				if !envActive && !piiSuppressed {
+				if !envActive {
 					if fallbackOnly {
 						return false, nil, diag, nil
 					}
@@ -1788,7 +1767,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// checked against the previous test's mocks never binds in the next
 		// test (variables.Table.BindAll).
 		var scope varScope
-		if (exactMatch || (provenswitch.On() && !httpExactMatchingSuppressed(mockDb))) && !fallbackOnly {
+		if (exactMatch || provenswitch.On()) && !fallbackOnly {
 			scope = readVarScope(mockDb)
 		}
 		if exactMatch && !fallbackOnly {
@@ -2210,7 +2189,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// sees it, so it is never served on a call whose variables do not
 		// hold. With the switch off nothing here runs.
 		comparedPool := unfilteredMocks
-		if (exactMatch || (provenswitch.On() && !httpExactMatchingSuppressed(mockDb))) && !fallbackOnly {
+		if (exactMatch || provenswitch.On()) && !fallbackOnly {
 			vs, err := h.variableStage(matchCtx, input, mockDb, scope, unfilteredMocks, headerNoise, userBodyNoise, urlNoise, statefulMocks)
 			if errors.Is(err, errClaimPreempted) {
 				return false, nil, nil, nil
@@ -2633,13 +2612,7 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		if fallbackOnly {
 			return false, nil, diag, nil
 		}
-		// When exact matching was relaxed mid-test after serving an earlier
-		// PII-masked recording, a subsequent call in the same test may still
-		// target a recording whose own URL path was PII-masked (for example
-		// "/[REDACTED]") or carries dynamic tokens that lax URL matching
-		// cannot pair. Try masked-path and dynamic-value matching on the full
-		// pool before declaring a miss.
-		if piiSuppressed || (outsideTest && anyMockMayHaveMaskedURL(unfilteredMocks)) {
+		if outsideTest && anyMockMayHaveMaskedURL(unfilteredMocks) {
 			piiStrict := h.newStrictNoiseFor(matchCtx, input, headerNoise, userBodyNoise, urlNoise).withSources(mockDb)
 			piiStrict.noiseStrict = schemaNoiseStrict
 			live := liveDestination(matchCtx, input)
@@ -2657,25 +2630,8 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 					continue
 				}
 				if mpServed != nil {
-					if outsideTest {
-						h.noteOutsideTestServe(matchCtx, input, mockDb, mpServed, headerNoise, userBodyNoise, urlNoise, false)
-					}
+					h.noteOutsideTestServe(matchCtx, input, mockDb, mpServed, headerNoise, userBodyNoise, urlNoise, false)
 					return true, mpServed, nil, nil
-				}
-			}
-			if piiSuppressed && !piiStrict.noiseStrict {
-				dynServed, _, dynRetry, dynErr := h.strictDynamicValServe(matchCtx, input, live, unfilteredMocks, own, mockDb, piiStrict, statefulMocks, nil, nil)
-				if errors.Is(dynErr, errClaimPreempted) {
-					return false, nil, nil, nil
-				}
-				if dynErr != nil {
-					return false, nil, nil, dynErr
-				}
-				if dynRetry {
-					continue
-				}
-				if dynServed != nil {
-					return true, dynServed, nil, nil
 				}
 			}
 		}
@@ -4881,7 +4837,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 					oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 					inGap := outsideCall && isOutsideCallInGap(mockDb)
 					solePathValue := !outsideCall || distinctRecordedPathsAtMostOne(schemaMatched)
-					exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
+					exactOrServing := !outsideCall && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
 					inOpenOutsideWritePass1 := exactOrServing && !exactMatchingForCtx(ctx, mockDb) && isNarrowOutsideHTTPWrite(input) && hasOutsideGuardPhaseInfo(mockDb) && allHTTPMocksOutsideEveryTest(mockDb, own, schemaMatched)
 					filtered := make([]*models.Mock, 0, len(schemaMatched))
 					for _, m := range schemaMatched {
@@ -5108,7 +5064,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			servedTracker := servedInReplayFor(mockDb)
 			oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 			inGap := outsideCall && isOutsideCallInGap(mockDb)
-			exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
+			exactOrServing := !outsideCall && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
 			filtered := make([]*models.Mock, 0, len(schemaMatched))
 			for _, m := range schemaMatched {
 				if m == nil {
@@ -5489,7 +5445,7 @@ func (h *HTTP) laxPasses(ctx context.Context, how *servedAs, input *req, mockDb 
 			hasMultipleExactURLWritesInPool(schemaMatched, input)
 		oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 		inGap := outsideCall && isOutsideCallInGap(mockDb)
-		exactOrServing := !outsideCall && !httpExactMatchingSuppressed(mockDb) && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
+		exactOrServing := !outsideCall && (exactMatchingForCtx(ctx, mockDb) || integrations.ExactServing(mockDb))
 		narrowOutsideWrite := outsideCall && isNarrowOutsideHTTPWrite(input)
 		// When a late background/outside narrow write arrives while the next test
 		// is open (runner not held) and every candidate belongs outside every

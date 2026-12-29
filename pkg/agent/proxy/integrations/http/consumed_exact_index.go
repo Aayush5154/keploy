@@ -854,7 +854,7 @@ func recordedExactRequestFingerprintWithNoise(m *models.Mock, n strictNoise) ([3
 
 // consumedExactIndexSlot keys the per-store incremental ConsumedInCallView
 // exact-fingerprint index stored via integrations.Keep.
-type consumedExactIndexSlot struct{}
+type consumedExactIndexSlot struct{ scopeRev uint64 }
 
 type consumedExactState struct {
 	viewGen         uint64
@@ -1075,7 +1075,8 @@ func (h *HTTP) findConsumedExactMatch(
 	if !okBase {
 		return linearFallback()
 	}
-	rawHolder, kept := integrations.Keep(base, consumedExactIndexSlot{}, func() any {
+	slot := consumedExactIndexSlot{scopeRev: httpScopedKeepRev(db)}
+	rawHolder, kept := integrations.Keep(base, slot, func() any {
 		return &consumedExactHolder{states: make(map[string]*consumedExactState, 2)}
 	})
 	if !kept {
@@ -1089,7 +1090,7 @@ func (h *HTTP) findConsumedExactMatch(
 	if !holder.hooked {
 		holder.hooked = true
 		holder.mu.Unlock()
-		integrations.WhenRestaged(base, consumedExactIndexSlot{}, func() { holder.clear() })
+		integrations.WhenRestaged(base, slot, func() { holder.clear() })
 		holder.mu.Lock()
 	}
 	if holder.declSrc != declSrc {

@@ -96,7 +96,7 @@ func sendR5HTTP(t *testing.T, h integrations.Integrations, mockDb integrations.M
 		req.Header.Set("Authorization", auth)
 	}
 	req.Header.Set("User-Agent", "")
-	resp, _ := (&http.Client{Transport: tr, Timeout: 30 * time.Second}).Do(req)
+	resp, doErr := (&http.Client{Transport: tr, Timeout: 30 * time.Second}).Do(req)
 	status := 0
 	mockName := ""
 	respBody := ""
@@ -108,7 +108,10 @@ func sendR5HTTP(t *testing.T, h integrations.Integrations, mockDb integrations.M
 		_ = resp.Body.Close()
 	}
 	_ = clientConn.Close()
-	<-done
+	mockErr := <-done
+	if resp == nil && (doErr != nil || mockErr != nil) {
+		respBody = fmt.Sprintf("doErr=%v mockErr=%v", doErr, mockErr)
+	}
 	return status, mockName, respBody
 }
 

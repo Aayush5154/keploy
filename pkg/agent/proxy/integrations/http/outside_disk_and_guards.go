@@ -411,10 +411,12 @@ func allowHTTPChangedDiffInPhase(
 			return true
 		}
 	}
-	markedNoise := allDiffsMarkedAsNoise(diffs, candMarks)
+	markedNoise := allDiffsMarkedAsNoise(diffs, candMarks) ||
+		(!cand.hasClockMismatch && allDiffsMarkedOrMovedDate(diffs, candMarks))
 	clockOnly := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
 	clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch
-	nonEntity := allDiffsAreNonEntityEphemeral(diffs)
+	nonEntity := allDiffsAreNonEntityEphemeral(diffs) ||
+		(!cand.hasClockMismatch && allDiffsAreNonEntityEphemeralOrMovedDate(diffs))
 	dataFreeWrite := isHTTPDataFreeWrite(input, m)
 	lockPolicy := httpLockWritePolicyForDiffs(httpInputIsLockRenewal(input), diffs)
 	// Outside/non-own read carrying BOTH a changed date/time AND a changed
@@ -717,17 +719,63 @@ func allDiffsMarkedAsNoise(diffs []strictField, marks markedFieldChecker) bool {
 	return true
 }
 
+func allDiffsMarkedOrMovedDate(diffs []strictField, marks markedFieldChecker) bool {
+	if len(diffs) == 0 || marks.isEmpty() {
+		return false
+	}
+	anyMarked := false
+	for _, f := range diffs {
+		exp := unquoteStrictDiffVal(f.diff.Expected)
+		act := unquoteStrictDiffVal(f.diff.Actual)
+		if marks.allowsDiff(f.diff.Path, exp, act) {
+			anyMarked = true
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(f.diff.Path), "header.") {
+			continue
+		}
+		if isDateOrTimestampLikePair(exp, act) {
+			continue
+		}
+		if !strings.Contains(f.diff.Path, "[") && allDiffsAreNonEntityEphemeral([]strictField{f}) {
+			continue
+		}
+		return false
+	}
+	return anyMarked
+}
+
 func allDiffsAreNonEntityEphemeral(diffs []strictField) bool {
+	return allDiffsAreNonEntityEphemeralImpl(diffs, false)
+}
+
+func allDiffsAreNonEntityEphemeralOrMovedDate(diffs []strictField) bool {
+	return allDiffsAreNonEntityEphemeralImpl(diffs, true)
+}
+
+func allDiffsAreNonEntityEphemeralImpl(diffs []strictField, allowMovedDate bool) bool {
 	if len(diffs) == 0 {
 		return false
 	}
+	anyEphemeral := false
 	for _, f := range diffs {
 		p := strings.ToLower(f.diff.Path)
 		if strings.HasPrefix(p, "header.") {
+			anyEphemeral = true
 			continue
 		}
 		if f.diff.Kind != models.DiffKindValueChanged {
 			return false
+		}
+		if allowMovedDate {
+			exp := unquoteStrictDiffVal(f.diff.Expected)
+			act := unquoteStrictDiffVal(f.diff.Actual)
+			if isDateOrTimestampLikePair(exp, act) {
+				continue
+			}
+			if strings.Contains(p, "[") {
+				return false
+			}
 		}
 		leaf := p
 		if strings.HasPrefix(leaf, "body.") {
@@ -745,12 +793,13 @@ func allDiffsAreNonEntityEphemeral(diffs []strictField) bool {
 			"trace_id", "traceid", "correlation_id", "correlationid",
 			"csrf", "csrf_token", "client_secret", "clientsecret",
 			"refresh_token", "access_token":
+			anyEphemeral = true
 			continue
 		default:
 			return false
 		}
 	}
-	return true
+	return anyEphemeral
 }
 
 func allDiffsAreRotatedCredentialSecret(diffs []strictField) bool {
@@ -1357,6 +1406,34 @@ func isReadOnlyOrLookupHTTPInput(input *req) bool {
 	return false
 }
 
+// isReadOnlyOrLookupHTTPMock is the mock-side counterpart of
+// isReadOnlyOrLookupHTTPInput for GET/HEAD reads and POST lookup/search/find
+// recordings.
+func isReadOnlyOrLookupHTTPMock(m *models.Mock) bool {
+	if m == nil || m.Spec.HTTPReq == nil {
+		return false
+	}
+	if isReadOnlyHTTPMock(m) {
+		return true
+	}
+	if string(m.Spec.HTTPReq.Method) != http.MethodPost {
+		return false
+	}
+	rawURL := m.Spec.HTTPReq.URL
+	if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
+		rawURL = parsed.Path
+	}
+	segs := pathSegments(rawURL)
+	if len(segs) == 0 {
+		return false
+	}
+	switch strings.ToLower(segs[len(segs)-1]) {
+	case "find", "search", "lookup", "query", "fetch", "get", "list", "read", "count", "mget", "msearch":
+		return true
+	}
+	return false
+}
+
 func isHex32ID(tok string) bool {
 	if len(tok) != 32 {
 		return false
@@ -1730,6 +1807,9 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 	if allDiffsAreNonEntityEphemeral(diffs) {
 		return true
 	}
+	if httpArrayBodyOnlyClockOrEphemeralDiff(mockDb, input, m, diffs, clockOnly) {
+		return true
+	}
 	if !integrations.OutsideTestView(mockDb) && integrations.IsOutsideEveryTestRecording(mockDb, m) &&
 		allDiffsKnownAPIKeyQueryOnly(diffs) && soleAPIKeyRecordedAtRoute(mockDb, pool, input) {
 		emitAPIKeyQueryNotice(mockDb, m, diffs)
@@ -1791,6 +1871,73 @@ func (h *HTTP) outsideDiffsAllowedWithPolicyAndPool(
 		}
 	}
 	return evalAllowed(integrations.DynamicValOptions(mockDb, recAt))
+}
+
+func httpArrayBodyOnlyClockOrEphemeralDiff(
+	mockDb integrations.MockMemDb,
+	input *req,
+	m *models.Mock,
+	diffs []strictField,
+	clockOnly bool,
+) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil || len(diffs) == 0 || len(input.body) == 0 {
+		return false
+	}
+	if !bytes.Contains(input.body, []byte{'['}) {
+		return false
+	}
+	hasCollapsedArrDiff := false
+	for _, d := range diffs {
+		p := strings.ToLower(strings.TrimSpace(d.diff.Path))
+		if strings.HasPrefix(p, "header.") {
+			continue
+		}
+		if !strings.HasPrefix(p, "body.") {
+			return false
+		}
+		if strings.Contains(p, "[]") && d.diff.Expected == "" && d.diff.Actual == "" {
+			hasCollapsedArrDiff = true
+		}
+	}
+	if !hasCollapsedArrDiff {
+		return false
+	}
+	recBody := strings.TrimSpace(string(recordedBody(m.Spec.HTTPReq)))
+	liveBody := strings.TrimSpace(string(input.body))
+	if recBody == "" || liveBody == "" {
+		return false
+	}
+	recSum, okR := summarizeHTTPArrayBodyCached(recBody)
+	liveSum, okL := summarizeHTTPArrayBodyCached(liveBody)
+	if !okR || !okL || recSum.nonDynHash != liveSum.nonDynHash ||
+		len(recSum.uuids) != len(liveSum.uuids) || len(recSum.dates) != len(liveSum.dates) || len(liveSum.dates) == 0 {
+		return false
+	}
+	for k, lv := range liveSum.uuids {
+		if rv, ok := recSum.uuids[k]; !ok || rv != lv {
+			return false
+		}
+	}
+	if clockOnly && !isReadOnlyOrLookupHTTPInput(input) {
+		return false
+	}
+	recAt := recordedTimestampOf(m)
+	liveNow := integrations.AppClockNow(mockDb, time.Now())
+	anyDateDiff := false
+	for k, lv := range liveSum.dates {
+		rv, ok := recSum.dates[k]
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		anyDateDiff = true
+		if !liveNow.IsZero() && !recAt.IsZero() && !sameClockDistanceAcrossZonesHTTP(rv, recAt, lv, liveNow) {
+			return false
+		}
+	}
+	return anyDateDiff
 }
 
 // isOutsideCallInGap reports whether mockDb is currently outside every test

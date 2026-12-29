@@ -19,10 +19,6 @@ import (
 // query parameters, single-login query API key handling inside a test, Fits
 // ordering/open-test enforcement, and two-worker open-test ok heartbeats.
 func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
-	uuidFor := func(group, idx int) string {
-		return fmt.Sprintf("22222222-%04x-4000-8000-%012x", group, idx)
-	}
-
 	t.Run("changed_read_between_tests_and_startup_repeat", func(t *testing.T) {
 		base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
 		windows := []models.TestWindow{
@@ -205,8 +201,9 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 				pool = append(pool, m)
 			}
 		}
-		// Single recording POST /heartbeat/solo {"host":"pod-a"} -> "ok", called by pod-b.
-		mSolo := makeOutsidePauseHTTPMock("hb-solo-1", "/heartbeat/solo", `{"host":"pod-a"}`, "ok", base.Add(22*time.Second))
+		// Single recording POST /heartbeat/solo with Rule 13 Final lock-owner
+		// field & process-qualified host shape -> "ok", called by another host.
+		mSolo := makeOutsidePauseHTTPMock("hb-solo-1", "/heartbeat/solo", `{"lock_host":"pod-a@1001"}`, "ok", base.Add(22*time.Second))
 		mSolo.Spec.HTTPResp.Header["Content-Type"] = "text/plain"
 		pool = append(pool, mSolo)
 
@@ -229,8 +226,8 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 			}
 		}
 		if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/heartbeat/solo",
-			map[string]string{"Content-Type": "application/json"}, `{"host":"pod-b"}`); st != http.StatusOK || b != "ok" {
-			t.Fatalf("p1 single-rec /heartbeat/solo pod-b got (%d, %q), want (200, \"ok\")", st, b)
+			map[string]string{"Content-Type": "application/json"}, `{"lock_host":"pod-b@2002"}`); st != http.StatusOK || b != "ok" {
+			t.Fatalf("p1 single-rec /heartbeat/solo pod-b@2002 got (%d, %q), want (200, \"ok\")", st, b)
 		}
 
 		// And again after test-2 closes (Pause 2).
@@ -596,8 +593,8 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 				mAnalytics := makeOutsidePauseHTTPMock("analytics-1", "/v1/track",
 					fmt.Sprintf(`{"userId":%q,"event":"signup"}`, uuidFor(35, 1)),
 					`{"success":true}`, ts.Add(4*time.Second))
-				mOwnerHB := makeOutsidePauseHTTPMock("owner-hb-1", "/v1/lease-hb",
-					`{"owner":"pod-a"}`, `{"ok":true}`, ts.Add(5*time.Second))
+				mOwnerHB := makeOutsidePauseHTTPMock("owner-hb-1", "/v1/leases/hb",
+					`{"owner":"pod-a@1001"}`, `{"ok":true}`, ts.Add(5*time.Second))
 				mDatadog := makeRealStoreHTTPMock("dd-series-1", http.MethodPost, "api.pause.local",
 					"/api/v1/series?api_key=dd-dev-key-111111111111",
 					map[string]string{"Content-Type": "application/json"},
@@ -642,9 +639,9 @@ func TestHTTPOutsidePause_ChangedCallsAndFits(t *testing.T) {
 					fmt.Sprintf(`{"userId":%q,"event":"signup"}`, uuidFor(95, 1))); st != http.StatusOK || b != `{"success":true}` {
 					t.Fatalf("%s userId UUID got (%d, %q), want 200 success", phase, st, b)
 				}
-				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/lease-hb",
+				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/v1/leases/hb",
 					map[string]string{"Content-Type": "application/json"},
-					`{"owner":"pod-b"}`); st != http.StatusOK || b != `{"ok":true}` {
+					`{"owner":"pod-b@2002"}`); st != http.StatusOK || b != `{"ok":true}` {
 					t.Fatalf("%s owner ok heartbeat got (%d, %q), want 200 ok", phase, st, b)
 				}
 				if st, b := sendRealStoreHTTP(t, parser, mm, http.MethodPost, "api.pause.local", "/api/v1/series?api_key=dd-ci-key-222222222222",

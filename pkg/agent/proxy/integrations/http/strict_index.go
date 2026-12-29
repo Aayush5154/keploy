@@ -1639,7 +1639,9 @@ func verifyStrictIndexed(ctx context.Context, input *req, live destination, db i
 	if again, _ := integrations.StagingGenerationOf(db, models.HTTP); again != gen {
 		return nil
 	}
-	if !slices.Equal(got, want) {
+	if !slices.EqualFunc(got, want, func(a, b *models.Mock) bool {
+		return a == b || (a != nil && b != nil && a.Name != "" && a.Name == b.Name)
+	}) {
 		panic(fmt.Sprintf("exact view verify: indexed strict fits of %s %s: indexed %v, read %v", input.method, newStrictSieve(input, n).path, strictNames(got), strictNames(want)))
 	}
 	return nil

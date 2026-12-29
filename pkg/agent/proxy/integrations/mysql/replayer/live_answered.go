@@ -141,13 +141,14 @@ type liveConsumeEntry struct {
 }
 
 type mysqlLiveAnsweredEntry struct {
-	resp        *mysql.Response
-	recKey      [32]byte
-	recDB       string
-	recUser     string
-	hasRec      bool
-	moved       bool
-	movedPeriod bool
+	resp          *mysql.Response
+	recKey        [32]byte
+	recDB         string
+	recUser       string
+	hasRec        bool
+	moved         bool
+	movedPeriod   bool
+	sawDiffBareOK bool
 }
 
 type mysqlAuthPair struct {
@@ -521,14 +522,23 @@ func beginMySQLLiveConsume(mockDb integrations.MockMemDb, req mysql.Request, dec
 								keepUser = prev.recUser
 							}
 						}
+						sawDiffBareOK := exists && prev.sawDiffBareOK
+						if exists && !sawDiffBareOK {
+							if prevAff, ok1 := mysqlBareOKReceiptAffectedRows(prev.resp); ok1 {
+								if curAff, ok2 := mysqlBareOKReceiptAffectedRows(resp); ok2 && curAff != prevAff {
+									sawDiffBareOK = true
+								}
+							}
+						}
 						st.byLiveKey[liveKey] = mysqlLiveAnsweredEntry{
-							resp:        resp,
-							recKey:      recKey,
-							recDB:       keepDB,
-							recUser:     keepUser,
-							hasRec:      hasRec,
-							moved:       moved,
-							movedPeriod: movedPeriod,
+							resp:          resp,
+							recKey:        recKey,
+							recDB:         keepDB,
+							recUser:       keepUser,
+							hasRec:        hasRec,
+							moved:         moved,
+							movedPeriod:   movedPeriod,
+							sawDiffBareOK: sawDiffBareOK,
 						}
 					}
 					if len(st.spentMockLiveKey) < maxLiveAnsweredPerTest {

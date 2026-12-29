@@ -712,7 +712,8 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 			}
 			if mysqlCommandIsWrite(req, decodeCtx) {
-				if mysqlHasRule2MarkedBareOKSibling(cands, entry.resp) && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) {
+				if (mysqlHasRule2MarkedBareOKSibling(cands, entry.resp) || (entry.sawDiffBareOK && mysqlRespIsBareOKReceipt(entry.resp))) &&
+					(noiseEngine == nil || !noiseEngine.DetectionEnabled()) {
 					return nil, entry.resp, true, false
 				}
 				return nil, nil, true, true
@@ -1784,8 +1785,34 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		return 1
 	}
+	exactBareWritePauseRank := func(mk *models.Mock) int {
+		if !rawExactServing || !outside || isReadCmd || !hasCurPause || curPauseSched == nil || mk == nil || len(mk.Spec.MySQLResponses) == 0 {
+			return 0
+		}
+		if !mysqlRespIsBareOKReceipt(&mk.Spec.MySQLResponses[0]) {
+			return 0
+		}
+		if rp, okRP := integrations.RecordingPauseIndex(curPauseSched, mk); okRP && rp == curPauseIdx {
+			return 0
+		}
+		return 1
+	}
 	outsideGapEffRank := func(mk *models.Mock) int {
 		used := outside && mk != nil && mk.Name != "" && isMySQLOutsideMockUsed(mockDb, mk.Name)
+		if rawExactServing && outside && !isReadCmd && hasCurPause && curPauseSched != nil && mk != nil &&
+			len(mk.Spec.MySQLResponses) > 0 && mysqlRespIsBareOKReceipt(&mk.Spec.MySQLResponses[0]) {
+			pr := exactBareWritePauseRank(mk)
+			if pr == 0 {
+				if !used {
+					return 0
+				}
+				return 2
+			}
+			if !used {
+				return 1
+			}
+			return 3
+		}
 		if pastFirstTest && gapsKnown && mk != nil {
 			gap, known := windowIndex.RecordedWindowIndex(mk.Spec.ReqTimestampMock)
 			if !isReadCmd {
@@ -1905,11 +1932,19 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if curBest == nil {
 			return true
 		}
-		if exactServing && isReadCmd && hasCurPause && curPauseSched != nil {
-			curPR := exactReadPauseRank(curBest)
-			candPR := exactReadPauseRank(cand)
-			if candPR != curPR {
-				return candPR < curPR
+		if hasCurPause && curPauseSched != nil {
+			if exactServing && isReadCmd {
+				curPR := exactReadPauseRank(curBest)
+				candPR := exactReadPauseRank(cand)
+				if candPR != curPR {
+					return candPR < curPR
+				}
+			} else if rawExactServing && outside && !isReadCmd {
+				curPR := exactBareWritePauseRank(curBest)
+				candPR := exactBareWritePauseRank(cand)
+				if candPR != curPR {
+					return candPR < curPR
+				}
 			}
 		}
 		if curUsed != candUsed {
@@ -3991,7 +4026,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// walk without exact serving, and keploy test's before its first test.
 	execDecided := false
 	decidedGapRank := 2
-	if gapsKnown || (exactServing && isReadCmd && hasCurPause) {
+	if gapsKnown || (exactServing && isReadCmd && hasCurPause) || (rawExactServing && outside && !isReadCmd && hasCurPause) {
 		decidedGapRank = 0
 	}
 	var (
@@ -4302,7 +4337,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				waitsForBound:       waitsForBound,
 				skippedAtCmdPhase:   skippedAtCommandPhase,
 				outsideGapEffRank:   outsideGapEffRank,
-				exactReadPauseRank:  exactReadPauseRank,
+				exactReadPauseRank: func(mk *models.Mock) int {
+					if r := exactReadPauseRank(mk); r != 0 {
+						return r
+					}
+					return exactBareWritePauseRank(mk)
+				},
 				compareQuery:        compareQuery,
 			}); ok {
 				defer func() {
@@ -4762,7 +4802,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							if betterUnownedExactPick(queryExactMock, queryExactUsed, mock, candUsed) {
 								queryExactResp, queryExactMock, queryExactUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 							}
-							if !candUsed && exactReadPauseRank(mock) == 0 {
+							if !candUsed && exactReadPauseRank(mock) == 0 && exactBareWritePauseRank(mock) == 0 {
 								queryUnowned = true
 							}
 						default:
@@ -5403,7 +5443,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								if betterUnownedExactPick(defExecMock, defExecUsed, mock, candUsed) {
 									defExecResp, defExecMock, defExecUsed = &mock.Spec.MySQLResponses[0], mock, candUsed
 								}
-								execDecided = decidesOnDefinitive && !candUsed && exactReadPauseRank(mock) == 0
+								execDecided = decidesOnDefinitive && !candUsed && exactReadPauseRank(mock) == 0 && exactBareWritePauseRank(mock) == 0
 							} else {
 								if isReadCmd && outside && opts.probed == nil {
 									addExactReadCand(mock)
@@ -8760,9 +8800,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			return okRP && rp != curPauseIdx
 		}() {
 		// A byte-equal write with a bare receipt recorded in another pause is
-		// confirmed without consuming that pause's recording so the owning
-		// pause still receives its own recording intact.
-		if matchedMock.Name != "" {
+		// confirmed without consuming that pause's recording. When AffectedRows
+		// counts differ across matching recordings (e.g. a batch cleanup loop
+		// returning 1000, 1000, 0), serve the present pause's last receipt if
+		// its own recordings are spent, or the borrowed pause's last receipt
+		// (leaving that pause's recordings unspent).
+		if resolvedResp, ok := resolveMySQLWholeSetExactBareReceiptWrite(ctx, logger, req, mockDb, decodeCtx, true, matchedMock, opts.restaged); ok && resolvedResp != nil {
+			matchedResp = resolvedResp
+		} else if matchedMock.Name != "" {
 			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
 		}
 	} else if !reclaimed {

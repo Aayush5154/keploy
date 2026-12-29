@@ -2,6 +2,7 @@ package replayer
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1062,9 +1063,15 @@ func matchMySQLColdCacheSet(
 
 // tryMySQLWholeSetExactBareReceiptWrite confirms a byte-equal write whose
 // recorded answer is a bare OK receipt (LastInsertID == 0, empty Info and
-// Payload) from another pause (outside a test, including app start) or another
-// test (inside an open test) without consuming the owning recording, so the
-// owning pause or test still gets its own recording intact.
+// Payload) after normal unused-recording matching finds no own match:
+//   - If all matching bare-OK recordings share the same AffectedRows count,
+//     confirm without consuming any recording.
+//   - If AffectedRows counts differ (e.g. a batch cleanup loop returning
+//     3, 2, 0 or 1000, 1000, 0), the present pause / open test consumes its own
+//     recordings first in recorded order; once spent, repeat the last recorded
+//     receipt of that row (typically 0). When borrowed from another pause (own
+//     pause has none), return that pause's last recorded receipt without
+//     consuming any of its recordings.
 func tryMySQLWholeSetExactBareReceiptWrite(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -1072,6 +1079,23 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 	mockDb integrations.MockMemDb,
 	decodeCtx *wire.DecodeContext,
 	outside bool,
+	restaged func() bool,
+) (*mysql.Response, bool) {
+	resp, ok := resolveMySQLWholeSetExactBareReceiptWrite(ctx, logger, req, mockDb, decodeCtx, outside, nil, restaged)
+	if !ok || resp == nil {
+		return nil, false
+	}
+	return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, resp, decodeCtx), true
+}
+
+func resolveMySQLWholeSetExactBareReceiptWrite(
+	ctx context.Context,
+	logger *zap.Logger,
+	req mysql.Request,
+	mockDb integrations.MockMemDb,
+	decodeCtx *wire.DecodeContext,
+	outside bool,
+	matchedOther *models.Mock,
 	restaged func() bool,
 ) (*mysql.Response, bool) {
 	if mockDb == nil || !mysqlExactMatching(mockDb) || integrations.MockReplaySession(mockDb) {
@@ -1127,12 +1151,9 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 		return nil, false
 	}
 
-	// Inside an open test, only cross-confirm another test's byte-equal
-	// bare-receipt write when the open test has a learned-marked sibling on
-	// this shape (Rule 2 precedence); unmarked open-test strict write tests
-	// keep refusing calls owned by another test.
-	if !outside && !mysqlOpenTestHasLearnedMarkOnShape(mockDb, req.Header.Type, liveStmtQuery) {
-		return nil, false
+	hasMarkedSibling := false
+	if !outside {
+		hasMarkedSibling = mysqlOpenTestHasLearnedMarkOnShape(mockDb, req.Header.Type, liveStmtQuery)
 	}
 
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
@@ -1141,8 +1162,17 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 		rootDb = mockDb
 	}
 
-	var matchedResp *mysql.Response
-	var matchedName string
+	type bareReceiptCand struct {
+		mock     *models.Mock
+		resp     mysql.Response
+		aff      uint64
+		pause    int
+		hasPause bool
+		own      bool
+	}
+	var cands []bareReceiptCand
+	seenPtr := make(map[*models.Mock]struct{}, 8)
+	seenName := make(map[string]struct{}, 8)
 	loadFailed := false
 
 	visit := func(m *models.Mock) bool {
@@ -1152,12 +1182,24 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) != 1 || len(m.Spec.MySQLResponses) == 0 {
 			return true
 		}
+		if _, dup := seenPtr[m]; dup {
+			return true
+		}
+		if m.Name != "" {
+			if _, dup := seenName[m.Name]; dup {
+				return true
+			}
+		}
 		if skippedAtCommandPhase(m) || mysqlResponseHasIncompleteExchange(m) {
 			return true
 		}
-		if !mysqlRespIsBareOKReceipt(&m.Spec.MySQLResponses[0]) {
+		aff, okAff := mysqlBareOKReceiptAffectedRows(&m.Spec.MySQLResponses[0])
+		if !okAff {
 			return true
 		}
+		var isOwn bool
+		var recPause int
+		var okRP bool
 		if outside {
 			if mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 				return true
@@ -1165,13 +1207,17 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 			if !hasSched || sched == nil {
 				return true
 			}
-			rp, okRP := integrations.RecordingPauseIndex(sched, m)
-			if !okRP || rp == curPause {
+			recPause, okRP = integrations.RecordingPauseIndex(sched, m)
+			if !okRP {
 				return true
 			}
+			isOwn = recPause == curPause
 		} else {
-			if integrations.OwnedByOpenTest(mockDb, m) || !mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb, m) {
-				return true
+			isOwn = integrations.OwnedByOpenTest(mockDb, m)
+			if !isOwn {
+				if !hasMarkedSibling || !mysqlOutsideWriteBelongsToAnyTestSetWide(mockDb, m) {
+					return true
+				}
 			}
 		}
 		if !mysqlColdCacheIdentityMatches(mockDb, decodeCtx, m, &req, liveStmtQuery) {
@@ -1209,10 +1255,19 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 		default:
 			return true
 		}
-		respCopy := m.Spec.MySQLResponses[0]
-		matchedResp = &respCopy
-		matchedName = m.Name
-		return false
+		seenPtr[m] = struct{}{}
+		if m.Name != "" {
+			seenName[m.Name] = struct{}{}
+		}
+		cands = append(cands, bareReceiptCand{
+			mock:     m,
+			resp:     m.Spec.MySQLResponses[0],
+			aff:      aff,
+			pause:    recPause,
+			hasPause: okRP,
+			own:      isOwn,
+		})
+		return true
 	}
 
 	usedIdx := false
@@ -1230,23 +1285,147 @@ func tryMySQLWholeSetExactBareReceiptWrite(
 		}
 		usedIdx = u
 	}
-	if !usedIdx && !loadFailed && matchedResp == nil {
-		if _, err := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+	if !usedIdx && !loadFailed {
+		ranged, err := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 			m, lErr := load()
 			if lErr != nil {
 				loadFailed = true
 				return false
 			}
 			return visit(m)
-		}); err != nil {
+		})
+		if err != nil {
 			loadFailed = true
 		}
+		if !ranged && !loadFailed {
+			if f, err := rootDb.GetPerTestMocksInWindow(); err == nil {
+				for _, m := range f {
+					if !visit(m) {
+						break
+					}
+				}
+			}
+			if st, err := rootDb.GetStartupMocks(); err == nil {
+				for _, m := range st {
+					if !visit(m) {
+						break
+					}
+				}
+			}
+			if ss, err := rootDb.GetSessionScopedMocks(); err == nil {
+				for _, m := range ss {
+					if !visit(m) {
+						break
+					}
+				}
+			}
+		}
 	}
-	if loadFailed || matchedResp == nil || (restaged != nil && restaged()) {
+	if matchedOther != nil && !loadFailed {
+		_ = visit(matchedOther)
+	}
+	if loadFailed || len(cands) == 0 || (restaged != nil && restaged()) {
 		return nil, false
 	}
-	if matchedName != "" {
-		_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedName)
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		a, b := cands[i].mock, cands[j].mock
+		if a.TestModeInfo.SortOrder > 0 && b.TestModeInfo.SortOrder > 0 && a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+			return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+		}
+		if !a.Spec.ReqTimestampMock.Equal(b.Spec.ReqTimestampMock) {
+			return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+		}
+		return a.Name < b.Name
+	})
+
+	allSame := true
+	for i := 1; i < len(cands); i++ {
+		if cands[i].aff != cands[0].aff {
+			allSame = false
+			break
+		}
 	}
-	return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, matchedResp, decodeCtx), true
+
+	var ownCands []bareReceiptCand
+	var otherCands []bareReceiptCand
+	for _, c := range cands {
+		if c.own {
+			ownCands = append(ownCands, c)
+		} else {
+			otherCands = append(otherCands, c)
+		}
+	}
+
+	var chosen *bareReceiptCand
+	if outside {
+		if allSame {
+			if len(ownCands) > 0 {
+				chosen = &ownCands[0]
+			} else if matchedOther != nil {
+				for i := range otherCands {
+					if otherCands[i].mock == matchedOther || (matchedOther.Name != "" && otherCands[i].mock.Name == matchedOther.Name) {
+						chosen = &otherCands[i]
+						break
+					}
+				}
+				if chosen == nil && len(otherCands) > 0 {
+					chosen = &otherCands[0]
+				}
+			} else if len(otherCands) > 0 {
+				chosen = &otherCands[0]
+			}
+		} else if len(ownCands) > 0 {
+			// Receipts differ and present pause's own recordings are used up:
+			// repeat the last recorded receipt of the present pause (e.g. 0).
+			chosen = &ownCands[len(ownCands)-1]
+		} else if len(otherCands) > 0 {
+			// Borrowed from another pause (present pause has none): return that
+			// pause's last recorded receipt without consuming its recordings.
+			targetPause := otherCands[0].pause
+			if matchedOther != nil && hasSched && sched != nil {
+				if rp, okRP := integrations.RecordingPauseIndex(sched, matchedOther); okRP {
+					targetPause = rp
+				}
+			}
+			for i := len(otherCands) - 1; i >= 0; i-- {
+				if otherCands[i].pause == targetPause {
+					chosen = &otherCands[i]
+					break
+				}
+			}
+			if chosen == nil {
+				chosen = &otherCands[len(otherCands)-1]
+			}
+		}
+	} else {
+		if len(ownCands) > 0 {
+			ownDiff := false
+			for i := 1; i < len(ownCands); i++ {
+				if ownCands[i].aff != ownCands[0].aff {
+					ownDiff = true
+					break
+				}
+			}
+			if ownDiff {
+				chosen = &ownCands[len(ownCands)-1]
+			} else if hasMarkedSibling {
+				chosen = &ownCands[0]
+			}
+		} else if hasMarkedSibling && len(otherCands) > 0 {
+			if allSame {
+				chosen = &otherCands[0]
+			} else {
+				chosen = &otherCands[len(otherCands)-1]
+			}
+		}
+	}
+	if chosen == nil {
+		return nil, false
+	}
+	if chosen.mock != nil && chosen.mock.Name != "" {
+		_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", chosen.mock.Name)
+	}
+	respCopy := chosen.resp
+	return &respCopy, true
 }

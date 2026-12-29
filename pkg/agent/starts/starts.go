@@ -43,6 +43,7 @@ type frame struct {
 	opened time.Time
 	counts map[string]int
 	seq    uint64 // order of the Begin that opened it, unique per registry
+	keep   interface{ Close() }
 }
 
 type worker struct {
@@ -51,6 +52,7 @@ type worker struct {
 	frames []*frame
 	suite  bool
 	born   time.Time
+	keep   interface{ Close() }
 }
 
 type procKey struct {
@@ -99,9 +101,27 @@ func New(p Proc, slack time.Duration) *Registry {
 	return &Registry{proc: p, slack: slack}
 }
 
+func closeScopeKeeps(ks []interface{ Close() }) {
+	for _, k := range ks {
+		if k != nil {
+			k.Close()
+		}
+	}
+}
+
 func (r *Registry) Reset() {
+	var ended []interface{ Close() }
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	for _, w := range r.workers {
+		if w.keep != nil {
+			ended = append(ended, w.keep)
+		}
+		for _, f := range w.frames {
+			if f != nil && f.keep != nil {
+				ended = append(ended, f.keep)
+			}
+		}
+	}
 	r.workers = nil
 	r.all = nil
 	r.byRoot = nil
@@ -118,6 +138,8 @@ func (r *Registry) Reset() {
 	r.resetOrigins()
 	r.resetDests()
 	r.seq.Add(1)
+	r.mu.Unlock()
+	closeScopeKeeps(ended)
 }
 
 // AnyTestBegun reports whether any non-suite test has begun on this registry
@@ -136,16 +158,27 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 	if pid == 0 || name == "" {
 		return
 	}
+	var ended []interface{ Close() }
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	w := r.worker(pid)
 	if dir != "" && (suite || w.dir == "") {
 		w.dir = dir
 	}
 	if suite {
+		for _, f := range w.frames {
+			if f != nil && f.keep != nil {
+				ended = append(ended, f.keep)
+			}
+		}
+		if w.keep != nil {
+			ended = append(ended, w.keep)
+			w.keep = nil
+		}
 		w.frames = []*frame{{place: "", opened: at, counts: map[string]int{}}}
 		w.suite = true
 		r.seq.Add(1)
+		r.mu.Unlock()
+		closeScopeKeeps(ended)
 		return
 	}
 	if len(w.frames) == 0 {
@@ -155,34 +188,58 @@ func (r *Registry) Begin(pid uint32, name, dir string, suite bool, at time.Time)
 	r.anyTestBegun.Store(true)
 	w.frames = append(w.frames, &frame{place: name, opened: at, counts: map[string]int{}, seq: r.begins})
 	r.seq.Add(1)
+	r.mu.Unlock()
 }
 
 func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 	if pid == 0 || name == "" {
 		return
 	}
+	var ended []interface{ Close() }
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	w, ok := r.workers[pid]
 	if !ok {
+		r.mu.Unlock()
 		return
 	}
 	if suite {
+		if w.keep != nil {
+			ended = append(ended, w.keep)
+			w.keep = nil
+		}
+		for _, f := range w.frames {
+			if f != nil && f.keep != nil {
+				ended = append(ended, f.keep)
+			}
+		}
 		w.frames = nil
 		w.suite = false
 		r.seq.Add(1)
+		r.mu.Unlock()
+		closeScopeKeeps(ended)
 		return
 	}
 	for i := len(w.frames) - 1; i >= 1; i-- {
 		if w.frames[i].place == name {
+			for _, f := range w.frames[i:] {
+				if f != nil && f.keep != nil {
+					ended = append(ended, f.keep)
+				}
+			}
 			w.frames = w.frames[:i]
 			if i == 1 {
+				if w.frames[0] != nil && w.frames[0].keep != nil {
+					ended = append(ended, w.frames[0].keep)
+				}
 				w.frames[0] = &frame{place: "after:" + name, opened: at, counts: map[string]int{}}
 			}
 			r.seq.Add(1)
+			r.mu.Unlock()
+			closeScopeKeeps(ended)
 			return
 		}
 	}
+	r.mu.Unlock()
 }
 
 func (r *Registry) worker(pid uint32) *worker {
@@ -384,6 +441,45 @@ func (r *Registry) Scope(pid uint32) string {
 		return fmt.Sprintf("t%d", a.f.seq)
 	}
 	return fmt.Sprintf("w%d", a.w.pid)
+}
+
+// ScopeKeep returns the per-scope ParserKeep holder for pid when View narrows
+// pid to a worker/test scope (narrowed=true, refused=false), creating it via
+// mk on first access so all connections and concurrent callers in the same
+// scope share one holder while distinct scopes never share. It is closed and
+// released automatically when the scope ends (End or Reset). When View shows
+// the whole store, narrowed is false; when View refuses (Unattributed), both
+// narrowed and refused are true.
+func (r *Registry) ScopeKeep(pid uint32, mk func() interface{ Close() }) (kept interface{ Close() }, narrowed bool, refused bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sets == nil {
+		return nil, false, false
+	}
+	a, err := r.attribute(pid)
+	if err != nil {
+		return nil, true, true
+	}
+	if a.w == nil {
+		return nil, false, false
+	}
+	set := r.setOf(a.w.dir)
+	if _, ok := r.sets[set]; !ok {
+		return nil, false, false
+	}
+	var slot *interface{ Close() }
+	switch {
+	case a.f != nil:
+		slot = &a.f.keep
+	case len(a.w.frames) > 0 && a.w.frames[0] != nil:
+		slot = &a.w.frames[0].keep
+	default:
+		slot = &a.w.keep
+	}
+	if *slot == nil && mk != nil {
+		*slot = mk()
+	}
+	return *slot, true, false
 }
 
 // ColdCacheScope returns the open test ID (frame place), the process/set key,

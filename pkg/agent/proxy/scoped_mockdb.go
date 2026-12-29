@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -115,6 +117,9 @@ type workerView struct {
 	// refused is why keploy refused the worker's open test at its begin
 	// (Proxy.RefuseWorker): every read of the view is refused with it.
 	refused string
+	// kept is the per-scope ParserKeep store owned by this worker scope.
+	kept   *scopedKeep
+	hitPID uint32
 	// version is the proxy's scope sequence at the latest change to anything
 	// this view is made from: the scope of a worker on its chain, or the
 	// mapped universe. It only grows, and never returns to an earlier value.
@@ -2174,15 +2179,18 @@ func (p *Proxy) SetWorkerScope(pid uint32, names []string) {
 		p.workerScope = make(map[uint32]workerScopeEntry)
 	}
 	// The scope this one replaces ends here.
-	oldScope := p.workerScope[pid].scope
+	oldEntry := p.workerScope[pid]
+	oldScope := oldEntry.scope
+	oldKept := oldEntry.kept
 	ended := p.takeRetainedLocked(oldScope)
 	// Each registration is a new scope (the worker's next test, or a re-run of
 	// the same one), named by its place in the scope sequence, so its
 	// stateful cursors start over. Replace (never mutate) the entry so a set
 	// a read resolved stays an immutable snapshot.
 	at := p.stampWorkerLocked(pid)
-	p.workerScope[pid] = workerScopeEntry{allow: set, scope: fmt.Sprintf("w%d.%d", pid, at)}
+	p.workerScope[pid] = workerScopeEntry{allow: set, scope: fmt.Sprintf("w%d.%d", pid, at), kept: newScopedKeep()}
 	p.workerScopeMu.Unlock()
+	oldKept.Close()
 	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 	p.setScopedSuiteOnManagers(true)
@@ -2203,11 +2211,14 @@ func (p *Proxy) RefuseWorker(pid uint32, why string) {
 	if p.workerScope == nil {
 		p.workerScope = make(map[uint32]workerScopeEntry)
 	}
-	oldScope := p.workerScope[pid].scope
+	oldEntry := p.workerScope[pid]
+	oldScope := oldEntry.scope
+	oldKept := oldEntry.kept
 	ended := p.takeRetainedLocked(oldScope)
 	at := p.stampWorkerLocked(pid)
-	p.workerScope[pid] = workerScopeEntry{refused: why, scope: fmt.Sprintf("w%d.%d", pid, at)}
+	p.workerScope[pid] = workerScopeEntry{refused: why, scope: fmt.Sprintf("w%d.%d", pid, at), kept: newScopedKeep()}
 	p.workerScopeMu.Unlock()
+	oldKept.Close()
 	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 }
@@ -2397,6 +2408,9 @@ type workerScopeEntry struct {
 	// refused, set by RefuseWorker, is why keploy refused the test at its
 	// begin; allow is nil then.
 	refused string
+	// kept holds per-scope ParserKeep values and Restaged callbacks, shared
+	// across all connections/callers of this scope and closed when it ends.
+	kept *scopedKeep
 }
 
 // stampWorkerLocked records that pid's scope changed now, and returns the
@@ -2416,13 +2430,16 @@ func (p *Proxy) ClearWorkerScope(pid uint32) {
 	p.workerScopeMu.Lock()
 	var ended []retainedUse
 	var oldScope string
+	var oldKept *scopedKeep
 	if e, ok := p.workerScope[pid]; ok {
 		oldScope = e.scope
+		oldKept = e.kept
 		ended = p.takeRetainedLocked(oldScope)
 		delete(p.workerScope, pid)
 		p.stampWorkerLocked(pid)
 	}
 	p.workerScopeMu.Unlock()
+	oldKept.Close()
 	p.clearWorkerPIIRelaxedOnManagers(oldScope)
 	consumeRetained(ended)
 }
@@ -2432,12 +2449,21 @@ func (p *Proxy) ClearWorkerScope(pid uint32) {
 // sent /scope/end cannot leave an entry that mis-scopes a recycled PID.
 func (p *Proxy) ClearAllWorkerScopes() {
 	p.workerScopeMu.Lock()
+	var oldKepts []*scopedKeep
+	for _, e := range p.workerScope {
+		if e.kept != nil {
+			oldKepts = append(oldKepts, e.kept)
+		}
+	}
 	p.workerScope = nil
 	p.retained = nil
 	p.mappedUniverse = nil
 	p.scopeSeq++
 	p.universeAt = p.scopeSeq
 	p.workerScopeMu.Unlock()
+	for _, k := range oldKepts {
+		k.Close()
+	}
 	p.clearAllWorkerPIIRelaxedOnManagers()
 	p.setScopedSuiteOnManagers(false)
 	p.anyTestBegun.Store(false)
@@ -2553,7 +2579,7 @@ func (p *Proxy) workerViewFor(chain []uint32) workerView {
 		// ended its test changed this view as much as one that began.
 		v.version = max(v.version, p.workerScopeAt[pid])
 		if e, ok := p.workerScope[pid]; ok && v.allow == nil && v.refused == "" {
-			v.allow, v.scope, v.refused = e.allow, e.scope, e.refused
+			v.allow, v.scope, v.refused, v.kept, v.hitPID = e.allow, e.scope, e.refused, e.kept, pid
 		}
 	}
 	return v
@@ -2629,19 +2655,261 @@ func (s *scopedMockDb) StatesLifetimes(kind models.Kind) bool {
 	return integrations.StatesLifetimes(s.MockMemDb, kind)
 }
 
-// WhenRestaged implements integrations.Restaged: the store's, so a parser's
-// index of the reads through a view made before exact serving began goes
-// with the store's recordings too. Over a store that does not tell, the
-// parser's data goes at its next call that reads another generation, as
-// over that store itself.
-func (s *scopedMockDb) WhenRestaged(slot any, release func()) {
-	integrations.WhenRestaged(s.MockMemDb, slot, release)
+type scopedKeepKey struct {
+	store any
+	slot  any
 }
 
-// Keep implements integrations.ParserKeep: the store's, so what a parser keeps
-// through a view is the store's; nothing over a store that keeps nothing.
+type scopedKeepSlot struct {
+	once sync.Once
+	val  any
+}
+
+// scopedKeep holds ParserKeep values and Restaged release callbacks for one
+// worker scope. Distinct scopes own distinct *scopedKeep instances; all
+// connections and concurrent callers inside one scope share one *scopedKeep
+// and run mk exactly once per (store, slot) via sync.Once. Close releases all
+// kept values and unregisters from MockManager.restaged so ended scopes never
+// accumulate across 1,000+ scopes.
+type scopedKeep struct {
+	values sync.Map // scopedKeepKey -> *scopedKeepSlot
+
+	mu       sync.Mutex
+	closed   bool
+	restaged map[scopedKeepKey]func()
+	watched  map[*MockManager]struct{}
+}
+
+func newScopedKeep() *scopedKeep {
+	return &scopedKeep{}
+}
+
+func (k *scopedKeep) keep(store, slot any, mk func() any) (any, bool) {
+	if k == nil {
+		return nil, false
+	}
+	key := scopedKeepKey{store: store, slot: slot}
+	e, ok := k.values.Load(key)
+	if !ok {
+		e, _ = k.values.LoadOrStore(key, &scopedKeepSlot{})
+	}
+	s := e.(*scopedKeepSlot)
+	s.once.Do(func() {
+		s.val = mk()
+	})
+	return s.val, true
+}
+
+func (k *scopedKeep) whenRestaged(mm *MockManager, store, slot any, release func()) {
+	if k == nil || release == nil {
+		return
+	}
+	key := scopedKeepKey{store: store, slot: slot}
+	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return
+	}
+	if k.restaged == nil {
+		k.restaged = make(map[scopedKeepKey]func())
+	}
+	k.restaged[key] = release
+	needWatch := false
+	if mm != nil {
+		if k.watched == nil {
+			k.watched = make(map[*MockManager]struct{})
+		}
+		if _, ok := k.watched[mm]; !ok {
+			k.watched[mm] = struct{}{}
+			needWatch = true
+		}
+	}
+	k.mu.Unlock()
+	if needWatch {
+		mm.WhenRestaged(k, k.releaseAll)
+		k.mu.Lock()
+		closed := k.closed
+		k.mu.Unlock()
+		if closed {
+			mm.unwatchRestaged(k)
+		}
+	}
+}
+
+func (k *scopedKeep) releaseAll() {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	fns := k.restaged
+	k.restaged = nil
+	k.watched = nil
+	k.mu.Unlock()
+	for _, fn := range fns {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// Close releases all kept values, unregisters from watched MockManagers, and
+// runs any registered WhenRestaged callbacks when a worker scope ends.
+func (k *scopedKeep) Close() {
+	if k == nil {
+		return
+	}
+	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return
+	}
+	k.closed = true
+	fns := k.restaged
+	k.restaged = nil
+	mms := k.watched
+	k.watched = nil
+	k.mu.Unlock()
+
+	k.values.Clear()
+	for mm := range mms {
+		mm.unwatchRestaged(k)
+	}
+	for _, fn := range fns {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// keepStoreIdentity unwraps *heldScope (from HoldToRound) to its underlying
+// *MockManager so repeated per-call holds within one worker scope share one
+// Keep entry instead of building per call.
+func keepStoreIdentity(db integrations.MockMemDb) (store any, mm *MockManager, ok bool) {
+	for db != nil {
+		switch x := db.(type) {
+		case *MockManager:
+			return x, x, true
+		case *heldScope:
+			if x == nil || x.MockManager == nil {
+				return nil, nil, false
+			}
+			return x.MockManager, x.MockManager, true
+		case *scopedMockDb:
+			db = x.MockMemDb
+			continue
+		default:
+			if _, isKeep := db.(integrations.ParserKeep); !isKeep {
+				return nil, nil, false
+			}
+			t := reflect.TypeOf(db)
+			if t == nil || !t.Comparable() {
+				return nil, nil, false
+			}
+			return db, nil, true
+		}
+	}
+	return nil, nil, false
+}
+
+func (p *Proxy) ensureWorkerScopeKeep(pid uint32) *scopedKeep {
+	if p == nil || pid == 0 {
+		return nil
+	}
+	p.workerScopeMu.Lock()
+	defer p.workerScopeMu.Unlock()
+	e, ok := p.workerScope[pid]
+	if !ok || (e.allow == nil && e.refused == "") {
+		return nil
+	}
+	if e.kept == nil {
+		e.kept = newScopedKeep()
+		p.workerScope[pid] = e
+	}
+	return e.kept
+}
+
+// activeScopeKeep reports whether this scopedMockDb is currently narrowed to a
+// worker/test scope (narrowed=true) and returns that scope's shared *scopedKeep
+// (or nil with refused=true when refused/unattributed). Views showing the whole
+// store (passThrough, unscoped, or no active worker scope) return narrowed=false.
+func (s *scopedMockDb) activeScopeKeep() (k *scopedKeep, narrowed bool, refused bool) {
+	if s == nil || s.MockMemDb == nil || s.passThrough() {
+		return nil, false, false
+	}
+	if s.live {
+		raw, isNarrowed, isRefused := starts.Default.ScopeKeep(s.pid, func() interface{ Close() } {
+			return newScopedKeep()
+		})
+		if !isNarrowed || isRefused {
+			return nil, isNarrowed, isRefused
+		}
+		sk, _ := raw.(*scopedKeep)
+		return sk, true, false
+	}
+	if s.src == nil {
+		return nil, false, false
+	}
+	v := s.current()
+	if v.allow == nil && v.refused == "" {
+		return nil, false, false
+	}
+	if v.kept != nil {
+		return v.kept, true, false
+	}
+	return s.src.ensureWorkerScopeKeep(v.hitPID), true, false
+}
+
+// WhenRestaged implements integrations.Restaged. Views showing the whole store
+// forward directly to the store; narrowed worker scopes register per-scope so
+// two scopes never overwrite each other's slot on MockManager.restaged, still
+// fire on restage while open, and unregister cleanly when the scope ends.
+func (s *scopedMockDb) WhenRestaged(slot any, release func()) {
+	if s == nil || s.MockMemDb == nil || release == nil {
+		return
+	}
+	k, narrowed, refused := s.activeScopeKeep()
+	if !narrowed {
+		integrations.WhenRestaged(s.MockMemDb, slot, release)
+		return
+	}
+	if refused || k == nil {
+		return
+	}
+	store, mm, ok := keepStoreIdentity(s.MockMemDb)
+	if !ok {
+		return
+	}
+	if mm != nil {
+		k.whenRestaged(mm, store, slot, release)
+		return
+	}
+	if _, isRestaged := s.MockMemDb.(integrations.Restaged); isRestaged {
+		k.whenRestaged(nil, store, slot, release)
+		integrations.WhenRestaged(s.MockMemDb, scopedKeepKey{store: k, slot: slot}, release)
+	}
+}
+
+// Keep implements integrations.ParserKeep. Views showing the whole store
+// (passThrough, unscoped, or no active worker scope) forward to the underlying
+// store unchanged. Narrowed worker views keep their parser data per worker
+// scope - isolated across scopes, shared across all connections and callers of
+// the same scope (1 build per scope), and freed when the scope ends.
 func (s *scopedMockDb) Keep(slot any, mk func() any) (any, bool) {
-	return integrations.Keep(s.MockMemDb, slot, mk)
+	if s == nil || s.MockMemDb == nil {
+		return nil, false
+	}
+	k, narrowed, refused := s.activeScopeKeep()
+	if !narrowed {
+		return integrations.Keep(s.MockMemDb, slot, mk)
+	}
+	if refused || k == nil {
+		return nil, false
+	}
+	store, _, ok := keepStoreIdentity(s.MockMemDb)
+	if !ok {
+		return nil, false
+	}
+	return k.keep(store, slot, mk)
 }
 
 // OutsideUsedBetween implements integrations.OutsideUsedBetweenReader by

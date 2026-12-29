@@ -397,6 +397,15 @@ func (m *MockManager) WhenRestaged(slot any, release func()) {
 	m.restagedMu.Unlock()
 }
 
+// unwatchRestaged removes a previously registered slot without running its
+// release callback (used when a narrowed worker scope ends and releases its
+// own callbacks, so MockManager never retains references to ended scopes).
+func (m *MockManager) unwatchRestaged(slot any) {
+	m.restagedMu.Lock()
+	delete(m.restaged, slot)
+	m.restagedMu.Unlock()
+}
+
 // Keep implements integrations.ParserKeep: the value kept for slot, made by
 // mk when slot holds none (two first calls at once may both run mk; one
 // value is kept). It is kept with the manager, and read after Close as

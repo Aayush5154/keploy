@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -611,22 +612,19 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 			continue
 		}
 		if b.slotValsCapped[p] {
-			if !b.slotHasSingleton[p] {
-				b.slotRepeats[p] = false
-			}
+			b.slotRepeats[p] = false
 			b.slotVals[p] = nil
 			continue
 		}
 		cm := b.slotCounts[p]
-		hasRepeat, hasSingleton := false, false
+		totalRecs, repeatedDistinct := 0, 0
 		for _, cnt := range cm {
+			totalRecs += int(cnt)
 			if cnt >= 2 {
-				hasRepeat = true
-			} else if cnt == 1 {
-				hasSingleton = true
+				repeatedDistinct++
 			}
 		}
-		if !hasRepeat || !hasSingleton {
+		if dynamicval.ClassifyRepeatValueSummary(totalRecs, len(cm), repeatedDistinct, false) != dynamicval.RepeatValueCustomerRef {
 			b.slotRepeats[p] = false
 			b.slotVals[p] = nil
 			continue
@@ -648,15 +646,14 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 				continue
 			}
 			cm := b.jsonCounts[k]
-			hasRepeat, hasSingleton := false, false
+			totalRecs, repeatedDistinct := 0, 0
 			for _, cnt := range cm {
+				totalRecs += int(cnt)
 				if cnt >= 2 {
-					hasRepeat = true
-				} else if cnt == 1 {
-					hasSingleton = true
+					repeatedDistinct++
 				}
 			}
-			if !hasRepeat || !hasSingleton {
+			if dynamicval.ClassifyRepeatValueSummary(totalRecs, len(cm), repeatedDistinct, false) != dynamicval.RepeatValueCustomerRef {
 				continue
 			}
 			vs := make(map[uint64]struct{}, len(cm))

@@ -20,26 +20,36 @@ const (
 	// new live value when the answer carries data.
 	RepeatValueAnswerHasData
 
-	// RepeatValueAppMadePerStart means either only one distinct value appeared
-	// across all recordings of this bare-receipt slot (even if recorded just
-	// once, such as a single startup registration) OR every distinct recorded
-	// value occurred at least twice across recordings (zero singletons: for
-	// example, a repeating boot ID, two or more pods, or a restart during
-	// recording). A new live value is app-made and may be confirmed where
+	// RepeatValueAppMadePerStart means all recorded values belong to the
+	// bare-receipt app-made identifier format list (IsAppMadePerStartValue) and
+	// either only one distinct value appeared across all recordings (even once,
+	// such as a single startup registration) OR every distinct recorded value
+	// occurred at least twice across recordings (zero singletons: for example,
+	// a repeating boot ID, two or more pods, or a restart during recording). A
+	// new live value of an admitted app-made format may be confirmed where
 	// bare-receipt write rules confirm.
 	RepeatValueAppMadePerStart
 
-	// RepeatValueCustomerRef means multiple distinct values appeared in this
-	// bare-receipt slot, at least one repeated across recordings, and at least
-	// one other occurred only once (a singleton). The slot holds a
+	// RepeatValueCustomerRef means all recorded values belong to the app-made
+	// identifier format list, multiple distinct values appeared across
+	// recordings, at least one repeated across recordings, and at least one
+	// other occurred only once (a singleton). The slot holds a
 	// customer/reference value and a never-recorded live value must be refused.
 	RepeatValueCustomerRef
 
-	// RepeatValueAllDistinct means multiple distinct values appeared across
-	// recordings and none of them repeated (every recording carried a
+	// RepeatValueAllDistinct means all recorded values belong to the app-made
+	// identifier format list, multiple distinct values appeared across
+	// recordings, and none of them repeated (every recording carried a
 	// different value). The repeat-value guard does not refuse; callers fall
 	// through to their existing per-call new-value write rules.
 	RepeatValueAllDistinct
+
+	// RepeatValueNonAppFormat means at least one recorded value is an ordinary
+	// number, ordinary word, business value, or other format not on the
+	// bare-receipt app-made identifier list (write_admit.go). Regardless of how
+	// often it repeats, it never confirms via the repeat-value rule and returns
+	// RepeatValueActionAsBefore.
+	RepeatValueNonAppFormat
 )
 
 // String returns a short ASCII name for k.
@@ -55,6 +65,8 @@ func (k RepeatValueKind) String() string {
 		return "customer_ref"
 	case RepeatValueAllDistinct:
 		return "all_distinct"
+	case RepeatValueNonAppFormat:
+		return "non_app_format"
 	default:
 		return "unknown"
 	}
@@ -66,16 +78,19 @@ type RepeatValueAction uint8
 
 const (
 	// RepeatValueActionAsBefore means the repeat-value rule does not intervene
-	// for this differing/unclassified place (for example, an all-distinct place
-	// with a new live value, a data-bearing answer, or an unclassified slot).
+	// for this differing/unclassified place (for example, an ordinary number or
+	// business word, an all-distinct place with a new live value, a
+	// data-bearing answer, an incomplete key set, or an unclassified slot).
 	// Callers continue with their existing matching and bare-receipt write
 	// rules.
 	RepeatValueActionAsBefore RepeatValueAction = iota
 
-	// RepeatValueActionConfirmAppMade means the bare-receipt slot carried only
+	// RepeatValueActionConfirmAppMade means the bare-receipt slot carried
+	// admitted app-made identifier format values (recorded and live) with only
 	// one distinct value across all recordings (even once) or every distinct
-	// recorded value occurred at least twice, so the new live value is app-made
-	// per start and may be confirmed where bare-receipt write rules confirm.
+	// recorded value occurring at least twice, so the new live value is
+	// app-made per start and may be confirmed where bare-receipt write rules
+	// confirm.
 	RepeatValueActionConfirmAppMade
 
 	// RepeatValueActionRefuse means the live value was never recorded at a
@@ -105,8 +120,45 @@ func (a RepeatValueAction) String() string {
 	}
 }
 
+// IsAppMadePerStartValue reports whether val at field belongs to the
+// bare-receipt app-made identifier format list (write_admit.go):
+//   - Non-deterministic UUID (standard 36-char or 32-char dashless)
+//   - ULID, ObjectID, or KSUID
+//   - High-entropy mixed-hex identifier (16..128 hex chars, >=4 distinct hex digits)
+//   - Host/container/pod owner shape on a known distributed lock-owner field
+//     (e.g. locked_by, holder_identity, shedlock.owner, leases.spec.owner)
+//
+// Ordinary numbers (such as "1001" or "50"), ordinary words or business values
+// (such as "active", "pending", or "order-42"), deterministic UUID v3/v5,
+// IBANs, secrets, and denied digest fields return false.
+func IsAppMadePerStartValue(field, val string) bool {
+	if val == "" || len(val) > MaxJWTLen {
+		return false
+	}
+	if isBareReceiptWriteSecretField(field) || IsDeniedDigestFieldName(field) {
+		return false
+	}
+	if isValidIBAN(val) {
+		return false
+	}
+	if (isAnyUUIDSyntax(val) && !IsUUID(val)) || isDeterministicUUIDNoDash(val) {
+		return false
+	}
+	if IsUUID(val) || IsUUIDNoDash(val) || IsULID(val) || IsObjectID(val) || IsKSUID(val) {
+		return true
+	}
+	if len(val) >= 16 && len(val) <= 128 && isMixedHex(val) && hasEnoughHexDistinct(val, 4) {
+		return true
+	}
+	if field != "" && isKnownLockOwnerField(field) && isLockOwnerHostOrContainerShape(val) {
+		return true
+	}
+	return false
+}
+
 // ClassifyRepeatValueSummary classifies a write-shape slot from its
-// cross-recording value distribution:
+// cross-recording value distribution of format-verified app-made identifier
+// values:
 //   - totalRecordings: number of recordings of the shape that carried a value
 //     in this slot.
 //   - distinctValues: number of distinct values seen across those recordings.
@@ -115,6 +167,10 @@ func (a RepeatValueAction) String() string {
 //     values that appeared only once).
 //   - answerHasData: true when the shape's recorded answers carry data rather
 //     than bare receipts.
+//
+// Callers using this count-only entry point must pre-filter values with
+// IsAppMadePerStartValue so ordinary numbers and business values never enter
+// this rule.
 //
 // Rule (bare receipts only; answerHasData == true never confirms):
 //   - Only ONE distinct value across all recordings (even if recorded just
@@ -125,9 +181,6 @@ func (a RepeatValueAction) String() string {
 //   - Multiple distinct values where at least one repeats AND at least one
 //     occurs only once: RepeatValueCustomerRef (refuse never-recorded live
 //     values).
-//
-// Value format (number, UUID, string), recording set size, list form, and
-// other varying fields (such as request_id) do not alter the classification.
 func ClassifyRepeatValueSummary(totalRecordings, distinctValues, repeatedDistinct int, answerHasData bool) RepeatValueKind {
 	if answerHasData {
 		return RepeatValueAnswerHasData
@@ -147,11 +200,12 @@ func ClassifyRepeatValueSummary(totalRecordings, distinctValues, repeatedDistinc
 // DecideRepeatValueFromKind maps a slot's RepeatValueKind and whether the live
 // value appeared in the shape's recordings to a RepeatValueAction.
 //
-// An answer with data (RepeatValueAnswerHasData) is never confirmed via this
-// rule and returns RepeatValueActionAsBefore so existing read/data-answer
-// matching continues unchanged.
+// An answer with data (RepeatValueAnswerHasData) or a non-app format
+// (RepeatValueNonAppFormat) is never confirmed via this rule and returns
+// RepeatValueActionAsBefore so existing read/write matching continues
+// unchanged.
 func DecideRepeatValueFromKind(kind RepeatValueKind, liveInRecorded bool) RepeatValueAction {
-	if kind == RepeatValueAnswerHasData {
+	if kind == RepeatValueAnswerHasData || kind == RepeatValueNonAppFormat {
 		return RepeatValueActionAsBefore
 	}
 	if liveInRecorded {
@@ -177,8 +231,18 @@ func DecideRepeatValueFromKind(kind RepeatValueKind, liveInRecorded bool) Repeat
 //     RepeatValueActionAsBefore (a place whose live value was already recorded,
 //     RepeatValueActionRecorded, does not count against confirming).
 //  3. Otherwise, RepeatValueActionAsBefore (for example, a new pod ID beside a
-//     new unrecorded order ID or request ID stays AsBefore so existing per-call
-//     write rules decide).
+//     new unrecorded order ID, business value, request ID, or timestamp stays
+//     AsBefore).
+//
+// Caller contract on combined RepeatValueActionAsBefore: keep every slot whose
+// individual action is RepeatValueActionConfirmAppMade as satisfied, and run
+// existing bare-receipt write rules only on the remaining slots whose action
+// is RepeatValueActionAsBefore. For example, on a heartbeat carrying a 12-hex
+// container ID on a lock-owner field (ConfirmAppMade) and a clock timestamp
+// (AsBefore), the container ID stays confirmed and only the timestamp runs the
+// existing write admit rule; on a business write carrying a differing amount
+// or customer number alongside a pod ID, the differing business slot keeps the
+// whole call AsBefore.
 func CombineRepeatValueActions(actions ...RepeatValueAction) RepeatValueAction {
 	hasConfirm := false
 	hasAsBefore := false
@@ -201,36 +265,55 @@ func CombineRepeatValueActions(actions ...RepeatValueAction) RepeatValueAction {
 }
 
 // ClassifyRepeatValues classifies a write-shape slot from the slice of values
-// recorded across all recordings of the shape (one element per recording).
+// recorded across all recordings of the shape (one element per recording) with
+// no field-name context.
 func ClassifyRepeatValues(recorded []string, answerHasData bool) RepeatValueKind {
-	kind, _ := classifyRepeatValuesWithKnown(recorded, "", false, answerHasData)
+	return ClassifyRepeatValuesForField("", recorded, answerHasData)
+}
+
+// ClassifyRepeatValuesForField is like ClassifyRepeatValues and supplies field
+// so lock-owner field formats (such as locked_by) are recognized via
+// IsAppMadePerStartValue.
+func ClassifyRepeatValuesForField(field string, recorded []string, answerHasData bool) RepeatValueKind {
+	kind, _ := classifyRepeatValuesWithKnown(field, recorded, "", false, answerHasData)
 	return kind
 }
 
 // DecideRepeatValue classifies a write-shape slot from recorded (one element
-// per recording) and returns the replay action for live.
+// per recording) and returns the replay action for live with no field-name
+// context.
 func DecideRepeatValue(recorded []string, live string, answerHasData bool) RepeatValueAction {
-	kind, liveKnown := classifyRepeatValuesWithKnown(recorded, live, true, answerHasData)
+	return DecideRepeatValueForField("", recorded, live, answerHasData)
+}
+
+// DecideRepeatValueForField is like DecideRepeatValue and supplies field so
+// lock-owner field formats are recognized via IsAppMadePerStartValue. Both
+// recorded and live values must satisfy IsAppMadePerStartValue for
+// RepeatValueActionConfirmAppMade.
+func DecideRepeatValueForField(field string, recorded []string, live string, answerHasData bool) RepeatValueAction {
+	kind, liveKnown := classifyRepeatValuesWithKnown(field, recorded, live, true, answerHasData)
+	if kind == RepeatValueAppMadePerStart && !liveKnown && !IsAppMadePerStartValue(field, live) {
+		return RepeatValueActionAsBefore
+	}
 	return DecideRepeatValueFromKind(kind, liveKnown)
 }
 
-func classifyRepeatValuesWithKnown(recorded []string, live string, checkLive bool, answerHasData bool) (RepeatValueKind, bool) {
+func classifyRepeatValuesWithKnown(field string, recorded []string, live string, checkLive bool, answerHasData bool) (RepeatValueKind, bool) {
 	if answerHasData {
-		if checkLive {
-			for _, v := range recorded {
-				if v == live {
-					return RepeatValueAnswerHasData, true
-				}
-			}
-		}
 		return RepeatValueAnswerHasData, false
 	}
 	n := len(recorded)
 	if n == 0 {
 		return RepeatValueUnclassified, false
 	}
-	// Fast path for the common single-value case (zero heap allocations).
+	// Format decides first: if any recorded value is not on the bare-receipt
+	// app-made identifier format list, this slot is RepeatValueNonAppFormat
+	// (AsBefore), however often it repeats.
 	first := recorded[0]
+	if !IsAppMadePerStartValue(field, first) {
+		return RepeatValueNonAppFormat, false
+	}
+	// Fast path for the common single-value case (zero heap allocations).
 	liveKnown := checkLive && first == live
 	allSame := true
 	for i := 1; i < n; i++ {
@@ -254,6 +337,9 @@ func classifyRepeatValuesWithKnown(recorded []string, live string, checkLive boo
 	counts := make(map[string]uint8, min(n, 64))
 	repeated := 0
 	for _, v := range recorded {
+		if !IsAppMadePerStartValue(field, v) {
+			return RepeatValueNonAppFormat, false
+		}
 		if checkLive && v == live {
 			liveKnown = true
 		}
@@ -299,10 +385,13 @@ func repeatValueHashKey(h uint64) repeatValueKey {
 // DefaultRepeatValueMaxDistinct and performs zero heap allocations when all
 // recordings carry a single scalar value.
 //
-// A tracker instance must use either the string methods (Observe /
-// ObserveRecording) or the hash methods (ObserveHash / ObserveRecordingHashes)
-// consistently.
+// String methods (Observe / ObserveRecording) enforce IsAppMadePerStartValue
+// automatically. Callers using pre-hashed methods (ObserveHash /
+// ObserveRecordingHashes) must pre-filter recorded and live values with
+// IsAppMadePerStartValue. A tracker instance must use either the string
+// methods or the hash methods consistently.
 type RepeatValueTracker struct {
+	field            string
 	maxDistinct      int
 	totalRecordings  int
 	distinctValues   int
@@ -311,16 +400,24 @@ type RepeatValueTracker struct {
 	firstKey         repeatValueKey
 	firstCount       uint8
 	overflow         bool
+	sawNonAppFormat  bool
 	counts           map[repeatValueKey]uint8
 }
 
 // NewRepeatValueTracker returns a tracker with distinct-key tracking capped at
 // maxDistinct (defaulting to DefaultRepeatValueMaxDistinct when <= 0).
 func NewRepeatValueTracker(maxDistinct int) *RepeatValueTracker {
+	return NewRepeatValueTrackerForField("", maxDistinct)
+}
+
+// NewRepeatValueTrackerForField returns a tracker scoped to field (for
+// lock-owner field format checks) with distinct-key tracking capped at
+// maxDistinct (defaulting to DefaultRepeatValueMaxDistinct when <= 0).
+func NewRepeatValueTrackerForField(field string, maxDistinct int) *RepeatValueTracker {
 	if maxDistinct <= 0 {
 		maxDistinct = DefaultRepeatValueMaxDistinct
 	}
-	return &RepeatValueTracker{maxDistinct: maxDistinct}
+	return &RepeatValueTracker{field: field, maxDistinct: maxDistinct}
 }
 
 func (t *RepeatValueTracker) limit() int {
@@ -333,11 +430,19 @@ func (t *RepeatValueTracker) limit() int {
 // Observe records a single scalar value from one recording of the shape.
 func (t *RepeatValueTracker) Observe(val string) {
 	t.totalRecordings++
+	if t.sawNonAppFormat {
+		return
+	}
+	if !IsAppMadePerStartValue(t.field, val) {
+		t.sawNonAppFormat = true
+		t.counts = nil
+		return
+	}
 	t.observeKey(repeatValueStringKey(val))
 }
 
 // ObserveHash records a single pre-hashed scalar value from one recording of
-// the shape.
+// the shape. Callers must pre-filter values with IsAppMadePerStartValue.
 func (t *RepeatValueTracker) ObserveHash(h uint64) {
 	t.totalRecordings++
 	t.observeKey(repeatValueHashKey(h))
@@ -356,10 +461,18 @@ func (t *RepeatValueTracker) ObserveRecording(vals ...string) {
 		return
 	}
 	t.totalRecordings++
+	if t.sawNonAppFormat {
+		return
+	}
 	if len(vals) <= 8 {
 		var seen [8]repeatValueKey
 		n := 0
 		for _, v := range vals {
+			if !IsAppMadePerStartValue(t.field, v) {
+				t.sawNonAppFormat = true
+				t.counts = nil
+				return
+			}
 			k := repeatValueStringKey(v)
 			dup := false
 			for i := 0; i < n; i++ {
@@ -379,6 +492,11 @@ func (t *RepeatValueTracker) ObserveRecording(vals ...string) {
 	}
 	seen := make(map[repeatValueKey]struct{}, len(vals))
 	for _, v := range vals {
+		if !IsAppMadePerStartValue(t.field, v) {
+			t.sawNonAppFormat = true
+			t.counts = nil
+			return
+		}
 		k := repeatValueStringKey(v)
 		if _, dup := seen[k]; dup {
 			continue
@@ -389,6 +507,7 @@ func (t *RepeatValueTracker) ObserveRecording(vals ...string) {
 }
 
 // ObserveRecordingHashes is the pre-hashed equivalent of ObserveRecording.
+// Callers must pre-filter values with IsAppMadePerStartValue.
 func (t *RepeatValueTracker) ObserveRecordingHashes(hashes ...uint64) {
 	if len(hashes) == 0 {
 		return
@@ -480,12 +599,18 @@ func (t *RepeatValueTracker) Classify(answerHasData bool) RepeatValueKind {
 	if t == nil {
 		return ClassifyRepeatValueSummary(0, 0, 0, answerHasData)
 	}
-	return ClassifyRepeatValueSummary(t.totalRecordings, t.distinctValues, t.repeatedDistinct, answerHasData)
+	if answerHasData {
+		return RepeatValueAnswerHasData
+	}
+	if t.sawNonAppFormat {
+		return RepeatValueNonAppFormat
+	}
+	return ClassifyRepeatValueSummary(t.totalRecordings, t.distinctValues, t.repeatedDistinct, false)
 }
 
 // Summary freezes the tracker's current classification into an immutable
 // RepeatValueSummary safe for concurrent read-only replay queries. Scratch maps
-// for data-bearing or unclassified shapes are not retained.
+// for data-bearing, non-app-format, or unclassified shapes are not retained.
 func (t *RepeatValueTracker) Summary(answerHasData bool) RepeatValueSummary {
 	if t == nil {
 		return RepeatValueSummary{
@@ -499,8 +624,9 @@ func (t *RepeatValueTracker) Summary(answerHasData bool) RepeatValueSummary {
 		DistinctValues:     t.distinctValues,
 		RepeatedDistinct:   t.repeatedDistinct,
 		KnownSetIncomplete: t.overflow,
+		field:              t.field,
 	}
-	if !t.hasFirst || kind == RepeatValueAnswerHasData || kind == RepeatValueUnclassified {
+	if !t.hasFirst || kind == RepeatValueAnswerHasData || kind == RepeatValueNonAppFormat || kind == RepeatValueUnclassified {
 		if t.counts != nil {
 			s.KnownSetIncomplete = true
 		}
@@ -528,6 +654,7 @@ type RepeatValueSummary struct {
 	RepeatedDistinct   int
 	KnownSetIncomplete bool
 
+	field         string
 	hasKnownFirst bool
 	knownFirst    repeatValueKey
 	knownSet      map[repeatValueKey]struct{}
@@ -569,23 +696,35 @@ func (s RepeatValueSummary) DecideLiveKnown(liveInRecorded bool) RepeatValueActi
 }
 
 // DecideLive returns the replay action for live using the summary's retained
-// recorded keys. If KnownSetIncomplete is true and live is not in the retained
-// set, customer-ref summaries fail closed (refuse); callers with a full
-// disk/index lookup may check KnownSetIncomplete and call DecideLiveKnown
-// instead.
+// recorded keys. When live is not in the retained set and the recorded key set
+// is incomplete (cap overflow), it returns RepeatValueActionAsBefore so an
+// incomplete list never refuses a value recorded past the cap; callers with a
+// full disk/index lookup may check KnownSetIncomplete and call DecideLiveKnown
+// instead. When Kind is RepeatValueAppMadePerStart and live is not recorded,
+// live must also satisfy IsAppMadePerStartValue to confirm.
 func (s RepeatValueSummary) DecideLive(live string) RepeatValueAction {
-	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueUnclassified {
+	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueNonAppFormat || s.Kind == RepeatValueUnclassified {
 		return RepeatValueActionAsBefore
 	}
-	known, _ := s.Known(live)
+	known, complete := s.Known(live)
+	if !known && !complete {
+		return RepeatValueActionAsBefore
+	}
+	if s.Kind == RepeatValueAppMadePerStart && !known && !IsAppMadePerStartValue(s.field, live) {
+		return RepeatValueActionAsBefore
+	}
 	return DecideRepeatValueFromKind(s.Kind, known)
 }
 
-// DecideLiveHash is the pre-hashed equivalent of DecideLive.
+// DecideLiveHash is the pre-hashed equivalent of DecideLive. Callers must
+// pre-filter live values with IsAppMadePerStartValue.
 func (s RepeatValueSummary) DecideLiveHash(h uint64) RepeatValueAction {
-	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueUnclassified {
+	if s.Kind == RepeatValueAnswerHasData || s.Kind == RepeatValueNonAppFormat || s.Kind == RepeatValueUnclassified {
 		return RepeatValueActionAsBefore
 	}
-	known, _ := s.KnownHash(h)
+	known, complete := s.KnownHash(h)
+	if !known && !complete {
+		return RepeatValueActionAsBefore
+	}
 	return DecideRepeatValueFromKind(s.Kind, known)
 }

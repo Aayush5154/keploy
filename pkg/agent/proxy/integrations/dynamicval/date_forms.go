@@ -245,7 +245,7 @@ func parseOneOrTwoDigitsInRange(s string, pos, minVal, maxVal int) (val, nextPos
 }
 
 func makePartitionSig(sep byte, longForm bool, hourKey uint32) uint32 {
-	var sig uint32 = uint32(sep) << 8
+	sig := uint32(sep) << 8
 	if longForm {
 		sig |= 1 << 16
 	}
@@ -422,7 +422,7 @@ func matchExtraDateFormEmbeddedToday(sub, otherVal string, dayPairs []calendarYM
 			continue
 		}
 		if !extraDateFormsCompatible(sf, of) {
-			if !(sf.kind == extraDateFormPartitionDay && of.kind == extraDateFormPartitionHour && sf.sig == (of.sig&^3)) {
+			if sf.kind != extraDateFormPartitionDay || of.kind != extraDateFormPartitionHour || sf.sig != (of.sig&^3) {
 				continue
 			}
 		}

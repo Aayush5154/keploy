@@ -970,7 +970,7 @@ func isHTTPHeaderNameChars(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' && c != '_' {
 			return false
 		}
 	}
@@ -2256,54 +2256,6 @@ func hashInboundPair(rec, sent string) (primary [32]byte, canon [32]byte, hasCan
 		}
 	}
 	return primary, canon, hasCanon, true
-}
-
-func (s *KnownSet) addAnswerDate(v string) {
-	if s == nil || s.frozen.Load() {
-		return
-	}
-	h, _, _, ok := hashKnownValue(v)
-	if !ok {
-		return
-	}
-	s.mu.Lock()
-	if !s.frozen.Load() {
-		if s.answerDates == nil {
-			s.answerDates = make(map[uint64]struct{})
-		}
-		s.answerDates[h] = struct{}{}
-	}
-	s.mu.Unlock()
-}
-
-func (s *KnownSet) addRequestDate(v string) {
-	if s == nil || s.frozen.Load() {
-		return
-	}
-	h, _, _, ok := hashKnownValue(v)
-	if !ok {
-		return
-	}
-	s.mu.Lock()
-	if !s.frozen.Load() {
-		if s.reqDates == nil {
-			s.reqDates = make(map[uint64]struct{})
-		}
-		s.reqDates[h] = struct{}{}
-	}
-	s.mu.Unlock()
-}
-
-func (s *KnownSet) addRawMarkerBit(key string, bit uint8) {
-	if s == nil || s.frozen.Load() || key == "" {
-		return
-	}
-	h := hashStringASCIIFold(key)
-	s.mu.Lock()
-	if !s.frozen.Load() {
-		s.entries.addFlag(h, bit)
-	}
-	s.mu.Unlock()
 }
 
 func (s *KnownSet) addAnswerDateLocked(v string) {

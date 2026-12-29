@@ -379,7 +379,7 @@ func normalizeQueryPlusNamedDate(s string) string {
 	last := 0
 	for i := 0; i+11 <= n; i++ {
 		c := s[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
 			continue
 		}
 		if i > 0 && isASCIIAlnumByte(s[i-1]) {
@@ -1161,9 +1161,9 @@ func matchOutsideFullDateTime(rTime, lTime time.Time, rFmt, lFmt tsFormat, recor
 		if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 			rIn := rTime.In(recT.Location())
 			lIn := lTime.In(liveT.Location())
-			if !((isMidnightTime(rIn) && isMidnightTime(lIn)) ||
-				(isEndOfDayTime(rIn) && isEndOfDayTime(lIn)) ||
-				sameTimeOfDay(rIn, lIn)) {
+			if (!isMidnightTime(rIn) || !isMidnightTime(lIn)) &&
+				(!isEndOfDayTime(rIn) || !isEndOfDayTime(lIn)) &&
+				!sameTimeOfDay(rIn, lIn) {
 				return false
 			}
 			rValDay := time.Date(rIn.Year(), rIn.Month(), rIn.Day(), 0, 0, 0, 0, time.UTC)
@@ -2101,9 +2101,9 @@ func matchOutsideClockEpoch(rTime, lTime, recordedAt, now time.Time) bool {
 	if forEachCrossZoneClockPair(recordedAt, now, func(recT, liveT time.Time) bool {
 		rIn := rTime.In(recT.Location())
 		lIn := lTime.In(liveT.Location())
-		if !((isMidnightTime(rIn) && isMidnightTime(lIn)) ||
-			(isEndOfDayTime(rIn) && isEndOfDayTime(lIn)) ||
-			sameTimeOfDay(rIn, lIn)) {
+		if (!isMidnightTime(rIn) || !isMidnightTime(lIn)) &&
+			(!isEndOfDayTime(rIn) || !isEndOfDayTime(lIn)) &&
+			!sameTimeOfDay(rIn, lIn) {
 			return false
 		}
 		rValDay := time.Date(rIn.Year(), rIn.Month(), rIn.Day(), 0, 0, 0, 0, time.UTC)
@@ -3053,7 +3053,6 @@ func extractPrefixFieldKey(prefix string) (key string, hasAssign bool) {
 		return "", false
 	}
 	if prefix[i] == '=' || prefix[i] == ':' {
-		hasAssign = true
 		i--
 		for i >= 0 && (prefix[i] == ' ' || prefix[i] == '\t' || prefix[i] == '"' || prefix[i] == '\'') {
 			i--

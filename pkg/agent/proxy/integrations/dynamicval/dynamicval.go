@@ -1004,7 +1004,7 @@ func MatchIDOrToken(recVal, liveVal string, opts Options) (Kind, bool) {
 	// (with the credential-rotation exception for credential fields when both
 	// values came from answers of the same token call).
 	rotated := IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
-	if !rotated && !(len(recVal) > 128 && len(liveVal) > 128 && isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal) {
+	if !rotated && (len(recVal) <= 128 || len(liveVal) <= 128 || !isMultiWordFreeTextValue(recVal) || !isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal) {
 		return KindNone, false
 	}
 	if !rotated && isAnsweredBeforeRec(opts, recVal) {
@@ -3219,7 +3219,7 @@ func splitIdentifierWords(s string) []string {
 	simpleLower := true
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
 			simpleLower = false
 			break
 		}
@@ -4983,14 +4983,15 @@ func hasRandomBase64SlashTransitionsWithPad(s string, hasPad bool) bool {
 			prev := 0
 			for j := 0; j < len(seg); j++ {
 				cls := charClass(seg[j])
-				if cls == 1 {
+				switch cls {
+				case 1:
 					hasUpper = true
 					if prev == 1 {
 						upperToUpper++
 					}
-				} else if cls == 2 {
+				case 2:
 					hasLower = true
-				} else if cls == 3 {
+				case 3:
 					hasDigit = true
 				}
 				if prev != 0 && cls != prev {
@@ -6994,7 +6995,7 @@ afterCompactDateCheck:
 	rotated := opts.IsCredentialRotation != nil && IsCredentialFieldName(opts.FieldName) && isCredentialRotationAllowed(opts, recVal, liveVal)
 	inboundFieldLiveBlock := inboundFieldLive && !isMeasuredPair && !bypassProcessIDKnown && !isClientPortPair
 	if len(recVal) <= maxVerdictScanLen && len(liveVal) <= maxVerdictScanLen {
-		if !rotated && (inboundFieldRec || inboundFieldLiveBlock || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && !(isMultiWordFreeTextValue(recVal) && isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
+		if !rotated && (inboundFieldRec || inboundFieldLiveBlock || (!isMeasuredPair && !durTextCanBypassKnown && !bypassProcessIDKnown && !isClientPortPair && !bypassThreadPoolRecordedOnly && (!isMultiWordFreeTextValue(recVal) || !isMultiWordFreeTextValue(liveVal)) && isKnownPair(opts, recVal, liveVal))) {
 			if isBothTodayPlainDatePair(recVal, liveVal, opts) {
 				if opts.IndexIncomplete {
 					return VerdictUnclear, KindNone, "origin index is incomplete"
@@ -7074,9 +7075,9 @@ afterCompactDateCheck:
 	// (3c) caller-addr checks and Step (4) format-mismatch checks still run.
 	checkedDifferingFreeText := false
 	if !isMeasuredDurationText && (len(recVal) > 128 || len(liveVal) > 128) &&
-		!(hasJSONContainerPrefix(recVal) || hasJSONContainerPrefix(liveVal)) &&
-		!(strings.IndexByte(recVal, '=') >= 0 && strings.IndexByte(liveVal, '=') >= 0) &&
-		!(strings.Contains(recVal, "://") && strings.Contains(liveVal, "://")) {
+		!hasJSONContainerPrefix(recVal) && !hasJSONContainerPrefix(liveVal) &&
+		(strings.IndexByte(recVal, '=') < 0 || strings.IndexByte(liveVal, '=') < 0) &&
+		(!strings.Contains(recVal, "://") || !strings.Contains(liveVal, "://")) {
 		checkedDifferingFreeText = true
 		if isDifferingMultiWordFreeText(recVal, liveVal) {
 			if !isMeasuredPair && !isProcessIDPair && !isClientPortPair && len(recVal) <= MaxJWTLen && len(liveVal) <= MaxJWTLen {
@@ -10769,7 +10770,7 @@ func parenClockTZNameLen(s string) int {
 	}
 	for i := 0; i < len(inner); i++ {
 		c := inner[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == ' ' || c == '-') {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != ' ' && c != '-' {
 			return 0
 		}
 	}

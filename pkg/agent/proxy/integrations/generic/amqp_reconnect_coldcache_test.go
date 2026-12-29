@@ -405,3 +405,55 @@ func TestGenericAMQPReconnect_EqualPublishResendAfterOldConnClosed(t *testing.T)
 		t.Fatalf("different AMQP publish payload on new conn MUST be REFUSED, got %x", gotDiff)
 	}
 }
+
+// TestAMQPClosedConnResend_AAB_WithBRecorded proves INBOX 01:59 #3 (e)
+// Fix-along 6 / Question 20: when both A and B are recorded, Conn 1 consumes A
+// and closes, Conn 2 resends A (receiving A's stored reply) and then sends B
+// (receiving B's own recorded reply untouched).
+func TestAMQPClosedConnResend_AAB_WithBRecorded(t *testing.T) {
+	now := time.Now().UTC()
+	yesterday := now.Add(-24 * time.Hour)
+	confirmSel := buildAMQPConfirmSelectFrame(1)
+	confirmSelOk := buildAMQPConfirmSelectOkFrame(1)
+	mockConfirmSel := mkGenericBinaryMock("aab-confirm-select", confirmSel, confirmSelOk, models.LifetimeSession, false, yesterday.Add(1*time.Second))
+	mockConfirmSel.Spec.Metadata["type"] = "config"
+	mockConfirmSel.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimeSession
+
+	pubA := buildAMQPPublishFrames(1, "orders-q", "order-A")
+	pubB := buildAMQPPublishFrames(1, "orders-q", "order-B")
+	ackA := buildAMQPBasicAckFrame(1, 1)
+	ackB := buildAMQPBasicAckFrame(1, 2)
+
+	recA := mkGenericBinaryMock("amqp-aab-rec-A", pubA, ackA, models.LifetimePerTest, true, yesterday.Add(2*time.Second))
+	recB := mkGenericBinaryMock("amqp-aab-rec-B", pubB, ackB, models.LifetimePerTest, true, yesterday.Add(3*time.Second))
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	all := []*models.Mock{mockConfirmSel, recA, recB}
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, now.Add(time.Hour))
+	mm.ServeExactTest("tc-aab", []*models.Mock{recA, recB})
+
+	// 1. Conn 1 sends A, receives ackA, and closes.
+	gotA1, closeConn1, err := runGenericExchangeOnPipe(t, mm, "aab-conn-1", confirmSel, [][]byte{pubA}, false, true)
+	if !bytes.Equal(gotA1, ackA) || err != nil {
+		closeConn1()
+		t.Fatalf("conn-1 publish A failed: got=%x want=%x err=%v", gotA1, ackA, err)
+	}
+	closeConn1()
+	// 2. Conn 2 resends A -> served A's stored reply (tag 1).
+	gotA2, _, err := runGenericExchangeOnPipe(t, mm, "aab-conn-2", confirmSel, [][]byte{pubA}, false, false)
+	if !bytes.Equal(gotA2, ackA) || err != nil {
+		t.Fatalf("conn-2 resend A failed: got=%x want=%x err=%v", gotA2, ackA, err)
+	}
+	// 3. Conn 3 sends B -> served B's own recorded reply (tag 2), untouched by A's resend.
+	gotB, _, err := runGenericExchangeOnPipe(t, mm, "aab-conn-3", confirmSel, [][]byte{pubB}, false, false)
+	if !bytes.Equal(gotB, ackB) || err != nil {
+		t.Fatalf("conn-3 publish B failed: got=%x want=%x err=%v", gotB, ackB, err)
+	}
+	// 4. Conn 4 resending A a second time MUST be REFUSED (one-shot resend already spent).
+	gotA3, _, _ := runGenericExchangeOnPipe(t, mm, "aab-conn-4", confirmSel, [][]byte{pubA}, false, false)
+	if len(gotA3) > 0 {
+		t.Fatalf("conn-4 second resend of A MUST be REFUSED, got=%x", gotA3)
+	}
+}

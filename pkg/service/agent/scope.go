@@ -642,6 +642,42 @@ func (a *Agent) withMockActivity(stats models.MockStats) models.MockStats {
 	return stats
 }
 
+// WaitProxyInFlight waits until no accepted replay connection has an active
+// handshake or unanswered request, bounded by maxWait, returning
+// (inFlight, timedOut, tracked).
+func (a *Agent) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool, bool) {
+	w, ok := a.Proxy.(coreAgent.ProxyInFlightWaiter)
+	if !ok {
+		return 0, false, false
+	}
+	n, timedOut := w.WaitProxyInFlight(ctx, maxWait)
+	return n, timedOut, true
+}
+
+// WakeProxyIdleWaits wakes active idle dependency-time waits on the proxy
+// whose remaining delay falls within delta right before a monotonic clock jump.
+func (a *Agent) WakeProxyIdleWaits(delta time.Duration) int {
+	w, ok := a.Proxy.(coreAgent.ProxyIdleJumpWaker)
+	if !ok {
+		return 0
+	}
+	return w.WakeIdleWaitsForJump(delta)
+}
+
+// WaitProxyInFlightForJump waits until no accepted replay connection has an
+// active handshake or unanswered request while waking idle waits whose
+// remaining delay falls within jumpDelta on entry and again before returning.
+func (a *Agent) WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (int, bool, bool) {
+	if jw, ok := a.Proxy.(coreAgent.ProxyInFlightJumpWaiter); ok {
+		n, timedOut := jw.WaitProxyInFlightForJump(ctx, maxWait, jumpDelta)
+		return n, timedOut, true
+	}
+	if jumpDelta > 0 {
+		a.WakeProxyIdleWaits(jumpDelta)
+	}
+	return a.WaitProxyInFlight(ctx, maxWait)
+}
+
 type scopeMeta struct {
 	dir     string
 	suite   bool

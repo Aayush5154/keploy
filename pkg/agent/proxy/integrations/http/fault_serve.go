@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"time"
 	"weak"
 
 	"go.keploy.io/server/v3/pkg"
@@ -144,15 +143,11 @@ func (h *HTTP) serveFault(ctx context.Context, mockDb integrations.MockMemDb, cl
 		return true, fmt.Errorf("http: mock %q: %w", stub.Name, err)
 	}
 	if fault.Kind == models.FaultDelay {
-		held := time.NewTimer(fault.Delay)
-		defer held.Stop()
-		select {
-		case <-held.C:
-			h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", fault.String()))
-			return false, nil
-		case <-ctx.Done():
+		if integrations.WaitIdle(ctx, clientConn, fault.Delay) {
 			return true, nil
 		}
+		h.Logger.Info("served a mock's fault", zap.String("mock", stub.Name), zap.String("fault", fault.String()))
+		return false, nil
 	}
 	if fault.Kind == models.FaultStoppedReading {
 		return h.serveStoppedReading(ctx, clientConn, stub, fault)

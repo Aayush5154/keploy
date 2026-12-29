@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/render"
@@ -99,6 +100,15 @@ type learnedElsewhereReader interface {
 }
 type capturedMockDrainer interface {
 	DrainCapturedMocks(ctx context.Context) ([]*models.Mock, error)
+}
+type proxyInFlightWaiter interface {
+	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool, tracked bool)
+}
+type proxyInFlightJumpWaiter interface {
+	WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (inFlight int, timedOut bool, tracked bool)
+}
+type proxyIdleJumpWaker interface {
+	WakeProxyIdleWaits(delta time.Duration) int
 }
 
 // HandleScopeBegin marks the start of a named per-test scope.
@@ -748,6 +758,65 @@ func (a *Agent) HandleServedMocks(w http.ResponseWriter, r *http.Request) {
 	}
 	render.Status(r, http.StatusOK)
 	render.JSON(w, r, served)
+}
+
+const (
+	maxProxyInFlightWait = 2 * time.Second
+	maxProxyJumpDelta    = 24 * time.Hour
+)
+
+// HandleProxyInFlight waits until no accepted replay connection has an active
+// handshake or unanswered request (bounded by ?waitMs<=2000) and returns the
+// remaining in-flight count. When ?jumpDeltaMs>0 is provided, it first wakes
+// any active idle dependency-time waits whose remaining delay falls within
+// jumpDeltaMs so parsers write their recorded empty/delayed answers before the
+// clock jumps. Returns 0 immediately when the proxy is idle.
+func (a *Agent) HandleProxyInFlight(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	s, ok := a.svc.(proxyInFlightWaiter)
+	if !ok {
+		render.Status(r, http.StatusNotImplemented)
+		render.JSON(w, r, map[string]string{"error": "this agent cannot report proxy in-flight state"})
+		return
+	}
+	var wait time.Duration
+	if raw := r.URL.Query().Get("waitMs"); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			wait = time.Duration(ms) * time.Millisecond
+			if wait > maxProxyInFlightWait {
+				wait = maxProxyInFlightWait
+			}
+		}
+	}
+	var jumpDelta time.Duration
+	if raw := r.URL.Query().Get("jumpDeltaMs"); raw != "" {
+		if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+			jumpDelta = time.Duration(ms) * time.Millisecond
+			if ms > maxProxyJumpDelta.Milliseconds() {
+				jumpDelta = maxProxyJumpDelta
+			}
+		}
+	}
+	var inFlight int
+	var timedOut, tracked bool
+	if jumpDelta > 0 {
+		if jw, ok := a.svc.(proxyInFlightJumpWaiter); ok {
+			inFlight, timedOut, tracked = jw.WaitProxyInFlightForJump(r.Context(), wait, jumpDelta)
+		} else {
+			if waker, ok := a.svc.(proxyIdleJumpWaker); ok {
+				waker.WakeProxyIdleWaits(jumpDelta)
+			}
+			inFlight, timedOut, tracked = s.WaitProxyInFlight(r.Context(), wait)
+		}
+	} else {
+		inFlight, timedOut, tracked = s.WaitProxyInFlight(r.Context(), wait)
+	}
+	render.Status(r, http.StatusOK)
+	render.JSON(w, r, map[string]any{
+		"inFlight": inFlight,
+		"timedOut": timedOut,
+		"tracked":  tracked,
+	})
 }
 
 // HandleLearnedElsewhere answers what record's full round's learn step

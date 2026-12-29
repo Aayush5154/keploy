@@ -70,6 +70,8 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 	errCh := make(chan error, 1)
 	go func(errCh chan error, genericRequests [][]byte) {
 		defer close(errCh)
+		connID, _ := ctx.Value(models.ClientConnectionIDKey).(string)
+		defer markGenericConnClosed(mockDb, connID)
 		defer integrations.RecoverIntoCtx(ctx, logger, clientConn, nil, errCh)
 		// carry holds bytes cut from the previous round's decision point so
 		// the next round begins with them; carryTimes holds their arrival
@@ -335,6 +337,13 @@ func decodeGeneric(ctx context.Context, logger *zap.Logger, reqBuf []byte, clien
 			matched, genericResponses, err := fuzzyMatchWithMode(ctx, logger, genericRequests, db, mode)
 			if err != nil {
 				utils.LogError(logger, err, "error while matching generic mocks")
+			}
+			if matched {
+				recordAMQPPublishServed(mockDb, connID, call, genericRequests, genericResponses)
+			} else if resendResp, okResend := claimAMQPClosedConnResend(mockDb, connID, call, genericRequests); okResend {
+				matched = true
+				genericResponses = resendResp
+				logger.Info("generic: equal AMQP publish resent on new connection after prior connection closed")
 			}
 
 			if !matched {

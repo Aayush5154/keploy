@@ -40,6 +40,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/async"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/generic"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/relay"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
@@ -439,6 +440,11 @@ type Proxy struct {
 	// its reads (settleReads), every accepted connection, so a test's end, or
 	// a read of its misses, can tell when none holds its calls (inflight.go).
 	inflight inflight
+	// clockInFlight is the clock's own in-flight call counter when
+	// keepsConnections is false (KEPLOY_PROVEN unset): WaitProxyInFlight reads
+	// it before monotonic clock jumps, while p.inflight stays empty so
+	// Agent.settleBeforeWindowClose / waitProxyInFlight never activate.
+	clockInFlight inflight
 	// settleReads is the agent's --settle-reads (models.SetupOptions.
 	// SettleReads), set at its start: a run that learns noise has its reads of
 	// a test's misses settle the test's calls first, with the switch off too.
@@ -3424,7 +3430,7 @@ func (p *Proxy) start(ctx context.Context, readyChan chan<- error) error {
 				defer p.deleteAcceptedArrival(raw)
 				defer p.paired.remove(raw)
 				defer p.activeConns.Done()
-				defer p.inflight.forget(tracked)
+				defer tracked.forget()
 				// A connection's end is a step of the agent's teardown once it
 				// is stopping: the CLI that stopped it reads them as it drains
 				// (utils.TeardownStep). Before, it counts nothing anyone reads.
@@ -3486,6 +3492,15 @@ func (p *Proxy) acceptedConn(ctx context.Context, raw net.Conn) (clientConn net.
 		tracked.beforeClose = func() { p.pairClosing(ctx, raw, tracked) }
 		tracked.pairUse, tracked.pairRead = p.paired.useOf(raw), p.paired.readOf(raw)
 		tracked.pairHoldPastFIN = p.paired.holdPastFINOf(raw)
+	}
+	// When KEPLOY_PROVEN is unset (and the connection is not kept in
+	// p.inflight), track accepted replay connections in the clock's own
+	// counter (p.clockInFlight) so pre-jump waits see active handshakes and
+	// unanswered calls without populating p.inflight.conns or activating
+	// settleBeforeWindowClose / waitProxyInFlight.
+	if tracked == nil && p.tracksClockInFlight() {
+		tracked = p.clockInFlight.trackTold(clientConn, nil)
+		clientConn = tracked
 	}
 	return clientConn, tracked
 }
@@ -3700,7 +3715,11 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// A drain that gives up on the connection's close names where it went
 	// (PairedBytesDrain).
 	if tracked != nil {
-		p.paired.destined(tracked, dstAddr)
+		tracked.setTraceDst(dstAddr)
+		tracked.setTraceStage("serveConnection")
+		if tracked.t == &p.inflight {
+			p.paired.destined(tracked, dstAddr)
+		}
 	}
 
 	//get the session rule
@@ -3711,7 +3730,10 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// Nothing on the connection is captured, so its close is no loss
 		// (pairClosing).
 		if tracked != nil {
-			p.paired.servedWithoutSession(tracked)
+			tracked.setTraceStage("without-session")
+			if tracked.t == &p.inflight {
+				p.paired.servedWithoutSession(tracked)
+			}
 		}
 		return p.serveWithoutSession(ctx, srcConn, dstAddr, predialed)
 	}
@@ -3915,9 +3937,15 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 	// handler starts may outlive the connection (LiveHandler). While
 	// serveTreeListener runs, parserCtx ends only as ctx does: no parser has
 	// joined parserErrGrp yet, and its cancel is the deferred one above.
+	if tracked != nil {
+		tracked.setTraceStage("tree-listener")
+	}
 	served, outside, err := p.serveTreeListener(withLifeOf(ctx, parserCtx), srcConn, destInfo, dstAddr, fmt.Sprint(clientConnID), predialed, heldListener)
 	if served {
 		return err
+	}
+	if tracked != nil {
+		tracked.setTraceStage("post-tree-listener")
 	}
 
 	// A mock.real destination (proven switch only) is decided here, before
@@ -3958,6 +3986,9 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			return err
 		}
 
+		if tracked != nil {
+			tracked.setTraceStage("passthrough")
+		}
 		err = p.globalPassThrough(parserCtx, srcConn, dstConn)
 		if err != nil {
 			utils.LogError(p.logger, err, "failed to handle the global pass through")
@@ -4487,9 +4518,22 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 		// connection from the deferred close.
 		var tlsSrcConn net.Conn
 		// What the handshake, and the client just after it, lose is charged
-		// to the destination (clientTLS).
+		// to the destination (clientTLS). Hold the tracked connection across
+		// the full TLS handshake so pre-jump clock waits never cut a handshake
+		// while it is blocked waiting for client handshake records.
 		hsCtx = p.withClientTLS(hsCtx, dstAddr, srcProcess(outgoingOpts))
+		var hsRelease func()
+		if tracked != nil {
+			tracked.setTraceStage("tls-handshake")
+			hsRelease = tracked.Hold()
+		}
 		tlsSrcConn, isMTLS, err = pTls.HandleTLSConnection(hsCtx, p.logger, srcConn, rule.Backdate)
+		if hsRelease != nil {
+			hsRelease()
+		}
+		if tracked != nil {
+			tracked.setTraceStage("post-tls")
+		}
 		probeProxy(p.logger, "tls-handshake-done", clientConnID,
 			zap.Int("srcPort", sourcePort),
 			zap.Int64("dur_ns", time.Since(tlsStart).Nanoseconds()),
@@ -5010,6 +5054,7 @@ func (p *Proxy) serveConnection(ctx context.Context, srcConn net.Conn, hosts *co
 			// parser answers before it reads again, or marks what it holds
 			// (inflight.go).
 			if tracked != nil {
+				tracked.setTraceStage(string(parserType))
 				tracked.servedBy(parserType, matchedParser)
 			}
 			if !integrations.AnswersEveryRequest(parserType) || integrations.ReadsAhead(parserType) {
@@ -5132,6 +5177,9 @@ func (p *Proxy) mockGenericOutgoing(
 		// replay site does too.
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
+	}
+	if tc := findTrackedConn(srcConn); tc != nil {
+		tc.setTraceStage("generic")
 	}
 	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
 	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)
@@ -8599,6 +8647,7 @@ func (p *Proxy) DrainExcusedAbsentHeaderNames(testID string) []models.ExcusedAbs
 func (p *Proxy) CloseActiveTestWindow(testName string) {
 	if m := p.getMockManager(); m != nil {
 		m.CloseActiveTestWindow()
+		generic.ClearAMQPConnResendState(m)
 	}
 	p.captureMu.Lock()
 	if testName != "" {

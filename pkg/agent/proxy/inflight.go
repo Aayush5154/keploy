@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -17,7 +18,9 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/util"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
+	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
+	"go.uber.org/zap"
 )
 
 // The proxy's share of a test's end count, under the proven switch, and of a
@@ -47,6 +50,18 @@ import (
 // returns bytes or ends the connection, a hold, a release, a mark or its
 // release, an accept, a close. A read that waited out its deadline with
 // nothing (a parser polling an idle connection) is no progress.
+type idleWaitEntry struct {
+	tc          *trackedConn
+	deadline    time.Time
+	wake        func()
+	lastJumpSeq uint64
+}
+
+// proxyJumpSeq numbers pre-jump wake passes so re-running wakeIdleWaitsForJumpSeq
+// before WaitProxyInFlightForJump returns wakes idle waits started during the
+// wait without ever double-shifting surviving waits within the same jump.
+var proxyJumpSeq atomic.Uint64
+
 type inflight struct {
 	mu    sync.Mutex
 	conns map[*trackedConn]struct{}
@@ -56,6 +71,11 @@ type inflight struct {
 	progress atomic.Uint64
 	// ids numbers the connections kept, for PendingProgress.
 	ids atomic.Uint64
+	// idleWaits tracks active idle dependency-time waits (RegisterIdleWait) so
+	// WakeIdleWaitsForJump can synchronously wake those whose remaining delay
+	// falls within an upcoming monotonic clock jump.
+	idleWaitSeq uint64
+	idleWaits   map[uint64]idleWaitEntry
 }
 
 // trackedConn is an accepted connection inflight keeps: its reads tell when
@@ -220,6 +240,25 @@ type trackedConn struct {
 	// tracking.
 	rxTracker atomic.Pointer[arrivalTracker]
 	lastRxAt  atomic.Int64
+
+	// Diagnostic metadata for pre-jump in-flight wait logging (zero
+	// allocation on the hot path; read only when a jump waits >=100ms or
+	// hits the maxWait cap).
+	acceptedAt   time.Time
+	lastActiveAt atomic.Int64
+	traceDst     atomic.Pointer[string]
+	traceStage   atomic.Pointer[string]
+	// answered is true once Write writes non-empty answer bytes for the latest
+	// request on c, and cleared when Read returns new request bytes or Hold is
+	// taken. Used only by clockBusyAt so clock pre-jump waits drop a non-held
+	// call immediately at the answer without waiting for the parser loop to
+	// re-enter Read.
+	answered atomic.Bool
+	// wakingForJump is true from the moment WakeIdleWaitsForJump wakes an
+	// active idle wait on c until c writes its answer (or fails/closes), so
+	// WaitProxyInFlight waits for the woken parser to emit its empty/delayed
+	// answer before the monotonic clock jumps.
+	wakingForJump atomic.Bool
 }
 
 func (c *trackedConn) attachRxTracker(a *arrivalTracker) {
@@ -245,7 +284,11 @@ func (t *inflight) track(conn net.Conn) *trackedConn { return t.trackTold(conn, 
 // trackTold is track of a connection whose requests are told to flights
 // (trackedConn.flights; nil, to none).
 func (t *inflight) trackTold(conn net.Conn, flights *learn.Tracker) *trackedConn {
-	tc := &trackedConn{Conn: conn, t: t, id: t.ids.Add(1), flights: flights}
+	now := time.Now()
+	tc := &trackedConn{Conn: conn, t: t, id: t.ids.Add(1), flights: flights, acceptedAt: now}
+	tc.lastActiveAt.Store(now.UnixNano())
+	initStage := "accepted"
+	tc.traceStage.Store(&initStage)
 	if sc, ok := conn.(syscall.Conn); ok {
 		if raw, err := sc.SyscallConn(); err == nil {
 			tc.raw = raw
@@ -299,10 +342,24 @@ func (t *inflight) forget(tc *trackedConn) {
 	if tc == nil || !tc.forgotten.CompareAndSwap(false, true) {
 		return
 	}
+	tc.wakingForJump.Store(false)
 	t.mu.Lock()
 	delete(t.conns, tc)
+	for id, e := range t.idleWaits {
+		if e.tc == tc {
+			delete(t.idleWaits, id)
+		}
+	}
 	t.mu.Unlock()
 	t.changed()
+}
+
+// forget drops tc from whichever inflight tracker owns it (p.inflight or
+// p.clockInFlight).
+func (tc *trackedConn) forget() {
+	if tc != nil && tc.t != nil {
+		tc.t.forget(tc)
+	}
 }
 
 // changed is a change that moves work: progress, and a wake-up.
@@ -572,6 +629,14 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if err != nil {
 		f.EndUntold()
+		if c.t != nil && c.wakingForJump.Swap(false) {
+			c.t.wake()
+		}
+	} else if n > 0 && c.t != nil {
+		wasWaking := c.wakingForJump.Swap(false)
+		if !c.answered.Swap(true) || wasWaking {
+			c.t.wake()
+		}
 	}
 	return n, err
 }
@@ -693,6 +758,9 @@ func (c *trackedConn) returned(n int, eof bool) {
 	defer c.mu.Unlock()
 	if n > 0 {
 		c.delivered.Add(uint64(n))
+		c.answered.Store(false)
+		c.wakingForJump.Store(false)
+		c.lastActiveAt.Store(time.Now().UnixNano())
 	}
 	if eof {
 		c.eof.Store(true)
@@ -720,6 +788,8 @@ type connView struct {
 	hasSettled   bool
 	// bounded: held counts only the holds a scope's cut covers (scopedView).
 	bounded bool
+	// answered: Write wrote non-empty answer bytes since the latest request read.
+	answered bool
 }
 
 // view is c's counts, read at one instant.
@@ -734,6 +804,7 @@ func (c *trackedConn) viewLocked() connView {
 		reading: c.reading.Load(), held: c.held.Load(), marks: c.unknownFor.Load(), idle: c.idle.Load(),
 		delivered: c.delivered.Load(), eof: c.eof.Load(), hangUps: c.hangUps.Load(), hangUpTold: c.hangUpTold,
 		settled: c.settled, settledMarks: c.settledMarks, hasSettled: c.hasSettled,
+		answered: c.answered.Load(),
 	}
 }
 
@@ -913,6 +984,7 @@ func (c *trackedConn) Hold() (release func()) {
 	}
 	c.holding[seq] = struct{}{}
 	c.held.Add(1)
+	c.lastActiveAt.Store(time.Now().UnixNano())
 	c.noteSettled()
 	c.mu.Unlock()
 	c.moved()
@@ -1385,16 +1457,364 @@ func (p *Proxy) InFlightPendingProgress(answers bool) map[uint64]uint64 {
 	return p.inflight.PendingProgress(answers)
 }
 
+// RegisterIdleWait implements integrations.IdleJumpWaiter: it records an
+// active idle wait expiring at deadline so WakeIdleWaitsForJump can wake the
+// parser right before a monotonic clock jump whose advance reaches deadline.
+func (c *trackedConn) RegisterIdleWait(deadline time.Time, wake func()) (unregister func()) {
+	if c == nil || c.t == nil || wake == nil || c.forgotten.Load() {
+		return func() {}
+	}
+	t := c.t
+	t.mu.Lock()
+	if c.forgotten.Load() {
+		t.mu.Unlock()
+		return func() {}
+	}
+	t.idleWaitSeq++
+	id := t.idleWaitSeq
+	if t.idleWaits == nil {
+		t.idleWaits = make(map[uint64]idleWaitEntry, 4)
+	}
+	t.idleWaits[id] = idleWaitEntry{tc: c, deadline: deadline, wake: wake}
+	t.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			delete(t.idleWaits, id)
+			t.mu.Unlock()
+		})
+	}
+}
+
+func (t *inflight) wakeIdleWaitsForJumpSeq(delta time.Duration, seq uint64) int {
+	if delta <= 0 {
+		return 0
+	}
+	now := time.Now()
+	t.mu.Lock()
+	var toWake []func()
+	for id, e := range t.idleWaits {
+		if e.tc == nil || e.tc.forgotten.Load() {
+			delete(t.idleWaits, id)
+			continue
+		}
+		if seq != 0 && e.lastJumpSeq == seq {
+			continue
+		}
+		if e.deadline.Sub(now) <= delta {
+			e.tc.wakingForJump.Store(true)
+			delete(t.idleWaits, id)
+			toWake = append(toWake, e.wake)
+		} else {
+			// Virtual time is advancing by delta: shift the remaining virtual
+			// deadline down once per jump (guarded by lastJumpSeq) so a
+			// subsequent jump wakes the wait before the application's own
+			// timeout expires cumulatively.
+			e.deadline = e.deadline.Add(-delta)
+			e.lastJumpSeq = seq
+			t.idleWaits[id] = e
+		}
+	}
+	t.mu.Unlock()
+	for _, fn := range toWake {
+		fn()
+	}
+	if len(toWake) > 0 {
+		t.wake()
+	}
+	return len(toWake)
+}
+
+func (p *Proxy) wakeIdleWaitsForJumpSeq(delta time.Duration, seq uint64) int {
+	if delta <= 0 {
+		return 0
+	}
+	return p.inflight.wakeIdleWaitsForJumpSeq(delta, seq) + p.clockInFlight.wakeIdleWaitsForJumpSeq(delta, seq)
+}
+
+// WakeIdleWaitsForJump implements agent.ProxyIdleJumpWaker: synchronously wakes
+// active idle dependency waits (SQS empty polls, Redis XREAD BLOCK, HTTP
+// FaultDelay, etc.) whose remaining delay falls within delta, keeping them
+// counted as clock in-flight until they write their answer before the jump.
+func (p *Proxy) WakeIdleWaitsForJump(delta time.Duration) int {
+	if delta <= 0 {
+		return 0
+	}
+	return p.wakeIdleWaitsForJumpSeq(delta, proxyJumpSeq.Add(1))
+}
+
 var (
-	_ agent.InFlightReader       = (*Proxy)(nil)
-	_ agent.InFlightScoper       = (*Proxy)(nil)
-	_ agent.InFlightWindower     = (*Proxy)(nil)
-	_ integrations.RequestHolder = (*trackedConn)(nil)
-	_ integrations.UnknownMarker = (*trackedConn)(nil)
-	_ integrations.IdleMarker    = (*trackedConn)(nil)
-	_ syscall.Conn               = (*trackedConn)(nil)
-	_ util.HangUpTeller          = (*trackedConn)(nil)
+	_ agent.InFlightReader          = (*Proxy)(nil)
+	_ agent.InFlightScoper          = (*Proxy)(nil)
+	_ agent.InFlightWindower        = (*Proxy)(nil)
+	_ agent.ProxyInFlightWaiter     = (*Proxy)(nil)
+	_ agent.ProxyInFlightJumpWaiter = (*Proxy)(nil)
+	_ agent.ProxyIdleJumpWaker      = (*Proxy)(nil)
+	_ integrations.RequestHolder    = (*trackedConn)(nil)
+	_ integrations.UnknownMarker    = (*trackedConn)(nil)
+	_ integrations.IdleMarker       = (*trackedConn)(nil)
+	_ integrations.IdleJumpWaiter   = (*trackedConn)(nil)
+	_ syscall.Conn                  = (*trackedConn)(nil)
+	_ util.HangUpTeller             = (*trackedConn)(nil)
 )
+
+// tracksClockInFlight reports whether accepted connections not kept in
+// p.inflight should be tracked in the clock's own counter (p.clockInFlight).
+// True only in replay (MODE_TEST), so pre-jump clock waits see active
+// handshakes and unanswered calls across every protocol while p.inflight stays
+// untouched when KEPLOY_PROVEN is unset.
+func (p *Proxy) tracksClockInFlight() bool {
+	rule := p.getSession()
+	return rule != nil && rule.Mode == models.MODE_TEST
+}
+
+// clockBusyAt reports whether c holds an active handshake or unanswered call
+// that a monotonic clock jump must wait for. Unlike proven-mode busyAt, a
+// non-held single-request connection drops out of clock in-flight as soon as
+// its answer is written (v.answered == true) until new request bytes arrive or
+// Hold is taken; untaken socket bytes stay visible so abandoned peer-closed
+// connections are surfaced rather than hidden.
+func (c *trackedConn) clockBusyAt(v connView) bool {
+	if v.hangUpTold {
+		return false
+	}
+	if v.held > 0 || c.closing.Load() || c.wakingForJump.Load() {
+		return true
+	}
+	if c.untaken(v) > 0 || c.hungUp(v) {
+		return true
+	}
+	if v.idle > 0 || v.answered {
+		return false
+	}
+	return v.reading == 0
+}
+
+func (t *inflight) clockPending() int {
+	t.mu.Lock()
+	conns := make([]*trackedConn, 0, len(t.conns))
+	for tc := range t.conns {
+		conns = append(conns, tc)
+	}
+	t.mu.Unlock()
+	n := 0
+	for _, tc := range conns {
+		if tc.forgotten.Load() {
+			continue
+		}
+		if tc.clockBusyAt(tc.view()) {
+			n++
+		}
+	}
+	return n
+}
+
+// clockInFlightPending reports the total active handshakes and unanswered calls
+// across p.inflight (when kept) and p.clockInFlight (the clock's own counter
+// when KEPLOY_PROVEN is unset).
+func (p *Proxy) clockInFlightPending() int {
+	return p.inflight.clockPending() + p.clockInFlight.clockPending()
+}
+
+func (tc *trackedConn) setTraceDst(dst string) {
+	if tc == nil || dst == "" {
+		return
+	}
+	tc.traceDst.Store(&dst)
+}
+
+func (tc *trackedConn) setTraceStage(stage string) {
+	if tc == nil || stage == "" {
+		return
+	}
+	tc.traceStage.Store(&stage)
+}
+
+func (t *inflight) describePending(now time.Time) []string {
+	t.mu.Lock()
+	conns := make([]*trackedConn, 0, len(t.conns))
+	for tc := range t.conns {
+		conns = append(conns, tc)
+	}
+	t.mu.Unlock()
+	var out []string
+	for _, tc := range conns {
+		if tc.forgotten.Load() {
+			continue
+		}
+		v := tc.view()
+		if !tc.clockBusyAt(v) {
+			continue
+		}
+		stage := "unknown"
+		if s := tc.traceStage.Load(); s != nil && *s != "" {
+			stage = *s
+		}
+		dst := ""
+		if d := tc.traceDst.Load(); d != nil {
+			dst = *d
+		}
+		unk := ""
+		if p := tc.unknown.Load(); p != nil {
+			unk = *p
+		} else if v.marks > 0 {
+			if p := tc.unknownWhat.Load(); p != nil {
+				unk = *p
+			}
+		}
+		connAge := now.Sub(tc.acceptedAt).Truncate(time.Millisecond)
+		busyAge := time.Duration(0)
+		if ns := tc.lastActiveAt.Load(); ns > 0 {
+			busyAge = now.Sub(time.Unix(0, ns)).Truncate(time.Millisecond)
+		}
+		untaken := tc.untaken(v)
+		hungUp := tc.hungUp(v)
+		out = append(out, fmt.Sprintf("id=%d stage=%s dst=%s connAge=%s busyAge=%s reading=%d held=%d idle=%d closing=%t untaken=%d delivered=%d hungUp=%t unk=%s",
+			tc.id, stage, dst, connAge, busyAge, v.reading, v.held, v.idle, tc.closing.Load(), untaken, v.delivered, hungUp, unk))
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (p *Proxy) describeClockInFlightHolders(now time.Time) []string {
+	h1 := p.inflight.describePending(now)
+	h2 := p.clockInFlight.describePending(now)
+	if len(h1) == 0 {
+		return h2
+	}
+	if len(h2) == 0 {
+		return h1
+	}
+	out := make([]string, 0, len(h1)+len(h2))
+	out = append(out, h1...)
+	out = append(out, h2...)
+	return out
+}
+
+// WaitProxyInFlight waits until no accepted proxy connection has an active
+// handshake or unanswered request (inFlight == 0), bounded by maxWait.
+func (p *Proxy) WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (int, bool) {
+	return p.WaitProxyInFlightForJump(ctx, maxWait, 0)
+}
+
+// WaitProxyInFlightForJump implements agent.ProxyInFlightJumpWaiter: when
+// jumpDelta > 0 it allocates a single per-jump sequence, wakes active idle
+// waits whose remaining delay falls within jumpDelta on entry, waits until no
+// accepted connection is in flight (plus a 5ms quiescence window for
+// multi-round handshakes), and re-checks for any new idle waits that started
+// DURING the wait right before returning (0, false) so those waits also emit
+// their recorded empty/delayed answers before the monotonic clock jumps.
+func (p *Proxy) WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (int, bool) {
+	started := time.Now()
+	var jumpSeq uint64
+	if jumpDelta > 0 {
+		jumpSeq = proxyJumpSeq.Add(1)
+		p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+	}
+	pending := p.clockInFlightPending()
+	if pending == 0 || maxWait <= 0 {
+		if pending == 0 && jumpDelta > 0 && maxWait > 0 {
+			if p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
+				pending = p.clockInFlightPending()
+			}
+		}
+		if pending == 0 || maxWait <= 0 {
+			return pending, pending > 0
+		}
+	}
+	initialHolders := p.describeClockInFlightHolders(started)
+	logWait := func(finalPending int, timedOut bool) (int, bool) {
+		if timedOut && jumpDelta > 0 {
+			p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+		}
+		waited := time.Since(started)
+		if p.logger != nil && (timedOut || waited >= 100*time.Millisecond) {
+			holders := initialHolders
+			if timedOut {
+				holders = p.describeClockInFlightHolders(time.Now())
+			}
+			p.logger.Warn("clock pre-jump in-flight wait held by connection(s)",
+				zap.Int("pending", finalPending),
+				zap.Bool("timedOut", timedOut),
+				zap.Duration("waited", waited),
+				zap.Strings("holders", holders),
+			)
+		}
+		return finalPending, timedOut
+	}
+	deadline := started.Add(maxWait)
+	const handshakeQuiesce = 5 * time.Millisecond
+	for {
+		for {
+			ch1 := p.inflight.Changed()
+			ch2 := p.clockInFlight.Changed()
+			pending = p.clockInFlightPending()
+			if pending == 0 {
+				break
+			}
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return logWait(pending, true)
+			}
+			timer := time.NewTimer(rem)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				pending = p.clockInFlightPending()
+				return logWait(pending, pending > 0)
+			case <-ch1:
+				timer.Stop()
+			case <-ch2:
+				timer.Stop()
+			case <-timer.C:
+				pending = p.clockInFlightPending()
+				return logWait(pending, pending > 0)
+			}
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			if jumpDelta > 0 {
+				p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq)
+			}
+			return logWait(0, false)
+		}
+		q := handshakeQuiesce
+		if rem < q {
+			q = rem
+		}
+		ch1 := p.inflight.Changed()
+		ch2 := p.clockInFlight.Changed()
+		pending = p.clockInFlightPending()
+		if pending > 0 {
+			continue
+		}
+		timer := time.NewTimer(q)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			pending = p.clockInFlightPending()
+			return logWait(pending, pending > 0)
+		case <-ch1:
+			timer.Stop()
+			continue
+		case <-ch2:
+			timer.Stop()
+			continue
+		case <-timer.C:
+			pending = p.clockInFlightPending()
+			if pending == 0 {
+				// Re-check for any idle wait (e.g. a fresh SQS ReceiveMessage)
+				// that started during the wait after the entry wake ran; if one
+				// wakes now, loop once more to wait for its answer Write.
+				if jumpDelta > 0 && p.wakeIdleWaitsForJumpSeq(jumpDelta, jumpSeq) > 0 {
+					continue
+				}
+				return logWait(0, false)
+			}
+		}
+	}
+}
 
 // keepsConnections reports whether the accept keeps each connection it hands
 // over (inflight.track), so a test's end, or a read of its misses, can tell

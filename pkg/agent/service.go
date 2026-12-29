@@ -1736,6 +1736,28 @@ type MockActivityReader interface {
 	MockActivity() (consumed, missed, inFlight int, inFlightCounted bool)
 }
 
+// ProxyInFlightWaiter is implemented by a proxy that can wait until no
+// accepted connection has an active handshake or unanswered request, bounded
+// by maxWait, for pre-jump monotonic clock waits (/agent/proxy/inflight).
+type ProxyInFlightWaiter interface {
+	WaitProxyInFlight(ctx context.Context, maxWait time.Duration) (inFlight int, timedOut bool)
+}
+
+// ProxyInFlightJumpWaiter is an optional extension on a proxy that couples
+// pre-jump idle-wait waking (entry + pre-return re-wake using one per-jump
+// sequence so surviving waits never double-shift) with WaitProxyInFlight.
+type ProxyInFlightJumpWaiter interface {
+	WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (inFlight int, timedOut bool)
+}
+
+// ProxyIdleJumpWaker is an optional extension on a proxy that synchronously
+// wakes active idle dependency-time waits (long polls, blocking reads, fault
+// delays) whose remaining delay falls within delta right before a monotonic
+// clock jump so parsers emit their recorded answers before the jump proceeds.
+type ProxyIdleJumpWaker interface {
+	WakeIdleWaitsForJump(delta time.Duration) int
+}
+
 // ExactAheadServer is an optional ExactServer capability: ServeExactPoolAhead
 // is ServeExactPool that also answers, while no test is open, the next test's
 // mocks that were in flight when it began (ahead, models.ExactServing.Ahead),

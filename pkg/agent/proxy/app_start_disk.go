@@ -457,7 +457,7 @@ func (m *MockManager) lookupLiveMockByName(v *exactView, st *outsideState, epoch
 		}
 	}
 	if st != nil && st.epoch == epoch {
-		if res := st.lookupStaged(name); res != nil && res.Kind == kind {
+		if res := st.lookupStagedFull(name); res != nil && res.Kind == kind {
 			return res
 		}
 	}
@@ -728,7 +728,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		if st == nil || st.epoch != epoch || name == "" {
 			return nil
 		}
-		if res := st.lookupStaged(name); res != nil && res.Kind == kind {
+		if res := st.lookupStagedFull(name); res != nil && res.Kind == kind {
 			return res
 		}
 		return nil

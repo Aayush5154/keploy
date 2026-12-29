@@ -2031,6 +2031,40 @@ func outsideSpent(st *outsideState, series *seriesIndex, trails *map[string]stri
 	return false
 }
 
+type admittedOutsideEntry struct {
+	mk           *models.Mock
+	identityOnly bool
+}
+
+// pgIdentityOnlyCopy returns a shallow copy of a PostgresV3 query mock with its
+// Query.Response cleared so off-heap used-state bookkeeping in st.admitted
+// never pins large response payloads. Non-PostgresV3 mocks are returned
+// unchanged with idOnly=false.
+func pgIdentityOnlyCopy(mk *models.Mock) (*models.Mock, bool) {
+	if mk == nil || mk.Kind != models.PostgresV3 || mk.Spec.PostgresV3 == nil ||
+		mk.Spec.PostgresV3.Query == nil {
+		return mk, false
+	}
+	cp := *mk
+	pgCopy := *mk.Spec.PostgresV3
+	qCopy := *pgCopy.Query
+	qCopy.Response = nil
+	pgCopy.Query = &qCopy
+	cp.Spec.PostgresV3 = &pgCopy
+	return &cp, true
+}
+
+func admittedEntryOf(v any) (admittedOutsideEntry, bool) {
+	switch e := v.(type) {
+	case admittedOutsideEntry:
+		return e, e.mk != nil
+	case *models.Mock:
+		return admittedOutsideEntry{mk: e}, e != nil
+	default:
+		return admittedOutsideEntry{}, false
+	}
+}
+
 func (st *outsideState) lookupStaged(name string) *models.Mock {
 	if st == nil {
 		return nil
@@ -2039,7 +2073,27 @@ func (st *outsideState) lookupStaged(name string) *models.Mock {
 		return mk
 	}
 	if v, ok := st.admitted.Load(name); ok {
-		return v.(*models.Mock)
+		if e, okE := admittedEntryOf(v); okE {
+			return e.mk
+		}
+	}
+	return nil
+}
+
+// lookupStagedFull returns a staged or admitted recording only when it carries
+// its full answer payload (never an identityOnly PostgresV3 bookkeeping copy),
+// so parser-facing readers fall through to resident trees and disk.
+func (st *outsideState) lookupStagedFull(name string) *models.Mock {
+	if st == nil {
+		return nil
+	}
+	if mk := st.staged[name]; mk != nil {
+		return mk
+	}
+	if v, ok := st.admitted.Load(name); ok {
+		if e, okE := admittedEntryOf(v); okE && !e.identityOnly {
+			return e.mk
+		}
 	}
 	return nil
 }
@@ -2048,7 +2102,10 @@ func (st *outsideState) storeAdmitted(name string, mk *models.Mock) {
 	if st == nil || name == "" || mk == nil {
 		return
 	}
-	if prev, loaded := st.admitted.Swap(name, mk); !loaded || prev != mk {
+	entry := admittedOutsideEntry{mk: mk}
+	prevRaw, loaded := st.admitted.Swap(name, entry)
+	prev, _ := admittedEntryOf(prevRaw)
+	if !loaded || prev.mk != mk || prev.identityOnly {
 		st.admittedGen.Add(1)
 	}
 }
@@ -2057,11 +2114,19 @@ func (st *outsideState) loadOrStoreAdmitted(name string, mk *models.Mock) (*mode
 	if st == nil || name == "" || mk == nil {
 		return mk, false
 	}
-	actual, loaded := st.admitted.LoadOrStore(name, mk)
+	entry := admittedOutsideEntry{mk: mk}
+	actualRaw, loaded := st.admitted.LoadOrStore(name, entry)
 	if !loaded {
 		st.admittedGen.Add(1)
+		return mk, false
 	}
-	return actual.(*models.Mock), loaded
+	actual, _ := admittedEntryOf(actualRaw)
+	if actual.identityOnly {
+		// Upgrade an identityOnly bookkeeping entry when a full resident mock arrives.
+		st.storeAdmitted(name, mk)
+		return mk, true
+	}
+	return actual.mk, true
 }
 
 // loadOrStoreAdmittedExistingDisk admits a non-LifetimePerTest recording that
@@ -2072,8 +2137,38 @@ func (st *outsideState) loadOrStoreAdmittedExistingDisk(name string, mk *models.
 	if st == nil || name == "" || mk == nil {
 		return mk, false
 	}
-	actual, loaded := st.admitted.LoadOrStore(name, mk)
-	return actual.(*models.Mock), loaded
+	entry := admittedOutsideEntry{mk: mk}
+	actualRaw, loaded := st.admitted.LoadOrStore(name, entry)
+	if !loaded {
+		return mk, false
+	}
+	actual, _ := admittedEntryOf(actualRaw)
+	if actual.identityOnly {
+		st.admitted.Store(name, entry)
+		return mk, true
+	}
+	return actual.mk, true
+}
+
+// loadOrStoreAdmittedOffHeap stores an off-heap resolved recording in
+// st.admitted for used-state bookkeeping. For PostgresV3, stores an
+// identityOnly copy without Query.Response so st.admitted never pins large
+// response payloads while never downgrading an existing full entry.
+func (st *outsideState) loadOrStoreAdmittedOffHeap(name string, mk *models.Mock, bumpGen bool) (*models.Mock, bool) {
+	if st == nil || name == "" || mk == nil {
+		return mk, false
+	}
+	storeMk, idOnly := pgIdentityOnlyCopy(mk)
+	entry := admittedOutsideEntry{mk: storeMk, identityOnly: idOnly}
+	actualRaw, loaded := st.admitted.LoadOrStore(name, entry)
+	if !loaded {
+		if bumpGen {
+			st.admittedGen.Add(1)
+		}
+		return storeMk, false
+	}
+	actual, _ := admittedEntryOf(actualRaw)
+	return actual.mk, true
 }
 
 func (st *outsideState) deleteAdmitted(name string) {
@@ -2239,20 +2334,14 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 			(v == nil || !v.atAppStart || ((meta.OrigLifetime != models.LifetimePerTest || meta.GlobalIdx < 0) && mk.TestModeInfo.Lifetime != models.LifetimePerTest)) &&
 			(meta.ReqTsNano == 0 || mk.Spec.ReqTimestampMock.UnixNano() == meta.ReqTsNano) {
 			if st != nil && st.matchDiskVerified(mk) {
-				if v != nil && v.atAppStart && mk.TestModeInfo.Lifetime != models.LifetimePerTest {
-					actual, _ := st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
-					return actual
-				}
-				actual, _ := st.loadOrStoreAdmitted(mk.Name, mk)
+				bumpGen := !(v != nil && v.atAppStart && mk.TestModeInfo.Lifetime != models.LifetimePerTest)
+				actual, _ := st.loadOrStoreAdmittedOffHeap(mk.Name, mk, bumpGen)
 				return actual
 			}
 			if decoded, decErr := w.store.DecodeOffHeapMeta(meta); decErr == nil && decoded != nil {
 				if st != nil {
-					if v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest {
-						actual, _ := st.loadOrStoreAdmittedExistingDisk(decoded.Name, decoded)
-						return actual
-					}
-					actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+					bumpGen := !(v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest)
+					actual, _ := st.loadOrStoreAdmittedOffHeap(decoded.Name, decoded, bumpGen)
 					return actual
 				}
 				return decoded
@@ -2262,11 +2351,8 @@ func (m *MockManager) resolveOutsideStagedIn(v *exactView, st *outsideState, mk 
 	if pw := m.activeExactPoolWindow(); pw != nil {
 		if decoded, ok := pw.ResolveOffHeap(mk); ok {
 			if st != nil {
-				if v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest {
-					actual, _ := st.loadOrStoreAdmittedExistingDisk(decoded.Name, decoded)
-					return actual
-				}
-				actual, _ := st.loadOrStoreAdmitted(decoded.Name, decoded)
+				bumpGen := !(v != nil && v.atAppStart && decoded.TestModeInfo.Lifetime != models.LifetimePerTest)
+				actual, _ := st.loadOrStoreAdmittedOffHeap(decoded.Name, decoded, bumpGen)
 				return actual
 			}
 			return decoded

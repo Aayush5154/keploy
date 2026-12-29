@@ -1318,6 +1318,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.poolOwners.Store(nil)
 	m.exact.poolTests.Store(nil)
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	m.treesMu.Lock()
 	m.exact.piiMaskedFiltered.Store(nil)
 	m.exact.piiMaskedUnfiltered.Store(nil)
@@ -2263,6 +2264,7 @@ func (m *MockManager) SetCurrentTestWindow(start, end time.Time) {
 	m.noteWindowStartLocked(start)
 	m.windowMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	if !start.IsZero() && !start.Equal(models.BaseTime) {
 		m.bootPhase.Store(false)
 		m.appStartBgIdx.Store(nil)
@@ -2802,6 +2804,7 @@ func (m *MockManager) CloseActiveTestWindow() {
 	}
 	m.windowMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	m.openTestAbsent.Store(nil)
 	// Publish the empty per-test tier before filing carry-over mocks (matching
 	// SetMocksWithWindow) so no mock sits in both m.filtered and m.carry at
@@ -3015,6 +3018,7 @@ func (m *MockManager) SetScopeMocksWithReplaced(filtered, unfiltered []*models.M
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	if !open {
 		served := m.scopeServed()
 		filtered, unfiltered = withoutScopeServed(filtered, served), withoutScopeServed(unfiltered, served)
@@ -4266,6 +4270,7 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 	m.scopeOpen = scope
 	m.windowMu.Unlock()
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	// Counter reflects pre-filtering drops for THIS test; legacy
 	// match-time filtering in GetFilteredMocksInWindow will add zero
 	// now that the tree is pre-filtered, which keeps the semantic
@@ -7131,14 +7136,14 @@ type tierBuild struct {
 	inputs                         int
 	v3Names                        []string // filtered tier, for the DEBUG_TRACE line
 	v3Trace                        bool
-	piiMaskedNames                 map[string]struct{}
+	piiMaskedEntries               map[string]mocknoise.DeliveredFakeEntry
 }
 
-func (b *tierBuild) piiMaskedPtr() *map[string]struct{} {
-	if len(b.piiMaskedNames) == 0 {
+func (b *tierBuild) piiMaskedPtr() *map[string]mocknoise.DeliveredFakeEntry {
+	if len(b.piiMaskedEntries) == 0 {
 		return nil
 	}
-	return &b.piiMaskedNames
+	return &b.piiMaskedEntries
 }
 
 func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
@@ -7201,10 +7206,11 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 			b.v3Names = append(b.v3Names, mock.Name)
 		}
 		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
-			if b.piiMaskedNames == nil {
-				b.piiMaskedNames = make(map[string]struct{})
+			if b.piiMaskedEntries == nil {
+				b.piiMaskedEntries = make(map[string]mocknoise.DeliveredFakeEntry)
 			}
-			b.piiMaskedNames[mock.Name] = struct{}{}
+			entry, _ := mocknoise.ExtractAnswerFakeLiterals(mock)
+			b.piiMaskedEntries[mock.Name] = entry
 		}
 		if !filtered {
 			// Untimed / half-timed mocks (Req.IsZero() || Res.IsZero()) always take
@@ -7270,7 +7276,7 @@ func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys ma
 	m.startupKeys = newStartupKeys
 	m.startupNames.Store(&startupNames)
 	m.startupShared.Store(shared)
-	var piiStartup map[string]struct{}
+	var piiStartup map[string]mocknoise.DeliveredFakeEntry
 	var startupKinds map[models.Kind]bool
 	for mk := range newStartupKeys {
 		if mk == nil {
@@ -7284,9 +7290,10 @@ func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys ma
 		}
 		if mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
 			if piiStartup == nil {
-				piiStartup = make(map[string]struct{})
+				piiStartup = make(map[string]mocknoise.DeliveredFakeEntry)
 			}
-			piiStartup[mk.Name] = struct{}{}
+			entry, _ := mocknoise.ExtractAnswerFakeLiterals(mk)
+			piiStartup[mk.Name] = entry
 		}
 	}
 	m.startupKinds = startupKinds
@@ -7298,15 +7305,17 @@ func (m *MockManager) publishStartupLocked(newStartup *TreeDb, newStartupKeys ma
 }
 
 // publishReadThroughPIIMaskedLocked publishes the current read-through tier's
-// PII-masked mock names atomically. Caller holds m.treesMu.Lock().
+// extracted PII-masked fake literals atomically (without retaining *models.Mock
+// bodies). Caller holds m.treesMu.Lock().
 func (m *MockManager) publishReadThroughPIIMaskedLocked() {
-	var piiRT map[string]struct{}
+	var piiRT map[string]mocknoise.DeliveredFakeEntry
 	for name, mk := range m.readThrough.byName {
 		if name != "" && models.MockHasPIIMaskedValues(mk) {
 			if piiRT == nil {
-				piiRT = make(map[string]struct{})
+				piiRT = make(map[string]mocknoise.DeliveredFakeEntry)
 			}
-			piiRT[name] = struct{}{}
+			entry, _ := mocknoise.ExtractAnswerFakeLiterals(mk)
+			piiRT[name] = entry
 		}
 	}
 	if len(piiRT) > 0 {
@@ -7328,14 +7337,15 @@ func (m *MockManager) refreshUnfilteredPIIMaskedLocked() {
 	if m.exact.piiMaskedUnfiltered.Load() == nil {
 		return
 	}
-	var piiUnf map[string]struct{}
+	var piiUnf map[string]mocknoise.DeliveredFakeEntry
 	if m.unfiltered != nil {
 		m.unfiltered.rangeValues(func(v interface{}) bool {
 			if mk, ok := v.(*models.Mock); ok && mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
 				if piiUnf == nil {
-					piiUnf = make(map[string]struct{})
+					piiUnf = make(map[string]mocknoise.DeliveredFakeEntry)
 				}
-				piiUnf[mk.Name] = struct{}{}
+				entry, _ := mocknoise.ExtractAnswerFakeLiterals(mk)
+				piiUnf[mk.Name] = entry
 			}
 			return true
 		})
@@ -7348,13 +7358,14 @@ func (m *MockManager) refreshUnfilteredPIIMaskedLocked() {
 }
 
 func (m *MockManager) refreshCarryPIIMasked() {
-	var piiCarry map[string]struct{}
+	var piiCarry map[string]mocknoise.DeliveredFakeEntry
 	for _, mk := range m.carry.snapshot("") {
 		if mk != nil && mk.Name != "" && models.MockHasPIIMaskedValues(mk) {
 			if piiCarry == nil {
-				piiCarry = make(map[string]struct{})
+				piiCarry = make(map[string]mocknoise.DeliveredFakeEntry)
 			}
-			piiCarry[mk.Name] = struct{}{}
+			entry, _ := mocknoise.ExtractAnswerFakeLiterals(mk)
+			piiCarry[mk.Name] = entry
 		}
 	}
 	if len(piiCarry) > 0 {
@@ -7364,15 +7375,20 @@ func (m *MockManager) refreshCarryPIIMasked() {
 	}
 }
 
-// addUnfilteredPIIMaskedLocked merges any PII-masked mock names from entries
-// admitted into m.unfiltered into piiMaskedUnfiltered via copy-on-write.
+// addUnfilteredPIIMaskedLocked merges extracted PII-masked fake literals from
+// entries admitted into m.unfiltered into piiMaskedUnfiltered via copy-on-write.
 // Allocates zero bytes when none of entries carry PII-masked values.
 // Caller holds m.treesMu.Lock().
 func (m *MockManager) addUnfilteredPIIMaskedLocked(entries []treeBatchEntry) {
-	var added []string
+	type namedEntry struct {
+		name  string
+		entry mocknoise.DeliveredFakeEntry
+	}
+	var added []namedEntry
 	for _, e := range entries {
 		if e.mk != nil && e.mk.Name != "" && models.MockHasPIIMaskedValues(e.mk) {
-			added = append(added, e.mk.Name)
+			ent, _ := mocknoise.ExtractAnswerFakeLiterals(e.mk)
+			added = append(added, namedEntry{name: e.mk.Name, entry: ent})
 		}
 	}
 	if len(added) == 0 {
@@ -7383,14 +7399,14 @@ func (m *MockManager) addUnfilteredPIIMaskedLocked(entries []treeBatchEntry) {
 	if prev != nil {
 		n += len(*prev)
 	}
-	next := make(map[string]struct{}, n)
+	next := make(map[string]mocknoise.DeliveredFakeEntry, n)
 	if prev != nil {
-		for k := range *prev {
-			next[k] = struct{}{}
+		for k, v := range *prev {
+			next[k] = v
 		}
 	}
-	for _, name := range added {
-		next[name] = struct{}{}
+	for _, item := range added {
+		next[item.name] = item.entry
 	}
 	m.exact.piiMaskedUnfiltered.Store(&next)
 }

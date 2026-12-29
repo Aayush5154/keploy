@@ -13,6 +13,7 @@ import (
 	"github.com/miekg/dns"
 	"go.keploy.io/server/v3/pkg"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -3146,10 +3147,11 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		td.insert(mock.TestModeInfo, mock)
 		b.touched[k] = struct{}{}
 		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
-			if b.piiMaskedNames == nil {
-				b.piiMaskedNames = make(map[string]struct{})
+			if b.piiMaskedEntries == nil {
+				b.piiMaskedEntries = make(map[string]mocknoise.DeliveredFakeEntry)
 			}
-			b.piiMaskedNames[mock.Name] = struct{}{}
+			entry, _ := mocknoise.ExtractAnswerFakeLiterals(mock)
+			b.piiMaskedEntries[mock.Name] = entry
 		}
 		if k == models.DNS {
 			if b.stateless[k] == nil {

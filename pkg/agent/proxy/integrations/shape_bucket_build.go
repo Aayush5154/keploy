@@ -1849,8 +1849,8 @@ func runShapeBucketBuildPass(
 //     SubKind, Shape, extract flags): test open/close, pause changes,
 //     EnsureWindowCohort, evictions, admits, and message deliveries NEVER wipe
 //     or invalidate the warm staging index.
-//   - OwnRepeat(db) and outside-guard bypass (ExactMatchingSuppressed /
-//     StrictMockWindowOptedOut) neither read nor populate the staging cache.
+//   - OwnRepeat(db) and outside-guard bypass (StrictMockWindowOptedOut)
+//     neither read nor populate the staging cache.
 //   - 8 MiB per index inside 16 MiB store-wide cap (including Layer-2 rank
 //     lists); near 8 MiB, drops lowest-distinct-value positions first so the
 //     index stays Complete.

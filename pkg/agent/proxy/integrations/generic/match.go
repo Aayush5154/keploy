@@ -143,6 +143,16 @@ func fuzzyMatch(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockD
 }
 
 func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb, mode genericCallMode) (bool, []models.Payload, error) {
+	ok, resp, err := fuzzyMatchWithModeCore(ctx, logger, reqBuff, mockDb, mode)
+	if !ok && err == nil && !integrations.IsOutsideTest(mockDb) && integrations.DeliveredPIIMaskedFakes(mockDb) != nil {
+		if fbOK, fbResp, fbErr := tryGenericMaskedOwnFallback(ctx, logger, reqBuff, mockDb); fbOK || fbErr != nil {
+			return fbOK, fbResp, fbErr
+		}
+	}
+	return ok, resp, err
+}
+
+func fuzzyMatchWithModeCore(ctx context.Context, logger *zap.Logger, reqBuff [][]byte, mockDb integrations.MockMemDb, mode genericCallMode) (bool, []models.Payload, error) {
 	ctx = withGenericLivePrepCache(ctx)
 	ctx = withGenericShapeBucketLogger(ctx, logger)
 	serving := integrations.ServingIn(ctx, mockDb)

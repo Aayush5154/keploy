@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/starts"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
@@ -353,9 +354,8 @@ type unscopedTracker interface {
 type workerPIIRelaxStore interface {
 	exactMatchingBaseArmed() bool
 	isPIIMaskedName(mk *models.Mock) bool
-	noteWorkerPIIRelaxed(scope string)
-	hasWorkerPIIRelaxed() bool
-	isWorkerPIIRelaxed(scope string) bool
+	recordWorkerDeliveredFakes(scope string, mocks ...*models.Mock)
+	workerDeliveredFakesFor(scope string) *mocknoise.DeliveredFakes
 }
 
 // piiRelaxScope is the single funnel deciding PII-masked relaxation mode for
@@ -387,7 +387,7 @@ func (s *scopedMockDb) noteWorkerPIIRelaxedFor(scope string, mk, alt *models.Moc
 		return
 	}
 	if (mk != nil && st.isPIIMaskedName(mk)) || (alt != nil && st.isPIIMaskedName(alt)) {
-		st.noteWorkerPIIRelaxed(scope)
+		st.recordWorkerDeliveredFakes(scope, mk, alt)
 	}
 }
 
@@ -501,14 +501,10 @@ func (s *scopedMockDb) UpdateUnFilteredMock(old *models.Mock, new *models.Mock) 
 // on it must see that MarkMockAsUsed's false for a named mock is a refusal.
 func (s *scopedMockDb) ExactServing() bool { return integrations.ExactServing(s.MockMemDb) }
 
-// ExactMatchingArmed forwards exact-matching status from the wrapped store
-// without triggering exact-view pass-through or leaking manager-wide
-// piiMaskedServed suppression across scoped parallel workers.
+// ExactMatchingArmed forwards exact-matching status from the wrapped store.
+// Serving a masked dependency answer never disables exact matching.
 func (s *scopedMockDb) ExactMatchingArmed() bool {
 	if !s.passThrough() && (s.live || s.src != nil) {
-		if s.ExactMatchingSuppressed() {
-			return false
-		}
 		if st, ok := s.MockMemDb.(workerPIIRelaxStore); ok {
 			return st.exactMatchingBaseArmed()
 		}
@@ -516,27 +512,37 @@ func (s *scopedMockDb) ExactMatchingArmed() bool {
 	return integrations.ExactMatching(s.MockMemDb)
 }
 
-// ExactMatchingSuppressed reports per-worker-scope PII-masked relaxation when
-// scoped without falling through to manager-wide piiMaskedServed, or forwards
-// the wrapped store's suppression when pass-through / bare wrapper.
+// ExactMatchingSuppressed always reports false: serving a masked dependency
+// answer never disables exact request matching.
 func (s *scopedMockDb) ExactMatchingSuppressed() bool {
+	return false
+}
+
+// DeliveredPIIMaskedFakes implements integrations.DeliveredFakesReader,
+// returning per-worker-scope delivered fake values when scoped so concurrent
+// workers stay isolated, or forwarding the wrapped store when pass-through.
+func (s *scopedMockDb) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes {
+	if s == nil {
+		return nil
+	}
 	if !s.passThrough() && (s.live || s.src != nil) {
 		st, ok := s.MockMemDb.(workerPIIRelaxStore)
-		if !ok || !st.hasWorkerPIIRelaxed() {
-			return false
+		if !ok {
+			return nil
 		}
 		outside, _ := s.outsideUnscopedStatus()
 		if outside {
-			return false
+			return nil
 		}
 		if scope := s.scope(); scope != "" && (!s.live || strings.HasPrefix(scope, "t")) {
-			return st.isWorkerPIIRelaxed(scope)
+			return st.workerDeliveredFakesFor(scope)
 		}
-		return false
+		return nil
 	}
-	sup, ok := s.MockMemDb.(integrations.ExactMatchingSuppressedReader)
-	return ok && sup.ExactMatchingSuppressed()
+	return integrations.DeliveredPIIMaskedFakes(s.MockMemDb)
 }
+
+var _ integrations.DeliveredFakesReader = (*scopedMockDb)(nil)
 
 // unscopedOutsidePoolReader is implemented by *MockManager, *roundScope (via
 // promoted MockManager), and *heldScope so scopedMockDb.OutsideTestPool never

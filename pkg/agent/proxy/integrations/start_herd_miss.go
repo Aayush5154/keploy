@@ -130,16 +130,16 @@ const (
 )
 
 type startHerdSnapshot struct {
-	setGenSrc  uint8
-	setGen     uint64
-	phase      startHerdPhase
-	curPause   int
-	stageGen   uint64
-	outsideRev uint64
-	rewinds    uint64
-	suppressed bool
-	invSeq     uint64
-	kindInv    uint64
+	setGenSrc         uint8
+	setGen            uint64
+	phase             startHerdPhase
+	curPause          int
+	stageGen          uint64
+	outsideRev        uint64
+	rewinds           uint64
+	deliveredFakesVer uint64
+	invSeq            uint64
+	kindInv           uint64
 }
 
 type startHerdCacheKey struct {
@@ -461,28 +461,28 @@ func startHerdSnapshotOf(db, root MockMemDb, kind models.Kind, c *startHerdMissC
 		}
 	}
 
-	var suppressed bool
-	if sr, ok := db.(ExactMatchingSuppressedReader); ok {
-		suppressed = sr.ExactMatchingSuppressed()
+	var deliveredFakesVer uint64
+	if df := DeliveredPIIMaskedFakes(db); df != nil {
+		deliveredFakesVer = df.Version()
 	} else if root != nil {
-		if sr, ok := root.(ExactMatchingSuppressedReader); ok {
-			suppressed = sr.ExactMatchingSuppressed()
+		if df := DeliveredPIIMaskedFakes(root); df != nil {
+			deliveredFakesVer = df.Version()
 		}
 	}
 
 	invSeq, kindInv := c.currentInv(kind)
 
 	return startHerdSnapshot{
-		setGenSrc:  setGen.src,
-		setGen:     setGen.gen,
-		phase:      phase,
-		curPause:   curPause,
-		stageGen:   stageGen,
-		outsideRev: outsideRev,
-		rewinds:    rewinds,
-		suppressed: suppressed,
-		invSeq:     invSeq,
-		kindInv:    kindInv,
+		setGenSrc:         setGen.src,
+		setGen:            setGen.gen,
+		phase:             phase,
+		curPause:          curPause,
+		stageGen:          stageGen,
+		outsideRev:        outsideRev,
+		rewinds:           rewinds,
+		deliveredFakesVer: deliveredFakesVer,
+		invSeq:            invSeq,
+		kindInv:           kindInv,
 	}, true
 }
 

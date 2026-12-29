@@ -172,9 +172,6 @@ func outsideGuardBypassed(db MockMemDb) bool {
 	if c, ok := db.(StrictMockWindowOptOutChecker); ok && c.StrictMockWindowOptedOut() {
 		return true
 	}
-	if sup, ok := db.(ExactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
-		return true
-	}
 	return false
 }
 
@@ -1102,9 +1099,8 @@ func IsKnownLockRecording(mk *models.Mock) bool {
 // When db or mk is nil, returns true as a nil-safe fallback for minimal test
 // stubs; production callers must pass the held store and candidate mock.
 // When the active test set opted out of strict mock-window containment
-// (StrictMockWindowOptOutChecker) or relaxed exact matching after a PII-masked
-// answer (ExactMatchingSuppressedReader), returns true so legacy matching runs
-// untouched.
+// (StrictMockWindowOptOutChecker), returns true so legacy matching runs
+// untouched. Serving a masked dependency answer never bypasses this guard.
 func AllowOutsideRecordingChangedValueWithKind(
 	db MockMemDb,
 	mk *models.Mock,
@@ -1207,8 +1203,7 @@ func beforeFirstTestForOutside(db MockMemDb) bool {
 // Call holding no parser lock and not from inside a store walk. Fails closed
 // (false) when db or mk is nil, when the staging moved, once any test has
 // started, when mk belongs to a test, or once mk has been used (unless the set
-// opted out of strict mock-window containment or relaxed exact matching after
-// a PII-masked answer).
+// opted out of strict mock-window containment).
 func AllowSingleRecordedOutsideValue(db MockMemDb, mk *models.Mock) bool {
 	if db == nil || mk == nil {
 		return false

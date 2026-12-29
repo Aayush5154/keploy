@@ -151,6 +151,413 @@ func tryGenericOutsideExactDiskMock(
 	return responseMock, true
 }
 
+func genericExactOutsideLookupKeys(liveRaw []byte) []string {
+	if len(liveRaw) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, 5)
+	addKey := func(k string) {
+		for _, prev := range keys {
+			if prev == k {
+				return
+			}
+		}
+		keys = append(keys, k)
+	}
+	addKey(sha256HexKey("g:eq:", liveRaw))
+	// MS-TDS SQL_BATCH (0x01), RPC (0x03), or TMGR (0x0e): go-mssqldb toggles
+	// header status reset bits 0x08 / 0x10 across pooled connections on both
+	// reads and writes; probe the cleared/set variants so O(1) keyed lookup
+	// matches exact recorded queries across connections.
+	if len(liveRaw) >= 16 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03 || liveRaw[0] == 0x0e) &&
+		liveRaw[4] == 0x00 && liveRaw[5] == 0x00 && liveRaw[7] == 0x00 {
+		baseStatus := liveRaw[1] &^ 0x18
+		for _, st := range []byte{baseStatus, baseStatus | 0x08, baseStatus | 0x10} {
+			if st == liveRaw[1] {
+				continue
+			}
+			alt := make([]byte, len(liveRaw))
+			copy(alt, liveRaw)
+			alt[1] = st
+			addKey(sha256HexKey("g:eq:", alt))
+		}
+		if norm, ok := normalizeTDSForColdCache(liveRaw); ok {
+			addKey(sha256HexKey("g:tds:", norm))
+		}
+	}
+	return keys
+}
+
+func genericExactOutsideBytesMatch(recRaw, liveRaw []byte) bool {
+	if bytes.Equal(recRaw, liveRaw) {
+		return true
+	}
+	if len(recRaw) >= 16 && len(recRaw) == len(liveRaw) &&
+		(liveRaw[0] == 0x01 || liveRaw[0] == 0x03 || liveRaw[0] == 0x0e) &&
+		recRaw[0] == liveRaw[0] &&
+		(recRaw[1]&^0x18) == (liveRaw[1]&^0x18) &&
+		bytes.Equal(recRaw[2:], liveRaw[2:]) {
+		return true
+	}
+	return false
+}
+
+// findGenericRecordedSetExactOutside resolves a byte-for-byte recorded
+// between-tests call (read or write) across ALL pauses 1..9 via O(1) keyed
+// RecordedSet lookup (RangeRecordedSetByKeys), covering pauses evicted from
+// the resident UnfilteredWindow RAM while never serving another test's own
+// recording. Ordering follows INBOX 21:12 + 21:13 + 21:16 + 21:21:
+// exact unmarked bytes first, present pause first, then recorded order.
+func findGenericRecordedSetExactOutside(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	reqBuff [][]byte,
+	isRead bool,
+	refused map[any]struct{},
+) (chosen *models.Mock, newlyClaimed bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	if mockDb == nil || len(reqBuff) == 0 || genericBeforeFirstTest(mockDb) {
+		return nil, false
+	}
+	if integrations.MockReplaySession(mockDb) && integrations.ExactServing(mockDb) {
+		return nil, false
+	}
+	total := totalBytes(reqBuff)
+	if total == 0 || total > 64*1024 {
+		return nil, false
+	}
+	liveRaw := joinChunksBounded(reqBuff, total)
+	keys := genericExactOutsideLookupKeys(liveRaw)
+	if len(keys) == 0 {
+		return nil, false
+	}
+
+	var matches []*models.Mock
+	visit := func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.GENERIC {
+			return true
+		}
+		if len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
+			return true
+		}
+		if len(m.Noise) > 0 || models.IsMessageDelivery(m) || hasGenericMorePagesMark(m.Spec.GenericResponses) {
+			return true
+		}
+		if refused != nil && isRefusedMock(refused, m) {
+			return true
+		}
+		if outsideMockOwnedByTest(mockDb, m) || !genericOutsideMockBelongsToNoTest(mockDb, m) {
+			return true
+		}
+		recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+		if !okRec || !genericExactOutsideBytesMatch(recRaw, liveRaw) {
+			return true
+		}
+		matches = append(matches, m)
+		return true
+	}
+
+	usedIdx, err := integrations.RangeRecordedSetByKeys(mockDb, models.GENERIC, keys, visit)
+	if err != nil {
+		return nil, false
+	}
+	if !usedIdx {
+		if base, unwrapped := unwrapGenericBaseDBWithFlag(mockDb); unwrapped && base != nil {
+			usedIdx, err = integrations.RangeRecordedSetByKeys(base, models.GENERIC, keys, visit)
+			if err != nil || !usedIdx {
+				return nil, false
+			}
+		} else {
+			return nil, false
+		}
+	}
+	if len(matches) == 0 {
+		return nil, false
+	}
+	if len(matches) > 1 {
+		slices.SortStableFunc(matches, func(a, b *models.Mock) int {
+			if earlierRecordedGeneric(a, b) {
+				return -1
+			}
+			if earlierRecordedGeneric(b, a) {
+				return 1
+			}
+			return 0
+		})
+	}
+
+	root := unwrapGenericBaseDB(mockDb)
+	if root == nil {
+		root = mockDb
+	}
+	curP, schedP, hasP := integrations.CurrentPauseIndex(root)
+	var curMatches, otherMatches []*models.Mock
+	if hasP && schedP != nil && curP > 0 {
+		for _, m := range matches {
+			if rp, placed := integrations.RecordingPauseIndex(schedP, m); placed && rp == curP {
+				curMatches = append(curMatches, m)
+			} else {
+				otherMatches = append(otherMatches, m)
+			}
+		}
+	} else {
+		otherMatches = matches
+	}
+
+	if isRead {
+		if len(matches) >= 2 {
+			firstResp := matches[0].Spec.GenericResponses
+			diff := false
+			for i := 1; i < len(matches); i++ {
+				if !sameGenericResponses(firstResp, matches[i].Spec.GenericResponses) {
+					diff = true
+					break
+				}
+			}
+			if diff {
+				won, claimed := pickGenericPollReadCandidate(mockDb, matches, nil)
+				return won, claimed
+			}
+		}
+		for _, list := range [][]*models.Mock{curMatches, otherMatches} {
+			for _, m := range list {
+				if !isOutsideServedOnDB(mockDb, m) && !integrations.IsRecordingUsed(mockDb, m) && !integrations.IsOutsidePoolUsed(mockDb, m.Name) {
+					return m, true
+				}
+			}
+		}
+		if len(curMatches) > 0 {
+			return curMatches[0], false
+		}
+		return otherMatches[0], false
+	}
+
+	// Write: claim an unused exact recording (present pause first, then other
+	// pauses in recorded order). If all exact matches are already spent, repeat
+	// ONLY bare receipts (or at app start).
+	for _, list := range [][]*models.Mock{curMatches, otherMatches} {
+		for _, m := range list {
+			if isOutsideServedOnDB(mockDb, m) || integrations.IsRecordingUsed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name) {
+				continue
+			}
+			if tryClaimOutsideServedOnDB(mockDb, m) {
+				return m, true
+			}
+		}
+	}
+	atStart := genericIsAtAppStart(mockDb, false)
+	for _, list := range [][]*models.Mock{curMatches, otherMatches} {
+		for i := len(list) - 1; i >= 0; i-- {
+			m := list[i]
+			if atStart || integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, genericCanonicalAnswerBytesForPause(m)) {
+				return m, false
+			}
+		}
+	}
+	return nil, false
+}
+
+// genericMarkedRowBlockedByRecordedElsewhere implements INBOX 21:39:
+// a noise-marked recording steps aside ONLY when ANOTHER unmarked recording of
+// the same shape fits this live call without needing a mark (every non-date
+// field equal, dates by the clock rule; any pause, also inside a test, also on
+// disk). No ID-shape regex or minimum length: short IDs (42/43) count like
+// UUIDs, and values from answers or other fields never cause false refusals.
+func genericMarkedRowBlockedByRecordedElsewhere(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	cand *models.Mock,
+	reqBuff [][]byte,
+	liveRaw []byte,
+	baseOpts dynamicval.Options,
+) bool {
+	if mockDb == nil || cand == nil || len(cand.Noise) == 0 {
+		return false
+	}
+	if len(liveRaw) == 0 {
+		total := totalBytes(reqBuff)
+		if total == 0 || total > 64*1024 {
+			return false
+		}
+		liveRaw = joinChunksBounded(reqBuff, total)
+	}
+	recRaw, okRec := recordedPayloadsBytes(cand.Spec.GenericRequests, 64*1024)
+	if okRec && genericExactOutsideBytesMatch(recRaw, liveRaw) {
+		return false
+	}
+	// 1. O(1) whole-set exact-request lookup across ALL pauses and ALL tests
+	// (including on disk via RangeAllRecordedSetByKeys / RangeRecordedSetByKeys).
+	if keys := genericExactOutsideLookupKeys(liveRaw); len(keys) > 0 {
+		foundElsewhere := false
+		visit := func(name string, load func() (*models.Mock, error)) bool {
+			if ctx != nil && ctx.Err() != nil {
+				return false
+			}
+			if name != "" && name == cand.Name {
+				return true
+			}
+			m, err := load()
+			if err != nil || m == nil || m.Kind != models.GENERIC || m.Name == cand.Name {
+				return true
+			}
+			if len(m.Noise) > 0 || len(m.Spec.GenericRequests) == 0 {
+				return true
+			}
+			mRaw, okM := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+			if okM && genericExactOutsideBytesMatch(mRaw, liveRaw) {
+				foundElsewhere = true
+				return false
+			}
+			return true
+		}
+		used, err := integrations.RangeAllRecordedSetByKeys(mockDb, models.GENERIC, keys, visit)
+		if err == nil && !used {
+			if base, unwrapped := unwrapGenericBaseDBWithFlag(mockDb); unwrapped && base != nil {
+				used, err = integrations.RangeAllRecordedSetByKeys(base, models.GENERIC, keys, visit)
+			}
+		}
+		if err == nil && !used {
+			used, err = integrations.RangeRecordedSetByKeys(mockDb, models.GENERIC, keys, visit)
+			if err == nil && !used {
+				if base, unwrapped := unwrapGenericBaseDBWithFlag(mockDb); unwrapped && base != nil {
+					_, _ = integrations.RangeRecordedSetByKeys(base, models.GENERIC, keys, visit)
+				}
+			}
+		}
+		if foundElsewhere {
+			return true
+		}
+	}
+	// 2. O(1) whole-set unmarked ShapeBucketIndex check (same shape, every
+	// non-date slot equal, date slots by clock rule; any pause, also inside a
+	// test, also on disk). Built once per (RecordedSetGen, ShapeKey).
+	if len(reqBuff) == 0 {
+		reqBuff = [][]byte{liveRaw}
+	}
+	live, okLive := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(mockDb))
+	if !okLive || live.ShapeKey == "" {
+		return false
+	}
+	idxAll, okIdx := getOrBuildGenericAllUnmarkedShapeBucketIndex(ctx, mockDb, live)
+	if okIdx && idxAll != nil {
+		if idxAll.NumRecs == 0 {
+			return false
+		}
+		if idxAll.NumRecs >= 2 {
+			qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
+			qOpts.RefuseUnknownUUID = true
+			qOpts.RefuseUnclear = integrations.ShapeBucketRefuseUnclearAlways
+			res := idxAll.Query(live.Slots, qOpts)
+			if !res.UseSlowPath {
+				if res.NeverRecorded || (len(res.Candidates) == 0 && !res.GiantBucket) {
+					return false
+				}
+				// Verify date slots are within the clock-shift bound (+-402d) so a
+				// wildly out-of-window date does not falsely trigger step-aside.
+				for p, sl := range live.Slots {
+					if idxAll.PosIsDate(p) {
+						if pd := integrations.ParseShapeBucketDate(sl.Value, 0); pd.Kind == 1 || pd.Kind == 2 {
+							if hits, complete := idxAll.ProbeDateDayRangeComplete(p, pd.DayEpoch-402, pd.DayEpoch+402); complete && len(hits) == 0 {
+								return false
+							}
+						}
+					}
+				}
+				return true
+			}
+		}
+	}
+	// 3. Single-recording / small-set fallback (when idxAll.NumRecs == 1, where
+	// ShapeBucketIndex.Query returns UseSlowPath): scan at most 256 recordings
+	// from the recorded set and check exact non-date slots + clock-rule dates.
+	if okIdx && idxAll != nil && idxAll.NumRecs > 256 {
+		return false
+	}
+	rootDb := unwrapGenericBaseDB(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	nowClock := baseOpts.Now
+	if nowClock.IsZero() {
+		nowClock = integrations.AppClockNow(mockDb, time.Now())
+	}
+	matchedSmall := false
+	scanned := 0
+	visitSmall := func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		scanned++
+		if scanned > 256 {
+			return false
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.GENERIC || m.Name == cand.Name {
+			return true
+		}
+		if len(m.Noise) > 0 || len(m.Spec.GenericRequests) == 0 {
+			return true
+		}
+		sh, ext, parsed := extractGenericShapeBucketMockWithShape(m)
+		if !parsed || sh != live.ShapeKey || len(ext.Slots) != len(live.Slots) {
+			return true
+		}
+		if genericSlotsFitUnmarkedWithClock(m, ext.Slots, live.Slots, nowClock, baseOpts) {
+			matchedSmall = true
+			return false
+		}
+		return true
+	}
+	if _, hasAll := rootDb.(integrations.AllRecordedSetRanger); hasAll {
+		_, _ = integrations.RangeAllRecordedSet(rootDb, visitSmall)
+	} else if _, hasRec := rootDb.(integrations.RecordedSetRanger); hasRec {
+		_, _ = integrations.RangeRecordedSet(rootDb, models.GENERIC, visitSmall)
+	}
+	return matchedSmall
+}
+
+func genericSlotsFitUnmarkedWithClock(
+	rec *models.Mock,
+	recSlots []integrations.ShapeBucketSlot,
+	liveSlots []integrations.ShapeBucketSlot,
+	nowClock time.Time,
+	baseOpts dynamicval.Options,
+) bool {
+	if len(recSlots) != len(liveSlots) {
+		return false
+	}
+	for i := range liveSlots {
+		rs, ls := recSlots[i], liveSlots[i]
+		if rs.IsNullOrAbsent != ls.IsNullOrAbsent {
+			return false
+		}
+		if rs.IsNullOrAbsent {
+			continue
+		}
+		if rs.Value == ls.Value {
+			continue
+		}
+		if rs.Class == integrations.ShapeBucketSlotDate || ls.Class == integrations.ShapeBucketSlotDate {
+			opts := baseOpts
+			opts.RecordedAt = rec.Spec.ReqTimestampMock
+			opts.Now = nowClock
+			opts = normalizeGenericClockOpts(opts)
+			if dynamicval.SameClockDistance(rs.Value, ls.Value, opts) {
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	return true
+}
+
 // outsideRuleASecondLook implements the outside-every-test fallback: when
 // strict outside selection finds nothing, select a candidate with v3.13.23's
 // own similarity rules (exact/masked -> 0.9 filtered -> 0.4 unfiltered)
@@ -324,6 +731,8 @@ func outsideRuleASecondLookWithMeta(
 				resp:      respSig,
 			}, true
 		}
+	} else if tryGenericShapeBucketWriteCanFastRefuse(ctx, mockDb, reqBuff, liveRaw, baseOpts, "rulea_w", filtered, unfiltered) {
+		return nil, false
 	}
 
 	var matched *models.Mock
@@ -427,7 +836,7 @@ func outsideRuleASecondLookWithMeta(
 			if len(orderedUnf) > 0 {
 				if idx := findExactMatchOutcomeFilteredWithHit(orderedUnf, reqBuff, accept, &releasedHit); idx != -1 {
 					matched = orderedUnf[idx]
-				} else if idx := findBinaryMatchFilteredWithHit(orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn, dateRankFn); idx != -1 {
+				} else if idx := findBinaryMatchFilteredWithHitShared(ctx, mockDb, "rulea_unf", orderedUnf, reqBuff, liveRaw, 0.4, accept, &releasedHit, rejectKeyFn, dateRankFn); idx != -1 {
 					matched = orderedUnf[idx]
 				}
 			}
@@ -495,6 +904,9 @@ func outsideRuleASecondLookWithMeta(
 		} else {
 			t.ServedMock(matched)
 		}
+	}
+	if isRead && !genericBeforeFirstTest(mockDb) && !outsideMockOwnedByTest(mockDb, matched) {
+		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, matched)
 	}
 	stateServed(ctx, matched, reqBuff)
 	noteGenericOutsideSecondLookServe(logger, mockDb, outsideRuleANoticeShape(liveRaw, reqBuff), matched.Name)
@@ -599,7 +1011,7 @@ func outsideRuleAStreamRecordedSetFallback(
 				betterSim := bestFiltMock == nil || sim > bestFiltSim+1e-12
 				tiedSim := bestFiltMock != nil && !betterSim && sim >= bestFiltSim-1e-12
 				if bestFiltMock == nil ||
-					(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestFiltRank < genericOutsideDateZoneRankUnmatched)) ||
+					(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestFiltRank >= genericOutsideDateZoneRankUnmatched)) ||
 					(tiedSim && rank < bestFiltRank) {
 					bestFiltRank = rank
 					bestFiltSim = sim
@@ -633,7 +1045,7 @@ func outsideRuleAStreamRecordedSetFallback(
 			betterSim := bestUnfMock == nil || sim > bestUnfSim+1e-12
 			tiedSim := bestUnfMock != nil && !betterSim && sim >= bestUnfSim-1e-12
 			if bestUnfMock == nil ||
-				(betterSim && !(rank == genericOutsideDateZoneRankUnmatched && bestUnfRank < genericOutsideDateZoneRankUnmatched)) ||
+				(betterSim && (rank != genericOutsideDateZoneRankUnmatched || bestUnfRank >= genericOutsideDateZoneRankUnmatched)) ||
 				(tiedSim && rank < bestUnfRank) {
 				bestUnfRank = rank
 				bestUnfSim = sim
@@ -746,6 +1158,273 @@ func findBinaryMatchFiltered(tcsMocks []*models.Mock, reqBuffs [][]byte, liveRaw
 	return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, nil, nil, nil)
 }
 
+// findBinaryMatchFilteredWithHitShared coalesces concurrent callers scanning a
+// large (> 256) candidate pool into ONE shared pass via
+// integrations.RunShapeBucketBatchedFallback (INBOX 20:44 #4) so 200 callers
+// never walk tens of thousands of mocks simultaneously.
+func findBinaryMatchFilteredWithHitShared(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	tag string,
+	tcsMocks []*models.Mock,
+	reqBuffs [][]byte,
+	liveRaw []byte,
+	mxSim float64,
+	accept func(*models.Mock) bool,
+	anyHit *bool,
+	rejectKeyFn func(*models.Mock) (outsideReadRejectKey, bool),
+	dateRankFn func(*models.Mock) uint8,
+) int {
+	if mockDb == nil || outsideRuleABypassFastPathForTest.Load() || len(tcsMocks) <= genericShapeBucketBigShapeThreshold {
+		return findBinaryMatchFilteredWithHit(tcsMocks, reqBuffs, liveRaw, mxSim, accept, anyHit, rejectKeyFn, dateRankFn)
+	}
+	baseThreshold := mxSim
+	mxIdx := -1
+	mxSlotScore := -1 << 30
+	mxDateRank := uint8(0xff)
+	req := newSentRequest(reqBuffs)
+	scratchPtr := genericStreamScratchPool.Get().(*[]byte)
+	defer genericStreamScratchPool.Put(scratchPtr)
+	scratch := *scratchPtr
+	var old [][][]byte
+	liveCHQ, liveIsCHQ := parseClickHouseNativeQuery(liveRaw)
+	liveLoginKind := genericOutsideLoginKind(liveRaw)
+	liveAMQPTgt, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
+	liveSlots := extractOutsideReadFilterSlots(liveRaw)
+	seenEval := make(map[genericReqPayloadSig]binaryFilteredEval, 16)
+	const maxSeenEvalEntries = 2048
+
+	idxByMock := make(map[*models.Mock]int, len(tcsMocks))
+	for i, m := range tcsMocks {
+		if m != nil {
+			if _, exists := idxByMock[m]; !exists {
+				idxByMock[m] = i
+			}
+		}
+	}
+	visitIdx := 0
+	evalMock := func(mock *models.Mock) bool {
+		idx := visitIdx
+		visitIdx++
+		if origIdx, ok := idxByMock[mock]; ok {
+			idx = origIdx
+		}
+		if mock == nil {
+			return false
+		}
+		noteGenericCandidateVisitForTest()
+		sig, hasSig := genericSingleReqSig(mock)
+		var prevEv binaryFilteredEval
+		var hasPrevEv bool
+		var curRejectKey outsideReadRejectKey
+		hasCurRejectKey := false
+		curRejectChecked := false
+		candRank := dynamicval.DateZoneRankKnownZone
+		hasCandRank := false
+		if hasSig {
+			prevEv, hasPrevEv = seenEval[sig]
+			if hasPrevEv && prevEv.accepted {
+				if prevEv.sim <= baseThreshold {
+					return false
+				}
+				if anyHit != nil {
+					*anyHit = true
+				}
+				if mxIdx != -1 && prevEv.sim < mxSim-1e-12 {
+					return false
+				}
+				if prevEv.dateRank == dynamicval.DateZoneRankKnownZone {
+					return false
+				}
+				if dateRankFn != nil {
+					candRank = dateRankFn(mock)
+					hasCandRank = true
+				}
+				if candRank >= prevEv.dateRank {
+					return false
+				}
+			}
+			if hasPrevEv && !prevEv.accepted && prevEv.hasRejectKey && rejectKeyFn != nil {
+				curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+				curRejectChecked = true
+				if hasCurRejectKey && curRejectKey == prevEv.rejectKey {
+					if prevEv.sim > baseThreshold && anyHit != nil {
+						*anyHit = true
+					}
+					return false
+				}
+			}
+		}
+		var sim float64
+		var recRaw []byte
+		var hasRecRaw bool
+		getRecRaw := func() ([]byte, bool) {
+			if !hasRecRaw {
+				recRaw, hasRecRaw = mockRecordedRawBounded(mock)
+			}
+			return recRaw, hasRecRaw
+		}
+		if hasPrevEv {
+			sim = prevEv.sim
+		} else {
+			recorded := mock.Spec.GenericRequests
+			nc := util.NewNoiseChecker(mock.Noise)
+			minForRaw := mxSim
+			if len(liveSlots) > 0 {
+				minForRaw = baseThreshold
+			} else if dateRankFn != nil && mxSim > baseThreshold {
+				minForRaw = mxSim - 1e-9
+				if minForRaw < baseThreshold {
+					minForRaw = baseThreshold
+				}
+			}
+			var noisy bool
+			sim, noisy = bytesSimilarityWithThreshold(recorded, nc, req, minForRaw, scratch)
+			if noisy {
+				if pieces := similarPieceSpans(recorded, reqBuffs, &old); pieces != nil {
+					if s := pieceSimilaritySpans(recorded, nc, pieces, scratch); s > sim {
+						sim = s
+					}
+				}
+			}
+			if liveIsCHQ && liveCHQ.sql != "" {
+				if rr, okR := getRecRaw(); okR {
+					if recQ, okQ := parseClickHouseNativeQuery(rr); okQ && recQ.sql != "" {
+						var s float64
+						if recQ.sql == liveCHQ.sql {
+							s = 1.0
+						} else {
+							recSQL := []byte(recQ.sql)
+							liveSQL := []byte(liveCHQ.sql)
+							s = exactJaccardStreams(len(recSQL), chunksByteStream([][]byte{recSQL}), len(liveSQL), chunksByteStream([][]byte{liveSQL}), minForRaw)
+						}
+						if s > sim {
+							sim = s
+						}
+					}
+				}
+			}
+			if baseThreshold < 0.9 && liveLoginKind != "" {
+				if rr, okR := getRecRaw(); okR && genericOutsideLoginKind(rr) == liveLoginKind {
+					rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
+					boosted := 0.41 + 0.58*rawSim
+					if boosted > sim {
+						sim = boosted
+					}
+				}
+			}
+			if baseThreshold < 0.9 && liveIsAMQPTgt && liveAMQPTgt.verb != "publish" && len(liveAMQPTgt.targets) == 1 {
+				if rr, okR := getRecRaw(); okR {
+					if recT, okT := extractAMQPOutsideTarget(rr); okT && recT.verb == liveAMQPTgt.verb && len(recT.targets) == 1 &&
+						recT.targets[0] != liveAMQPTgt.targets[0] && matchAMQPAppMadeName(recT.targets[0], liveAMQPTgt.targets[0]) {
+						rawSim := exactJaccardStreams(len(rr), chunksByteStream([][]byte{rr}), len(liveRaw), chunksByteStream([][]byte{liveRaw}), 0)
+						boosted := 0.41 + 0.58*rawSim
+						if boosted > sim {
+							sim = boosted
+						}
+					}
+				}
+			}
+		}
+		recordSeen := func(ev binaryFilteredEval) {
+			if hasSig && (hasPrevEv || len(seenEval) < maxSeenEvalEntries) {
+				seenEval[sig] = ev
+			}
+		}
+		if sim <= baseThreshold {
+			if !hasPrevEv {
+				recordSeen(binaryFilteredEval{sim: sim, accepted: true})
+			}
+			return false
+		}
+		if anyHit != nil {
+			*anyHit = true
+		}
+		betterSim := mxIdx == -1 || sim > mxSim+1e-12
+		tiedSim := mxIdx != -1 && !betterSim && sim >= mxSim-1e-12
+		if !betterSim && !tiedSim {
+			if !hasPrevEv {
+				recordSeen(binaryFilteredEval{sim: sim, accepted: true})
+			}
+			return false
+		}
+		slotScore := 0
+		if len(liveSlots) > 0 {
+			if hasPrevEv && prevEv.hasSlot {
+				slotScore = prevEv.slotScore
+			} else if rr, okR := getRecRaw(); okR {
+				slotScore = outsideReadFilterSlotMatchScore(extractOutsideReadFilterSlots(rr), liveSlots)
+			}
+		}
+		if tiedSim && dateRankFn == nil && slotScore <= mxSlotScore {
+			if !hasPrevEv {
+				recordSeen(binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: true})
+			}
+			return false
+		}
+		if accept != nil && !accept(mock) {
+			if !hasPrevEv {
+				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
+				if rejectKeyFn != nil {
+					if !curRejectChecked {
+						curRejectKey, hasCurRejectKey = rejectKeyFn(mock)
+					}
+					if hasCurRejectKey {
+						ev.hasRejectKey = true
+						ev.rejectKey = curRejectKey
+					}
+				}
+				recordSeen(ev)
+			}
+			return false
+		}
+		if !hasCandRank && dateRankFn != nil {
+			candRank = dateRankFn(mock)
+		}
+		if mxIdx != -1 {
+			if betterSim {
+				if candRank == genericOutsideDateZoneRankUnmatched && mxDateRank < genericOutsideDateZoneRankUnmatched {
+					if !hasPrevEv || candRank < prevEv.dateRank {
+						recordSeen(binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true})
+					}
+					return false
+				}
+			} else if candRank > mxDateRank || (candRank == mxDateRank && (len(liveSlots) == 0 || slotScore <= mxSlotScore)) {
+				if !hasPrevEv || candRank < prevEv.dateRank {
+					recordSeen(binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true})
+				}
+				return false
+			}
+		}
+		recordSeen(binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true})
+		mxDateRank = candRank
+		mxSim = sim
+		mxSlotScore = slotScore
+		mxIdx = idx
+		return false
+	}
+
+	nowAt := integrations.AppClockNow(mockDb, time.Now())
+	appZone := integrations.AppZoneOf(ctx)
+	var zeroKey [32]byte
+	viewTag := "bin:" + tag + "|" + strconv.Itoa(len(tcsMocks)) + "|" + strconv.Itoa(int(baseThreshold*100))
+	stream := func(sCtx context.Context, visit func(m *models.Mock) bool) error {
+		for i, m := range tcsMocks {
+			if i&63 == 0 && sCtx != nil && sCtx.Err() != nil {
+				return sCtx.Err()
+			}
+			if m != nil && !visit(m) {
+				return nil
+			}
+		}
+		return nil
+	}
+	_, _ = integrations.RunShapeBucketBatchedFallback(
+		ctx, mockDb, models.GENERIC, "bin:"+tag, viewTag, zeroKey, nowAt, appZone, nil, stream, evalMock,
+	)
+	return mxIdx
+}
+
 // genericOutsideDateZoneRankUnmatched is returned when dynamic comparison
 // refuses or aborts before matching the date field, keeping refused candidates
 // strictly worse than any matched date-zone rank (0, 1, or 2).
@@ -797,6 +1476,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 	liveAMQPTgt, liveIsAMQPTgt := extractAMQPOutsideTarget(liveRaw)
 	liveSlots := extractOutsideReadFilterSlots(liveRaw)
 	useDedup := !outsideRuleABypassFastPathForTest.Load() && len(tcsMocks) >= 8
+	const maxSeenEvalEntries = 2048
 	var seenEval map[genericReqPayloadSig]binaryFilteredEval
 	if useDedup {
 		seenEval = make(map[genericReqPayloadSig]binaryFilteredEval, 16)
@@ -950,7 +1630,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 			}
 		}
 		if sim <= baseThreshold {
-			if hasSig && !hasPrevEv {
+			if hasSig && !hasPrevEv && len(seenEval) < maxSeenEvalEntries {
 				seenEval[sig] = binaryFilteredEval{sim: sim, accepted: true}
 			}
 			continue
@@ -961,7 +1641,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		betterSim := mxIdx == -1 || sim > mxSim+1e-12
 		tiedSim := mxIdx != -1 && !betterSim && sim >= mxSim-1e-12
 		if !betterSim && !tiedSim {
-			if hasSig && !hasPrevEv {
+			if hasSig && !hasPrevEv && len(seenEval) < maxSeenEvalEntries {
 				seenEval[sig] = binaryFilteredEval{sim: sim, accepted: true}
 			}
 			continue
@@ -975,13 +1655,13 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 			}
 		}
 		if tiedSim && dateRankFn == nil && slotScore <= mxSlotScore {
-			if hasSig && !hasPrevEv {
+			if hasSig && !hasPrevEv && len(seenEval) < maxSeenEvalEntries {
 				seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: true}
 			}
 			continue
 		}
 		if accept != nil && !accept(mock) {
-			if hasSig && !hasPrevEv {
+			if hasSig && !hasPrevEv && len(seenEval) < maxSeenEvalEntries {
 				ev := binaryFilteredEval{sim: sim, slotScore: slotScore, hasSlot: len(liveSlots) > 0, accepted: false}
 				if rejectKeyFn != nil {
 					if !curRejectChecked {
@@ -1002,7 +1682,7 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 		if mxIdx != -1 {
 			if betterSim {
 				if candRank == genericOutsideDateZoneRankUnmatched && mxDateRank < genericOutsideDateZoneRankUnmatched {
-					if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
+					if hasSig && ((!hasPrevEv && len(seenEval) < maxSeenEvalEntries) || (hasPrevEv && candRank < prevEv.dateRank)) {
 						seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
 					}
 					continue
@@ -1010,14 +1690,14 @@ func findBinaryMatchFilteredWithHit(tcsMocks []*models.Mock, reqBuffs [][]byte, 
 			} else {
 				// Tied on similarity: prefer lower dateZoneRank, then higher slotScore.
 				if candRank > mxDateRank || (candRank == mxDateRank && (len(liveSlots) == 0 || slotScore <= mxSlotScore)) {
-					if hasSig && (!hasPrevEv || candRank < prevEv.dateRank) {
+					if hasSig && ((!hasPrevEv && len(seenEval) < maxSeenEvalEntries) || (hasPrevEv && candRank < prevEv.dateRank)) {
 						seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
 					}
 					continue
 				}
 			}
 		}
-		if hasSig {
+		if hasSig && (hasPrevEv || len(seenEval) < maxSeenEvalEntries) {
 			seenEval[sig] = binaryFilteredEval{sim: sim, slotScore: slotScore, dateRank: candRank, hasSlot: len(liveSlots) > 0, accepted: true}
 		}
 		mxDateRank = candRank
@@ -1118,6 +1798,9 @@ func outsideRuleACandidateAllowedWithMode(mockDb integrations.MockMemDb, cand *m
 		return true
 	}
 	if len(cand.Noise) > 0 && sentReq != nil {
+		if genericMarkedRowBlockedByRecordedElsewhere(context.Background(), mockDb, cand, nil, liveRaw, baseOpts) {
+			return false
+		}
 		nc := util.NewNoiseChecker(cand.Noise)
 		if sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc) {
 			return true
@@ -2256,6 +2939,9 @@ func outsideRuleAViolatesSameThingGuard(recRaw, liveRaw []byte, opts dynamicval.
 	if isRead && !isGenericReadRequest([][]byte{recRaw}) {
 		return true
 	}
+	if outsideTextLineFormMismatch(recRaw, liveRaw) {
+		return true
+	}
 	liveT, okL := extractOutsideTarget(liveRaw)
 	if !okL {
 		return false
@@ -2376,7 +3062,35 @@ func extractOutsideReadFilterSlots(raw []byte) []outsideReadFilterSlot {
 				}
 			}
 		} else {
-			extractSQLQuotes(s)
+			extractedTextJSON := false
+			if !strings.ContainsAny(s, "\r\n") && (strings.Contains(s, "{") || strings.Contains(s, "[")) {
+				fields := strings.Fields(s)
+				for fi, tok := range fields {
+					if len(tok) >= 2 && (tok[0] == '{' || tok[0] == '[') {
+						if dec, okDec := decodeJSONUseNumber([]byte(tok)); okDec {
+							var leaves []rawGenericSlot
+							if appendGenericEmbeddedJSONScalarSlots("tok"+strconv.Itoa(fi), dec, 0, &leaves) && len(leaves) > 0 {
+								extractedTextJSON = true
+								for _, lv := range leaves {
+									slots = append(slots, outsideReadFilterSlot{
+										key:   "txtjson:" + lv.fieldName,
+										field: lv.fieldName,
+										val:   strings.TrimSpace(lv.val),
+									})
+								}
+							}
+						}
+					} else if extractedTextJSON && isGenericSlotDate(tok) {
+						slots = append(slots, outsideReadFilterSlot{
+							key: "txtdate#" + strconv.Itoa(fi),
+							val: strings.TrimSpace(tok),
+						})
+					}
+				}
+			}
+			if !extractedTextJSON {
+				extractSQLQuotes(s)
+			}
 		}
 	}
 	return slots
@@ -3001,13 +3715,12 @@ func outsideTDSInListEqualKeys(recRaw, liveRaw []byte) map[string]bool {
 //     the live value must NOT be known from another recording
 //     (IsKnownRecordedValue), AND the pool must hold just ONE distinct
 //     recorded value at place i across recordings of this statement template.
-func outsideRuleAViolatesReadFilterOnlyOneGuard(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options) bool {
-	return outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb, cand, recRaw, liveRaw, allCands, poolCache, baseOpts, false)
-}
-
 func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.MockMemDb, cand *models.Mock, recRaw, liveRaw []byte, allCands []*models.Mock, poolCache **outsideRuleAPoolMetaCache, baseOpts dynamicval.Options, maskInlineNumbers bool) bool {
 	if isGenericOutsideHandshakeOrLogin(liveRaw) {
 		return false
+	}
+	if outsidePlainTextWeekdayReadMismatch(cand, recRaw, liveRaw, baseOpts) {
+		return true
 	}
 	liveT, okL := extractOutsideTarget(liveRaw)
 	if !okL {
@@ -3025,24 +3738,75 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	if cand != nil && len(cand.Noise) > 0 {
 		nc = util.NewNoiseChecker(cand.Noise)
 	}
+	recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
 	var tdsInEqual map[string]bool
 	tdsInChecked := false
 	var diffIdxs []int
+	hasDateDiff := false
 	for i := range liveSlots {
 		if recSlots[i].key != liveSlots[i].key {
 			return true
 		}
 		if recSlots[i].val == liveSlots[i].val {
+			if isTDSWeekdayFieldName(liveSlots[i].field) && (!baseOpts.Now.IsZero() || hasCallDate) {
+				recAt := cand.Spec.ReqTimestampMock
+				recFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recCallDate, time.UTC)) ||
+					(!recAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recAt, baseOpts.AppZone))
+				liveFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, liveCallDate, time.UTC)) ||
+					(!baseOpts.Now.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, baseOpts.Now, baseOpts.AppZone))
+				if recFitted && !liveFitted {
+					return true
+				}
+			}
 			continue
 		}
-		markedNoise := nc != nil && nc.IsNoisy(recSlots[i].val)
+		markedNoise := nc != nil && (nc.IsNoisy(recSlots[i].val) || nc.IsNoisyWithin(recSlots[i].val))
 		if markedNoise {
+			continue
+		}
+		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
+		// Weekday slots on reads (named day_of_week/dow/weekday, or unnamed/
+		// positional 1-digit weekday beside a calendar date PROVEN by the shape
+		// at staging) must be checked BEFORE skipping non-TDS plain numbers.
+		// A bare 1-digit value beside a date that is NOT proven as a weekday
+		// is an ID: never match another ID's row outside app start.
+		isNamedWeekday := isTDSWeekdayFieldName(liveSlots[i].field)
+		isBareDigitBesideDate := !isNamedWeekday && hasCallDate &&
+			isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val)
+		isUnnamedWeekday := isBareDigitBesideDate &&
+			isUnnamedOrPositionalGenericField(isTDSSlot, liveSlots[i].field) &&
+			genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)
+		if isBareDigitBesideDate && !isUnnamedWeekday && !genericBeforeFirstTest(mockDb) {
+			return true
+		}
+		isWeekdaySlot := isNamedWeekday || isUnnamedWeekday
+		if isWeekdaySlot {
+			recAt := cand.Spec.ReqTimestampMock
+			nowAt := baseOpts.Now
+			fits := false
+			if hasCallDate && tdsWeekdayPairFitsDates(recSlots[i].val, recCallDate, liveSlots[i].val, liveCallDate, time.UTC) {
+				fits = true
+			} else if tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
+				fits = true
+			}
+			if !fits {
+				return true
+			}
+			for j := range liveSlots {
+				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
+					return true
+				}
+			}
 			continue
 		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
 		// bound to a short TDS column/slot (never 18-digit .NET ticks).
-		isTDSSlot := strings.HasPrefix(liveSlots[i].key, "tds_")
+		// On a marked row (INBOX 21:57 #2), a mark frees ONLY its own field:
+		// unmarked numbers must still be equal.
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
+			if nc != nil {
+				return true
+			}
 			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
 				continue
 			}
@@ -3056,25 +3820,11 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			if tdsInEqual[liveSlots[i].key] {
 				continue
 			}
+			if nc != nil {
+				return true
+			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
 				return true
-			}
-			continue
-		}
-		// Weekday slots on reads (day_of_week / dow / weekday): a weekday
-		// that does not fit the live date is refused everywhere (even when the
-		// shift matches +1 mod 7), and a weekday diff beside a new UUID is also
-		// refused; only a recorded UUID + today + fitting weekday answers.
-		if isTDSWeekdayFieldName(liveSlots[i].field) {
-			recAt := cand.Spec.ReqTimestampMock
-			nowAt := baseOpts.Now
-			if !tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, nowAt, baseOpts.AppZone) {
-				return true
-			}
-			for j := range liveSlots {
-				if j != i && recSlots[j].val != liveSlots[j].val && (isTDSValueUUIDCandidate(liveSlots[j].val) || dynamicval.IsUUID(liveSlots[j].val)) {
-					return true
-				}
 			}
 			continue
 		}
@@ -3083,7 +3833,12 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		// regardless of date/time spelling; VerdictDifferent and short TDS
 		// entity codes (unless SameClockDistance proves a moving calendar
 		// period such as Q4 -> Q1) fall through to the base's single-recorded-
-		// value and known-recorded-value checks below.
+		// value and known-recorded-value checks below. On a marked row
+		// (INBOX 21:57 #2), unmarked non-date fields (e.g. UUIDs) must still
+		// be equal.
+		if nc != nil && k != dynamicval.KindTimestamp {
+			return true
+		}
 		shortEntityDiff := false
 		if v == dynamicval.VerdictUnclear && isTDSSlot && isOutsideShortEntityID(recSlots[i].val) && isOutsideShortEntityID(liveSlots[i].val) {
 			sdOpts := baseOpts
@@ -3093,8 +3848,14 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			}
 			shortEntityDiff = !dynamicval.SameClockDistance(recSlots[i].val, liveSlots[i].val, sdOpts)
 		}
-		if v != dynamicval.VerdictDifferent && !shortEntityDiff {
+		jsonContainerDiff := looksLikeJSONContainerStr(recSlots[i].val) &&
+			looksLikeJSONContainerStr(liveSlots[i].val) &&
+			jsonContainerListHasNonDateDiff(recSlots[i].val, liveSlots[i].val, baseOpts)
+		if v != dynamicval.VerdictDifferent && !shortEntityDiff && !jsonContainerDiff {
 			continue
+		}
+		if k == dynamicval.KindTimestamp {
+			hasDateDiff = true
 		}
 		diffIdxs = append(diffIdxs, i)
 	}
@@ -3114,6 +3875,28 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			lv := liveSlots[di].val
 			if lv != "" && baseOpts.IsKnownRecordedValue(lv) {
 				return true
+			}
+		}
+	}
+	// At app start (before the first test), ordinary non-lock MS-TDS reads
+	// whose never-recorded non-date key is not known from another recording
+	// answer as v3.13.23 does even when two or more keys were recorded for the
+	// same statement, provided no matching recording carries an error response.
+	appStartOrdinaryTDSOK := false
+	if genericBeforeFirstTest(mockDb) && !hasDateDiff && cand != nil && len(cand.Spec.GenericResponses) > 0 {
+		allTDSSlots := true
+		for _, di := range diffIdxs {
+			if !strings.HasPrefix(liveSlots[di].key, "tds_") {
+				allTDSSlots = false
+				break
+			}
+		}
+		if allTDSSlots {
+			sqlHint := extractOutsideReadSQLTemplate(liveRaw)
+			if !integrations.ClassifyLockShape(sqlHint, sqlHint) {
+				if rb, okR := recordedPayloadsBytes(cand.Spec.GenericResponses, 64*1024); okR && len(rb) > 0 && !outsideResponseBytesLookLikeError(rb) && !isTDSErrorResponseBytes(rb) {
+					appStartOrdinaryTDSOK = true
+				}
 			}
 		}
 	}
@@ -3177,6 +3960,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 				return false
 			}
 		}
+		if appStartOrdinaryTDSOK && (entry.isErrResp || entry.isTDSErrResp) {
+			appStartOrdinaryTDSOK = false
+		}
 		if sameAnswerOK {
 			if !entry.hasRespDigest || entry.isErrResp || entry.isTDSErrResp {
 				sameAnswerOK = false
@@ -3189,7 +3975,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		for k, di := range diffIdxs {
 			perPlace[k][entry.slots[di].val] = struct{}{}
-			if len(perPlace[k]) > 1 && !sameAnswerOK {
+			if len(perPlace[k]) > 1 && !sameAnswerOK && !appStartOrdinaryTDSOK {
 				return true
 			}
 		}
@@ -3224,7 +4010,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 	}
 	for k := range diffIdxs {
 		if len(perPlace[k]) > 1 {
-			if sameAnswerOK && len(distinctResps) == 1 {
+			if (sameAnswerOK && len(distinctResps) == 1) || appStartOrdinaryTDSOK {
 				return false
 			}
 			return true
@@ -3728,12 +4514,18 @@ func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte, baseOpts dynami
 }
 
 func isTDSWeekdayFieldName(field string) bool {
+	// INBOX 00:08 #1: a weekday inside a JSON list (e.g. "hours[0].weekday" or
+	// "weekdays[0]") is an ordinary plain value, never derived from a date
+	// outside the list element.
+	if strings.Contains(field, "[") {
+		return false
+	}
 	low := strings.ToLower(strings.TrimSpace(field))
 	if idx := strings.LastIndexAny(low, "./:"); idx >= 0 && idx+1 < len(low) {
 		low = low[idx+1:]
 	}
 	switch low {
-	case "day_of_week", "dayofweek", "weekday", "dow":
+	case "day_of_week", "dayofweek", "weekday", "dow", "isodow", "wday", "day_name", "dayname":
 		return true
 	}
 	return false
@@ -3794,4 +4586,124 @@ func tdsWeekdayPairFitsDates(recVal string, recAt time.Time, liveVal string, now
 		return false
 	}
 	return tdsWeekdayNameMatches(recVal, rwd) && tdsWeekdayNameMatches(liveVal, nwd)
+}
+
+// outsidePlainTextWeekdayReadMismatch checks key=val weekday tokens (e.g.
+// day_of_week=5 -> day_of_week=6) on plain-text Generic reads so mismatched
+// weekdays are refused identically to MS-TDS reads.
+func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if len(recRaw) == 0 || len(liveRaw) == 0 || !utf8.Valid(recRaw) || !utf8.Valid(liveRaw) {
+		return false
+	}
+	if baseOpts.Now.IsZero() {
+		return false
+	}
+	rFields := strings.Fields(string(recRaw))
+	lFields := strings.Fields(string(liveRaw))
+	if len(rFields) != len(lFields) {
+		return false
+	}
+	var recAt time.Time
+	if cand != nil {
+		recAt = cand.Spec.ReqTimestampMock
+	}
+	recCallDate, liveCallDate, hasCallDate := extractPlainTextCalendarDates(rFields, lFields)
+	for i := range lFields {
+		rk, rv, okR := strings.Cut(rFields[i], "=")
+		lk, lv, okL := strings.Cut(lFields[i], "=")
+		if !okR || !okL || rk != lk || !isTDSWeekdayFieldName(lk) {
+			continue
+		}
+		rv = strings.Trim(rv, `"'.,;`)
+		lv = strings.Trim(lv, `"'.,;`)
+		if rv == lv {
+			recFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, rv, recCallDate, time.UTC)) ||
+				(!recAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, rv, recAt, baseOpts.AppZone))
+			liveFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, lv, liveCallDate, time.UTC)) ||
+				tdsWeekdayPairFitsDates("", time.Time{}, lv, baseOpts.Now, baseOpts.AppZone)
+			if recFitted && !liveFitted {
+				return true
+			}
+			continue
+		}
+		fits := (hasCallDate && tdsWeekdayPairFitsDates(rv, recCallDate, lv, liveCallDate, time.UTC)) ||
+			tdsWeekdayPairFitsDates(rv, recAt, lv, baseOpts.Now, baseOpts.AppZone)
+		if !fits {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleDigitWeekdayVal(s string) bool {
+	s = strings.TrimSpace(s)
+	return len(s) == 1 && s[0] >= '0' && s[0] <= '7'
+}
+
+func isTDSUnnamedOrPositionalField(field string) bool {
+	f := strings.ToLower(strings.TrimSpace(field))
+	if f == "" {
+		return true
+	}
+	f = strings.TrimPrefix(f, "@")
+	if len(f) >= 2 && f[0] == 'p' {
+		for i := 1; i < len(f); i++ {
+			if f[i] < '0' || f[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func parsePlainISOCalendarDate(s string) (time.Time, bool) {
+	s = strings.Trim(strings.TrimSpace(s), `"'.,;`)
+	if len(s) < 10 {
+		return time.Time{}, false
+	}
+	if s[4] != '-' || s[7] != '-' {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02", s[:10])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func extractOutsideReadSlotCalendarDates(recSlots, liveSlots []outsideReadFilterSlot) (time.Time, time.Time, bool) {
+	for i := range liveSlots {
+		if i >= len(recSlots) {
+			break
+		}
+		if rt, okR := parsePlainISOCalendarDate(recSlots[i].val); okR {
+			if lt, okL := parsePlainISOCalendarDate(liveSlots[i].val); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
+}
+
+func extractPlainTextCalendarDates(rFields, lFields []string) (time.Time, time.Time, bool) {
+	for i := range lFields {
+		if i >= len(rFields) {
+			break
+		}
+		rv := rFields[i]
+		lv := lFields[i]
+		if _, after, ok := strings.Cut(rv, "="); ok {
+			rv = after
+		}
+		if _, after, ok := strings.Cut(lv, "="); ok {
+			lv = after
+		}
+		if rt, okR := parsePlainISOCalendarDate(rv); okR {
+			if lt, okL := parsePlainISOCalendarDate(lv); okL {
+				return rt, lt, true
+			}
+		}
+	}
+	return time.Time{}, time.Time{}, false
 }

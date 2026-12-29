@@ -602,13 +602,15 @@ type genericStagedSnapshot struct {
 	hasNoiseBgUnf         bool
 	hasUnmaskedOwn        bool
 
-	mu            sync.Mutex
-	gone          []bool
-	firstFiltered int
-	firstOwnUnf   int
-	firstOwnAll   int
-	firstBgUnf    int
-	multiCursor   map[uint64]int
+	mu                sync.Mutex
+	gone              []bool
+	firstFiltered     int
+	firstOwnUnf       int
+	firstOwnAll       int
+	firstBgUnf        int
+	multiCursor       map[uint64]int
+	bgMultiDiffResp   map[uint64]bool
+	bgMultiPollCursor map[uint64]int
 
 	ownLeafMu       sync.Mutex
 	ownLeafIdx      *genericBucketLeafIndex
@@ -1266,6 +1268,169 @@ func (snap *genericStagedSnapshot) pickLiteralByRecorded(single map[uint64]gener
 	return nil
 }
 
+func sameGenericResponses(a, b []models.Payload) bool {
+	return sameRequests(a, b)
+}
+
+// pickLiteralBgRead picks a literal-matching background read from snap.
+// When multiple matching recordings share the key with differing answers
+// (e.g. poll states A1 -> A2 -> A3), it steps through unused recordings in
+// recorded order and repeats the last matching recording once all are served.
+// When all matching recordings share one answer, it stays on the O(1)
+// repeatable-read fast path.
+func (snap *genericStagedSnapshot) pickLiteralBgRead(
+	mockDb integrations.MockMemDb,
+	reqKey uint64,
+	sentReq *sentRequest,
+	reqBuff [][]byte,
+	refused map[any]struct{},
+	nowClock time.Time,
+	mockReplay bool,
+) (matched *models.Mock, answersDiffer bool, newlyClaimed bool) {
+	// Check bgUnfMulti FIRST: insertLiteralSlot keeps the first entry in
+	// bgUnfSingle even when multiple recordings share reqKey in bgUnfMulti.
+	if snap.bgUnfMulti != nil {
+		if bucket := snap.bgUnfMulti[reqKey]; len(bucket) > 0 {
+			snap.mu.Lock()
+			diff, checked := snap.bgMultiDiffResp[reqKey]
+			if !checked {
+				var firstResp []models.Payload
+				hasFirst := false
+				for _, s := range bucket {
+					if s.mock == nil {
+						continue
+					}
+					if !hasFirst {
+						firstResp = s.mock.Spec.GenericResponses
+						hasFirst = true
+					} else if !sameGenericResponses(firstResp, s.mock.Spec.GenericResponses) {
+						diff = true
+						break
+					}
+				}
+				if snap.bgMultiDiffResp == nil {
+					snap.bgMultiDiffResp = make(map[uint64]bool, 8)
+				}
+				snap.bgMultiDiffResp[reqKey] = diff
+			}
+			cursor := 0
+			if diff && snap.bgMultiPollCursor != nil {
+				cursor = snap.bgMultiPollCursor[reqKey]
+				if cursor < 0 || cursor > len(bucket) {
+					cursor = 0
+				}
+			}
+			snap.mu.Unlock()
+
+			if !diff {
+				m := snap.pickLiteral(nil, snap.bgUnfMulti, reqKey, sentReq, refused)
+				return m, false, false
+			}
+
+			// INBOX 20:50 + 20:55 #2: when multiple differing answers exist
+			// across pauses, try recordings from the present pause first;
+			// fall back to full recorded order only if none is in curPause.
+			if !mockReplay && mockDb != nil {
+				if curP, schedP, hasP := integrations.CurrentPauseIndex(unwrapGenericRootDB(mockDb)); hasP && schedP != nil && curP > 0 {
+					var lastCur *models.Mock
+					for i := 0; i < len(bucket); i++ {
+						m := bucket[i].mock
+						if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+							continue
+						}
+						if rp, placed := integrations.RecordingPauseIndex(schedP, m); !placed || rp != curP {
+							continue
+						}
+						if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+							continue
+						}
+						lastCur = m
+						if isOutsideServedOnDB(mockDb, m) || integrations.IsRecordingUsed(mockDb, m) {
+							continue
+						}
+						if tryClaimOutsideServedOnDB(mockDb, m) {
+							return m, true, true
+						}
+					}
+					if lastCur != nil {
+						return lastCur, true, false
+					}
+					// If all present-pause poll rows were consumed into
+					// SpentBackground on earlier calls, repeat the last
+					// present-pause answer instead of falling back to an
+					// earlier pause (INBOX 22:28 #1).
+					if spentBg := integrations.SpentBackground(mockDb, models.GENERIC); len(spentBg) > 0 {
+						for i := len(spentBg) - 1; i >= 0; i-- {
+							m := spentBg[i]
+							if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+								continue
+							}
+							if rp, placed := integrations.RecordingPauseIndex(schedP, m); !placed || rp != curP {
+								continue
+							}
+							if sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+								return m, true, false
+							}
+						}
+					}
+				}
+			}
+
+			var lastEligible *models.Mock
+			for i := cursor; i < len(bucket); i++ {
+				m := bucket[i].mock
+				if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+					continue
+				}
+				if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+					continue
+				}
+				lastEligible = m
+				if isOutsideServedOnDB(mockDb, m) || integrations.IsRecordingUsed(mockDb, m) {
+					continue
+				}
+				if tryClaimOutsideServedOnDB(mockDb, m) {
+					if refused == nil {
+						snap.mu.Lock()
+						if snap.bgMultiPollCursor == nil {
+							snap.bgMultiPollCursor = make(map[uint64]int, 8)
+						}
+						if i+1 > snap.bgMultiPollCursor[reqKey] {
+							snap.bgMultiPollCursor[reqKey] = i + 1
+						}
+						snap.mu.Unlock()
+					}
+					return m, true, true
+				}
+			}
+			if lastEligible == nil && cursor > 0 {
+				for i := len(bucket) - 1; i >= 0; i-- {
+					m := bucket[i].mock
+					if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+						continue
+					}
+					if !sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+						continue
+					}
+					lastEligible = m
+					break
+				}
+			}
+			return lastEligible, lastEligible != nil, false
+		}
+	}
+	if s, ok := snap.bgUnfSingle[reqKey]; ok && s.mock != nil {
+		snap.mu.Lock()
+		g := snap.gone[s.slot]
+		snap.mu.Unlock()
+		if !g && (refused == nil || !isRefusedMock(refused, s.mock)) &&
+			sentReq.isRecorded(s.mock.Spec.GenericRequests, nil, true) {
+			return s.mock, false, false
+		}
+	}
+	return nil, false, false
+}
+
 func (snap *genericStagedSnapshot) pickLiteral(single map[uint64]genericStagedSlot, multi map[uint64][]genericStagedSlot, reqKey uint64, req *sentRequest, refused map[any]struct{}) *models.Mock {
 	if len(single) == 0 && len(multi) == 0 {
 		return nil
@@ -1511,8 +1676,20 @@ type genericDynamicEchoState struct {
 	tdsPreparedSelectHandles      map[tdsConnHandleKey]bool
 	tdsPreparedSelectExecDigests  map[[32]byte]struct{}
 	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
+	tdsSetUUIDMu                  sync.Mutex
 	tdsSetUUIDOwners              map[string]string
 	tdsSetUUIDScanned             bool
+	tdsSetUUIDGen                 uint64
+	tdsSetUUIDHasGen              bool
+	laterPauseMu                  sync.Mutex
+	laterPauseBatch               *genericLaterPauseLookupBatch
+	tdsWriteUUIDMu                sync.Mutex
+	tdsWriteUUIDIdx               map[string][]string
+	tdsWriteUUIDScanned           bool
+	tdsWriteUUIDGen               uint64
+	tdsWriteUUIDHasGen            bool
+	pollBucketLast                map[genericPollBucketKey]*models.Mock
+	pollBucketDiff                map[genericPollBucketKey]bool
 	inFlightLiveTakes             atomic.Int32
 	setNoticed                    bool
 	setUnclearNoticed             bool
@@ -1527,6 +1704,8 @@ type genericDynamicEchoState struct {
 	servedNonFittingOutsideWrites map[any]struct{}
 	outsideWriteNoticed           map[string]struct{}
 	receiptOnlyShapes             map[genericReceiptOnlyShapeKey]bool
+	provenWeekdayShapes           map[genericProvenWeekdayShapeKey]*genericProvenWeekdayProof
+	recordedWeekdayShapes         map[genericRecordedWeekdayShapeKey]*genericRecordedWeekdayVals
 	secondLookSeq                 uint64
 	secondLookAnswered            map[any]uint64
 	outsideDiskMisses             map[[32]byte]struct{}
@@ -1553,6 +1732,108 @@ type genericDynamicEchoState struct {
 	ruleAMetaCache      map[sharedRuleAPoolMetaKey]*outsideRuleAPoolMetaCache
 	ruleAMetaOrder      []sharedRuleAPoolMetaKey
 	ruleAMetaInFlight   map[sharedRuleAPoolMetaKey]*sharedRuleAPoolMetaCall
+	markedReadMu        sync.Mutex
+	markedReadCache     map[sharedRuleAPoolMetaKey]*sharedMarkedReadPool
+	markedReadOrder     []sharedRuleAPoolMetaKey
+	markedReadInFlight  map[sharedRuleAPoolMetaKey]*sharedMarkedReadCall
+	poolNameMu          sync.Mutex
+	poolNameCache       map[sharedRuleAPoolMetaKey]map[string]int
+	poolNameOrder       []sharedRuleAPoolMetaKey
+	notOwnedMu          sync.Mutex
+	notOwnedCache       map[notOwnedPerTestIndexKey]*notOwnedPerTestIndex
+	notOwnedOrder       []notOwnedPerTestIndexKey
+	notOwnedInFlight    map[notOwnedPerTestIndexKey]*notOwnedPerTestCall
+
+	ephemeralPrepMu      sync.Mutex
+	ephemeralPreps       map[*models.Mock]*outsideWriteEphemeralSlot
+	truncatedWriteShapes map[string]struct{}
+	truncatedWriteEpoch  uint64
+}
+
+type outsideWriteEphemeralSlot struct {
+	mock          *models.Mock
+	prep          *preparedGenericPayload
+	refs          int
+	bareAssigned  atomic.Bool
+	activeWaiters atomic.Int32
+}
+
+func (s *genericDynamicEchoState) putEphemeralPrep(m *models.Mock, prep *preparedGenericPayload) *outsideWriteEphemeralSlot {
+	if s == nil || m == nil {
+		return &outsideWriteEphemeralSlot{mock: m, prep: prep, refs: 1}
+	}
+	s.ephemeralPrepMu.Lock()
+	if s.ephemeralPreps == nil {
+		s.ephemeralPreps = make(map[*models.Mock]*outsideWriteEphemeralSlot, 4)
+	}
+	slot := s.ephemeralPreps[m]
+	if slot == nil {
+		slot = &outsideWriteEphemeralSlot{mock: m, prep: prep, refs: 1}
+		s.ephemeralPreps[m] = slot
+	} else {
+		slot.refs++
+		if slot.prep == nil && prep != nil {
+			slot.prep = prep
+		}
+	}
+	s.ephemeralPrepMu.Unlock()
+	return slot
+}
+
+func (s *genericDynamicEchoState) clearEphemeralPrep(slot *outsideWriteEphemeralSlot) {
+	if s == nil || slot == nil || slot.mock == nil {
+		return
+	}
+	s.ephemeralPrepMu.Lock()
+	if cur := s.ephemeralPreps[slot.mock]; cur == slot {
+		cur.refs--
+		if cur.refs <= 0 {
+			delete(s.ephemeralPreps, slot.mock)
+		}
+	}
+	s.ephemeralPrepMu.Unlock()
+}
+
+func (s *genericDynamicEchoState) getEphemeralPrep(m *models.Mock) *outsideWriteEphemeralSlot {
+	if s == nil || m == nil {
+		return nil
+	}
+	s.ephemeralPrepMu.Lock()
+	slot := s.ephemeralPreps[m]
+	s.ephemeralPrepMu.Unlock()
+	return slot
+}
+
+func (s *genericDynamicEchoState) isTruncatedWriteShape(epoch uint64, shape string) bool {
+	if s == nil || shape == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.truncatedWriteEpoch != epoch || s.truncatedWriteShapes == nil {
+		return false
+	}
+	_, ok := s.truncatedWriteShapes[shape]
+	return ok
+}
+
+func (s *genericDynamicEchoState) markTruncatedWriteShape(epoch uint64, shape string) {
+	if s == nil || shape == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.truncatedWriteEpoch != epoch {
+		s.truncatedWriteEpoch = epoch
+		s.truncatedWriteShapes = nil
+	}
+	if s.truncatedWriteShapes == nil {
+		s.truncatedWriteShapes = make(map[string]struct{}, 4)
+	}
+	if len(s.truncatedWriteShapes) >= 64 {
+		return
+	}
+	s.truncatedWriteShapes[shape] = struct{}{}
 }
 
 func (s *genericDynamicEchoState) bgLeafHint(bg []*models.Mock, baseOffset int, echoEpoch uint64, scopeKey genericDynamicScopeKey, hasScope bool) *genericLeafIndexHint {
@@ -2039,37 +2320,41 @@ type genericRootUnwrapper interface {
 }
 
 func unwrapGenericRootDB(db integrations.MockMemDb) integrations.MockMemDb {
-	cur := db
-	for i := 0; i < 8 && cur != nil; i++ {
-		u, ok := cur.(genericRootUnwrapper)
-		if !ok {
-			break
-		}
-		next := u.RootMockMemDb()
-		if next == nil || next == cur {
-			break
-		}
-		cur = next
+	return unwrapGenericCacheView(db)
+}
+
+func genericKeepDB(db integrations.MockMemDb) integrations.MockMemDb {
+	if view := unwrapGenericCacheView(db); view != nil {
+		return view
 	}
-	return cur
+	return db
 }
 
 func genericDynamicSetEpoch(db integrations.MockMemDb) (uint64, bool, bool) {
-	if gen, ok := integrations.RecordedSetGenOf(db); ok && gen != 0 {
-		return gen, false, true
-	}
-	if ep, ok := integrations.StagingEpochOf(db); ok && ep != 0 {
-		return ep, false, true
-	}
-	if call := integrations.MarkCallRound(db); call.Read() {
-		if ep := call.Epoch(); ep != 0 {
+	check := func(d integrations.MockMemDb) (uint64, bool, bool) {
+		if gen, ok := integrations.RecordedSetGenOf(d); ok && gen != 0 {
+			return gen, false, true
+		}
+		if ep, ok := integrations.StagingEpochOf(d); ok && ep != 0 {
 			return ep, false, true
 		}
-	}
-	if integrations.ExactServing(db) {
-		if gen, ok := integrations.StagingGenerationOf(db, models.GENERIC); ok && gen != 0 && integrations.KeptGeneration(gen) {
-			return gen, true, true
+		if call := integrations.MarkCallRound(d); call.Read() {
+			if ep := call.Epoch(); ep != 0 {
+				return ep, false, true
+			}
 		}
+		if integrations.ExactServing(d) {
+			if gen, ok := integrations.StagingGenerationOf(d, models.GENERIC); ok && gen != 0 && integrations.KeptGeneration(gen) {
+				return gen, true, true
+			}
+		}
+		return 0, false, false
+	}
+	if ep, fromGen, ok := check(db); ok {
+		return ep, fromGen, true
+	}
+	if base, unwrapped := unwrapGenericBaseDBWithFlag(db); unwrapped && base != nil {
+		return check(base)
 	}
 	return 0, false, false
 }
@@ -2084,7 +2369,19 @@ func genericDynamicScopeKeyOf(db integrations.MockMemDb) (genericDynamicScopeKey
 			stagingEp = call.Epoch()
 		}
 	}
+	if stagingEp == 0 {
+		if base, unwrapped := unwrapGenericBaseDBWithFlag(db); unwrapped && base != nil {
+			if ep, ok := integrations.StagingEpochOf(base); ok && ep != 0 {
+				stagingEp = ep
+			}
+		}
+	}
 	scope := integrations.DynamicScopeKeyOf(db)
+	if scope == "" {
+		if rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC); hasRev && rev != 0 && !integrations.KeptGeneration(rev) {
+			scope = "view:" + strconv.FormatUint(rev, 10)
+		}
+	}
 	return genericDynamicScopeKey{scope: scope, stagingEpoch: stagingEp}, true
 }
 
@@ -2118,9 +2415,21 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDMu.Lock()
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
+			s.tdsSetUUIDGen = 0
+			s.tdsSetUUIDHasGen = false
+			s.tdsSetUUIDMu.Unlock()
+			s.tdsWriteUUIDMu.Lock()
+			s.tdsWriteUUIDIdx = nil
+			s.tdsWriteUUIDScanned = false
+			s.tdsWriteUUIDGen = 0
+			s.tdsWriteUUIDHasGen = false
+			s.tdsWriteUUIDMu.Unlock()
 		}
+		s.pollBucketLast = nil
+		s.pollBucketDiff = nil
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
@@ -2132,6 +2441,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
+		s.provenWeekdayShapes = nil
+		s.recordedWeekdayShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		if !hasGen || curGen != s.epoch {
@@ -2182,9 +2493,21 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedSelectHandles = nil
 			s.tdsPreparedSelectExecDigests = nil
 			s.tdsPreparedHandleCols = nil
+			s.tdsSetUUIDMu.Lock()
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
+			s.tdsSetUUIDGen = 0
+			s.tdsSetUUIDHasGen = false
+			s.tdsSetUUIDMu.Unlock()
+			s.tdsWriteUUIDMu.Lock()
+			s.tdsWriteUUIDIdx = nil
+			s.tdsWriteUUIDScanned = false
+			s.tdsWriteUUIDGen = 0
+			s.tdsWriteUUIDHasGen = false
+			s.tdsWriteUUIDMu.Unlock()
 		}
+		s.pollBucketLast = nil
+		s.pollBucketDiff = nil
 		s.setNoticed = false
 		s.setUnclearNoticed = false
 		s.setIncompleteNoticed = false
@@ -2196,6 +2519,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.wholeConsumedOwn = nil
 		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
+		s.provenWeekdayShapes = nil
+		s.recordedWeekdayShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		s.secondLookSeq = 0
@@ -2221,6 +2546,18 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.ruleAMetaCache = nil
 		s.ruleAMetaOrder = nil
 		s.ruleAMetaMu.Unlock()
+		s.markedReadMu.Lock()
+		s.markedReadCache = nil
+		s.markedReadOrder = nil
+		s.markedReadMu.Unlock()
+		s.poolNameMu.Lock()
+		s.poolNameCache = nil
+		s.poolNameOrder = nil
+		s.poolNameMu.Unlock()
+		s.notOwnedMu.Lock()
+		s.notOwnedCache = nil
+		s.notOwnedOrder = nil
+		s.notOwnedMu.Unlock()
 		return true
 	}
 	return false
@@ -2251,7 +2588,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		return nil, 0, genericDynamicScopeKey{}, false
 	}
 	scopeKey, hasScope := genericDynamicScopeKeyOf(db)
-	kept, ok := integrations.Keep(db, genericDynamicEchoSlot{}, func() any {
+	kept, ok := integrations.Keep(genericKeepDB(db), genericDynamicEchoSlot{}, func() any {
 		return &genericDynamicEchoState{}
 	})
 	if !ok {
@@ -2294,8 +2631,18 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.tdsPreparedSelectHandles = nil
 			st.tdsPreparedSelectExecDigests = nil
 			st.tdsPreparedHandleCols = nil
+			st.tdsSetUUIDMu.Lock()
 			st.tdsSetUUIDOwners = nil
 			st.tdsSetUUIDScanned = false
+			st.tdsSetUUIDGen = 0
+			st.tdsSetUUIDHasGen = false
+			st.tdsSetUUIDMu.Unlock()
+			st.tdsWriteUUIDMu.Lock()
+			st.tdsWriteUUIDIdx = nil
+			st.tdsWriteUUIDScanned = false
+			st.tdsWriteUUIDGen = 0
+			st.tdsWriteUUIDHasGen = false
+			st.tdsWriteUUIDMu.Unlock()
 		}
 		st.setNoticed = false
 		st.setUnclearNoticed = false
@@ -2308,6 +2655,8 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.wholeConsumedOwn = nil
 		st.claimedOutsideWrites = nil
 		st.receiptOnlyShapes = nil
+		st.provenWeekdayShapes = nil
+		st.recordedWeekdayShapes = nil
 		st.servedNonFittingOutsideWrites = nil
 		st.outsideWriteNoticed = nil
 		st.secondLookSeq = 0
@@ -2333,6 +2682,18 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.ruleAMetaCache = nil
 		st.ruleAMetaOrder = nil
 		st.ruleAMetaMu.Unlock()
+		st.markedReadMu.Lock()
+		st.markedReadCache = nil
+		st.markedReadOrder = nil
+		st.markedReadMu.Unlock()
+		st.poolNameMu.Lock()
+		st.poolNameCache = nil
+		st.poolNameOrder = nil
+		st.poolNameMu.Unlock()
+		st.notOwnedMu.Lock()
+		st.notOwnedCache = nil
+		st.notOwnedOrder = nil
+		st.notOwnedMu.Unlock()
 		needArm = true
 	}
 	if hasScope {
@@ -2428,6 +2789,27 @@ func (s *genericDynamicEchoState) hasBoundLiveSlot(scopeKey genericDynamicScopeK
 		}
 	}
 	s.mu.Unlock()
+	return false
+}
+
+func (s *genericDynamicEchoState) hasBoundLiveVal(scopeKey genericDynamicScopeKey, hasScope bool, val string) bool {
+	if s == nil || !hasScope || val == "" || !s.hasAnyBindings.Load() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sc := s.scopes[scopeKey]
+	if sc == nil || len(sc.revBound) == 0 {
+		return false
+	}
+	if _, ok := sc.revBound[val]; ok {
+		return true
+	}
+	if norm := strings.ToLower(strings.TrimSpace(val)); norm != val {
+		if _, ok := sc.revBound[norm]; ok {
+			return true
+		}
+	}
 	return false
 }
 
@@ -4424,6 +4806,82 @@ func markPagedBgLent(db integrations.MockMemDb, m *models.Mock) {
 	}
 }
 
+type genericBgReadReqServedKey struct {
+	reqHash uint64
+	tdsSum  [32]byte
+	hasTDS  bool
+}
+
+func genericBgLiteralReadKey(reqHash uint64) genericBgReadReqServedKey {
+	return genericBgReadReqServedKey{reqHash: reqHash}
+}
+
+func genericBgNormalizedReadKey(reqBuff [][]byte, reqHash uint64) genericBgReadReqServedKey {
+	if total := totalBytes(reqBuff); total > 0 && total <= 64*1024 {
+		raw := joinChunksBounded(reqBuff, total)
+		if tdsNorm, ok := normalizeTDSForColdCache(raw); ok && len(tdsNorm) > 0 {
+			return genericBgReadReqServedKey{
+				tdsSum: sha256.Sum256(tdsNorm),
+				hasTDS: true,
+			}
+		}
+	}
+	return genericBgReadReqServedKey{reqHash: reqHash}
+}
+
+func wasBgMockOrReadKeyServed(db integrations.MockMemDb, m *models.Mock, readKey genericBgReadReqServedKey) bool {
+	if db == nil || m == nil {
+		return false
+	}
+	st, epoch, scopeKey, ok := getGenericDynamicEcho(db)
+	if !ok || st == nil || !st.hasServedBg.Load() {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if epoch != 0 && st.epoch != epoch {
+		return false
+	}
+	sc := st.scopes[scopeKey]
+	if sc == nil || len(sc.servedBgOnce) == 0 {
+		return false
+	}
+	if _, seen := sc.servedBgOnce[genericRefusedKey(m)]; seen {
+		return true
+	}
+	if readKey.hasTDS || readKey.reqHash != 0 {
+		_, seen := sc.servedBgOnce[readKey]
+		return seen
+	}
+	return false
+}
+
+func noteBgReadKeyServed(db integrations.MockMemDb, readKey genericBgReadReqServedKey) {
+	if db == nil || (!readKey.hasTDS && readKey.reqHash == 0) {
+		return
+	}
+	st, epoch, scopeKey, ok := getGenericDynamicEcho(db)
+	if !ok || st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if epoch != 0 && st.epoch != epoch {
+		return
+	}
+	sc := st.ensureScopeLocked(scopeKey)
+	if sc.servedBgOnce == nil {
+		sc.servedBgOnce = make(map[any]struct{})
+	}
+	if _, seen := sc.servedBgOnce[readKey]; seen {
+		return
+	}
+	if len(sc.servedBgOnce) < 4096 {
+		sc.servedBgOnce[readKey] = struct{}{}
+		st.hasServedBg.Store(true)
+	}
+}
+
 func wasBgMockServed(db integrations.MockMemDb, m *models.Mock) bool {
 	if db == nil || m == nil {
 		return false
@@ -4600,10 +5058,14 @@ func findNormalizedAnsweredOwnReadAfter(db integrations.MockMemDb, reqBuff [][]b
 }
 
 func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
+	return findAnsweredOwnDynamicReadMode(ctx, db, reqBuff, baseOpts, logger, allowUnclear, false)
+}
+
+func findAnsweredOwnDynamicReadMode(ctx context.Context, db integrations.MockMemDb, reqBuff [][]byte, baseOpts dynamicval.Options, logger *zap.Logger, allowUnclear bool, allowUnboundRepeat bool) (*models.Mock, genericDynamicMatchOutcome, bool) {
 	if db == nil || len(reqBuff) == 0 || integrations.OutsideTestView(db) || baseOpts.MockReplay || integrations.MockReplaySession(db) {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
-	st, _, scopeKey, hasScope := getGenericDynamicEcho(db)
+	st, echoEpoch, scopeKey, hasScope := getGenericDynamicEcho(db)
 	if st == nil || !hasScope {
 		return nil, genericDynamicMatchOutcome{}, false
 	}
@@ -4693,6 +5155,17 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 				out = origOut
 			}
 		}
+		if out.index == -1 && allowUnboundRepeat {
+			// When every own recording of the open test was already consumed
+			// and echo-bound to earlier fresh UUIDs, repeat the earliest own
+			// recording whose differences from the live call are strictly
+			// app-made (fresh UUID / same-clock-distance date), never known
+			// recorded outside IDs or unclear mismatches (which fall through
+			// to bgUnf).
+			if idx, repeatOut, okRepeat := findRepeatAnsweredOwnAppMinted(ctx, orig, reqBuff, db, st, echoEpoch, scopeKey, baseOpts); okRepeat {
+				return orig[idx], repeatOut, true
+			}
+		}
 		if out.index == -1 {
 			return nil, genericDynamicMatchOutcome{}, false
 		}
@@ -4705,6 +5178,101 @@ func findAnsweredOwnDynamicRead(ctx context.Context, db integrations.MockMemDb, 
 		return tryOnce()
 	}
 	return nil, genericDynamicMatchOutcome{}, false
+}
+
+func findRepeatAnsweredOwnAppMinted(
+	ctx context.Context,
+	orig []*models.Mock,
+	reqBuff [][]byte,
+	db integrations.MockMemDb,
+	st *genericDynamicEchoState,
+	echoEpoch uint64,
+	scopeKey genericDynamicScopeKey,
+	baseOpts dynamicval.Options,
+) (int, genericDynamicMatchOutcome, bool) {
+	if st == nil || len(orig) == 0 || len(reqBuff) == 0 {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	total := totalBytes(reqBuff)
+	if total <= 0 || total > maxGenericDynamicValBytes {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	liveBytes := joinChunksBounded(reqBuff, total)
+	livePrep := getOrPrepareLivePayload(ctx, liveBytes)
+	if livePrep == nil {
+		return -1, genericDynamicMatchOutcome{}, false
+	}
+	totalWork := 0
+	// orig is newest-first; walk backwards so the earliest own recording
+	// repeats first (matching 3.13.23 order).
+	for i := len(orig) - 1; i >= 0; i-- {
+		m := orig[i]
+		if m == nil || len(m.Noise) > 0 {
+			continue
+		}
+		recPrep := st.getOrPrepareCandidate(m, echoEpoch)
+		if recPrep == nil {
+			continue
+		}
+		opts := baseOpts
+		opts.RecordedAt = m.Spec.ReqTimestampMock
+		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
+		var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
+		if len(livePrep.raw) >= 8 && (livePrep.raw[0] == 0x01 || livePrep.raw[0] == 0x03) {
+			candMock := m
+			tdsReadAllow = func(recVal, liveVal string, isGUID bool) bool {
+				if recVal == "" || liveVal == "" {
+					return false
+				}
+				if !opts.IndexIncomplete && opts.IsKnownValue != nil {
+					if recNeedles := buildTDSUUIDNeedles(recVal, isGUID); recNeedles != nil {
+						for _, ks := range recNeedles.knownStrings {
+							if opts.IsKnownValue(ks) {
+								return false
+							}
+						}
+					}
+				}
+				liveNeedles := buildTDSUUIDNeedles(liveVal, isGUID)
+				if liveNeedles != nil {
+					if opts.IsKnownRecordedValue != nil {
+						for _, ks := range liveNeedles.knownStrings {
+							if opts.IsKnownRecordedValue(ks) {
+								return false
+							}
+						}
+					}
+					if tdsSetUUIDBelongsToOtherMock(db, st, echoEpoch, candMock.Name, liveNeedles) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		res := matchGenericDynamicPreparedWithLookups(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, tdsReadAllow, &totalWork)
+		if res.aborted {
+			return -1, genericDynamicMatchOutcome{}, false
+		}
+		if !res.matched {
+			continue
+		}
+		if res.anyUnclear && !res.softDateUnclear {
+			continue
+		}
+		baseOpts.ClockZonePin.CommitFrom(opts.ClockZonePin)
+		return i, genericDynamicMatchOutcome{
+			index:           i,
+			bindings:        res.bindings,
+			echoEpoch:       echoEpoch,
+			scopeKey:        scopeKey,
+			hasScope:        true,
+			unclear:         res.softDateUnclear,
+			softDateUnclear: res.softDateUnclear,
+			exactLiteral:    res.exactLiteral,
+			hasSameDistDate: res.sameDistDateCount > 0,
+		}, true
+	}
+	return -1, genericDynamicMatchOutcome{}, false
 }
 
 func recordGenericDynamicBindings(db integrations.MockMemDb, out genericDynamicMatchOutcome) {
@@ -5739,6 +6307,9 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		}
 
 		if hasRedactedNoise {
+			if genericMarkedRowBlockedByRecordedElsewhere(ctx, db, mock, reqBuffs, liveRawForID, baseOpts) {
+				return false, false
+			}
 			nc := mockNC
 			wholeBinMasked = hasWholeMaskedBinaryPiece(mock.Spec.GenericRequests, nc)
 			// When joining the recorded pieces yields valid JSON on both sides,
@@ -5916,10 +6487,9 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 			genericReadMockEchoesUnclearRecToken(mock, res.unclearRecTokens) {
 			return false, false
 		}
-		if !liveIsHandshake && isWriteReq() && !res.exactLiteral && !markedOnly &&
+		if !liveIsHandshake && isGenericOutsideWriteRequest(db, reqBuffs) && !res.exactLiteral && !markedOnly &&
 			(integrations.InBackground(db, mock.Name) || genericOutsideMockBelongsToNoTest(db, mock)) {
-			enforceAdmit := !isTDSOutsideWritePacket(liveRawForID) &&
-				!isGenericOutsideBrokerProtocolWrite(liveRawForID) &&
+			enforceAdmit := !isGenericOutsideBrokerProtocolWrite(liveRawForID) &&
 				!isGenericOutsideHandshakeOrLogin(liveRawForID)
 			if genericOutsideWriteRefusesCandidate(enforceAdmit, false, genericMockIsBareReceipt(mock), mock, res) {
 				return false, false
@@ -7186,6 +7756,7 @@ type dynamicMatchSession struct {
 	framedTextDiff            bool
 	budget                    *int
 	embeddedJSONDepth         int
+	inJSONArray               bool
 	noiseChecker              *util.NoiseChecker
 	strictWriteCommand        bool
 	tdsReadCommand            bool
@@ -7193,6 +7764,10 @@ type dynamicMatchSession struct {
 	tdsEcho                   *genericDynamicEchoState
 	tdsAllowUnboundReadID     func(recVal, liveVal string, isGUID bool) bool
 	writeRandomCodeLookup     func(fieldName, liveVal string, opts dynamicval.Options) bool
+	tableContext              string
+	recCallDate               time.Time
+	liveCallDate              time.Time
+	hasCallDate               bool
 }
 
 func normalizeGenericClockOpts(opts dynamicval.Options) dynamicval.Options {
@@ -7335,6 +7910,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
 		embeddedJSONDepth:         s.embeddedJSONDepth,
+		inJSONArray:               s.inJSONArray,
 		noiseChecker:              s.noiseChecker,
 		strictWriteCommand:        s.strictWriteCommand,
 		tdsReadCommand:            s.tdsReadCommand,
@@ -7342,7 +7918,43 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		tdsEcho:                   s.tdsEcho,
 		tdsAllowUnboundReadID:     s.tdsAllowUnboundReadID,
 		writeRandomCodeLookup:     s.writeRandomCodeLookup,
+		tableContext:              s.tableContext,
+		recCallDate:               s.recCallDate,
+		liveCallDate:              s.liveCallDate,
+		hasCallDate:               s.hasCallDate,
 	}
+}
+
+// extractGenericWriteTableContext extracts a leading table/collection token
+// from a plain-text write command (e.g. "shedlock" from
+// "WRITE shedlock job1 lock_until=... locked_at=... locked_by=...") so
+// bare-receipt admission receives table-qualified column names.
+func extractGenericWriteTableContext(raw []byte) string {
+	line := strings.TrimSpace(string(raw))
+	if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		line = strings.TrimSpace(line[:nl])
+	}
+	f := strings.Fields(line)
+	if len(f) < 3 {
+		return ""
+	}
+	switch strings.ToUpper(f[0]) {
+	case "WRITE", "UPDATE", "INSERT", "PUT", "UPSERT", "RENEW", "LOCK", "SET", "ACQUIRE":
+	default:
+		return ""
+	}
+	idx := 1
+	if strings.EqualFold(f[0], "INSERT") && strings.EqualFold(f[1], "INTO") {
+		if len(f) < 4 {
+			return ""
+		}
+		idx = 2
+	}
+	tbl := strings.Trim(f[idx], "\"'`[]")
+	if tbl == "" || len(tbl) > 64 || strings.ContainsAny(tbl, "=(),; ") {
+		return ""
+	}
+	return strings.ToLower(tbl)
 }
 
 func (s *dynamicMatchSession) adopt(other *dynamicMatchSession) {
@@ -8122,9 +8734,34 @@ func (s *dynamicMatchSession) bareReceiptScalarAdmitted(fieldName, recVal, liveV
 	if recVal != "" && liveVal != "" && s.checkExistingBinding(recVal, liveVal) == bindingMatched {
 		return true
 	}
+	// Unwrap matching symmetric outer SQL syntax punctuation (e.g. ('<uuid>'),
+	// N'<val>') without stripping prefixes like "req-" or "order-".
+	for len(recVal) >= 2 && len(liveVal) >= 2 {
+		r0, r1 := recVal[0], recVal[len(recVal)-1]
+		l0, l1 := liveVal[0], liveVal[len(liveVal)-1]
+		if len(recVal) >= 3 && len(liveVal) >= 3 &&
+			(r0 == 'N' || r0 == 'n') && recVal[1] == '\'' && r1 == '\'' &&
+			(l0 == 'N' || l0 == 'n') && liveVal[1] == '\'' && l1 == '\'' {
+			recVal = recVal[2 : len(recVal)-1]
+			liveVal = liveVal[2 : len(liveVal)-1]
+			continue
+		}
+		if (r0 == '(' && r1 == ')' && l0 == '(' && l1 == ')') ||
+			(r0 == '\'' && r1 == '\'' && l0 == '\'' && l1 == '\'') ||
+			(r0 == '"' && r1 == '"' && l0 == '"' && l1 == '"') {
+			recVal = recVal[1 : len(recVal)-1]
+			liveVal = liveVal[1 : len(liveVal)-1]
+			continue
+		}
+		break
+	}
 	opts := s.opts
-	opts.FieldName = fieldName
-	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, recVal, liveVal, opts)
+	qualField := fieldName
+	if s.tableContext != "" && qualField != "" && !strings.ContainsAny(qualField, "./:") {
+		qualField = s.tableContext + "." + qualField
+	}
+	opts.FieldName = qualField
+	return dynamicval.AdmitBareReceiptWriteDiffWithOptions(qualField, recVal, liveVal, opts)
 }
 
 func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveVal string) bool {
@@ -8137,6 +8774,15 @@ func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveV
 
 func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal string) genericMatchVerdict {
 	if recVal == liveVal {
+		if !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
+			recFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.recCallDate, time.UTC)) ||
+				(!s.opts.RecordedAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.opts.RecordedAt, s.opts.AppZone))
+			liveFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveVal, s.liveCallDate, time.UTC)) ||
+				(!s.opts.Now.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, liveVal, s.opts.Now, s.opts.AppZone))
+			if recFitted && !liveFitted {
+				return refuseGeneric(reasonDynamicVal, fieldName)
+			}
+		}
 		s.noteEqualLeaf(fieldName, liveVal)
 		return sameVerdict()
 	}
@@ -8175,6 +8821,13 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 				s.echoAppMadeCount++
 			}
 			return s.markUnclear(fieldName, "echo_conflict")
+		}
+	}
+	if !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
+		fits := (s.hasCallDate && tdsWeekdayPairFitsDates(recVal, s.recCallDate, liveVal, s.liveCallDate, time.UTC)) ||
+			tdsWeekdayPairFitsDates(recVal, s.opts.RecordedAt, liveVal, s.opts.Now, s.opts.AppZone)
+		if !fits {
+			return refuseGeneric(reasonDynamicVal, fieldName)
 		}
 	}
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldName, recVal, liveVal, s.opts)
@@ -8320,6 +8973,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 					s.dynCount++
 					return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
 				}
+				if s.tableContext != "" && !s.tdsReadCommand && s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+					s.dynCount++
+					s.noteUnclearRecToken(recVal, liveVal)
+					return s.markUnclearLeaf(fieldName, "bare_receipt_admitted", liveVal)
+				}
 				v := refuseGeneric(reasonDynamicVal, fieldName)
 				v.fromUnclearWrite = true
 				return v
@@ -8357,6 +9015,11 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 		if s.strictWriteCommand && s.writeRandomCodeLookup != nil && s.writeRandomCodeLookup(fieldName, liveVal, s.opts) {
 			s.dynCount++
 			return s.markUnclearLeaf(fieldName, "random_code_column", liveVal)
+		}
+		if s.tableContext != "" && !s.tdsReadCommand && s.bareReceiptScalarAdmitted(fieldName, recVal, liveVal) {
+			s.dynCount++
+			s.noteUnclearRecToken(recVal, liveVal)
+			return s.markUnclearLeaf(fieldName, "bare_receipt_admitted", liveVal)
 		}
 		return refuseGeneric(reasonDynamicVal, fieldName)
 	}
@@ -8510,6 +9173,8 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 		sess.allowUnorderedArrays = allowUnorderedArrays
 		sess.noiseChecker = noiseChecker
 		sess.provenWrite = isGenericProvenWriteRaw(recPrep.raw, len(recPrep.raw)) && isGenericProvenWriteRaw(livePrep.raw, len(livePrep.raw))
+		sess.tableContext = extractGenericWriteTableContext(livePrep.raw)
+		sess.recCallDate, sess.liveCallDate, sess.hasCallDate = extractPlainTextCalendarDates(strings.Fields(string(recPrep.raw)), strings.Fields(string(livePrep.raw)))
 		defer func() {
 			if totalWork != nil && sess.budget != nil {
 				*totalWork += *sess.budget + 1
@@ -8609,6 +9274,13 @@ func matchGenericDynamicPreparedWithLookups(ctx context.Context, recPrep, livePr
 	}
 	if handled, v := matchSTOMPConnectPayloads(binSess, recPrep.raw, livePrep.raw); handled {
 		return makeDynamicMatchResult(binSess, v, false)
+	}
+	if ti := livePrep.getTDS(); ti != nil {
+		if ti.batchSQLOK && ti.batchSQL != "" {
+			binSess.tableContext = extractGenericWriteTableContext([]byte(ti.batchSQL))
+		} else if ti.rpcOK && ti.stmtIdx >= 0 && ti.stmtIdx < len(ti.rpc.params) {
+			binSess.tableContext = extractGenericWriteTableContext([]byte(ti.rpc.params[ti.stmtIdx].val))
+		}
 	}
 	if handled, v := matchTDSPacketsWithPrep(binSess, recPrep, livePrep); handled {
 		return makeDynamicMatchResult(binSess, v, false)
@@ -13292,6 +13964,9 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			return sameVerdict()
 		}
 		elemField := singularArrayFieldName(fieldName)
+		prevInArray := sess.inJSONArray
+		sess.inJSONArray = true
+		defer func() { sess.inJSONArray = prevInArray }()
 		if len(rv) == 1 {
 			return matchJSONNodes(sess, elemField, rv[0], lv[0], depth+1)
 		}
@@ -15416,6 +16091,11 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 					sess.dynCount++
 					return sess.markUnclearLeaf(fieldName, "random_code_column", wholeLive)
 				}
+				if sess.tableContext != "" && !sess.tdsReadCommand && sess.bareReceiptScalarAdmitted(fieldName, wholeRec, wholeLive) {
+					sess.dynCount++
+					sess.noteUnclearRecToken(wholeRec, wholeLive)
+					return sess.markUnclearLeaf(fieldName, "bare_receipt_admitted", wholeLive)
+				}
 				return cutV
 			}
 		}
@@ -15440,6 +16120,11 @@ func guardCutPieceVerdict(sess *dynamicMatchSession, fieldName, wholeRec, wholeL
 				sess.unclearReason = "cross_zone_clock"
 			}
 			return appMadeVerdict()
+		}
+		if sess.tableContext != "" && !sess.tdsReadCommand && sess.bareReceiptScalarAdmitted(fieldName, wholeRec, wholeLive) {
+			sess.dynCount++
+			sess.noteUnclearRecToken(wholeRec, wholeLive)
+			return sess.markUnclearLeaf(fieldName, "bare_receipt_admitted", wholeLive)
 		}
 		return cutV
 	}

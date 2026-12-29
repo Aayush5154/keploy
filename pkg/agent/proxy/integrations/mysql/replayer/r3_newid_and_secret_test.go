@@ -1328,7 +1328,7 @@ func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.
 	})
 }
 
-// TestMySQL_R36_SplitJobBetweenPauseAndTest verifies cc1 R35 B1: when a
+// TestMySQL_R36_SplitJobBetweenPauseAndTest verifies R35 B1: when a
 // background job starts in a pause and finishes inside a test (or starts
 // inside a test and finishes in a pause), the pause's local singleton ID has a
 // second occurrence in the whole set (tests included) and must NOT cause a new
@@ -1599,7 +1599,7 @@ func TestMySQL_R36_DamagedPruneLostPrepareMustMiss(t *testing.T) {
 	}
 }
 
-// TestMySQL_R36_CollidingUnnamedExecDisqualifiesEqualAnswer verifies cc1 R35
+// TestMySQL_R36_CollidingUnnamedExecDisqualifiesEqualAnswer verifies R35
 // Later 1: if a set holds two clean equal-answer legacy unnamed EXECUTEs plus
 // one unnamed EXECUTE whose (connID, stmtID) collided with another PREPARE and
 // carries a differing answer, Case e must fail closed instead of skipping the

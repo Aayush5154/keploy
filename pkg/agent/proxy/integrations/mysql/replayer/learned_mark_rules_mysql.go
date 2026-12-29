@@ -797,11 +797,14 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 	}
 	var fallbackMocks []*models.Mock
 	if _, hasGen := integrations.RecordedSetGenOf(rootDb); !hasGen {
-		if f, err := rootDb.GetFilteredMocks(); err == nil {
+		if f, err := rootDb.GetPerTestMocksInWindow(); err == nil {
 			fallbackMocks = append(fallbackMocks, f...)
 		}
-		if u, err := rootDb.GetUnFilteredMocks(); err == nil {
-			fallbackMocks = append(fallbackMocks, u...)
+		if st, err := rootDb.GetStartupMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, st...)
+		}
+		if ss, err := rootDb.GetSessionScopedMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, ss...)
 		}
 	}
 	rule5 := integrations.NewLearnedMarkRule5Lookup(

@@ -1833,7 +1833,7 @@ func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.R
 	if resp == nil {
 		return nil
 	}
-	if !mysqlRespIsPlainOKNoData(resp) {
+	if !mysqlRespIsBareOKReceipt(resp) {
 		if prevGap, used := state.outsideWriteGapUsed[key]; used && prevGap == gapID {
 			return nil
 		}
@@ -4606,6 +4606,32 @@ func mysqlRespIsPlainOKNoData(resp *mysql.Response) bool {
 	}
 	okp, ok := resp.Message.(*mysql.OKPacket)
 	return ok && okp != nil && okp.LastInsertID == 0
+}
+
+// mysqlRespIsBareOKReceipt reports whether resp is a pure bare-OK write receipt
+// carrying no generated ID, no OK info string, and no response payload.
+func mysqlRespIsBareOKReceipt(resp *mysql.Response) bool {
+	if resp == nil || resp.Payload != "" {
+		return false
+	}
+	okp, ok := resp.Message.(*mysql.OKPacket)
+	return ok && okp != nil && okp.LastInsertID == 0 && okp.Info == ""
+}
+
+// mysqlHasRule2MarkedBareOKSibling reports whether resp is a pure bare-OK write
+// receipt and cands contains a same-shape learned-marked sibling (Rule 2: a
+// spent byte-equal bare receipt confirms instead of stealing the marked sibling
+// or refusing).
+func mysqlHasRule2MarkedBareOKSibling(cands []*models.Mock, resp *mysql.Response) bool {
+	if !mysqlRespIsBareOKReceipt(resp) {
+		return false
+	}
+	for _, cm := range cands {
+		if cm != nil && len(cm.Spec.ReqBodyNoise) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // mysqlHasSameBareOKForRepeat reports whether cands (counting both unspent

@@ -712,7 +712,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 			}
 			if mysqlCommandIsWrite(req, decodeCtx) {
-				if mysqlRespIsPlainOKNoData(entry.resp) && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) {
+				if mysqlHasRule2MarkedBareOKSibling(cands, entry.resp) && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) {
 					return nil, entry.resp, true, false
 				}
 				return nil, nil, true, true

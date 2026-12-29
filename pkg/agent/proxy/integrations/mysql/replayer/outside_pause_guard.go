@@ -1758,7 +1758,7 @@ func decideMySQLOutsidePauseMock(
 					}
 				} else if sameMySQLParamExact(recParams[k], liveParams[k], checkTypes) {
 					nonClockEqualCount++
-				} else if !(rOK && lOK && mysqlOutsideSlotMarkedAllowed(mockDb, m, false, k, rs, ls, userBodyNoise)) {
+				} else if !rOK || !lOK || !mysqlOutsideSlotMarkedAllowed(mockDb, m, false, k, rs, ls, userBodyNoise) {
 					nonClockDiffCount++
 				}
 				if (rOK && lOK && mysqlOutsideSlotMarkedAllowed(mockDb, m, false, k, rs, ls, userBodyNoise)) ||

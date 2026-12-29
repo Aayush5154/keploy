@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -904,5 +906,170 @@ func TestDiskMocks_SmallMySQLResultSetSkipsSpillAndDigest(t *testing.T) {
 	}
 	if largeTextOff < 0 || largeOneRowOff < 0 {
 		t.Fatalf("large MySQL result sets must spill, got respOff text=%d oneRow=%d", largeTextOff, largeOneRowOff)
+	}
+}
+
+// TestDiskMocks_SpilledAnswerOnlyMasked_HasMaskedRequestValuesFalse proves that
+// 3,000 recordings whose large answers are spilled to disk retain their
+// pre-spill HasMaskedRequestValues==false verdict when only the answer is
+// masked, while spilled recordings with a masked request value remain true.
+func TestDiskMocks_SpilledAnswerOnlyMasked_HasMaskedRequestValuesFalse(t *testing.T) {
+	d, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	const total = 3000
+	base := time.Unix(1700000000, 0)
+	pad := strings.Repeat("profile-payload-padding-", 700) // ~16 KiB (> 8 KiB spill min)
+
+	for i := 0; i < total; i++ {
+		ts := base.Add(time.Duration(i) * time.Millisecond)
+		fakeEmail := fmt.Sprintf("zqxk%04d@wmbp.com", i)
+		pat := fmt.Sprintf(`^zqxk%04d@wmbp\.com$`, i)
+		var m *models.Mock
+		switch {
+		case i < 1500:
+			m = &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("spilled-http-ans-%04d", i),
+				Kind:    models.HTTP,
+				Noise:   []string{pat},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						mocknoise.PIIMetadataKey:       "v1:9f86d081884c7d65",
+						mocknoise.PIIFieldsMetadataKey: "email: response.body.email",
+					},
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    fmt.Sprintf("https://api.example/profile?customer_id=%d", 100000+i),
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       fmt.Sprintf(`{"customer_id":%d,"email":"%s","bio":"%s"}`, 100000+i, fakeEmail, pad),
+					},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+		case i < 2500:
+			m = makeLargeMySQLResultSetMock(fmt.Sprintf("spilled-mysql-ans-%04d", i), 220, ts)
+			m.Noise = []string{pat}
+			m.Spec.Metadata = map[string]string{
+				mocknoise.PIIMetadataKey:       "v1:9f86d081884c7d65",
+				mocknoise.PIIFieldsMetadataKey: "email: mysql.email",
+			}
+			m.Spec.MySQLRequests = []mysql.Request{
+				{
+					Message: &mysql.QueryPacket{
+						Query: fmt.Sprintf("SELECT id, email, bio FROM users WHERE customer_id = %d", 100000+i),
+					},
+				},
+			}
+			if rs, ok := m.Spec.MySQLResponses[0].Message.(*mysql.TextResultSet); ok && len(rs.Rows) > 0 {
+				rs.Rows[0].Values[0].Value = fakeEmail
+			}
+		default:
+			m = &models.Mock{
+				Version: models.GetVersion(),
+				Name:    fmt.Sprintf("spilled-grpc-ans-%04d", i),
+				Kind:    models.GRPC_EXPORT,
+				Noise:   []string{pat},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						mocknoise.PIIMetadataKey:       "v1:9f86d081884c7d65",
+						mocknoise.PIIFieldsMetadataKey: "email: grpc.email",
+					},
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders: map[string]string{":path": "/users.Service/GetProfile"},
+						},
+						Body: models.GrpcLengthPrefixedMessage{
+							DecodedData: fmt.Sprintf(`customer_id: %d`, 100000+i),
+						},
+					},
+					GRPCResp: &models.GrpcResp{
+						Body: models.GrpcLengthPrefixedMessage{
+							DecodedData: fmt.Sprintf(`email: "%s" bio: "%s"`, fakeEmail, pad),
+						},
+					},
+					ReqTimestampMock: ts,
+					ResTimestampMock: ts.Add(time.Millisecond),
+				},
+			}
+		}
+		m.DeriveLifetime()
+		if err := d.Add(m); err != nil {
+			t.Fatalf("Add(%s): %v", m.Name, err)
+		}
+	}
+
+	// Control: large spilled answer where the request ALSO carries a masked value.
+	ctrlReqMasked := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    "spilled-http-req-masked",
+		Kind:    models.HTTP,
+		Noise:   []string{`^reqfake@wmbp\.com$`},
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				mocknoise.PIIMetadataKey:       "v1:9f86d081884c7d65",
+				mocknoise.PIIFieldsMetadataKey: "email: request.body.email",
+			},
+			HTTPReq: &models.HTTPReq{
+				Method: "POST",
+				URL:    "https://api.example/profile",
+				Body:   `{"email":"reqfake@wmbp.com"}`,
+			},
+			HTTPResp: &models.HTTPResp{
+				StatusCode: 200,
+				Body:       fmt.Sprintf(`{"ok":true,"bio":"%s"}`, pad),
+			},
+			ReqTimestampMock: base.Add(time.Hour),
+			ResTimestampMock: base.Add(time.Hour + time.Millisecond),
+		},
+	}
+	ctrlReqMasked.DeriveLifetime()
+	if err := d.Add(ctrlReqMasked); err != nil {
+		t.Fatalf("Add(ctrl): %v", err)
+	}
+	d.Finalize()
+
+	seenAns := 0
+	seenCtrl := false
+	for _, kind := range []models.Kind{models.HTTP, models.MySQL, models.GRPC_EXPORT} {
+		err := d.RangeKindRequestsOnly(kind, func(n string, load func() (*models.Mock, error)) bool {
+			m, lerr := load()
+			if lerr != nil {
+				t.Errorf("load(%s): %v", n, lerr)
+				return false
+			}
+			if !m.HasSpilledResponse() {
+				t.Errorf("%s: expected HasSpilledResponse=true", m.Name)
+				return false
+			}
+			if m.Name == "spilled-http-req-masked" {
+				seenCtrl = true
+				if !mocknoise.HasMaskedRequestValues(m) {
+					t.Errorf("%s: request-masked spilled mock returned false, want true", m.Name)
+				}
+				return true
+			}
+			seenAns++
+			if mocknoise.HasMaskedRequestValues(m) {
+				t.Errorf("%s: answer-only spilled mock returned true, want false", m.Name)
+				return false
+			}
+			return true
+		})
+		if err != nil {
+			t.Fatalf("RangeKindRequestsOnly(%s): %v", kind, err)
+		}
+	}
+	if seenAns != total {
+		t.Fatalf("visited %d answer-only spilled mocks, want %d", seenAns, total)
+	}
+	if !seenCtrl {
+		t.Fatal("did not visit request-masked spilled control mock")
 	}
 }

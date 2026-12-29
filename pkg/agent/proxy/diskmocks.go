@@ -17,6 +17,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -266,6 +267,11 @@ type diskEntry struct {
 	// coldExcluded records whether m must never be offered by ColdCacheReadPool
 	// (protocol-phase, undelivered, message delivery, or async recordings).
 	coldExcluded bool
+	// maskedReqState records mocknoise.HasMaskedRequestValues(m) before any
+	// large response payload is elided to disk (0 = unknown, 1 = false, 2 = true),
+	// so readAtRequestsOnly restores it onto decoded mocks without re-scanning
+	// or re-reading spilled answers.
+	maskedReqState uint8
 }
 
 // responseSpillMinBytes: only answers at least this big are kept apart from
@@ -568,11 +574,21 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	// models.ReadThroughKey fails closed on spilled responses.
 	spill := diskSpillCandidate(m)
 
-	// Capture IsMessageDelivery, cold-cache exclusion flags, and response body
-	// digest BEFORE taking d.mu so hashing large bodies (e.g. 88 MB) never
-	// stalls concurrent DiskMocks readers.
+	// Capture IsMessageDelivery, cold-cache exclusion flags, request-mask
+	// verdict (for masked mocks only, leaving unmasked mocks untouched for
+	// exact round-trip parity), and response body digest BEFORE taking d.mu
+	// and BEFORE eliding any spilled response so large bodies are never hashed
+	// under the lock and spilled answer-only masks never lose their verdict.
 	isDelivery := models.IsMessageDelivery(m)
 	coldExcluded := m.IsProtocolPhase() || m.IsUndelivered() || isDelivery || m.IsAsync() || m.TestModeInfo.IsAsyncLane
+	var maskedReqState uint8
+	if mocknoise.HasMaskedValues(m) || (len(m.Spec.Metadata) > 0 && m.Spec.Metadata["keployPIIUnmasked"] != "") {
+		if mocknoise.HasMaskedRequestValues(m) {
+			maskedReqState = 2
+		} else {
+			maskedReqState = 1
+		}
+	}
 	var spillMeta *spilledRespMeta
 	if spill {
 		var meta spilledRespMeta
@@ -649,7 +665,7 @@ func (d *DiskMocks) Add(m *models.Mock) error {
 	}
 	e := diskEntry{reqTsNano: placeNano(m.Spec.ReqTimestampMock), resTsNano: placeNano(m.Spec.ResTimestampMock),
 		placeTsNano: placeNano(models.PlaceOf(m)), off: off, length: n, respOff: respOff, respLen: respLen,
-		respMeta: spillMeta, messageDelivery: isDelivery, coldExcluded: coldExcluded}
+		respMeta: spillMeta, messageDelivery: isDelivery, coldExcluded: coldExcluded, maskedReqState: maskedReqState}
 	recBytes := int64(n)
 	if spill && (m.Kind == models.MySQL || m.Kind == models.GRPC_EXPORT) {
 		// Default readers hydrate spilled MySQL and gRPC answers into Go heap,
@@ -1124,6 +1140,9 @@ func (d *DiskMocks) readAtRequestsOnly(e diskEntry) (*models.Mock, error) {
 	m.SetStoredSize(int64(e.length + e.respLen))
 	if e.messageDelivery {
 		m.MarkMessageDelivery()
+	}
+	if e.maskedReqState != 0 {
+		m.SetCachedMaskedRequestValues(e.maskedReqState == 2)
 	}
 	if e.respOff >= 0 {
 		respOff, respLen := e.respOff, e.respLen

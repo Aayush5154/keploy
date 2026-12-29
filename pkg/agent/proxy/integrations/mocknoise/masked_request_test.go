@@ -4,7 +4,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"regexp"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -1318,6 +1321,518 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 		})
 		if HasMaskedRequestValues(m) {
 			t.Fatal("spilled response whose Noise is accounted for in Authorization header must return false")
+		}
+	})
+}
+
+func TestHasMaskedRequestValues_RealFormatVersions_DBAndKafka(t *testing.T) {
+	resetMaskedReqCacheForTest()
+
+	makeMySQL := func(name string, meta map[string]string, noise []string, reqSQL, respEmail string) *models.Mock {
+		return &models.Mock{
+			Name:  name,
+			Kind:  models.MySQL,
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				MySQLRequests: []mysql.Request{
+					{Message: &mysql.QueryPacket{Query: reqSQL}},
+				},
+				MySQLResponses: []mysql.Response{
+					{
+						Message: &mysql.TextResultSet{
+							Columns: []*mysql.ColumnDefinition41{{Name: "email"}},
+							Rows: []*mysql.TextRow{
+								{Values: []mysql.ColumnEntry{{Type: mysql.FieldTypeString, Name: "email", Value: respEmail}}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	makePG := func(name string, meta map[string]string, noise []string, reqBind, respEmail string) *models.Mock {
+		return &models.Mock{
+			Name:  name,
+			Kind:  models.PostgresV3,
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				PostgresV3: &models.PostgresV3Spec{
+					Type: models.PostgresV3TypeQuery,
+					Query: &models.PostgresV3QuerySpec{
+						SQLNormalized: "SELECT id, email FROM users WHERE filter = $1",
+						BindValues:    models.PostgresV3Cells{models.NewValueCell(reqBind)},
+						Response: &models.PostgresV3Response{
+							Rows: []models.PostgresV3Cells{{models.NewValueCell(int64(42)), models.NewValueCell(respEmail)}},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	makeKafka := func(name string, meta map[string]string, noise []string, reqBody, respBody string) *models.Mock {
+		return &models.Mock{
+			Name:  name,
+			Kind:  models.Kind("Kafka"),
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata: meta,
+				GenericRequests: []models.Payload{
+					{Origin: models.FromClient, Message: []models.OutputBinary{{Type: "String", Data: reqBody}}},
+				},
+				GenericResponses: []models.Payload{
+					{Origin: models.FromServer, Message: []models.OutputBinary{{Type: "String", Data: respBody}}},
+				},
+			},
+		}
+	}
+
+	const (
+		fakeEmail = "zqxk@wmbp.com"
+		emailPat  = `^zqxk@wmbp\.com$`
+		fakePhone = "+1-555-010-9876"
+		phonePat  = `^\+1-555-010-9876$`
+	)
+
+	cases := []struct {
+		name string
+		mock *models.Mock
+		want bool
+	}{
+		// --- v3.13.23 (wrote keployPIIFields without PII Noise patterns): always in doubt -> true ---
+		{
+			name: "v3.13.23 MySQL answer-only PII without Noise returns true (in doubt)",
+			mock: makeMySQL("v31323-mysql-ans",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: mysql.email"},
+				nil,
+				"SELECT id, email FROM users WHERE customer_id = 1500001", fakeEmail),
+			want: true,
+		},
+		{
+			name: "v3.13.23 MySQL request-only PII without Noise returns true",
+			mock: makeMySQL("v31323-mysql-req",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: mysql.email"},
+				nil,
+				"SELECT id FROM users WHERE email = 'zqxk@wmbp.com'", "plain"),
+			want: true,
+		},
+		{
+			name: "v3.13.23 MySQL both PII without Noise returns true",
+			mock: makeMySQL("v31323-mysql-both",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: mysql.email"},
+				nil,
+				"SELECT id, email FROM users WHERE email = 'zqxk@wmbp.com'", fakeEmail),
+			want: true,
+		},
+		{
+			name: "v3.13.23 Kafka answer-only PII without Noise returns true (in doubt)",
+			mock: makeKafka("v31323-kafka-ans",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: kafka.email"},
+				nil,
+				`{"api":"Fetch","customer_id":"1500001"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: true,
+		},
+		{
+			name: "v3.13.23 Kafka request-only PII without Noise returns true",
+			mock: makeKafka("v31323-kafka-req",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: kafka.email"},
+				nil,
+				`{"api":"Produce","email":"zqxk@wmbp.com"}`, `{"status":"ok"}`),
+			want: true,
+		},
+		{
+			name: "v3.13.23 Kafka both PII without Noise returns true",
+			mock: makeKafka("v31323-kafka-both",
+				map[string]string{PIIMetadataKey: "v1:legacy23", PIIFieldsMetadataKey: "email: kafka.email"},
+				nil,
+				`{"api":"Produce","email":"zqxk@wmbp.com"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: true,
+		},
+
+		// --- v3.13.25 (wrote PII Noise patterns, unsided keployPIIFields, NO keployPIINoise) ---
+		{
+			name: "v3.13.25 MySQL answer-only PII with Noise in answer returns false",
+			mock: makeMySQL("v31325-mysql-ans",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: mysql.email"},
+				[]string{emailPat},
+				"SELECT id, email FROM users WHERE customer_id = 1500001", fakeEmail),
+			want: false,
+		},
+		{
+			name: "v3.13.25 MySQL request-only PII with Noise in request returns true",
+			mock: makeMySQL("v31325-mysql-req",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: mysql.email"},
+				[]string{emailPat},
+				"SELECT id FROM users WHERE email = 'zqxk@wmbp.com'", "plain"),
+			want: true,
+		},
+		{
+			name: "v3.13.25 MySQL both request and answer PII returns true",
+			mock: makeMySQL("v31325-mysql-both",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: mysql.email,phone: mysql.phone"},
+				[]string{emailPat, phonePat},
+				"SELECT id, email FROM users WHERE phone = '+1-555-010-9876'", fakeEmail),
+			want: true,
+		},
+		{
+			name: "v3.13.25 Postgres answer-only PII with Noise in answer returns false",
+			mock: makePG("v31325-pg-ans",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: postgresv3.email"},
+				[]string{emailPat},
+				"1500001", fakeEmail),
+			want: false,
+		},
+		{
+			name: "v3.13.25 Kafka answer-only PII with Noise in answer returns false",
+			mock: makeKafka("v31325-kafka-ans",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: email"},
+				[]string{emailPat},
+				`{"api":"Fetch","customer_id":"1500001"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: false,
+		},
+		{
+			name: "v3.13.25 Kafka request-only PII with Noise in request returns true",
+			mock: makeKafka("v31325-kafka-req",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: email"},
+				[]string{emailPat},
+				`{"api":"Produce","email":"zqxk@wmbp.com"}`, `{"status":"ok"}`),
+			want: true,
+		},
+		{
+			name: "v3.13.25 Kafka both request and answer PII returns true",
+			mock: makeKafka("v31325-kafka-both",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: email,phone: phone"},
+				[]string{emailPat, phonePat},
+				`{"api":"Produce","phone":"+1-555-010-9876"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: true,
+		},
+		{
+			name: "v3.13.25 Kafka answer-only PII with unplaced Noise (in neither) returns true",
+			mock: makeKafka("v31325-kafka-neither",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: email"},
+				[]string{emailPat},
+				`{"api":"Fetch","customer_id":"1500001"}`, `{"status":"ok"}`),
+			want: true,
+		},
+		{
+			name: "v3.13.25 MySQL 2 keployPIIFields entries with only 1 Noise pattern returns true (field missing pattern)",
+			mock: makeMySQL("v31325-mysql-missing-pat",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: mysql.email,phone: mysql.phone"},
+				[]string{emailPat},
+				"SELECT id, email FROM users WHERE customer_id = 1500001", fakeEmail),
+			want: true,
+		},
+		{
+			name: "v3.13.25 Kafka explicit kafka.response.email label returns false",
+			mock: makeKafka("v31325-kafka-resp-label",
+				map[string]string{PIIMetadataKey: "v1:rel25", PIIFieldsMetadataKey: "email: kafka.response.email"},
+				[]string{emailPat},
+				`{"api":"Fetch","customer_id":"1500001"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: false,
+		},
+
+		// --- Join base (with keployPIINoise: "1") ---
+		{
+			name: "join-base MySQL answer-only with keployPIINoise=1 returns false",
+			mock: makeMySQL("join-mysql-ans",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: mysql.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				"SELECT id, email FROM users WHERE customer_id = 1500001", fakeEmail),
+			want: false,
+		},
+		{
+			name: "join-base MySQL request-only with keployPIINoise=1 returns true",
+			mock: makeMySQL("join-mysql-req",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: mysql.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				"SELECT id FROM users WHERE email = 'zqxk@wmbp.com'", "plain"),
+			want: true,
+		},
+		{
+			name: "join-base MySQL both with keployPIINoise=1 returns true",
+			mock: makeMySQL("join-mysql-both",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: mysql.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				"SELECT id, email FROM users WHERE email = 'zqxk@wmbp.com'", fakeEmail),
+			want: true,
+		},
+		{
+			name: "join-base Kafka answer-only with keployPIINoise=1 returns false",
+			mock: makeKafka("join-kafka-ans",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: kafka.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				`{"api":"Fetch","customer_id":"1500001"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: false,
+		},
+		{
+			name: "join-base Kafka request-only with keployPIINoise=1 returns true",
+			mock: makeKafka("join-kafka-req",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: kafka.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				`{"api":"Produce","email":"zqxk@wmbp.com"}`, `{"status":"ok"}`),
+			want: true,
+		},
+		{
+			name: "join-base Kafka both with keployPIINoise=1 returns true",
+			mock: makeKafka("join-kafka-both",
+				map[string]string{PIIMetadataKey: "v1:join", PIIFieldsMetadataKey: "email: kafka.email", PIINoiseMetadataKey: "1"},
+				[]string{emailPat},
+				`{"api":"Produce","email":"zqxk@wmbp.com"}`, `{"email":"zqxk@wmbp.com"}`),
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HasMaskedRequestValues(tc.mock); got != tc.want {
+				t.Fatalf("HasMaskedRequestValues(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasMaskedRequestValues_SpilledAnswerReadOnce(t *testing.T) {
+	resetMaskedReqCacheForTest()
+
+	var hydratorCalls atomic.Int64
+	m := &models.Mock{
+		Name:  "spilled-on-disk-answer-only",
+		Kind:  models.HTTP,
+		Noise: []string{`^zqxk@wmbp\.com$`},
+		Spec: models.MockSpec{
+			Metadata: map[string]string{
+				PIIMetadataKey:       "v1:9f86d081884c7d65",
+				PIIFieldsMetadataKey: "email: body.email",
+			},
+			HTTPReq: &models.HTTPReq{
+				Method: "GET",
+				URL:    "https://api.example/users/1500001",
+			},
+		},
+	}
+	m.SetResponsePayloadHydrator(func() (models.SpilledResponse, error) {
+		hydratorCalls.Add(1)
+		return models.SpilledResponse{
+			HTTP: &models.HTTPResp{
+				StatusCode: 200,
+				Body:       `{"customer_id":1500001,"email":"zqxk@wmbp.com"}`,
+			},
+		}, nil
+	})
+
+	const callers = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	var bad atomic.Int64
+	for i := 0; i < callers; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			if HasMaskedRequestValues(m) {
+				bad.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if bad.Load() != 0 {
+		t.Fatalf("expected false for all %d callers, got %d true", callers, bad.Load())
+	}
+	if calls := hydratorCalls.Load(); calls != 1 {
+		t.Fatalf("spilled answer must be read from disk once, got %d reads", calls)
+	}
+	if !m.HasSpilledResponse() || m.Spec.HTTPResp != nil {
+		t.Fatal("PeekSpilledResponse must not mutate or retain HTTPResp on the Mock")
+	}
+}
+
+func TestHasMaskedRequestValues_200CallersX9000Recordings_OncePerRecording(t *testing.T) {
+	resetMaskedReqCacheForTest()
+
+	const (
+		numRecs = 9000
+		callers = 200
+	)
+	mocks := make([]*models.Mock, numRecs)
+	want := make([]bool, numRecs)
+	maskedCount := 0
+	for i := 0; i < numRecs; i++ {
+		switch i % 5 {
+		case 0: // plain unmasked
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("rec-%05d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("https://api.example/c/%d", i)},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			}
+			want[i] = false
+		case 1: // bare keployPII stamp
+			mocks[i] = &models.Mock{
+				Name: fmt.Sprintf("rec-%05d", i),
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{PIIMetadataKey: "v1:9f86d081884c7d65"},
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("https://api.example/c/%d", i)},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			}
+			want[i] = false
+		case 2: // answer-only masked (v3.13.25 unsided label)
+			maskedCount++
+			email := fmt.Sprintf("zqxk%05d@wmbp.com", i)
+			mocks[i] = &models.Mock{
+				Name:  fmt.Sprintf("rec-%05d", i),
+				Kind:  models.HTTP,
+				Noise: []string{fmt.Sprintf(`^zqxk%05d@wmbp\.com$`, i)},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:9f86d081884c7d65",
+						PIIFieldsMetadataKey: "email: body.email",
+					},
+					HTTPReq:  &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("https://api.example/c/%d", i)},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf(`{"email":"%s"}`, email)},
+				},
+			}
+			want[i] = false
+		case 3: // Bearer Authorization masked (uncompared header)
+			maskedCount++
+			tok := fmt.Sprintf("Bearer tok%05dxyz", i)
+			mocks[i] = &models.Mock{
+				Name:  fmt.Sprintf("rec-%05d", i),
+				Kind:  models.HTTP,
+				Noise: []string{fmt.Sprintf(`^Bearer tok%05dxyz$`, i)},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    fmt.Sprintf("https://api.example/c/%d", i),
+						Header: map[string]string{"Authorization": tok},
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			}
+			want[i] = false
+		default: // request-masked
+			maskedCount++
+			email := fmt.Sprintf("req%05d@wmbp.com", i)
+			mocks[i] = &models.Mock{
+				Name:  fmt.Sprintf("rec-%05d", i),
+				Kind:  models.HTTP,
+				Noise: []string{fmt.Sprintf(`^req%05d@wmbp\.com$`, i)},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:9f86d081884c7d65",
+						PIIFieldsMetadataKey: "email: request.body.email",
+					},
+					HTTPReq:  &models.HTTPReq{Method: "POST", URL: "https://api.example/c", Body: fmt.Sprintf(`{"email":"%s"}`, email)},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			}
+			want[i] = true
+		}
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(callers)
+	var mismatches atomic.Int64
+	t0 := time.Now()
+	for c := 0; c < callers; c++ {
+		go func(offset int) {
+			defer wg.Done()
+			<-start
+			for j := 0; j < numRecs; j++ {
+				idx := (j + offset) % numRecs
+				if HasMaskedRequestValues(mocks[idx]) != want[idx] {
+					mismatches.Add(1)
+				}
+			}
+		}(c * 37)
+	}
+	close(start)
+	wg.Wait()
+	coldDur := time.Since(t0)
+
+	if mismatches.Load() != 0 {
+		t.Fatalf("got %d verdict mismatches across %dx%d calls", mismatches.Load(), callers, numRecs)
+	}
+	searches := maskedReqFullSearches.Load()
+	if searches > int64(numRecs) {
+		t.Fatalf("full searches = %d, want <= %d", searches, numRecs)
+	}
+	if searches > int64(maskedCount) {
+		t.Fatalf("full searches = %d, want <= maskedCount (%d)", searches, maskedCount)
+	}
+
+	// Warm pass: zero additional full searches and zero allocations per call.
+	beforeWarm := maskedReqFullSearches.Load()
+	allocsWarm := testing.AllocsPerRun(100, func() {
+		_ = HasMaskedRequestValues(mocks[2])
+		_ = HasMaskedRequestValues(mocks[3])
+		_ = HasMaskedRequestValues(mocks[4])
+	})
+	if afterWarm := maskedReqFullSearches.Load(); afterWarm != beforeWarm {
+		t.Fatalf("warm pass triggered %d extra full searches", afterWarm-beforeWarm)
+	}
+	t.Logf("200x9000 cold=%v fullSearches=%d (masked=%d/%d) warmAllocsPer3Calls=%.1f",
+		coldDur, searches, maskedCount, numRecs, allocsWarm)
+}
+
+func BenchmarkHasMaskedRequestValues_WarmVsBaseline(b *testing.B) {
+	resetMaskedReqCacheForTest()
+	const numRecs = 9000
+	mocks := make([]*models.Mock, numRecs)
+	prestamped := make([]*models.Mock, numRecs)
+	for i := 0; i < numRecs; i++ {
+		email := fmt.Sprintf("zqxk%05d@wmbp.com", i)
+		m := &models.Mock{
+			Name:  fmt.Sprintf("bench-%05d", i),
+			Kind:  models.HTTP,
+			Noise: []string{fmt.Sprintf(`^zqxk%05d@wmbp\.com$`, i)},
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					PIIMetadataKey:       "v1:9f86d081884c7d65",
+					PIIFieldsMetadataKey: "email: body.email",
+				},
+				HTTPReq:  &models.HTTPReq{Method: "GET", URL: fmt.Sprintf("https://api.example/c/%d", i)},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: fmt.Sprintf(`{"email":"%s"}`, email)},
+			},
+		}
+		mocks[i] = m
+		cp := m.ShallowCopy()
+		cp.SetCachedMaskedRequestValues(false)
+		prestamped[i] = cp
+	}
+	// Warm the in-memory weak cache once (mirrors index build).
+	for _, m := range mocks {
+		_ = HasMaskedRequestValues(m)
+	}
+
+	b.Run("baseline_HasProvenMasks", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = HasProvenMasks(mocks[i%numRecs])
+		}
+	})
+	b.Run("prestamped_DiskMocks_HasMaskedRequestValues", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = HasMaskedRequestValues(prestamped[i%numRecs])
+		}
+	})
+	b.Run("cached_inmemory_HasMaskedRequestValues", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = HasMaskedRequestValues(mocks[i%numRecs])
 		}
 	})
 }

@@ -30,6 +30,7 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 	m.MarkPooled()
 
 	m.SetStoredSize(4096)
+	m.SetCachedMaskedRequestValues(true)
 	c := m.ShallowCopy()
 	if c == m {
 		t.Fatal("ShallowCopy returned the same object")
@@ -49,10 +50,13 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 	if c.StoredSize() != 4096 {
 		t.Error("the store's count of the mock's bytes was not carried over")
 	}
+	if v, ok := c.CachedMaskedRequestValues(); !ok || !v {
+		t.Errorf("cached masked request verdict was not carried over: got (%v, %v), want (true, true)", v, ok)
+	}
 	cv, mv := reflect.ValueOf(*c), reflect.ValueOf(*m)
 	for i := 0; i < cv.NumField(); i++ {
 		switch name := cv.Type().Field(i).Name; name {
-		case "pooled", "spilled", "onDisk", "storedSize": // checked above
+		case "pooled", "maskedReqState", "spilled", "onDisk", "storedSize": // checked above
 		default:
 			if !reflect.DeepEqual(cv.Field(i).Interface(), mv.Field(i).Interface()) {
 				t.Errorf("field %s was not copied", name)
@@ -73,8 +77,13 @@ func TestShallowCopyIsAnUnpooledCopy(t *testing.T) {
 func TestDeepCopyKeepsTheStoresCountOfTheMocksBytes(t *testing.T) {
 	m := &Mock{Kind: HTTP, Name: "m"}
 	m.SetStoredSize(4096)
-	if c := m.DeepCopy(); c.StoredSize() != 4096 {
-		t.Fatalf("the copy's stored size is %d: want the mock's 4096", c.StoredSize())
+	m.SetCachedMaskedRequestValues(false)
+	dc := m.DeepCopy()
+	if dc.StoredSize() != 4096 {
+		t.Fatalf("the copy's stored size is %d: want the mock's 4096", dc.StoredSize())
+	}
+	if v, ok := dc.CachedMaskedRequestValues(); !ok || v {
+		t.Fatalf("DeepCopy lost cached masked request verdict: got (%v, %v), want (false, true)", v, ok)
 	}
 	if c := (&Mock{Kind: HTTP}).DeepCopy(); c.StoredSize() != 0 {
 		t.Fatalf("a copy of a mock no store read counts %d bytes: want 0", c.StoredSize())

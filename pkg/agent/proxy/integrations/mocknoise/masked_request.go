@@ -5,18 +5,87 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf16"
+	"unsafe"
+	"weak"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
-const piiUnmaskedMetadataKey = "keployPIIUnmasked"
+const (
+	piiUnmaskedMetadataKey    = "keployPIIUnmasked"
+	maskedReqCacheShards      = 256
+	maskedReqCacheMaxPerShard = 512
+)
+
+type maskedReqStamp struct {
+	noiseLen   int
+	noiseHash  uint64
+	metaLen    int
+	hasSpilled bool
+}
+
+type maskedReqCacheEntry struct {
+	val   bool
+	stamp maskedReqStamp
+}
+
+type maskedReqCacheShard struct {
+	mu      sync.RWMutex
+	entries map[weak.Pointer[models.Mock]]maskedReqCacheEntry
+}
+
+var (
+	maskedReqCache        [maskedReqCacheShards]maskedReqCacheShard
+	maskedReqFullSearches atomic.Int64
+)
+
+func maskedReqShardFor(m *models.Mock) *maskedReqCacheShard {
+	h := uint64(uintptr(unsafe.Pointer(m)))
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	return &maskedReqCache[h&(maskedReqCacheShards-1)]
+}
+
+func makeMaskedReqStamp(m *models.Mock) maskedReqStamp {
+	var h uint64 = 14695981039346656037
+	for _, pat := range m.Noise {
+		for i := 0; i < len(pat); i++ {
+			h ^= uint64(pat[i])
+			h *= 1099511628211
+		}
+		h ^= 0xff
+		h *= 1099511628211
+	}
+	return maskedReqStamp{
+		noiseLen:   len(m.Noise),
+		noiseHash:  h,
+		metaLen:    len(m.Spec.Metadata),
+		hasSpilled: m.HasSpilledResponse(),
+	}
+}
+
+// resetMaskedReqCacheForTest clears the in-memory weak-pointer cache and resets
+// the full-search counter for deterministic unit tests and benchmarks.
+func resetMaskedReqCacheForTest() {
+	for i := range maskedReqCache {
+		sh := &maskedReqCache[i]
+		sh.mu.Lock()
+		sh.entries = nil
+		sh.mu.Unlock()
+	}
+	maskedReqFullSearches.Store(0)
+}
 
 // HasMaskedRequestValues reports whether m carries evidence that at least one
 // value in a COMPARED part of its REQUEST (not solely in its response/answer
@@ -39,23 +108,28 @@ const piiUnmaskedMetadataKey = "keployPIIUnmasked"
 //     "request.url.*", or a compared RequestMeaningHeader under
 //     "request.header.*"), returns true. Uncompared request headers such as
 //     "request.header.authorization" do not count.
-//   - If keployPIIFields is non-empty and not all entries are explicitly
-//     response-side (or uncompared request headers), returns true unless
-//     Spec.Metadata[PIINoiseMetadataKey] proves that this writer recorded all
-//     PII fakes into Mock.Noise (protecting older v3.13.23 recordings that
-//     wrote secret-only answer Noise alongside un-noised PII request masks).
 //   - When Mock.Noise is empty, returns false only if keployPIIFields is
 //     non-empty and every entry is response-side or an uncompared request
 //     header (and no redaction stamp is set); otherwise returns true.
-//   - When Mock.Noise is non-empty, each non-empty pattern is checked against
-//     m's compared request fields (including percent/`+`, JSON escapes `\/`
-//     and `\uXXXX`, Basic-auth base64, Base64 binary payloads, SQL Server TDS
-//     UTF-16LE, and Kafka rawBodyB64). A match in any compared request field
-//     returns true. Otherwise, every pattern MUST be accounted for in either
-//     an uncompared request header (e.g. Authorization, X-Api-Key, Cookie) or
-//     an in-memory response; if any pattern is unaccounted for (including when
-//     m.HasSpilledResponse() is true and the pattern is not in an uncompared
-//     header), returns true conservatively.
+//   - When Mock.Noise is non-empty, each non-empty pattern is checked FIRST
+//     against m's compared request fields (including percent/`+`, JSON escapes
+//     `\/` and `\uXXXX`, Basic-auth base64, Base64 binary payloads, SQL Server
+//     TDS UTF-16LE, Kafka rawBodyB64, and Pulsar JSON payloadData/metadataData).
+//     A match in any compared request field returns true. Otherwise, every
+//     pattern MUST be accounted for in either an uncompared request header
+//     (e.g. Authorization, X-Api-Key, Cookie) or the response (reading a
+//     spilled response from disk at most once if not already precomputed); any
+//     unaccounted pattern returns true conservatively.
+//   - If keployPIIFields has unsided entries (e.g. "email: mysql.email") and
+//     Spec.Metadata[PIINoiseMetadataKey] is absent, returns false only when
+//     keployPIIFields is not truncated ("and more") and every unsided entry is
+//     matched 1-to-1 to its own distinct answer-placed pattern in Mock.Noise.
+//     Older recordings that wrote keployPIIFields without PII Noise patterns
+//     remain true (in doubt).
+//   - Results are precomputed once by DiskMocks before spilling responses and
+//     cached per recording (on Mock and in a bounded sharded weak-pointer cache
+//     for un-stamped in-memory mocks) so repeated calls across concurrent
+//     callers run the full search at most once per recording.
 //
 // Limitation: PostgreSQL V3 secret redaction redacts bind/literal values
 // without writing Mock.Noise or metadata, so HasMaskedRequestValues returns
@@ -65,6 +139,9 @@ const piiUnmaskedMetadataKey = "keployPIIUnmasked"
 func HasMaskedRequestValues(m *models.Mock) bool {
 	if m == nil {
 		return false
+	}
+	if v, ok := m.CachedMaskedRequestValues(); ok {
+		return v
 	}
 	md := m.Spec.Metadata
 	if len(md) > 0 {
@@ -79,32 +156,69 @@ func HasMaskedRequestValues(m *models.Mock) bool {
 		return true
 	}
 
-	hasComparedReqField, allNonCompared := classifyPIIFieldsDirection(md[PIIFieldsMetadataKey])
-	if hasComparedReqField {
+	sh := maskedReqShardFor(m)
+	wp := weak.Make(m)
+	stamp := makeMaskedReqStamp(m)
+
+	sh.mu.RLock()
+	if sh.entries != nil {
+		if e, ok := sh.entries[wp]; ok && e.stamp == stamp {
+			sh.mu.RUnlock()
+			return e.val
+		}
+	}
+	sh.mu.RUnlock()
+
+	sh.mu.Lock()
+	if sh.entries != nil {
+		if e, ok := sh.entries[wp]; ok && e.stamp == stamp {
+			sh.mu.Unlock()
+			return e.val
+		}
+	}
+	val := computeHasMaskedRequestValues(m)
+	if sh.entries == nil {
+		sh.entries = make(map[weak.Pointer[models.Mock]]maskedReqCacheEntry, 16)
+	} else if len(sh.entries) >= maskedReqCacheMaxPerShard {
+		for k := range sh.entries {
+			if k.Value() == nil {
+				delete(sh.entries, k)
+			}
+		}
+		if len(sh.entries) >= maskedReqCacheMaxPerShard {
+			clear(sh.entries)
+		}
+	}
+	sh.entries[wp] = maskedReqCacheEntry{val: val, stamp: stamp}
+	sh.mu.Unlock()
+	return val
+}
+
+func computeHasMaskedRequestValues(m *models.Mock) bool {
+	maskedReqFullSearches.Add(1)
+	md := m.Spec.Metadata
+
+	parsed := parsePIIFieldsMetadata(md[PIIFieldsMetadataKey])
+	if parsed.hasComparedReq {
 		return true
 	}
 
-	// Older PII writers (e.g. v3.13.23) wrote keployPIIFields without writing
-	// PII fakes into Mock.Noise, while secret redaction could still populate
-	// Mock.Noise from response cells. When keployPIIFields is non-empty and
-	// not exclusively response-side / uncompared-header, require explicit
-	// PIINoiseMetadataKey proof before trusting Mock.Noise to clear the request.
-	if models.MockHasPIIMaskedValues(m) && !allNonCompared {
-		if strings.TrimSpace(md[PIINoiseMetadataKey]) == "" {
-			return true
-		}
-	}
-
 	if !hasNonEmptyNoise(m.Noise) {
-		if red := strings.TrimSpace(md[RedactionMetadataKey]); red != "" && !strings.EqualFold(red, "none") {
+		if hasRedactionStamp(md) {
 			return true
 		}
-		return !allNonCompared
+		return !parsed.allNonCompared
 	}
 
-	// Per-pattern accountability: if any Noise pattern matches a compared
-	// request field, return true; otherwise every pattern must be accounted
-	// for in either an uncompared request header or an in-memory response.
+	// Look for the masked value FIRST: check every non-empty Noise pattern
+	// against compared request fields, then uncompared request headers, then
+	// the response (reading a spilled response from disk at most once).
+	var (
+		spilledLoaded bool
+		spilledErr    error
+		spilledResp   models.SpilledResponse
+		answerPats    []string
+	)
 	for _, pat := range m.Noise {
 		if strings.TrimSpace(pat) == "" {
 			continue
@@ -117,11 +231,35 @@ func HasMaskedRequestValues(m *models.Mock) bool {
 		if mockUncomparedHeadersMatchNoise(m, pm) {
 			continue
 		}
-		if !m.HasSpilledResponse() && mockResponseMatchesNoise(m, pm) {
+		if m.HasSpilledResponse() {
+			if !spilledLoaded {
+				spilledResp, _, spilledErr = m.PeekSpilledResponse()
+				spilledLoaded = true
+			}
+			if spilledErr == nil && spilledResponseMatchesNoise(spilledResp, pm) {
+				answerPats = append(answerPats, pat)
+				continue
+			}
+		}
+		if mockResponseMatchesNoise(m, pm) {
+			answerPats = append(answerPats, pat)
 			continue
 		}
-		// Direction in doubt (unaccounted pattern or spilled response): fail closed.
+		// Pattern placed in neither request nor answer: fail closed.
 		return true
+	}
+
+	// Every Noise pattern is placed in the answer or an uncompared header and
+	// nowhere in a compared request field. If keployPIIFields has unsided
+	// entries and keployPIINoise is absent, verify every unsided entry has its
+	// own distinct compatible answer-placed pattern in Noise.
+	if models.MockHasPIIMaskedValues(m) && !parsed.allNonCompared && strings.TrimSpace(md[PIINoiseMetadataKey]) == "" {
+		if parsed.hasAndMore {
+			return true
+		}
+		if !piiEntriesMatchedByAnswerPatterns(parsed.unsidedKinds, answerPats, hasRedactionStamp(md)) {
+			return true
+		}
 	}
 	return false
 }
@@ -147,15 +285,23 @@ func hasDroppedRequestUnmasked(raw string) bool {
 }
 
 // classifyPIIFieldsDirection inspects comma-separated Spec.Metadata[keployPIIFields].
-// hasComparedReq is true if any entry explicitly names a compared request field.
-// allNonCompared is true if there is at least one entry and EVERY entry names
-// either a response field or an uncompared request header (such as Authorization).
-func classifyPIIFieldsDirection(raw string) (hasComparedReq, allNonCompared bool) {
+type parsedPIIFields struct {
+	hasComparedReq bool
+	allNonCompared bool
+	hasAndMore     bool
+	unsidedKinds   []string
+}
+
+// parsePIIFieldsMetadata parses keployPIIFields into direction signals and
+// unsided entry kinds. hasComparedReq is true if any entry explicitly names a
+// compared request field. allNonCompared is true if there is at least one entry
+// and every entry names either a response field or an uncompared request header.
+func parsePIIFieldsMetadata(raw string) parsedPIIFields {
 	if strings.TrimSpace(raw) == "" {
-		return false, false
+		return parsedPIIFields{}
 	}
+	res := parsedPIIFields{allNonCompared: true}
 	count := 0
-	allNonCompared = true
 	for _, part := range strings.Split(raw, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
@@ -163,34 +309,301 @@ func classifyPIIFieldsDirection(raw string) (hasComparedReq, allNonCompared bool
 		}
 		count++
 		if strings.EqualFold(p, "and more") {
-			allNonCompared = false
+			res.allNonCompared = false
+			res.hasAndMore = true
 			continue
 		}
+		kind := ""
+		path := p
 		if idx := strings.IndexByte(p, ':'); idx >= 0 {
-			p = strings.TrimSpace(p[idx+1:])
+			kind = strings.ToLower(strings.TrimSpace(p[:idx]))
+			path = strings.TrimSpace(p[idx+1:])
 		}
-		lp := strings.ToLower(p)
+		lp := stripOptionalProtocolPrefix(strings.ToLower(path))
 		switch {
 		case hasAnyPrefix(lp, "request.", "req.", "httpreq.", "http_req.", "http2req.", "http2_req.", "grpcreq.", "grpc_req."):
 			if hdr, isHdr := extractRequestHeaderFieldName(lp); isHdr {
 				if hdr == "" || isComparedRequestHeader(hdr) {
-					hasComparedReq = true
-					allNonCompared = false
+					res.hasComparedReq = true
+					res.allNonCompared = false
 				}
 				continue
 			}
-			hasComparedReq = true
-			allNonCompared = false
+			res.hasComparedReq = true
+			res.allNonCompared = false
 		case hasAnyPrefix(lp, "response.", "resp.", "httpresp.", "http_resp.", "http2resp.", "http2_resp.", "grpcresp.", "grpc_resp."):
 			// Explicitly response-side.
 		default:
-			allNonCompared = false
+			res.allNonCompared = false
+			if kind == "" && isKnownPIIKind(lp) {
+				kind = lp
+			}
+			res.unsidedKinds = append(res.unsidedKinds, kind)
 		}
 	}
 	if count == 0 {
-		return false, false
+		return parsedPIIFields{}
 	}
-	return hasComparedReq, allNonCompared
+	return res
+}
+
+func stripOptionalProtocolPrefix(lp string) string {
+	for _, proto := range []string{
+		"http.", "http2.", "grpc.", "kafka.", "redis.", "mongo.", "mysql.",
+		"postgres.", "postgresv3.", "pg.", "pulsar.", "sqs.", "zk.", "zookeeper.",
+		"aerospike.", "couchbase.", "memcached.", "dns.", "generic.", "sql.",
+	} {
+		if strings.HasPrefix(lp, proto) {
+			return lp[len(proto):]
+		}
+	}
+	return lp
+}
+
+func isKnownPIIKind(s string) bool {
+	switch s {
+	case "email", "phone", "ip", "ipv4", "ipv6", "card", "credit_card",
+		"ssn", "aadhaar", "cvv", "pan", "iban", "upi", "bank", "account",
+		"passport", "name", "custom":
+		return true
+	default:
+		return false
+	}
+}
+
+// piiEntriesMatchedByAnswerPatterns checks whether every unsided keployPIIFields
+// entry can be paired 1-to-1 with its own distinct compatible pattern placed in
+// the response.
+func piiEntriesMatchedByAnswerPatterns(unsidedKinds []string, answerPats []string, hasRedaction bool) bool {
+	if len(unsidedKinds) == 0 {
+		return true
+	}
+	if len(answerPats) < len(unsidedKinds) {
+		return false
+	}
+	lits := make([]string, len(answerPats))
+	litOK := make([]bool, len(answerPats))
+	for i, pat := range answerPats {
+		lits[i], litOK[i] = unescapeExactNoisePattern(pat)
+	}
+	assigned := make([]int, len(answerPats))
+	for i := range assigned {
+		assigned[i] = -1
+	}
+	var tryAssign func(entry int, seen []bool) bool
+	tryAssign = func(entry int, seen []bool) bool {
+		kind := unsidedKinds[entry]
+		for j := range answerPats {
+			if seen[j] || !litOK[j] {
+				continue
+			}
+			if !noiseLiteralMatchesPIIKind(lits[j], kind, hasRedaction) {
+				continue
+			}
+			seen[j] = true
+			if assigned[j] == -1 || tryAssign(assigned[j], seen) {
+				assigned[j] = entry
+				return true
+			}
+		}
+		return false
+	}
+	for i := range unsidedKinds {
+		seen := make([]bool, len(answerPats))
+		if !tryAssign(i, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+// unescapeExactNoisePattern extracts the exact literal value from an anchored
+// regexp.QuoteMeta pattern ("^...$"). Returns ok=false for non-anchored or
+// unescaped regex metacharacter patterns.
+func unescapeExactNoisePattern(pat string) (string, bool) {
+	if len(pat) < 2 || pat[0] != '^' || pat[len(pat)-1] != '$' {
+		return "", false
+	}
+	inner := pat[1 : len(pat)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' {
+			if i+1 >= len(inner) {
+				return "", false
+			}
+			next := inner[i+1]
+			if !strings.ContainsRune(`\.+*?()|[]{}^$`, rune(next)) {
+				return "", false
+			}
+			b.WriteByte(next)
+			i++
+			continue
+		}
+		if strings.ContainsRune(`.+*?()|[]{}^$`, rune(c)) {
+			return "", false
+		}
+		b.WriteByte(c)
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func noiseLiteralMatchesPIIKind(lit, kind string, hasRedaction bool) bool {
+	lit = strings.TrimSpace(lit)
+	if lit == "" {
+		return false
+	}
+	switch kind {
+	case "email":
+		at := strings.IndexByte(lit, '@')
+		if at <= 0 || at >= len(lit)-1 || strings.IndexByte(lit[at+1:], '@') >= 0 {
+			return false
+		}
+		dom := lit[at+1:]
+		dot := strings.IndexByte(dom, '.')
+		return dot > 0 && dot < len(dom)-1
+	case "phone":
+		digits := 0
+		for i := 0; i < len(lit); i++ {
+			c := lit[i]
+			switch {
+			case c >= '0' && c <= '9':
+				digits++
+			case c == '+' || c == '-' || c == '(' || c == ')' || c == ' ' || c == '.':
+			default:
+				return false
+			}
+		}
+		return digits >= 7 && digits <= 15
+	case "ip", "ipv4", "ipv6":
+		if net.ParseIP(lit) != nil {
+			return true
+		}
+		_, _, err := net.ParseCIDR(lit)
+		return err == nil
+	case "card", "credit_card":
+		digits := countOnlyDigitsAndSep(lit, " -")
+		return digits >= 13 && digits <= 19
+	case "ssn":
+		return countOnlyDigitsAndSep(lit, " -") == 9
+	case "aadhaar":
+		return countOnlyDigitsAndSep(lit, " -") == 12
+	case "cvv":
+		d := countOnlyDigitsAndSep(lit, "")
+		return d == 3 || d == 4
+	case "pan":
+		if len(lit) != 10 {
+			return false
+		}
+		for i := 0; i < 10; i++ {
+			c := lit[i]
+			if i < 5 || i == 9 {
+				if !isASCIILetter(c) {
+					return false
+				}
+			} else if c < '0' || c > '9' {
+				return false
+			}
+		}
+		return true
+	case "iban":
+		clean := strings.ReplaceAll(strings.ToUpper(lit), " ", "")
+		if len(clean) < 15 || len(clean) > 34 {
+			return false
+		}
+		if clean[0] < 'A' || clean[0] > 'Z' || clean[1] < 'A' || clean[1] > 'Z' ||
+			clean[2] < '0' || clean[2] > '9' || clean[3] < '0' || clean[3] > '9' {
+			return false
+		}
+		for i := 4; i < len(clean); i++ {
+			c := clean[i]
+			if (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+				return false
+			}
+		}
+		return true
+	case "upi":
+		at := strings.IndexByte(lit, '@')
+		return at > 0 && at < len(lit)-1 && strings.IndexByte(lit[at+1:], '.') < 0
+	case "bank", "account":
+		digits := 0
+		for i := 0; i < len(lit); i++ {
+			c := lit[i]
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if !isASCIILetter(c) && c != '-' && c != ' ' {
+				return false
+			}
+		}
+		return digits >= 6
+	case "passport":
+		if len(lit) < 6 || len(lit) > 12 {
+			return false
+		}
+		digits := 0
+		for i := 0; i < len(lit); i++ {
+			c := lit[i]
+			if c >= '0' && c <= '9' {
+				digits++
+			} else if !isASCIILetter(c) {
+				return false
+			}
+		}
+		return digits >= 1
+	case "name":
+		hasLetter := false
+		for i := 0; i < len(lit); i++ {
+			c := lit[i]
+			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+				hasLetter = true
+			} else if c != ' ' && c != '-' && c != '\'' && c != '.' {
+				return false
+			}
+		}
+		return hasLetter
+	case "custom", "":
+		// Untyped or custom entries cannot be distinguished from secret-redaction
+		// patterns when keployRedaction is also present without keployPIINoise.
+		return !hasRedaction
+	default:
+		return !hasRedaction
+	}
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func countOnlyDigitsAndSep(s, allowedSep string) int {
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if !strings.ContainsRune(allowedSep, rune(c)) {
+			return -1
+		}
+	}
+	return digits
+}
+
+func spilledResponseMatchesNoise(sr models.SpilledResponse, m requestNoiseMatcher) bool {
+	if sr.HTTP == nil && len(sr.Mongo) == 0 && len(sr.MySQL) == 0 && sr.GRPC == nil {
+		return false
+	}
+	tmp := &models.Mock{
+		Spec: models.MockSpec{
+			HTTPResp:       sr.HTTP,
+			MongoResponses: sr.Mongo,
+			MySQLResponses: sr.MySQL,
+			GRPCResp:       sr.GRPC,
+		},
+	}
+	return mockResponseMatchesNoise(tmp, m)
 }
 
 func hasAnyPrefix(s string, prefixes ...string) bool {

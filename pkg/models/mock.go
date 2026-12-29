@@ -326,6 +326,12 @@ type Mock struct {
 	// no bigger for it.
 	pooled bool
 
+	// maskedReqState caches mocknoise.HasMaskedRequestValues(m) once per
+	// recording (0 = unknown, 1 = false, 2 = true), populated during single-owner
+	// staging or disk-store load before concurrent reads or response spilling.
+	// Sits in the padding beside pooled so Mock stays the same size.
+	maskedReqState uint8
+
 	// Noise holds exact-match regex patterns for obfuscated values.
 	// During mock matching, any stored value matching a pattern in this
 	// list is skipped (treated as noise). Written by the enterprise
@@ -360,6 +366,37 @@ func (m *Mock) Pooled() bool { return m.pooled }
 func (m *Mock) MarkPooled() {
 	if !m.pooled {
 		m.pooled = true
+	}
+}
+
+// CachedMaskedRequestValues returns the precomputed HasMaskedRequestValues
+// verdict attached to m during staging or disk-store load, if any.
+func (m *Mock) CachedMaskedRequestValues() (val bool, ok bool) {
+	if m == nil || m.maskedReqState == 0 {
+		return false, false
+	}
+	return m.maskedReqState == 2, true
+}
+
+// SetCachedMaskedRequestValues records the HasMaskedRequestValues verdict on m.
+// Like MarkPooled and MarkMessageDelivery, it must only be called while m is
+// still privately owned (before concurrent reads or ShallowCopy).
+func (m *Mock) SetCachedMaskedRequestValues(val bool) {
+	if m == nil {
+		return
+	}
+	if val {
+		m.maskedReqState = 2
+	} else {
+		m.maskedReqState = 1
+	}
+}
+
+// ResetCachedMaskedRequestValues clears any cached HasMaskedRequestValues
+// verdict on m (for callers that mutate a private Mock before sharing it).
+func (m *Mock) ResetCachedMaskedRequestValues() {
+	if m != nil {
+		m.maskedReqState = 0
 	}
 }
 
@@ -427,6 +464,20 @@ func (m *Mock) StoredSize() int64 { return m.storedSize }
 // HasSpilledResponse reports whether the response is elided (needs hydration).
 func (m *Mock) HasSpilledResponse() bool {
 	return m != nil && m.spilled != nil && m.spilled.hydrate != nil
+}
+
+// PeekSpilledResponse reads an elided response payload from disk without
+// mutating m.Spec or clearing the hydrator, so read-only callers can inspect
+// a spilled answer once and drop the payload immediately.
+func (m *Mock) PeekSpilledResponse() (SpilledResponse, bool, error) {
+	if m == nil || m.spilled == nil || m.spilled.hydrate == nil {
+		return SpilledResponse{}, false, nil
+	}
+	sr, err := m.spilled.hydrate()
+	if err != nil {
+		return SpilledResponse{}, true, err
+	}
+	return sr, true, nil
 }
 
 // MarkMessageDelivery records that m carries a broker message delivery
@@ -1634,6 +1685,7 @@ func (m *Mock) DeepCopy() *Mock {
 	c.spilled = m.spilled
 	c.onDisk = m.onDisk
 	c.storedSize = m.storedSize
+	c.maskedReqState = m.maskedReqState
 
 	// Where the call came from (proven switch): the copy's own, so a copy
 	// written later (the async gob writer's) holds what the mock held.

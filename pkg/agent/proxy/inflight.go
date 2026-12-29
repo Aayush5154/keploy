@@ -231,6 +231,12 @@ type trackedConn struct {
 	lastActiveAt atomic.Int64
 	traceDst     atomic.Pointer[string]
 	traceStage   atomic.Pointer[string]
+	// answered is true once Write writes non-empty answer bytes for the latest
+	// request on c, and cleared when Read returns new request bytes or Hold is
+	// taken. Used only by clockBusyAt so clock pre-jump waits drop a non-held
+	// call immediately at the answer without waiting for the parser loop to
+	// re-enter Read.
+	answered atomic.Bool
 }
 
 func (c *trackedConn) attachRxTracker(a *arrivalTracker) {
@@ -595,6 +601,10 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
 	if err != nil {
 		f.EndUntold()
+	} else if n > 0 && c.t != nil {
+		if !c.answered.Swap(true) {
+			c.t.wake()
+		}
 	}
 	return n, err
 }
@@ -716,6 +726,7 @@ func (c *trackedConn) returned(n int, eof bool) {
 	defer c.mu.Unlock()
 	if n > 0 {
 		c.delivered.Add(uint64(n))
+		c.answered.Store(false)
 		c.lastActiveAt.Store(time.Now().UnixNano())
 	}
 	if eof {
@@ -744,6 +755,8 @@ type connView struct {
 	hasSettled   bool
 	// bounded: held counts only the holds a scope's cut covers (scopedView).
 	bounded bool
+	// answered: Write wrote non-empty answer bytes since the latest request read.
+	answered bool
 }
 
 // view is c's counts, read at one instant.
@@ -758,6 +771,7 @@ func (c *trackedConn) viewLocked() connView {
 		reading: c.reading.Load(), held: c.held.Load(), marks: c.unknownFor.Load(), idle: c.idle.Load(),
 		delivered: c.delivered.Load(), eof: c.eof.Load(), hangUps: c.hangUps.Load(), hangUpTold: c.hangUpTold,
 		settled: c.settled, settledMarks: c.settledMarks, hasSettled: c.hasSettled,
+		answered: c.answered.Load(),
 	}
 }
 
@@ -1432,13 +1446,52 @@ func (p *Proxy) tracksClockInFlight() bool {
 	return rule != nil && rule.Mode == models.MODE_TEST
 }
 
+// clockBusyAt reports whether c holds an active handshake or unanswered call
+// that a monotonic clock jump must wait for. Unlike proven-mode busyAt, a
+// non-held single-request connection drops out of clock in-flight as soon as
+// its answer is written (v.answered == true) until new request bytes arrive or
+// Hold is taken; untaken socket bytes stay visible so abandoned peer-closed
+// connections are surfaced rather than hidden.
+func (c *trackedConn) clockBusyAt(v connView) bool {
+	if v.hangUpTold {
+		return false
+	}
+	if v.held > 0 || c.closing.Load() {
+		return true
+	}
+	if c.untaken(v) > 0 || c.hungUp(v) {
+		return true
+	}
+	if v.idle > 0 || v.answered {
+		return false
+	}
+	return v.reading == 0
+}
+
+func (t *inflight) clockPending() int {
+	t.mu.Lock()
+	conns := make([]*trackedConn, 0, len(t.conns))
+	for tc := range t.conns {
+		conns = append(conns, tc)
+	}
+	t.mu.Unlock()
+	n := 0
+	for _, tc := range conns {
+		if tc.forgotten.Load() {
+			continue
+		}
+		if tc.clockBusyAt(tc.view()) {
+			n++
+		}
+	}
+	return n
+}
+
 // clockInFlightPending reports the total active handshakes and unanswered calls
 // across p.inflight (when kept) and p.clockInFlight (the clock's own counter
 // when KEPLOY_PROVEN is unset).
 func (p *Proxy) clockInFlightPending() int {
-	n1, _ := p.inflight.State(true)
-	n2, _ := p.clockInFlight.State(true)
-	return n1 + n2
+	return p.inflight.clockPending() + p.clockInFlight.clockPending()
 }
 
 func (tc *trackedConn) setTraceDst(dst string) {
@@ -1468,7 +1521,7 @@ func (t *inflight) describePending(now time.Time) []string {
 			continue
 		}
 		v := tc.view()
-		if !tc.busyAt(v, true) {
+		if !tc.clockBusyAt(v) {
 			continue
 		}
 		stage := "unknown"

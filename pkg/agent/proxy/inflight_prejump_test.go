@@ -452,3 +452,157 @@ func TestWaitProxyInFlight_DescribesHoldingConnections(t *testing.T) {
 		t.Fatalf("WaitProxyInFlight = (%d, %v), want (1, true)", n, timedOut)
 	}
 }
+
+// TestWaitProxyInFlight_MarkIdleIgnoresUntakenSocketBytesAndDropsAtAnswer
+// reproduces the exact P13248 B4 failure where an SQS TLS ReceiveMessage
+// long-poll called integrations.MarkIdle(ctx) (idle=1) while 24 unread TLS
+// bytes remained in the kernel TCP receive buffer (untaken=24), stalling
+// WaitProxyInFlight for the full 2s cap, and verifies that non-held calls drop
+// out of clock in-flight as soon as their answer is written.
+func TestWaitProxyInFlight_MarkIdleIgnoresUntakenSocketBytesAndDropsAtAnswer(t *testing.T) {
+	t.Run("mark_idle_with_untaken_socket_bytes_zero_ms", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, aerr := ln.Accept()
+			if aerr == nil {
+				accepted <- c
+			}
+		}()
+
+		client, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		rawSrv := <-accepted
+		defer func() { _ = rawSrv.Close() }()
+
+		_, tracked := p.acceptedConn(context.Background(), rawSrv)
+		if tracked == nil {
+			t.Fatal("acceptedConn in MODE_TEST must return trackedConn")
+		}
+		defer tracked.forget()
+
+		// Send 64-byte request + 24 extra bytes (like a 24-byte TLS record left
+		// unread in the kernel socket while SQS sleeps in MarkIdle).
+		req := make([]byte, 64)
+		extra := make([]byte, 24)
+		if _, err := client.Write(append(req, extra...)); err != nil {
+			t.Fatalf("client write: %v", err)
+		}
+
+		// Parser reads only the 64-byte request, leaving 24 bytes untaken in
+		// the kernel socket buffer, then parks in MarkIdle(ctx).
+		buf := make([]byte, 64)
+		readTotal := 0
+		for readTotal < 64 {
+			n, rerr := tracked.Read(buf[readTotal:])
+			if rerr != nil {
+				t.Fatalf("server read: %v", rerr)
+			}
+			readTotal += n
+		}
+		// Give loopback TCP stack a moment so TCP_INFO reflects all 88 received bytes.
+		time.Sleep(15 * time.Millisecond)
+
+		relIdle := integrations.MarkIdle(integrations.WithRequestHolder(context.Background(), tracked))
+		defer relIdle()
+
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 80*time.Millisecond)
+		if n != 1 || !timedOut {
+			t.Fatalf("abandoned MarkIdle conn with 24 unread bytes must stay visible (not hidden): got (n=%d timedOut=%v dur=%v), want (1, true)", n, timedOut, time.Since(start))
+		}
+		// Once the parser consumes the 24-byte close_notify + EOF and exits
+		// (forgetting the closed connection), clock in-flight drops to 0 immediately.
+		rest := make([]byte, 24)
+		for got := 0; got < 24; {
+			rn, rerr := tracked.Read(rest[got:])
+			if rerr != nil {
+				t.Fatalf("drain 24 bytes: %v", rerr)
+			}
+			got += rn
+		}
+		tracked.forget()
+		start = time.Now()
+		n, timedOut = p.WaitProxyInFlight(context.Background(), 250*time.Millisecond)
+		if n != 0 || timedOut || time.Since(start) > 50*time.Millisecond {
+			t.Fatalf("after draining close_notify and forgetting closed conn: got (n=%d timedOut=%v dur=%v), want (0, false, <50ms)", n, timedOut, time.Since(start))
+		}
+	})
+
+	t.Run("drops_in_flight_at_answer_write_unless_held", func(t *testing.T) {
+		t.Setenv(provenswitch.Env, "")
+		p := &Proxy{}
+		p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+		c1, s1 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = s1.Close() }()
+		_, tracked := p.acceptedConn(context.Background(), s1)
+		if tracked == nil {
+			t.Fatal("acceptedConn in MODE_TEST must return trackedConn")
+		}
+		defer tracked.forget()
+
+		// Client writes request; server reads it and has NOT written answer yet.
+		go func() {
+			_, _ = c1.Write([]byte("REQ1"))
+		}()
+		buf := make([]byte, 16)
+		if _, err := tracked.Read(buf); err != nil {
+			t.Fatalf("read REQ1: %v", err)
+		}
+		if n, timedOut := p.WaitProxyInFlight(context.Background(), 40*time.Millisecond); n != 1 || !timedOut {
+			t.Fatalf("before answer write: got (n=%d timedOut=%v), want (1, true)", n, timedOut)
+		}
+
+		// Server writes answer WITHOUT re-entering Read() yet: clock counter
+		// drops immediately at the answer.
+		ansDone := make(chan struct{})
+		go func() {
+			defer close(ansDone)
+			rb := make([]byte, 16)
+			_, _ = c1.Read(rb)
+		}()
+		if _, err := tracked.Write([]byte("RESP1")); err != nil {
+			t.Fatalf("write RESP1: %v", err)
+		}
+		<-ansDone
+
+		start := time.Now()
+		n, timedOut := p.WaitProxyInFlight(context.Background(), 250*time.Millisecond)
+		elapsed := time.Since(start)
+		if n != 0 || timedOut || elapsed > 50*time.Millisecond {
+			t.Fatalf("after answer write: got (n=%d timedOut=%v dur=%v), want (0, false, <50ms)", n, timedOut, elapsed)
+		}
+
+		// While Hold() is active (e.g. multi-round TLS handshake), a Write()
+		// MUST NOT clear in-flight until Hold() is released.
+		hsRel := tracked.Hold()
+		go func() {
+			rb := make([]byte, 16)
+			_, _ = c1.Read(rb)
+		}()
+		if _, err := tracked.Write([]byte("SERVER_HELLO")); err != nil {
+			t.Fatalf("write SERVER_HELLO: %v", err)
+		}
+		if n, timedOut := p.WaitProxyInFlight(context.Background(), 40*time.Millisecond); n != 1 || !timedOut {
+			t.Fatalf("held handshake after intermediate write: got (n=%d timedOut=%v), want (1, true)", n, timedOut)
+		}
+		hsRel()
+		if n, timedOut := p.WaitProxyInFlight(context.Background(), 100*time.Millisecond); n != 0 || timedOut {
+			t.Fatalf("after handshake release + answered: got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+		}
+	})
+}

@@ -14,6 +14,10 @@ const (
 	// PIIFieldsMetadataKey is the Spec.Metadata key listing comma-separated
 	// masked field labels ("kind: path" or "path") for a recording.
 	PIIFieldsMetadataKey = "keployPIIFields"
+	// PIINoiseMetadataKey is the Spec.Metadata key written by modern PII
+	// masking writers ("1") to prove that every PII-masked value in the
+	// recording was also recorded into Mock.Noise.
+	PIINoiseMetadataKey = "keployPIINoise"
 	// PIIBlankedStamp is the Spec.Metadata[PIIMetadataKey] value written when
 	// fail-closed masking blanked a recording.
 	PIIBlankedStamp = "blanked"
@@ -96,6 +100,12 @@ func HasProvenMasks(m *models.Mock) bool {
 // during a PII-masked run returns false. Callers deciding whether request-side
 // indexes, guards, or fast-refusal paths may run should call
 // HasMaskedRequestValues instead so response-only masks do not disable them.
+//
+// Limitation: PostgreSQL V3 secret redaction redacts bind/literal values
+// without populating Mock.Noise or metadata, so HasMaskedValues and
+// HasMaskedRequestValues return false for those recordings; PostgreSQL guards
+// must still consult their registered redacted-bind equality callback
+// (RegisterPostgresV3RedactedBindEqual) before refusing a bind mismatch.
 func HasMaskedValues(m *models.Mock) bool {
 	if m == nil {
 		return false

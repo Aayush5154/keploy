@@ -10942,7 +10942,10 @@ type twoWorkerEchoFakeProc struct {
 	program map[uint32]string
 }
 
-func (f *twoWorkerEchoFakeProc) Parent(pid uint32) (uint32, bool) { p, ok := f.parent[pid]; return p, ok }
+func (f *twoWorkerEchoFakeProc) Parent(pid uint32) (uint32, bool) {
+	p, ok := f.parent[pid]
+	return p, ok
+}
 func (f *twoWorkerEchoFakeProc) Birth(pid uint32) (time.Time, bool) {
 	b, ok := f.birth[pid]
 	return b, ok

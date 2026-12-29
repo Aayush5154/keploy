@@ -1766,25 +1766,30 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		w.mu.Unlock()
 		return nil
 	}
-	stampPoolWindowMock(mk, g, setGen)
-	est := estimateDecodedMockBytes(mk)
+	// Stamp a shallow copy rather than mutating the caller's pointer in place:
+	// concurrent callers may be reading mk.TestModeInfo.StagedSet or mk.Pooled()
+	// on the shared recording while one caller admits it.
+	admitted := *mk
+	admittedPtr := &admitted
+	stampPoolWindowMock(admittedPtr, g, setGen)
+	est := estimateDecodedMockBytes(admittedPtr)
 	w.resident[ug] = poolWindowRec{
 		globalIdx: ug,
-		name:      mk.Name,
-		kind:      mk.Kind,
-		key:       mk.TestModeInfo,
+		name:      admittedPtr.Name,
+		kind:      admittedPtr.Kind,
+		key:       admittedPtr.TestModeInfo,
 		estBytes:  est,
 	}
-	if mk.Name != "" {
-		w.residentByName[mk.Name] = ug
+	if admittedPtr.Name != "" {
+		w.residentByName[admittedPtr.Name] = ug
 	}
-	w.residentByKind[mk.Kind]++
+	w.residentByKind[admittedPtr.Kind]++
 	w.residentBytes += est
 	w.residentBytesAtom.Store(w.residentBytes)
 	w.admitOrder = append(w.admitOrder, ug)
 	w.admitCount.Add(1)
 
-	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	entry := []treeBatchEntry{{key: admittedPtr.TestModeInfo, mk: admittedPtr}}
 	if m.startup == nil {
 		m.startup = NewTreeDb(customComparator)
 	}
@@ -1792,14 +1797,14 @@ func (w *ExactPoolWindow) AdmitServedMock(m *MockManager, mk *models.Mock) error
 		m.startup.enableNameIndex()
 	}
 	m.startup.insertBatchIncremental(entry)
-	if mk.Kind != "" {
+	if admittedPtr.Kind != "" {
 		if m.startupKinds == nil {
 			m.startupKinds = make(map[models.Kind]bool, 4)
 		}
-		m.startupKinds[mk.Kind] = true
+		m.startupKinds[admittedPtr.Kind] = true
 	}
-	if mk.Kind == models.DNS {
-		m.appendStatelessDNSLocked(mk)
+	if admittedPtr.Kind == models.DNS {
+		m.appendStatelessDNSLocked(admittedPtr)
 	}
 	m.notePoolWindowAdmitted(entry)
 	m.treesMu.Unlock()
@@ -1839,24 +1844,34 @@ func (w *ExactPoolWindow) UpdateAdmitted(m *MockManager, old, new *models.Mock) 
 		w.mu.Unlock()
 		return false
 	}
+	newStored := new
+	if new.TestModeInfo.ID != poolWindowIDBase+g || (new.TestModeInfo.StagedSet == 0 && rec.key.StagedSet != 0) || !new.Pooled() {
+		cp := *new
+		cp.TestModeInfo.ID = poolWindowIDBase + g
+		if cp.TestModeInfo.StagedSet == 0 {
+			cp.TestModeInfo.StagedSet = rec.key.StagedSet
+		}
+		cp.MarkPooled()
+		newStored = &cp
+	}
 	updated := false
 	if m.startup != nil {
-		if m.startup.update(old.TestModeInfo, new.TestModeInfo, new, *old) {
+		if m.startup.update(old.TestModeInfo, newStored.TestModeInfo, newStored, *old) {
 			updated = true
-		} else if rec.key != old.TestModeInfo && m.startup.update(rec.key, new.TestModeInfo, new, *old) {
+		} else if rec.key != old.TestModeInfo && m.startup.update(rec.key, newStored.TestModeInfo, newStored, *old) {
 			updated = true
 		}
 	}
 	if updated {
-		rec.key = new.TestModeInfo
-		rec.kind = new.Kind
+		rec.key = newStored.TestModeInfo
+		rec.kind = newStored.Kind
 		w.resident[ug] = rec
 		if old.Kind == models.DNS {
-			_ = m.swapStatelessDNSLocked(old, new)
+			_ = m.swapStatelessDNSLocked(old, newStored)
 		}
-		if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() && new.Name != "" {
-			if st.staged[new.Name] == nil {
-				st.storeAdmitted(new.Name, new)
+		if st := m.exact.outside.cur.Load(); st != nil && st.epoch == m.stagingEpoch.Load() && newStored.Name != "" {
+			if st.staged[newStored.Name] == nil {
+				st.storeAdmitted(newStored.Name, newStored)
 			}
 		}
 	}

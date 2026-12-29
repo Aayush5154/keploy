@@ -2017,22 +2017,24 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		return nil
 	}
 	_, isPin := w.pinnedIdxs[ug]
-	est := estimateDecodedMockBytes(mk)
-	mk.MarkPooled()
+	admitted := *mk
+	admittedPtr := &admitted
+	admittedPtr.MarkPooled()
+	est := estimateDecodedMockBytes(admittedPtr)
 	w.resident[ug] = windowResidentRec{
 		globalIdx:       ug,
-		name:            mk.Name,
-		kind:            mk.Kind,
-		key:             mk.TestModeInfo,
+		name:            admittedPtr.Name,
+		kind:            admittedPtr.Kind,
+		key:             admittedPtr.TestModeInfo,
 		preSetSortOrder: meta.PreSetSortOrder,
 		origLifetime:    origLifetime,
 		estBytes:        est,
 		isPinned:        isPin,
 	}
-	if mk.Name != "" {
-		w.residentByName[mk.Name] = ug
+	if admittedPtr.Name != "" {
+		w.residentByName[admittedPtr.Name] = ug
 	}
-	w.residentByKind[mk.Kind]++
+	w.residentByKind[admittedPtr.Kind]++
 	w.residentBytes += est
 	w.residentBytesAtom.Store(w.residentBytes)
 	if !isPin {
@@ -2047,7 +2049,7 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		w.warnOverrunLocked("giant_cohort_served_admit")
 	}
 	w.noteMidTestHeapPressure()
-	entry := []treeBatchEntry{{key: mk.TestModeInfo, mk: mk}}
+	entry := []treeBatchEntry{{key: admittedPtr.TestModeInfo, mk: admittedPtr}}
 	m.treesMu.Lock()
 	if m.unfiltered == nil {
 		m.unfiltered = NewTreeDb(customComparator)
@@ -2062,14 +2064,14 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 		m.unfiltered.insertBatchIncremental(entry)
 	}
 	m.noteWindowAdmitted(entry)
-	kt := m.unfilteredByKind[mk.Kind]
+	kt := m.unfilteredByKind[admittedPtr.Kind]
 	if kt == nil {
 		kt = newTreeDbUnindexed(customComparator)
-		m.unfilteredByKind[mk.Kind] = kt
+		m.unfilteredByKind[admittedPtr.Kind] = kt
 	}
 	kt.insertBatchIncremental(entry)
-	if mk.Kind == models.DNS {
-		m.appendStatelessDNSLocked(mk)
+	if admittedPtr.Kind == models.DNS {
+		m.appendStatelessDNSLocked(admittedPtr)
 	}
 	m.treesMu.Unlock()
 	w.mu.Unlock()

@@ -2090,6 +2090,15 @@ func (h *HTTP) strictDynamicValServeModeCore(
 	servedTracker := servedInReplayFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
 	marks := h.buildMarkedFieldChecker(mockDb, input, pool, n)
+	var learnedMarkCtx *httpLearnedMarkContext
+	getLearnedMarkCtx := func() *httpLearnedMarkContext {
+		if learnedMarkCtx == nil {
+			learnedMarkCtx = h.newHTTPLearnedMarkContext(input, live, mockDb, pool, func(field string) bool {
+				return httpUserNoiseCoversFieldForStrict(field, "", "", n)
+			})
+		}
+		return learnedMarkCtx
+	}
 	deliveredFakes := integrations.DeliveredPIIMaskedFakes(mockDb)
 	inputHasDeliveredFake := deliveredFakes != nil && httpInputContainsDeliveredFake(input, deliveredFakes)
 	if deliveredFakes != nil {
@@ -2455,12 +2464,21 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			} else {
 				var maskedDiffs []strictField
 				var hasCached bool
-				if len(marks.callKindNoise) == 0 {
+				var mergedLearned map[string][]string
+				if len(m.Spec.ReqBodyNoise) > 0 || len(marks.callKindNoise) > 0 {
+					mergedLearned = m.Spec.ReqBodyNoise
+					if len(marks.callKindNoise) > 0 {
+						mergedLearned = mergeMarkSet(mergeMarkSet(nil, m.Spec.ReqBodyNoise), marks.callKindNoise)
+					}
+					mergedLearned = h.filterLearnedNoiseMapForCandidate(m, mergedLearned, n, getLearnedMarkCtx())
+				}
+				canUseCache := len(marks.callKindNoise) == 0 && len(mergedLearned) == len(m.Spec.ReqBodyNoise)
+				if canUseCache {
 					maskedDiffs, hasCached = cachedDiffs[m]
 				}
 				if !hasCached {
-					maskedDiffs = strictDiff(ctx, input, live, mockWithCallKindNoise(m, marks.callKindNoise), n)
-					if cachedDiffs != nil && len(marks.callKindNoise) == 0 {
+					maskedDiffs = strictDiff(ctx, input, live, mockWithEffectiveReqBodyNoise(m, mergedLearned), n)
+					if cachedDiffs != nil && canUseCache {
 						cachedDiffs[m] = maskedDiffs
 					}
 				}
@@ -3962,14 +3980,26 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
 				return false
 			}
-			diffs := strictDiff(ctx, input, live, m, n)
+			candMarks := marks
+			diffMock := m
+			if len(m.Spec.ReqBodyNoise) > 0 || len(marks.callKindNoise) > 0 {
+				lctx := getLearnedMarkCtx()
+				if len(m.Spec.ReqBodyNoise) > 0 {
+					effMockNoise := h.filterLearnedNoiseMapForCandidate(m, m.Spec.ReqBodyNoise, n, lctx)
+					diffMock = mockWithEffectiveReqBodyNoise(m, effMockNoise)
+				}
+				if len(marks.callKindNoise) > 0 {
+					candMarks.callKindNoise = h.filterLearnedNoiseMapForCandidate(m, marks.callKindNoise, n, lctx)
+				}
+			}
+			diffs := strictDiff(ctx, input, live, diffMock, n)
 			if len(diffs) == 0 {
 				return false
 			}
 			opts := baseOpts
 			opts.RecordedAt = recordedTimestampOf(m)
 			opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-			c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
+			c, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 			return ok && c.anyUnclear == isUnclear
 		}
 
@@ -4290,6 +4320,15 @@ func (h *HTTP) strictDynamicRepeatRead(
 	servedTracker := servedInReplayFor(mockDb)
 	bindings := bindingStore.snapshot(testStamp)
 	marks := h.buildMarkedFieldChecker(mockDb, input, answered, n)
+	var repeatLearnedMarkCtx *httpLearnedMarkContext
+	getRepeatLearnedMarkCtx := func() *httpLearnedMarkContext {
+		if repeatLearnedMarkCtx == nil {
+			repeatLearnedMarkCtx = h.newHTTPLearnedMarkContext(input, live, mockDb, answered, func(field string) bool {
+				return httpUserNoiseCoversFieldForStrict(field, "", "", n)
+			})
+		}
+		return repeatLearnedMarkCtx
+	}
 	liveDateSig := liveReadDateSignature(input)
 
 	var livePath, liveRawQuery string
@@ -4319,7 +4358,19 @@ func (h *HTTP) strictDynamicRepeatRead(
 		if !hasEnvRewrites && !mayFitDynamicRoute(livePath, liveQuery, m, n) {
 			continue
 		}
-		diffs := strictDiff(ctx, input, live, m, n)
+		candMarks := marks
+		diffMock := m
+		if len(m.Spec.ReqBodyNoise) > 0 || len(marks.callKindNoise) > 0 {
+			lctx := getRepeatLearnedMarkCtx()
+			if len(m.Spec.ReqBodyNoise) > 0 {
+				effMockNoise := h.filterLearnedNoiseMapForCandidate(m, m.Spec.ReqBodyNoise, n, lctx)
+				diffMock = mockWithEffectiveReqBodyNoise(m, effMockNoise)
+			}
+			if len(marks.callKindNoise) > 0 {
+				candMarks.callKindNoise = h.filterLearnedNoiseMapForCandidate(m, marks.callKindNoise, n, lctx)
+			}
+		}
+		diffs := strictDiff(ctx, input, live, diffMock, n)
 		if len(diffs) == 0 {
 			continue
 		}
@@ -4344,7 +4395,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 		opts := baseOpts
 		opts.RecordedAt = recordedTimestampOf(m)
 		opts.ClockZonePin = candPin
-		cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, marks)
+		cand, ok := evalCandidateDynamicDiffsWithMarks(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, bindings, candMarks)
 		if !ok {
 			continue
 		}
@@ -4364,14 +4415,14 @@ func (h *HTTP) strictDynamicRepeatRead(
 			}
 		}
 		if cand.anyUnclear {
-			if integrations.BorrowedByChangedCall(mockDb, m.Name, httpChangedVerdictForR1(diffs, cand, marks)) {
+			if integrations.BorrowedByChangedCall(mockDb, m.Name, httpChangedVerdictForR1(diffs, cand, candMarks)) {
 				continue
 			}
 			// An already-used recording must never answer an unproved changed
 			// value (such as /accounts/U11 after /accounts/U7 or /accounts/9
 			// after /accounts/7); only noise-marked fields or moved clock
 			// timestamps remain eligible on a repeat read.
-			markedNoise := allDiffsMarkedAsNoise(diffs, marks)
+			markedNoise := allDiffsMarkedAsNoise(diffs, candMarks)
 			clockMoved := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
 			if !markedNoise && !clockMoved && (!cand.allMaskedURLUnclear || provenswitch.On()) {
 				continue
@@ -4384,7 +4435,7 @@ func (h *HTTP) strictDynamicRepeatRead(
 			unclearCands = append(unclearCands, cand)
 		} else {
 			if integrations.IsOutsideEveryTestRecording(mockDb, m) {
-				markedNoise := allDiffsMarkedAsNoise(diffs, marks)
+				markedNoise := allDiffsMarkedAsNoise(diffs, candMarks)
 				clockOnly := (cand.allTimeDiffs || cand.exactTZTimeDiffs) && !cand.hasClockMismatch && !cand.hasNonDateOrTimeDiff
 				if !markedNoise && !clockOnly && !allDiffsAreNonEntityEphemeral(diffs) {
 					continue

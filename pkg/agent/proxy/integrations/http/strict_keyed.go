@@ -957,7 +957,8 @@ func (h *HTTP) keyedStrictReadAdmit(ctx context.Context, input *req, mockDb, bas
 				}
 				if !hasOwnExact {
 					for _, fm := range fits {
-						if own(fm) && !fm.TestModeInfo.Concurrent {
+						if own(fm) && !fm.TestModeInfo.Concurrent &&
+							(len(fm.Spec.ReqBodyNoise) == 0 || strictFitsMock(ctx, input, live, mockWithoutReqBodyNoise(fm), n)) {
 							ownMarkedFits = append(ownMarkedFits, fm)
 						}
 					}

@@ -237,3 +237,151 @@ func TestSelectByLearnedMarkPrecedence_TableAllModesAndPositions(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectByLearnedMarkPrecedenceWithRule5_AllCases(t *testing.T) {
+	mkHTTP := func(name, cust, reqID, appConst, retry, flag string, noise map[string][]string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1:8097/sms",
+				},
+				Metadata: map[string]string{
+					"customer":   cust,
+					"request_id": reqID,
+					"app_const":  appConst,
+					"retry":      retry,
+					"flag":       flag,
+				},
+				ReqBodyNoise: noise,
+			},
+		}
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		return []ClearIDEntry{
+			{Field: "body.customer", Value: m.Spec.Metadata["customer"]},
+			{Field: "body.request_id", Value: m.Spec.Metadata["request_id"]},
+			{Field: "body.app_const", Value: m.Spec.Metadata["app_const"]},
+			{Field: "body.retry", Value: m.Spec.Metadata["retry"]},
+			{Field: "body.flag", Value: m.Spec.Metadata["flag"]},
+		}
+	}
+
+	allNoise := map[string][]string{
+		"body.customer":   nil,
+		"body.request_id": nil,
+		"body.app_const":  nil,
+		"body.retry":      nil,
+		"body.flag":       nil,
+	}
+	all := []*models.Mock{
+		mkHTTP("a1", "cust-a", "req-1", "boot-only", "1", "false", allNoise),
+		mkHTTP("a2", "cust-a", "req-2", "boot-only", "2", "true", allNoise),
+		mkHTTP("b1", "cust-b", "req-3", "boot-only", "1", "false", allNoise),
+		mkHTTP("b2", "cust-b", "req-4", "boot-only", "2", "true", allNoise),
+	}
+
+	t.Run("rule5c_never_recorded_customer_refused", func(t *testing.T) {
+		liveC := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-c"},
+			{Field: "body.request_id", Value: "req-live"},
+			{Field: "body.app_const", Value: "boot-only"},
+			{Field: "body.retry", Value: "1"},
+			{Field: "body.flag", Value: "false"},
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(nil, liveC, all, all, nil, extract, nil, nil, nil); ok || got != nil {
+			t.Fatalf("Rule 5c: never-recorded customer must be refused, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule5a_distinct_request_id_allowed", func(t *testing.T) {
+		live := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-a"},
+			{Field: "body.request_id", Value: "req-brand-new"},
+			{Field: "body.app_const", Value: "boot-only"},
+			{Field: "body.retry", Value: "1"},
+			{Field: "body.flag", Value: "false"},
+		}
+		got, ok := SelectByLearnedMarkPrecedenceWithRule5(nil, live, all, all, nil, extract, nil, nil, nil)
+		if !ok || got != all[0] {
+			t.Fatalf("Rule 5a: fresh request_id must be allowed on matching customer, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule5b_single_value_app_const_allowed", func(t *testing.T) {
+		live := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-a"},
+			{Field: "body.request_id", Value: "req-1"},
+			{Field: "body.app_const", Value: "boot-next-run"},
+			{Field: "body.retry", Value: "1"},
+			{Field: "body.flag", Value: "false"},
+		}
+		got, ok := SelectByLearnedMarkPrecedenceWithRule5(nil, live, all, all, nil, extract, nil, nil, nil)
+		if !ok || got != all[0] {
+			t.Fatalf("Rule 5b: single-value app_const must be allowed, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule5_exempt_4digit_and_flag_allowed", func(t *testing.T) {
+		live := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-a"},
+			{Field: "body.request_id", Value: "req-1"},
+			{Field: "body.app_const", Value: "boot-only"},
+			{Field: "body.retry", Value: "9999"},
+			{Field: "body.flag", Value: "true"},
+		}
+		got, ok := SelectByLearnedMarkPrecedenceWithRule5(nil, live, all, all, nil, extract, nil, nil, nil)
+		if !ok || got != all[0] {
+			t.Fatalf("Rule 5 exempt <=4-digit + flag must be allowed, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule5_5digit_repeating_refused", func(t *testing.T) {
+		fiveNoise := map[string][]string{"body.acct": nil}
+		fiveMocks := []*models.Mock{
+			{Name: "f1", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://127.0.0.1:8097/acct"}, Metadata: map[string]string{"acct": "10001"}, ReqBodyNoise: fiveNoise}},
+			{Name: "f2", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://127.0.0.1:8097/acct"}, Metadata: map[string]string{"acct": "10001"}, ReqBodyNoise: fiveNoise}},
+			{Name: "f3", Kind: models.HTTP, Spec: models.MockSpec{HTTPReq: &models.HTTPReq{Method: models.Method("POST"), URL: "http://127.0.0.1:8097/acct"}, Metadata: map[string]string{"acct": "20002"}, ReqBodyNoise: fiveNoise}},
+		}
+		extAcct := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "body.acct", Value: m.Spec.Metadata["acct"]}}
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(nil, []ClearIDEntry{{Field: "body.acct", Value: "99999"}}, fiveMocks, fiveMocks, nil, extAcct, nil, nil, nil); ok || got != nil {
+			t.Fatalf("Rule 5: 5-digit repeating acct must be refused, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule5_incomplete_stats_never_refuses", func(t *testing.T) {
+		store := &recordedSetTestStore{setGen: 7, rangeWhole: false, allMocks: all}
+		liveC := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-c"},
+			{Field: "body.request_id", Value: "req-1"},
+			{Field: "body.app_const", Value: "boot-only"},
+			{Field: "body.retry", Value: "1"},
+			{Field: "body.flag", Value: "false"},
+		}
+		got, ok := SelectByLearnedMarkPrecedenceWithRule5(store, liveC, all, all, nil, extract, nil, nil, nil)
+		if !ok || got != all[0] {
+			t.Fatalf("Rule 5: incomplete statistics must never refuse, got (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("rule2_subset_dominance_blocks_extra_A_with_fresh_request_id", func(t *testing.T) {
+		// Even with incomplete stats, spent a1/a2 matched cust-a literally and
+		// only needed the mark on request_id, whereas free b1 needs marks on
+		// BOTH customer and request_id -> strict subset dominance blocks b1.
+		store := &recordedSetTestStore{setGen: 8, rangeWhole: false, allMocks: all}
+		liveExtraA := []ClearIDEntry{
+			{Field: "body.customer", Value: "cust-a"},
+			{Field: "body.request_id", Value: "req-extra-a"},
+			{Field: "body.app_const", Value: "boot-only"},
+			{Field: "body.retry", Value: "1"},
+			{Field: "body.flag", Value: "false"},
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(store, liveExtraA, []*models.Mock{all[2]}, all, nil, extract, nil, nil, nil); ok || got != nil {
+			t.Fatalf("Rule 2 subset dominance: extra A with fresh request_id must not steal b1, got (%v, %v)", got, ok)
+		}
+	})
+}

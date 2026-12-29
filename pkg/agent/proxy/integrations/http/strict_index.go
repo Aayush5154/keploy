@@ -1039,7 +1039,8 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 				}
 				if !hasOwnExact {
 					for _, fm := range fits {
-						if own(fm) && !fm.TestModeInfo.Concurrent {
+						if own(fm) && !fm.TestModeInfo.Concurrent &&
+							(len(fm.Spec.ReqBodyNoise) == 0 || strictFitsMock(ctx, input, live, mockWithoutReqBodyNoise(fm), n)) {
 							ownMarkedFits = append(ownMarkedFits, fm)
 						}
 					}
@@ -1067,7 +1068,8 @@ func (h *HTTP) strictIndexedAdmit(ctx context.Context, input *req, db, base inte
 					!hasGlobalNoiseMarkings(n) &&
 					((look.ownedIx != nil && len(look.ownedIx.byKey[pk]) > 16) ||
 						len(look.owned) > 16 ||
-						(look.ix != nil && len(look.ix.byPath[pk]) > 16))
+						(look.ix != nil && len(look.ix.byPath[pk]) > 16)) &&
+					h.learnedMarkSingleFitAllowed(ctx, input, live, fits[0], db, n)
 				if mayAdmit && !singleMarkedFast {
 					// All fits relied on noise marks; fall through to ONE-DOOR
 					// ranking in strictServeKnown -> strictDynamicValServe so

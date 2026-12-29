@@ -273,6 +273,38 @@ func getOrBuildHTTPMaskedClearValLookup(
 								}
 							}
 						}
+						if cleanBuild {
+							if ol, ok := mockDb.(integrations.OwnedLister); ok && ol != nil {
+								if _, owned, has := ol.OwnedRecordings(); has {
+									for _, m := range owned {
+										addMock(m)
+										if !cleanBuild {
+											break
+										}
+									}
+								}
+							}
+						}
+						if cleanBuild {
+							if consumed, ok := integrations.ConsumedInCallView(mockDb); ok {
+								for _, m := range consumed {
+									addMock(m)
+									if !cleanBuild {
+										break
+									}
+								}
+							}
+						}
+						if cleanBuild {
+							if rp, ok := mockDb.(integrations.RunPlacer); ok && rp != nil {
+								for _, m := range rp.OpenTestRecordings() {
+									addMock(m)
+									if !cleanBuild {
+										break
+									}
+								}
+							}
+						}
 						whole = cleanBuild
 					}
 				}
@@ -334,6 +366,23 @@ func getOrBuildHTTPMaskedClearValLookup(
 		}
 		for _, m := range pool {
 			addPoolMock(m)
+		}
+		if ol, ok := mockDb.(integrations.OwnedLister); ok && ol != nil {
+			if _, owned, has := ol.OwnedRecordings(); has {
+				for _, m := range owned {
+					addPoolMock(m)
+				}
+			}
+		}
+		if consumed, ok := integrations.ConsumedInCallView(mockDb); ok {
+			for _, m := range consumed {
+				addPoolMock(m)
+			}
+		}
+		if rp, ok := mockDb.(integrations.RunPlacer); ok && rp != nil {
+			for _, m := range rp.OpenTestRecordings() {
+				addPoolMock(m)
+			}
 		}
 		if mockDb != nil {
 			if stMocks, sErr := mockDb.GetStartupMocks(); sErr == nil {

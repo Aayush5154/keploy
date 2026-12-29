@@ -357,7 +357,8 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if !hasOwnExact {
 						for _, fm := range fits {
-							if own(fm) && !fm.TestModeInfo.Concurrent {
+							if own(fm) && !fm.TestModeInfo.Concurrent &&
+								(len(fm.Spec.ReqBodyNoise) == 0 || strictFitsMock(ctx, input, live, mockWithoutReqBodyNoise(fm), n)) {
 								ownMarkedFits = append(ownMarkedFits, fm)
 							}
 						}
@@ -400,10 +401,11 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					// through ONE-DOOR ranking in strictDynamicValServe. Preserve
 					// non-own ExactServing fits (background/worker recordings
 					// matched via kept learned noise) as a fallback if dynamicval
-					// does not handle them.
+					// does not handle them, subject to learned-mark Rules 1 to 5.
 					if integrations.ExactServing(mockDb) {
 						own := ownedBy(ctx)
 						servedTracker := servedInReplayFor(mockDb)
+						var nonOwnMarked []*models.Mock
 						for _, fm := range fits {
 							if own == nil || !own(fm) {
 								// A used write recording never answers a write with
@@ -412,24 +414,30 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 									(servedTracker != nil && servedTracker.wasServedInReplay(fm.Name))) {
 									continue
 								}
-								markedExactFits = append(markedExactFits, fm)
+								nonOwnMarked = append(nonOwnMarked, fm)
 							}
 						}
+						markedExactFits = h.filterStrictFitsByLearnedMarkRules(ctx, input, live, nonOwnMarked, pool, mockDb, n)
 					}
 					fits = nil
 					uniformPlain = false
 					cachedDiffs = make(map[*models.Mock][]strictField)
 				} else if len(fits) > 0 && !mockReplay && !integrations.LearnEnded(mockDb) {
-					r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
-					if r139Err != nil {
-						return nil, nil, false, r139Err
+					fits = h.filterStrictFitsByLearnedMarkRules(ctx, input, live, fits, pool, mockDb, n)
+					if len(fits) > 0 {
+						r139Served, r139RefuseUnstarted, r139Err := h.tryServeExactLiteralFromSet(ctx, input, live, mockDb, n, ownedBy(ctx), hadMarkedNonExactPoolFit, hasOwnMarkedPoolFit)
+						if r139Err != nil {
+							return nil, nil, false, r139Err
+						}
+						if r139Served != nil {
+							return r139Served, nil, false, nil
+						}
+						if r139RefuseUnstarted {
+							return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
+						}
 					}
-					if r139Served != nil {
-						return r139Served, nil, false, nil
-					}
-					if r139RefuseUnstarted {
-						return nil, &matchDiag{phase: models.MatchPhaseStrict, candidates: len(comparedPool), pool: comparedPool, live: &live}, false, nil
-					}
+				} else if len(fits) > 0 {
+					fits = h.filterStrictFitsByLearnedMarkRules(ctx, input, live, fits, pool, mockDb, n)
 				}
 			} else {
 				fits = trueExact

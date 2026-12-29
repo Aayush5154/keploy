@@ -3951,6 +3951,10 @@ func (h *HTTP) learnedMatchOf(ctx context.Context, input *req, mockDb, base inte
 				}
 			}
 		}
+		group = h.filterLearnedGroupByRules1To5(ctx, input, group, mockDb, n)
+		if len(group) == 0 {
+			return nil, nil
+		}
 		hit := group[0]
 		if len(hit.Spec.ReqBodyNoise) == 0 {
 			return nil, nil

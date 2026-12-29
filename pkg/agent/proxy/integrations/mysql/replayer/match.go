@@ -6779,7 +6779,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	} else if req.Header.Type == sCOM_QUERY && shapeBucketServed != nil && matchedMock != nil && matchedMock != shapeBucketServed {
 		unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 	}
-	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && (opts.outsidePauseRefused == nil || !*opts.outsidePauseRefused) && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && sameStatementOnly && !opts.exactOnly && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 		bgWriteRepeat := false
 		if opts.checkSpentExactOwn != nil {
 			if _, _, found, isW := opts.checkSpentExactOwn(queryLiteralCands, testsOwn, liveStatement); found && isW {
@@ -7724,7 +7724,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					} else if shapeBucketServed != nil && matchedMock != nil && matchedMock != shapeBucketServed {
 						unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 					}
-					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
+					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && (opts.outsidePauseRefused == nil || !*opts.outsidePauseRefused) && (opts.shapeIndexNeverRecorded == nil || !*opts.shapeIndexNeverRecorded) && opts.probed == nil && mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) {
 						if bgMock, consume := pickMySQLInTestBackgroundWrite(ctx, logger, mockDb, gate, req, liveStmtQuery, liveStatementParams, decodeCtx, execDriftCands, testsOwn, writeRepeatRefused); bgMock != nil {
 							if consume {
 								matchedResp, matchedMock = recordedResponse(bgMock), bgMock

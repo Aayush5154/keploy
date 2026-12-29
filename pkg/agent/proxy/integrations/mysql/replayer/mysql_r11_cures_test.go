@@ -2302,9 +2302,12 @@ func TestMySQL_1803_JSONContains_TodayAndMix_200c_O1_GapAndOpen(t *testing.T) {
 }
 
 // TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips verifies
-// Class n (INBOX 18:15 #1): 300 different inserts carrying 2-3 JSON items where
-// each item has a new UUID per run and item order flips on replay are never
-// refused by ShapeBucketIndex in gap or open states, for 1 and 200 callers.
+// 300 different inserts carrying 2-3 JSON items where item order flips on
+// replay (gap and open, 1 and 200 callers):
+//   - brand-new bare UUIDs inside items[] are refused in both states,
+//   - recorded item UUIDs with flipped/rotated order and next-day date are
+//     answered without SlowPath fallback, and
+//   - sibling customer column narrows in O(1) with median <= 5ms.
 func TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
@@ -2336,7 +2339,8 @@ func TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips(t *tes
 				}
 				mm := r11BuildWindowManager(t, bg, recBase, liveNow, openOwn, nil, nil)
 
-				var answered atomic.Int64
+				// Brand-new bare UUIDs inside items[] must be refused in both states.
+				var badAnswered atomic.Int64
 				var wg sync.WaitGroup
 				for c := 0; c < callers; c++ {
 					wg.Add(1)
@@ -2345,13 +2349,40 @@ func TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips(t *tes
 						idx := ci % total
 						var body string
 						if idx%2 == 0 {
-							// Order flipped, brand new UUID per item.
 							body = fmt.Sprintf(`{"items":[{"id":"%s","name":"mouse-%03d"},{"id":"%s","name":"laptop-%03d"}]}`,
 								r11UUID(9700000+ci*3), idx, r11UUID(9700001+ci*3), idx)
 						} else {
-							// Order rotated, brand new UUID per item.
 							body = fmt.Sprintf(`{"items":[{"id":"%s","name":"lamp-%03d"},{"id":"%s","name":"desk-%03d"},{"id":"%s","name":"chair-%03d"}]}`,
 								r11UUID(9700000+ci*3), idx, r11UUID(9700001+ci*3), idx, r11UUID(9700002+ci*3), idx)
+						}
+						q := fmt.Sprintf(`INSERT INTO cart_orders (payload, made) VALUES ('%s', '2026-12-28')`, body)
+						req, dc := mkPauseQueryLive(q)
+						dc.Database = "shop"
+						if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
+							badAnswered.Add(1)
+						}
+					}(c)
+				}
+				wg.Wait()
+				if badAnswered.Load() != 0 {
+					t.Fatalf("%s/%dc class-n flipped-order brand-new in-list UUID inserts: want 0/%d answered, got %d",
+						state, callers, callers, badAnswered.Load())
+				}
+
+				// Recorded item UUIDs with flipped/rotated order and next-day date stay answered.
+				var answered atomic.Int64
+				for c := 0; c < callers; c++ {
+					wg.Add(1)
+					go func(ci int) {
+						defer wg.Done()
+						idx := ci % total
+						var body string
+						if idx%2 == 0 {
+							body = fmt.Sprintf(`{"items":[{"id":"%s","name":"mouse-%03d"},{"id":"%s","name":"laptop-%03d"}]}`,
+								r11UUID(7100001+idx*3), idx, r11UUID(7100000+idx*3), idx)
+						} else {
+							body = fmt.Sprintf(`{"items":[{"id":"%s","name":"lamp-%03d"},{"id":"%s","name":"desk-%03d"},{"id":"%s","name":"chair-%03d"}]}`,
+								r11UUID(7100002+idx*3), idx, r11UUID(7100000+idx*3), idx, r11UUID(7100001+idx*3), idx)
 						}
 						q := fmt.Sprintf(`INSERT INTO cart_orders (payload, made) VALUES ('%s', '2026-12-28')`, body)
 						req, dc := mkPauseQueryLive(q)
@@ -2363,16 +2394,16 @@ func TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips(t *tes
 				}
 				wg.Wait()
 				if answered.Load() != int64(callers) {
-					t.Fatalf("%s/%dc class-n flipped-order new-UUID inserts: want %d/%d answered, got %d",
+					t.Fatalf("%s/%dc class-n flipped-order recorded-UUID inserts: want %d/%d answered, got %d",
 						state, callers, callers, callers, answered.Load())
 				}
 			})
 		}
 	}
 
-	// Row (iii) + Class n part 2 (INBOX 18:35 #1 & #2): 300 sequential 1-caller
-	// inserts where an undecided JSON list carries path/URN/10-digit epoch/ULID/
-	// ObjectID values while a sibling `customer` column narrows through
+	// Row (iii) + Class n part 2: 300 sequential 1-caller inserts where an
+	// undecided JSON list carries recorded item UUIDs with flipped order and
+	// fresh path/URN values while a sibling `customer` column narrows through
 	// ShapeBucketIndex in O(1) (median < 5 ms/call, 0 SlowPath fallbacks).
 	t.Run("class_n_part2_300_sequential_narrowed_by_customer_and_row_iii", func(t *testing.T) {
 		bg := make([]*models.Mock, 0, total)
@@ -2393,8 +2424,8 @@ func TestMySQL_1815_ClassN_300Inserts_2To3Items_NewUUIDPerItem_OrderFlips(t *tes
 		mkCall := func(i int) (mysql.Request, *wire.DecodeContext) {
 			body := fmt.Sprintf(
 				`{"items":[{"id":"%s","ref":"/orders/%s","urn":"urn:uuid:%s","sku":"alt-%03d"},{"id":"%s","ref":"/orders/%s","urn":"urn:uuid:%s","sku":"sku-%03d"}]}`,
-				r11UUID(9100001+i*2), r11UUID(9200001+i*2), r11UUID(9300001+i*2), i,
-				r11UUID(9100000+i*2), r11UUID(9200000+i*2), r11UUID(9300000+i*2), i,
+				r11UUID(7100001+i*2), r11UUID(9200001+i*2), r11UUID(9300001+i*2), i,
+				r11UUID(7100000+i*2), r11UUID(9200000+i*2), r11UUID(9300000+i*2), i,
 			)
 			q := fmt.Sprintf(`INSERT INTO cart_orders (customer, payload, made) VALUES ('cust-%03d', '%s', '2026-12-28')`, i, body)
 			req, dc := mkPauseQueryLive(q)
@@ -2754,7 +2785,9 @@ func TestMySQL_1844_Cold200Inserts_JSONCustomerAndItems_SingleBuildAndO1(t *test
 				mm.ServeExactPool("gap1", p1Names)
 			}
 
-			// Fire all 200 callers simultaneously on a completely cold store.
+			// Fire all 200 callers simultaneously on a completely cold store with
+			// fresh top-level request UUID, next-day date, and flipped recorded
+			// item UUIDs inside items[].
 			slowBefore := replayer.MySQLShapeBucketSlowPathCallsForTest()
 			startGate := make(chan struct{})
 			var answered atomic.Int64
@@ -2767,7 +2800,7 @@ func TestMySQL_1844_Cold200Inserts_JSONCustomerAndItems_SingleBuildAndO1(t *test
 					req, dc := mkMySQLExecLive(1, prepSQL, []mysql.Parameter{
 						{Type: 0xfd, Value: r11UUID(8900100 + ci)},
 						{Type: 0xfd, Value: "2026-12-28"},
-						{Type: 0xfd, Value: mkBody(ci, 9500000+ci*10, true)},
+						{Type: 0xfd, Value: mkBody(ci, 5000000+ci*10, true)},
 					})
 					dc.Database = "shop"
 					if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err == nil && ok && resp != nil {
@@ -2791,6 +2824,17 @@ func TestMySQL_1844_Cold200Inserts_JSONCustomerAndItems_SingleBuildAndO1(t *test
 			// Must build once (~600 loads), never 200x600=120,000 loads.
 			if loads > int64(totalWrites*3) {
 				t.Fatalf("%s cold 200c: recordedLoads=%d (want <= %d; single build only)", state, loads, totalWrites*3)
+			}
+
+			// Brand-new UUID inside items[] must be refused in O(1) in both states.
+			badReq, badDC := mkMySQLExecLive(1, prepSQL, []mysql.Parameter{
+				{Type: 0xfd, Value: r11UUID(8999900)},
+				{Type: 0xfd, Value: "2026-12-28"},
+				{Type: 0xfd, Value: mkBody(0, 9500000, true)},
+			})
+			badDC.Database = "shop"
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), badReq, mm, badDC); err != nil || ok || resp != nil {
+				t.Fatalf("%s brand-new in-list UUID must be refused: ok=%v err=%v", state, ok, err)
 			}
 		})
 	}

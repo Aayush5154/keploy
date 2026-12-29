@@ -1037,6 +1037,9 @@ func mysqlBgWriteSlotDiffAllowed(
 		if validClockPair {
 			return true
 		}
+		if looksLikeMySQLUUID36(recVal) || looksLikeMySQLUUID36(liveVal) {
+			return false
+		}
 		qField := mysqlQualifyTableCol(mysqlSQLPrimaryTableName(mysqlMockSQLText(ref)), colName)
 		admitOpts := cOpts
 		admitOpts.FieldName = qField
@@ -1515,7 +1518,8 @@ func pickMySQLInTestBackgroundWrite(
 	}
 
 	// Order 1: Open test's own unused recording of this shape (must also carry
-	// the same receipt-equal answer).
+	// the same receipt-equal answer). Always try own-test recordings before the
+	// outside UUID repetition/in-list guard.
 	if len(ownUnused) > 0 {
 		sort.SliceStable(ownUnused, func(i, j int) bool {
 			return mysqlOutsideOrderLess(ownUnused[i], ownUnused[j])
@@ -1528,6 +1532,37 @@ func pickMySQLInTestBackgroundWrite(
 				}
 				emitNotice(hm)
 				return hm, true
+			}
+		}
+	}
+
+	// Defense-in-depth for small RAM shapes that reach pickMySQLInTestBackgroundWrite
+	// without ShapeBucketIndex: refuse never-recorded UUIDs in repeating columns or
+	// JSON lists on outside recordings.
+	if sbShapeKey, okSB := mysqlShapeBucketKeyForLive(req, liveSQL, liveStatementParams, false, false); okSB && sbShapeKey != "" {
+		wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, "open|disk")
+		if wMeta == nil {
+			wMeta = lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, "open|ram")
+		}
+		scope := mysqlShapeBucketScope{inOpenTest: true}
+		if wMeta == nil {
+			wrb := newMySQLWriteUUIDRepeatBuilder()
+			for _, om := range outside {
+				if om == nil {
+					continue
+				}
+				if ex := extractMySQLShapeBucketRec(om, scope); !ex.Undecided && len(ex.Slots) > 0 {
+					wrb.Observe(om, ex.Slots)
+				}
+			}
+			if wrb.recCount >= 1 {
+				wMeta = wrb.Finalize()
+			}
+		}
+		if wMeta != nil && wMeta.hasAnyGuard() {
+			if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
+				mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+				return nil, false
 			}
 		}
 	}

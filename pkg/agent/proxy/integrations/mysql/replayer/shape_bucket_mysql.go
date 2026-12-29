@@ -2035,6 +2035,27 @@ func mysqlRunShapeBucketQuery(
 		bkCfg = mysqlBodyKeyConfig(logger, shapeKey, tag, isWrite, isHidden, bkSched, rawShapeStream)
 		shapeStream = integrations.WrapStreamWithBodyKeyBuilder(mockDb, bkCfg)
 	}
+	var activeWRB *mysqlWriteUUIDRepeatBuilder
+	if isWrite && lookupMySQLWriteUUIDRepeatMeta(mockDb, shapeKey, tag) == nil {
+		origStream := shapeStream
+		shapeStream = func(bctx context.Context, visit func(m *models.Mock) bool) error {
+			wrb := newMySQLWriteUUIDRepeatBuilder()
+			activeWRB = wrb
+			completed := true
+			err := origStream(bctx, func(m *models.Mock) bool {
+				if !visit(m) {
+					completed = false
+					return false
+				}
+				return true
+			})
+			activeWRB = nil
+			if err == nil && completed && wrb.recCount > 0 {
+				storeMySQLWriteUUIDRepeatMeta(mockDb, shapeKey, tag, wrb.Finalize())
+			}
+			return err
+		}
+	}
 	idx, okIdx := loadMySQLShapeBucketIndex(ctx, mockDb, integrations.ShapeBucketConfig{
 		Kind:           models.MySQL,
 		SubKind:        subKind,
@@ -2049,7 +2070,11 @@ func mysqlRunShapeBucketQuery(
 			if m != nil && m.Name != "" && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
 				recordMySQLShapeMarkedName(mockDb, shapeKey, m.Name)
 			}
-			return extractMySQLShapeBucketRec(m, scope)
+			ex := extractMySQLShapeBucketRec(m, scope)
+			if activeWRB != nil && !ex.Undecided && len(ex.Slots) > 0 {
+				activeWRB.Observe(m, ex.Slots)
+			}
+			return ex
 		},
 	})
 	if !okIdx {
@@ -2104,6 +2129,12 @@ func mysqlRunShapeBucketQuery(
 		RefuseUnclear:     refuseUnclearMode,
 		RefuseUnknownUUID: isWrite && !outside,
 		BaseDynamicOpts:   baseOpts,
+	}
+	if isWrite && !atAppStart && idx.Complete && !idx.Truncated {
+		if wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, shapeKey, tag); wMeta != nil &&
+			mysqlWriteUUIDRepeatRefusesSlots(wMeta, idx, liveSlots, qOpts) {
+			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+		}
 	}
 	res := idx.Query(liveSlots, qOpts)
 	if res.NeverRecorded && mysqlLiveSlotsHaveVirtualJSONScalar(liveSlots) {

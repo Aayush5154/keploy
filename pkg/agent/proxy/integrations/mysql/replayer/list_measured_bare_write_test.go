@@ -223,9 +223,13 @@ func TestMySQL_ListMeasuredDurationNotRefused(t *testing.T) {
 }
 
 // TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300 verifies that
-// between tests, a bare-receipt write carrying a brand-new UUID inside a JSON
-// list is answered across 33 and 300 recordings (RAM & disk, 1 and 200 callers,
-// same-day and next-day), while a changed business text/amount is still refused.
+// between tests on a bare-receipt write across 33 and 300 recordings (RAM &
+// disk, 1 and 200 callers, same-day and next-day):
+//   - a brand-new UUID inside a JSON list (obj_array, uuid_array, flat_list)
+//     is refused even when recorded UUIDs never repeated,
+//   - a brand-new UUID in a top-level non-list JSON object field
+//     (single_uuid_obj) with distinct recorded UUIDs stays answered, and
+//   - a changed business text/amount is always refused.
 func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
@@ -236,12 +240,14 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 
 	shapes := []struct {
 		name     string
+		inList   bool
 		recBody  func(i int) string
 		liveBody func(c int) string
 		badBody  string
 	}{
 		{
-			name: "obj_array",
+			name:   "obj_array",
+			inList: true,
 			recBody: func(i int) string {
 				return fmt.Sprintf(`{"items":[{"id":"%s","k":"a"},{"id":"%s","k":"b"}]}`, r11UUID(30000+i), r11UUID(40000+i))
 			},
@@ -251,7 +257,8 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 			badBody: fmt.Sprintf(`{"items":[{"id":"%s","k":"WRONG"},{"id":"%s","k":"b"}]}`, r11UUID(990001), r11UUID(990002)),
 		},
 		{
-			name: "uuid_array",
+			name:   "uuid_array",
+			inList: true,
 			recBody: func(i int) string {
 				return fmt.Sprintf(`{"ids":["%s","%s"],"kind":"evt"}`, r11UUID(30000+i), r11UUID(40000+i))
 			},
@@ -261,7 +268,8 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 			badBody: fmt.Sprintf(`{"ids":["%s","%s"],"kind":"DIFFERENT"}`, r11UUID(990001), r11UUID(990002)),
 		},
 		{
-			name: "flat_list",
+			name:   "flat_list",
+			inList: true,
 			recBody: func(i int) string {
 				return fmt.Sprintf(`[{"id":"%s","k":"a"},{"id":"%s","k":"b"}]`, r11UUID(30000+i), r11UUID(40000+i))
 			},
@@ -271,7 +279,8 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 			badBody: fmt.Sprintf(`[{"id":"%s","k":"TAMPERED"},{"id":"%s","k":"b"}]`, r11UUID(990001), r11UUID(990002)),
 		},
 		{
-			name: "single_uuid_obj",
+			name:   "single_uuid_obj",
+			inList: false,
 			recBody: func(i int) string {
 				return fmt.Sprintf(`{"id":"%s","kind":"evt"}`, r11UUID(30000+i))
 			},
@@ -317,8 +326,15 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 							})
 							dc.Database = "shop"
 							resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-							if err != nil || !ok || resp == nil {
-								t.Fatalf("want bare-receipt write answered between tests: ok=%v err=%v", ok, err)
+							if err != nil {
+								t.Fatalf("bare-receipt write err: %v", err)
+							}
+							if sh.inList {
+								if ok || resp != nil {
+									t.Fatalf("want bare-receipt in-list new UUID refused between tests: ok=%v", ok)
+								}
+							} else if !ok || resp == nil {
+								t.Fatalf("want bare-receipt non-list distinct UUID answered between tests: ok=%v", ok)
 							}
 						} else {
 							start := time.Now()
@@ -348,8 +364,14 @@ func TestMySQL_BareReceiptListWrite_NewUUID_Gap_33And300(t *testing.T) {
 								t.Fatalf("200c bare-receipt list write too slow: %v", wall)
 							}
 							for c := 0; c < callers; c++ {
-								if errs[c] != nil || !oks[c] {
-									t.Fatalf("caller %d: ok=%v err=%v", c, oks[c], errs[c])
+								if errs[c] != nil {
+									t.Fatalf("caller %d: err=%v", c, errs[c])
+								}
+								if sh.inList && oks[c] {
+									t.Fatalf("caller %d: in-list new UUID must be refused", c)
+								}
+								if !sh.inList && !oks[c] {
+									t.Fatalf("caller %d: non-list distinct UUID must be answered", c)
 								}
 							}
 						}
@@ -440,18 +462,20 @@ func TestMySQL_RandomSeedListParity_UUIDAndDuration(t *testing.T) {
 							if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || ok {
 								t.Fatalf("trial %d read new UUID must refuse: ok=%v err=%v", trial, ok, err)
 							}
-						case 2: // Bare write, brand-new UUID + new duration_ms -> MUST ANSWER between tests
+						case 2: // Bare write: never-recorded UUID in list -> MUST REFUSE (both states); recorded UUID + new duration_ms -> MUST ANSWER
 							newU1 := r11UUID(800000 + trial)
 							newU2 := r11UUID(850000 + trial)
 							body := fmt.Sprintf(`{"items":[{"id":"%s","duration_ms":%d,"tag":"ok"},{"id":"%s","duration_ms":%d,"tag":"ok"}]}`, newU1, newDur, newU2, newDur+7)
 							req, dc := mkMySQLExecLive(1, sqlWrite, []mysql.Parameter{{Type: 0xfd, Value: body}, {Type: 0xfd, Value: day}})
 							dc.Database = "shop"
-							_, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-							if err != nil {
-								t.Fatalf("trial %d bare write err: %v", trial, err)
+							if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc); err != nil || ok {
+								t.Fatalf("trial %d bare write new in-list UUID must refuse: ok=%v err=%v", trial, ok, err)
 							}
-							if !openTest && !ok {
-								t.Fatalf("trial %d bare write gap new UUID+duration must answer", trial)
+							recBody := fmt.Sprintf(`{"items":[{"id":"%s","duration_ms":%d,"tag":"ok"},{"id":"%s","duration_ms":%d,"tag":"ok"}]}`, u1, newDur, u2, newDur+7)
+							recReq, recDC := mkMySQLExecLive(1, sqlWrite, []mysql.Parameter{{Type: 0xfd, Value: recBody}, {Type: 0xfd, Value: day}})
+							recDC.Database = "shop"
+							if _, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), recReq, mm, recDC); err != nil || !ok {
+								t.Fatalf("trial %d bare write recorded in-list UUID + new duration_ms must answer: ok=%v err=%v", trial, ok, err)
 							}
 						case 3: // Bare write, tampered business tag -> MUST REFUSE
 							body := fmt.Sprintf(`{"items":[{"id":"%s","duration_ms":%d,"tag":"TAMPERED"},{"id":"%s","duration_ms":%d,"tag":"ok"}]}`, u1, newDur, u2, newDur+7)

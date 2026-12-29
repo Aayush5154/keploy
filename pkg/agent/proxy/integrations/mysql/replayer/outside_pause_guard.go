@@ -1218,6 +1218,40 @@ func decideMySQLOutsidePauseMock(
 		}
 	}
 
+	if isWrite && !atAppStart && len(cands) >= 1 {
+		if sbShapeKey, okSB := mysqlShapeBucketKeyForLive(req, liveSQL, liveStatementParams, false, false); okSB && sbShapeKey != "" {
+			vTag := "out|ram"
+			if inOpenTest {
+				vTag = "open|ram"
+			}
+			wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, vTag)
+			scope := mysqlShapeBucketScope{
+				inOpenTest: inOpenTest,
+				atAppStart: false,
+			}
+			if wMeta == nil && len(cands) <= 64 {
+				wrb := newMySQLWriteUUIDRepeatBuilder()
+				for _, cm := range cands {
+					if cm == nil {
+						continue
+					}
+					if ex := extractMySQLShapeBucketRec(cm, scope); !ex.Undecided && len(ex.Slots) > 0 {
+						wrb.Observe(cm, ex.Slots)
+					}
+				}
+				if wrb.recCount >= 1 {
+					wMeta = wrb.Finalize()
+				}
+			}
+			if wMeta != nil && wMeta.hasAnyGuard() {
+				if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
+					mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+					return nil, refusedOutcome
+				}
+			}
+		}
+	}
+
 	for i, m := range cands {
 		if i&0xff == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, mysqlOutsidePauseNoMatch

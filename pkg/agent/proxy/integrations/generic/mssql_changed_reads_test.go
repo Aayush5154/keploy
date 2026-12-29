@@ -1177,6 +1177,71 @@ func TestMSSQLChangedReads_R3_BlockersAndParity(t *testing.T) {
 		if len(seenF4) != 8 {
 			t.Fatalf("F4 consuming Stage 1 concurrency expected 8 distinct recordings consumed, got %d (%v)", len(seenF4), seenF4)
 		}
+
+		// Verify F4b: 200 concurrent callers against 8 unused recordings all
+		// terminate, answer 200/200, and consume all 8 distinct recordings.
+		raceStmt200 := "SELECT val FROM dbo.f4_race_200 WHERE req_id = @p1"
+		var race200Mocks []*models.Mock
+		race200Names := make([]string, 0, 8)
+		for j := 1; j <= 8; j++ {
+			nm := fmt.Sprintf("f4-200-c%d", j)
+			race200Mocks = append(race200Mocks, makeTDSGenericMock(nm,
+				buildTDSPauseRPC(raceStmt200, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("eeeeeeee-eeee-4eee-8eee-0000000000%02d", j)}),
+				buildTDSTabularResp(uint16(120+j), byte(j), fmt.Sprintf("f4-200-v%d", j)), base.Add(time.Duration(16+j)*time.Second), meta, models.LifetimeSession))
+			race200Names = append(race200Names, nm)
+		}
+		mm200 := proxy.NewMockManager(nil, nil, logger)
+		defer mm200.Close()
+		mm200.SetExactMatching(true)
+		mm200.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm200.StageExactBackground(models.RecordedWithS12Routing)
+		mm200.SeedRecordedWindows(windows)
+		mm200.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, race200Mocks, models.BaseTime, liveNow.Add(time.Hour))
+		mm200.ServeExactBackground(models.RecordedWithS12Routing, race200Names, race200Names)
+		mm200.ServeExactTest("test-1", []*models.Mock{t1Own})
+		mm200.ServeExactPool(models.PoolKeyNone, race200Names)
+		mm200.ServeExactTest("test-2", []*models.Mock{t2Own})
+
+		const callers200 = 200
+		var wg200 sync.WaitGroup
+		start200 := make(chan struct{})
+		got200 := make(chan string, callers200)
+		err200 := make(chan error, callers200)
+		for g := 0; g < callers200; g++ {
+			wg200.Add(1)
+			go func(id int) {
+				defer wg200.Done()
+				req := buildTDSPauseRPC(raceStmt200, "@p1 nvarchar(4000)", []string{"@p1"}, []string{fmt.Sprintf("ffffffff-ffff-4fff-8fff-00000000%04d", id+1)})
+				<-start200
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{req}, mm200)
+				if err != nil || !ok {
+					err200 <- fmt.Errorf("F4 200c goroutine %d failed: ok=%v err=%v", id, ok, err)
+					return
+				}
+				raw := decodeTDSPauseResp(resp)
+				if len(raw) < 8 {
+					err200 <- fmt.Errorf("F4 200c goroutine %d short resp %q", id, raw)
+					return
+				}
+				got200 <- raw[8:]
+			}(g)
+		}
+		close(start200)
+		wg200.Wait()
+		close(err200)
+		close(got200)
+		for cerr := range err200 {
+			t.Fatal(cerr)
+		}
+		seen200 := make(map[string]int, 8)
+		total200 := 0
+		for v := range got200 {
+			seen200[v]++
+			total200++
+		}
+		if total200 != callers200 || len(seen200) != 8 {
+			t.Fatalf("F4 200c/8rec expected 200 answers across 8 distinct recordings, got total=%d distinct=%d (%v)", total200, len(seen200), seen200)
+		}
 	})
 
 	t.Run("r4_n3_unmapped_in_and_between_lists_isolated_and_a1_8_callers_3_recordings", func(t *testing.T) {

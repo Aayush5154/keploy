@@ -131,6 +131,9 @@ func extractGenericShapeBucketMockWithShape(m *models.Mock) (string, integration
 	answerHasData := len(canonResp) > 0 && !integrations.IsSingleAnswerBytesReceiptOnly(integrations.OutsideAnswerKindGeneric, canonResp)
 
 	if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) || len(m.Spec.GenericRequests) != 1 {
+		if answerHasData && genericMarkedMockEchoesID(m, canonResp) {
+			flags |= integrations.ShapeBucketRecEchoesID
+		}
 		return "", integrations.ShapeBucketExtracted{
 			AnswerHasData: answerHasData,
 			LoginHash:     loginHash,
@@ -362,16 +365,27 @@ func extractTDSShapeBucket(
 		return "", false, nil, false
 	}
 
-	for _, rs := range rawSlots {
-		if rs.isNull {
+	for i := range rawSlots {
+		if rawSlots[i].isNull {
 			continue
 		}
-		tv := strings.TrimSpace(rs.val)
+		tv := strings.TrimSpace(rawSlots[i].val)
 		// Embedded JSON objects/arrays inside a TDS parameter (e.g.
 		// INSERT INTO t(payload) VALUES ('{"worker":...,"amt":12.5}')) are
 		// recursively parsed leaf-by-leaf by matchGenericDynamicPrepared;
 		// never treat the whole JSON blob as one opaque SAFE scalar slot.
+		// For writes, keep the SQL shape and sibling scalar/UUID/date slots in
+		// ShapeBucketIndex and mark the JSON param UNSAFE so the full matcher
+		// judges it (including reordered JSON lists) in O(1) via ClaimNext.
 		if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+			if isWrite {
+				if sig, okSig := canonicalStaticJSONBlobSig(tv); okSig {
+					rawSlots[i].val = sig
+					continue
+				}
+				rawSlots[i].forceUnsafe = true
+				continue
+			}
 			return "", false, nil, false
 		}
 	}
@@ -505,15 +519,15 @@ func extractGenericJSONShapeBucket(
 		return "", false, nil, false
 	}
 
+	isWrite = !isGenericReadRequest(reqBuff)
 	var (
 		discParts []string
 		rawSlots  []rawGenericSlot
 	)
-	if !flattenGenericJSONObject("", obj, 0, &discParts, &rawSlots) {
+	if !flattenGenericJSONObject("", obj, 0, isWrite, &discParts, &rawSlots) {
 		return "", false, nil, false
 	}
 
-	isWrite = !isGenericReadRequest(reqBuff)
 	slots = classifyRawGenericSlots(rawSlots, false, isWrite, false)
 
 	var sb strings.Builder
@@ -539,6 +553,7 @@ func flattenGenericJSONObject(
 	pathPrefix string,
 	obj map[string]any,
 	depth int,
+	allowUnsafeArrays bool,
 	discParts *[]string,
 	out *[]rawGenericSlot,
 ) bool {
@@ -576,12 +591,32 @@ func flattenGenericJSONObject(
 		case string:
 			*out = append(*out, rawGenericSlot{fieldName: fullKey, val: tv})
 		case map[string]any:
-			if !flattenGenericJSONObject(fullKey, tv, depth+1, discParts, out) {
+			if !flattenGenericJSONObject(fullKey, tv, depth+1, allowUnsafeArrays, discParts, out) {
 				return false
 			}
+		case []any:
+			// For writes, compute an order-insensitive static signature when
+			// every item element is cleanly static or a known dynamic kind
+			// (UUID, date, 24-hex OID, epoch) so reordered lists share one O(1)
+			// bucket while changed static list items refuse in O(1). Anything
+			// ambiguous (e.g. embedded /orders/<uuid>, random tokens) stays
+			// ShapeBucketSlotUnsafe so the full matcher decides with zero false
+			// refusals. Reads keep returning false so shared_read_scan handles them.
+			if !allowUnsafeArrays {
+				return false
+			}
+			if sig, okSig := canonicalStaticJSONArraySig(tv); okSig {
+				*out = append(*out, rawGenericSlot{
+					fieldName: fullKey + "[len=" + strconv.Itoa(len(tv)) + "]",
+					val:       sig,
+				})
+			} else {
+				*out = append(*out, rawGenericSlot{
+					fieldName:   fullKey + "[len=" + strconv.Itoa(len(tv)) + "]",
+					forceUnsafe: true,
+				})
+			}
 		default:
-			// Arrays or unknown compound values mark the request Undecided so
-			// array-order semantics stay on the slow path.
 			return false
 		}
 		if len(*out) > genericShapeBucketMaxLeaves {
@@ -758,7 +793,6 @@ func classifyRawGenericSlots(
 		t := strings.TrimSpace(rs.val)
 		if rs.isGUID || isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) || genericContainsEmbeddedUUID(t) {
 			hasUUIDSlot = true
-			break
 		}
 	}
 
@@ -774,6 +808,11 @@ func classifyRawGenericSlots(
 		}
 		if rs.isNull {
 			sl.Class = integrations.ShapeBucketSlotPlain
+			out[i] = sl
+			continue
+		}
+		if rs.forceUnsafe {
+			sl.Class = integrations.ShapeBucketSlotUnsafe
 			out[i] = sl
 			continue
 		}
@@ -800,7 +839,8 @@ func classifyRawGenericSlots(
 		// Positive-list default is enforced by ShapeBucketIndex's shared
 		// classifier (SafeDifferentBucketKeyWithOptions); pass non-date,
 		// non-UUID, non-unsafe-field scalars as ShapeBucketSlotPlain so the
-		// shared index can hash them for preference and opt-in RefuseUnclear.
+		// shared index looks up 1-digit IDs as plain IDs first (never judging
+		// an unnamed 1-digit value beside a date as a weekday before ID lookup).
 		if rs.forceUnsafe || isGenericUnsafeFieldName(rs.fieldName) ||
 			isTDSWeekdayFieldName(rs.fieldName) ||
 			dynamicval.IsMeasuredEqualValue(rs.fieldName, trimmed) ||
@@ -985,4 +1025,241 @@ func utf16ContainsCI(haystack []byte, lowASCII string) bool {
 		return bytes.Contains(lowered, needle)
 	}
 	return false
+}
+
+// genericMarkedMockEchoesID reports whether a noise-marked recording's
+// canonical answer echoes any UUID or non-trivial ID slot from its request, so
+// ShapeBucketIndex.AllEchoID stays accurate even when a few recordings carry
+// noise marks (e.g. MARKS=5).
+func genericMarkedMockEchoesID(m *models.Mock, canonResp []byte) bool {
+	if m == nil || len(canonResp) == 0 || len(m.Spec.GenericRequests) != 1 {
+		return false
+	}
+	raw, okRaw := mockRecordedRawBounded(m)
+	if !okRaw || len(raw) == 0 || len(raw) > maxGenericDynamicValBytes || isGenericOutsideHandshakeOrLogin(raw) {
+		return false
+	}
+	var (
+		slots []integrations.ShapeBucketSlot
+		ok    bool
+	)
+	if len(raw) >= 8 && (raw[0] == 0x01 || raw[0] == 0x03) {
+		_, _, slots, ok = extractTDSShapeBucket(raw, nil, true, true)
+	} else {
+		reqBuff := [][]byte{raw}
+		_, _, slots, ok = extractGenericJSONShapeBucket(reqBuff, raw)
+		if !ok {
+			_, _, slots, ok = extractGenericTextShapeBucket(reqBuff, raw)
+		}
+	}
+	return ok && genericAnswerEchoesRequestID(canonResp, slots)
+}
+
+func is24HexObjectID(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	hasDigit, hasAlpha := false, false
+	for i := 0; i < 24; i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+			hasAlpha = true
+		default:
+			return false
+		}
+	}
+	return hasDigit && hasAlpha
+}
+
+func isLikelyRandomJSONStaticToken(s string) bool {
+	if len(s) < 12 {
+		return false
+	}
+	if len(s) >= 16 && len(s) <= 64 {
+		allHex := true
+		hasDigit, hasAlpha := false, false
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case c >= '0' && c <= '9':
+				hasDigit = true
+			case (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'):
+				hasAlpha = true
+			default:
+				allHex = false
+			}
+		}
+		if allHex && hasDigit && hasAlpha {
+			return true
+		}
+	}
+	return dynamicval.IsHighEntropyOpaqueToken(s)
+}
+
+// encodeSafeStaticListWordDigest encodes the first 48 bits of sha256(sig) as
+// three 4-consonant lowercase words (14 chars, zero vowels, zero digits), which
+// SafeDifferentBucketKeyWithOptions always classifies as a safe static word.
+func encodeSafeStaticListWordDigest(sig string) string {
+	const alpha = "bcdfghjklmnpqrst"
+	sum := sha256.Sum256([]byte(sig))
+	var out [14]byte
+	pos := 0
+	for i := 0; i < 6; i++ {
+		if i == 2 || i == 4 {
+			out[pos] = ' '
+			pos++
+		}
+		out[pos] = alpha[sum[i]>>4]
+		out[pos+1] = alpha[sum[i]&0x0f]
+		pos += 2
+	}
+	return string(out[:])
+}
+
+func canonicalStaticJSONValueSig(fieldName string, v any, depth int) (string, bool) {
+	if depth > 3 {
+		return "", false
+	}
+	switch tv := v.(type) {
+	case nil:
+		return "null", true
+	case bool:
+		if tv {
+			return "true", true
+		}
+		return "false", true
+	case json.Number:
+		t := strings.TrimSpace(tv.String())
+		if isGenericEpochDigits(t) {
+			return "<epoch>", true
+		}
+		if isGenericUnsafeFieldName(fieldName) {
+			return "<dyn>", true
+		}
+		return "", false
+	case string:
+		t := strings.TrimSpace(tv)
+		if t == "" {
+			return `""`, true
+		}
+		if isTDSValueUUIDCandidate(t) || dynamicval.IsUUID(t) || dynamicval.IsUUIDNoDash(t) {
+			return "<uuid>", true
+		}
+		if genericContainsEmbeddedUUID(t) {
+			return "", false
+		}
+		if isGenericSlotDate(t) {
+			return "<date>", true
+		}
+		if is24HexObjectID(t) {
+			return "<oid>", true
+		}
+		if isGenericEpochDigits(t) {
+			return "<epoch>", true
+		}
+		if isGenericUnsafeFieldName(fieldName) || dynamicval.IsMeasuredEqualValue(fieldName, t) {
+			return "<dyn>", true
+		}
+		if isPlainNumericWord(t) || isLikelyRandomJSONStaticToken(t) {
+			return "", false
+		}
+		if len(t) > 64 {
+			h := sha256.Sum256([]byte(t))
+			return "#s:" + hex.EncodeToString(h[:8]), true
+		}
+		return strconv.Quote(t), true
+	case map[string]any:
+		if len(tv) > 16 {
+			return "", false
+		}
+		keys := make([]string, 0, len(tv))
+		for k := range tv {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		var sb strings.Builder
+		sb.WriteByte('{')
+		for i, k := range keys {
+			sub, ok := canonicalStaticJSONValueSig(k, tv[k], depth+1)
+			if !ok {
+				return "", false
+			}
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(strconv.Quote(k))
+			sb.WriteByte(':')
+			sb.WriteString(sub)
+		}
+		sb.WriteByte('}')
+		return sb.String(), true
+	case []any:
+		if len(tv) > 16 {
+			return "", false
+		}
+		elems := make([]string, len(tv))
+		for i, elem := range tv {
+			sub, ok := canonicalStaticJSONValueSig(fieldName, elem, depth+1)
+			if !ok {
+				return "", false
+			}
+			elems[i] = sub
+		}
+		slices.Sort(elems)
+		var sb strings.Builder
+		sb.WriteByte('[')
+		for i, e := range elems {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(e)
+		}
+		sb.WriteByte(']')
+		return sb.String(), true
+	default:
+		return "", false
+	}
+}
+
+func canonicalStaticJSONArraySig(arr []any) (string, bool) {
+	rawSig, ok := canonicalStaticJSONValueSig("", arr, 0)
+	if !ok {
+		return "", false
+	}
+	return encodeSafeStaticListWordDigest("arr:" + rawSig), true
+}
+
+func jsonValueContainsArray(v any, depth int) bool {
+	if depth > 3 {
+		return false
+	}
+	switch tv := v.(type) {
+	case []any:
+		return true
+	case map[string]any:
+		for _, sub := range tv {
+			if jsonValueContainsArray(sub, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func canonicalStaticJSONBlobSig(trimmed string) (string, bool) {
+	if len(trimmed) < 2 || len(trimmed) > maxGenericDynamicValBytes {
+		return "", false
+	}
+	dec, ok := decodeJSONUseNumber([]byte(trimmed))
+	if !ok || !jsonValueContainsArray(dec, 0) {
+		return "", false
+	}
+	rawSig, okSig := canonicalStaticJSONValueSig("", dec, 0)
+	if !okSig {
+		return "", false
+	}
+	return encodeSafeStaticListWordDigest("blob:" + rawSig), true
 }

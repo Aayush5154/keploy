@@ -44,7 +44,22 @@ const (
 	// defers the key as giant so parsers stream it in bounded chunks via
 	// HasDeferredGiantCohort / StreamWindowOffHeapCohort.
 	maxCohortAdmitBytes int64 = 32 << 20
+
+	// maxStreamChunkBytes bounds the estimated decoded footprint of a single
+	// off-heap streaming batch in streamOffHeapCohortPrimaryIn and
+	// streamOffHeapCohortIdxs. Prevents chunkSize=256 over multi-hundred-KiB
+	// recordings from decoding hundreds of MiB into one transient slice at once
+	// while still yielding every mock in exact recorded order.
+	maxStreamChunkBytes int64 = 4 << 20
 )
+
+func estPoolEntryBytes(deLen int) int64 {
+	n := (int64(deLen) * 9) / 2
+	if n < 3072 {
+		return 3072
+	}
+	return n
+}
 
 type equalGiantRef struct {
 	globalIdx uint32
@@ -767,11 +782,7 @@ func (w *ExactPoolWindow) ensureCohortOnce(m *MockManager, v *exactView, kind mo
 				keyGiant = true
 				break
 			}
-			estEntryBytes := (int64(meta.de.length) * 9) / 2
-			if estEntryBytes < 3072 {
-				estEntryBytes = 3072
-			}
-			poolBytes += estEntryBytes
+			poolBytes += estPoolEntryBytes(meta.de.length)
 			if poolBytes > maxCohortAdmitBytes {
 				keyGiant = true
 				keyGiantByBytes = true
@@ -1568,7 +1579,42 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		return deferred, setGen, pubGen, false, nil
 	}
 
-	var batch []uint32
+	var (
+		batch      []uint32
+		batchBytes int64
+	)
+	flushBatch := func() (stopped bool, err error) {
+		if len(batch) == 0 {
+			return false, nil
+		}
+		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		batch = batch[:0]
+		batchBytes = 0
+		if err != nil {
+			return false, err
+		}
+		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			return true, nil
+		}
+		chunk := make([]*models.Mock, 0, len(decoded))
+		for _, im := range decoded {
+			if im.Mock == nil || im.Mock.Kind != kind {
+				continue
+			}
+			if v.test != "" && !v.showsStaticTo(im.Mock, true) {
+				continue
+			}
+			if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
+				continue
+			}
+			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
+			chunk = append(chunk, im.Mock)
+		}
+		if len(chunk) > 0 && !visit(chunk) {
+			return true, nil
+		}
+		return false, nil
+	}
 	for _, g := range offIdxs {
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 			return nil, 0, 0, false, nil
@@ -1590,58 +1636,43 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			deferred = append(deferred, g)
 			continue
 		}
-		batch = append(batch, g)
-		if len(batch) >= chunkSize {
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
-			batch = batch[:0]
+		entryBytes := estPoolEntryBytes(meta.de.length)
+		if len(batch) > 0 && batchBytes+entryBytes > maxStreamChunkBytes {
+			stopped, err := flushBatch()
 			if err != nil {
 				return nil, 0, 0, false, err
 			}
-			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-				return nil, 0, 0, false, nil
+			if stopped {
+				if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+					return nil, 0, 0, false, nil
+				}
+				return deferred, setGen, pubGen, true, nil
 			}
-			chunk := make([]*models.Mock, 0, len(decoded))
-			for _, im := range decoded {
-				if im.Mock == nil || im.Mock.Kind != kind {
-					continue
-				}
-				if v.test != "" && !v.showsStaticTo(im.Mock, true) {
-					continue
-				}
-				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
-					continue
-				}
-				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-				chunk = append(chunk, im.Mock)
+		}
+		batch = append(batch, g)
+		batchBytes += entryBytes
+		if len(batch) >= chunkSize || batchBytes >= maxStreamChunkBytes {
+			stopped, err := flushBatch()
+			if err != nil {
+				return nil, 0, 0, false, err
 			}
-			if len(chunk) > 0 && !visit(chunk) {
+			if stopped {
+				if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+					return nil, 0, 0, false, nil
+				}
 				return deferred, setGen, pubGen, true, nil
 			}
 		}
 	}
 	if len(batch) > 0 {
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		stopped, err := flushBatch()
 		if err != nil {
 			return nil, 0, 0, false, err
 		}
-		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
-			return nil, 0, 0, false, nil
-		}
-		chunk := make([]*models.Mock, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
-				continue
+		if stopped {
+			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				return nil, 0, 0, false, nil
 			}
-			if v.test != "" && !v.showsStaticTo(im.Mock, true) {
-				continue
-			}
-			if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
-				continue
-			}
-			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-			chunk = append(chunk, im.Mock)
-		}
-		if len(chunk) > 0 && !visit(chunk) {
 			return deferred, setGen, pubGen, true, nil
 		}
 	}
@@ -1666,26 +1697,49 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 	if chunkSize <= 0 {
 		chunkSize = 2048
 	}
-	for pos := 0; pos < len(idxs); pos += chunkSize {
+	for pos := 0; pos < len(idxs); {
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
 			return false, nil
 		}
-		end := pos + chunkSize
-		if end > len(idxs) {
-			end = len(idxs)
+		maxEnd := pos + chunkSize
+		if maxEnd > len(idxs) {
+			maxEnd = len(idxs)
 		}
-		sliceIdxs := idxs[pos:end]
-		resNames := make([]string, len(sliceIdxs))
-		var diskBatch []uint32
-		w.mu.Lock()
-		for i, g := range sliceIdxs {
-			if rec, ok := w.resident[g]; ok && rec.name != "" {
-				resNames[i] = rec.name
-			} else {
-				diskBatch = append(diskBatch, g)
+		var (
+			sliceIdxs  []uint32
+			resNames   []string
+			diskBatch  []uint32
+			batchBytes int64
+		)
+		for pos < maxEnd {
+			g := idxs[pos]
+			w.mu.Lock()
+			rec, isRes := w.resident[g]
+			w.mu.Unlock()
+			if isRes && rec.name != "" {
+				sliceIdxs = append(sliceIdxs, g)
+				resNames = append(resNames, rec.name)
+				pos++
+				continue
+			}
+			var entryBytes int64 = 3072
+			if meta, ok, err := w.store.LookupEntryMetaAt(int(g)); err != nil {
+				return false, err
+			} else if ok {
+				entryBytes = estPoolEntryBytes(meta.de.length)
+			}
+			if len(diskBatch) > 0 && batchBytes+entryBytes > maxStreamChunkBytes {
+				break
+			}
+			sliceIdxs = append(sliceIdxs, g)
+			resNames = append(resNames, "")
+			diskBatch = append(diskBatch, g)
+			batchBytes += entryBytes
+			pos++
+			if batchBytes >= maxStreamChunkBytes {
+				break
 			}
 		}
-		w.mu.Unlock()
 		var diskByIdx map[uint32]*models.Mock
 		if len(diskBatch) > 0 {
 			decoded, err := w.store.LoadGlobalIdxsWithIdx(diskBatch)

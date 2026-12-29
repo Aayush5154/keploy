@@ -8310,7 +8310,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 		}
 		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false) {
 			matchedViaURLQuery := false
-			if len(mock.Noise) > 0 && hasURLRedaction() && len(reqQuery) > 0 {
+			if ((len(mock.Spec.HTTPReq.URLParams) == 0 && strings.IndexByte(mock.Spec.HTTPReq.URL, '?') >= 0) || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
 					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
 						joined := make(map[string]string, len(recURLQuery))
@@ -8938,7 +8938,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// the parsed URL query parameters.
 		if !h.queryParamsMatchWithNoiseOpts(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts, allowSoleAPIKey) {
 			matchedViaURLQuery := false
-			if len(mock.Noise) > 0 && hasURLRedaction() && len(reqQuery) > 0 {
+			if ((len(mock.Spec.HTTPReq.URLParams) == 0 && strings.IndexByte(mock.Spec.HTTPReq.URL, '?') >= 0) || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
 					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
 						joined := make(map[string]string, len(recURLQuery))

@@ -3272,19 +3272,22 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						tryGenericShapeBucketWriteCanFastRefuse(ctx, mockDb, reqBuff, liveRawLD, dynBaseOpts, "ldwrite", ldBg) {
 						ldBg = nil
 					}
+					ldBgTag := "ld_bg_all"
 					if !lastDoorHandshake && genericExactMatching(mockDb) && bgIdx == -1 && len(ldBg) >= 16 && !outsideRuleABypassFastPathForTest.Load() {
 						if echoSt, echoEp, _, _ := getGenericDynamicEcho(mockDb); echoSt != nil {
 							if bgFast := echoSt.getOrBuildSharedBgFastIndex(ctx, mockDb, echoEp, ldBg); bgFast != nil {
 								if isReadReq() {
 									ldBg = bgFast.lastDoorReadEligible
+									ldBgTag = "ld_bg_r"
 								} else {
 									ldBg = bgFast.lastDoorWriteEligible
+									ldBgTag = "ld_bg_w"
 								}
 							}
 						}
 					}
 					if !lastDoorHandshake && len(ldBg) > genericBodyKeyMinPoolSize {
-						if narrowedLD, okLD := narrowGenericCandidatesByBodyKey(ctx, logger, mockDb, "ld_bg", ldBg, reqBuff, !isReadReq(), nil); okLD {
+						if narrowedLD, okLD := narrowGenericCandidatesByBodyKey(ctx, logger, mockDb, ldBgTag, ldBg, reqBuff, !isReadReq(), nil); okLD {
 							ldBg = narrowedLD
 						}
 					}

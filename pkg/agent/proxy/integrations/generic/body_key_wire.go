@@ -14,6 +14,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
 )
@@ -360,7 +361,7 @@ func extractGenericMockBodyKey(m *models.Mock, coarseAsPrimary bool) integration
 	if !m.Spec.ReqTimestampMock.IsZero() {
 		recUnix = m.Spec.ReqTimestampMock.UnixNano()
 	}
-	if len(m.Noise) > 0 {
+	if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
 		return integrations.BodyKeyExtracted{
 			Marked:  true,
 			RecUnix: recUnix,
@@ -565,7 +566,7 @@ func lookupGenericBodyKeyCandidates(
 		CoarseKey:   parts.coarseKey,
 	}
 	res := idx.Lookup(q, usedNameFn, &genericBodyKeyStats, logger)
-	if res.Fallback {
+	if res.Fallback || (!res.HitPrimary && !res.HasCoarsePos) {
 		return nil, false
 	}
 
@@ -669,6 +670,9 @@ func lookupGenericBodyKeyCandidates(
 		if !anyUnused {
 			return nil, false
 		}
+	}
+	if len(out) == 0 {
+		return nil, false
 	}
 	return out, true
 }
@@ -797,10 +801,10 @@ func narrowGenericOutsideSnapByBodyKey(
 
 // tryGenericBodyKeyPrimaryReadCandidates performs a primary-key-only lookup
 // (business fields preserved, per-call request_id/dates/measured stripped) for
-// read pools. Returns (cands, true, false) when the primary key hit and
-// hydrated <=64 candidates without truncation so callers can evaluate them
-// directly in O(1). Returns (nil, false, true) when the complete index (zero
-// fallback, zero unindexed, zero marked) proved no primary or coarse match.
+// read pools. Returns (cands, true) when the primary key hit and hydrated
+// <=64 candidates without truncation so callers can evaluate them directly in
+// O(1). Never issues a refusal verdict; misses and truncations always return
+// (nil, false) so the caller falls through to its normal scan path.
 func tryGenericBodyKeyPrimaryReadCandidates(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -810,18 +814,18 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 	reqBuff [][]byte,
 	cache *genericOutsideCache,
 	isUsed func(*models.Mock) bool,
-) (cands []*models.Mock, hitPrimary bool, provedMiss bool) {
+) (cands []*models.Mock, hitPrimary bool) {
 	if genericBodyKeyBypassToggle.Load() || shapeBucketFastPathBypassed() || db == nil || len(pool) == 0 || len(reqBuff) == 0 {
-		return nil, false, false
+		return nil, false
 	}
 	total := totalBytes(reqBuff)
 	if total == 0 || total > genericBodyKeyMaxBytes {
-		return nil, false, false
+		return nil, false
 	}
 	liveRaw := joinChunksBounded(reqBuff, total)
 	parts, okParts := extractGenericBodyKeyParts(liveRaw)
 	if !okParts {
-		return nil, false, false
+		return nil, false
 	}
 
 	var byName map[string]int
@@ -863,7 +867,7 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 	}
 	idx, okIdx := loadGenericBodyKeyPoolIndex(ctx, logger, db, viewTag, "primary", false, stream)
 	if !okIdx {
-		return nil, false, false
+		return nil, false
 	}
 	usedNameFn := makeGenericBodyKeyUsedNameFn(db, cache, isUsed, lookupMock)
 	res := idx.Lookup(integrations.BodyKeyQuery{
@@ -874,12 +878,7 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 		CoarseKey:   parts.coarseKey,
 	}, usedNameFn, &genericBodyKeyStats, logger)
 	if res.Fallback || !res.HitPrimary {
-		if !res.Fallback && !res.HitPrimary &&
-			len(res.ExactCandidatePositions) == 0 && len(res.CandidatePositions) == 0 &&
-			len(res.MarkedPositions) == 0 && len(res.UnindexedPositions) == 0 {
-			return nil, false, true
-		}
-		return nil, false, false
+		return nil, false
 	}
 	const maxLimit = integrations.MaxBodyKeyLoadLimit
 	seen := make(map[uint32]struct{}, maxLimit)
@@ -895,9 +894,9 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 		Stats:             &genericBodyKeyStats,
 	})
 	if err != nil || truncated {
-		return nil, false, false
+		return nil, false
 	}
-	return loaded, true, false
+	return loaded, true
 }
 
 // tryGenericBodyKeyOpenTDSRead checks the shared BodyKeyIndex ahead of
@@ -928,7 +927,7 @@ func tryGenericBodyKeyOpenTDSRead(
 	openUsedFn := func(m *models.Mock) bool {
 		return m != nil && (wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name))
 	}
-	cands, hitPrimary, _ := tryGenericBodyKeyPrimaryReadCandidates(ctx, logger, mockDb, "open_tds_bk", bgUnf, reqBuff, nil, openUsedFn)
+	cands, hitPrimary := tryGenericBodyKeyPrimaryReadCandidates(ctx, logger, mockDb, "open_tds_bk", bgUnf, reqBuff, nil, openUsedFn)
 	if !hitPrimary || len(cands) == 0 {
 		return false, nil, nil, "", false
 	}

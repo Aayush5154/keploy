@@ -3918,10 +3918,9 @@ func tryGenericShapeBucketGapRead(
 	}
 
 	beforeFirst := genericBeforeFirstTest(mockDb)
-	knownRecUUID, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
+	_, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
 	if len(allMocks) > 0 && !beforeFirst {
-		bkCands, hitPrimary, provedMiss := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, sitePrefix+":bk", allMocks, reqBuff, cache, nil)
-		if hitPrimary && len(bkCands) > 0 {
+		if bkCands, hitPrimary := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, sitePrefix+":bk", allMocks, reqBuff, cache, nil); hitPrimary && len(bkCands) > 0 {
 			allowLaterPause := live.IsTDS && !beforeFirst && sitePrefix != "gap_filt" && !integrations.MockReplaySession(mockDb)
 			liveHasDate := genericLiveHasDateSlot(live.Slots)
 			var poolCache *outsideRuleAPoolMetaCache
@@ -3982,11 +3981,6 @@ func tryGenericShapeBucketGapRead(
 				if len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
 					return true, nil
 				}
-			}
-		} else if !live.IsTDS && provedMiss && len(allMocks) > genericShapeBucketBigShapeThreshold &&
-			hasUUID && exactRefusable && !knownRecUUID {
-			if len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
-				return true, nil
 			}
 		}
 	}
@@ -4303,8 +4297,7 @@ func tryGenericShapeBucketOpenRead(
 	}
 
 	if !live.IsTDS && len(bgUnf) > 0 {
-		bkCands, hitPrimary, provedMiss := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, "open_gen_bk", bgUnf, reqBuff, nil, nil)
-		if hitPrimary && len(bkCands) > 0 {
+		if bkCands, hitPrimary := tryGenericBodyKeyPrimaryReadCandidates(ctx, nil, mockDb, "open_gen_bk", bgUnf, reqBuff, nil, nil); hitPrimary && len(bkCands) > 0 {
 			sentReq := newSentRequest(reqBuff)
 			liveHasDate := genericLiveHasDateSlot(live.Slots)
 			var poolCache *outsideRuleAPoolMetaCache
@@ -4361,9 +4354,6 @@ func tryGenericShapeBucketOpenRead(
 			if sawFuturePauseOnly && len(presentCands) == 0 && len(earlierCands) == 0 && len(marked) == 0 {
 				return true, nil, nil, live.ShapeKey
 			}
-		} else if provedMiss && len(bgUnf) > genericShapeBucketBigShapeThreshold &&
-			hasUUID && exactRefusable && !knownRecUUID && len(marked) == 0 {
-			return true, nil, nil, live.ShapeKey
 		}
 	}
 

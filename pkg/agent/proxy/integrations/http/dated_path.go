@@ -7,7 +7,7 @@ import (
 )
 
 func isCalendarBoundaryByte(b byte) bool {
-	return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+	return (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9')
 }
 
 func isValidCalYear(y int) bool  { return y >= 1900 && y <= 2100 }

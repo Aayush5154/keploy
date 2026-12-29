@@ -470,29 +470,6 @@ func (tr *oneLoginCITracker) tryClaimForLiveLogin(liveKey, mockName string, allo
 	return true
 }
 
-func (tr *oneLoginCITracker) markServedForLiveLogin(liveKey, mockName string) {
-	if tr == nil || liveKey == "" || mockName == "" {
-		return
-	}
-	tr.mu.Lock()
-	if tr.servedByLiveLogin == nil {
-		tr.servedByLiveLogin = make(map[string]map[string]struct{}, 4)
-	}
-	m := tr.servedByLiveLogin[liveKey]
-	if m == nil {
-		m = make(map[string]struct{}, 8)
-		tr.servedByLiveLogin[liveKey] = m
-	}
-	if _, already := m[mockName]; !already {
-		m[mockName] = struct{}{}
-		if tr.servedOrderByLiveLogin == nil {
-			tr.servedOrderByLiveLogin = make(map[string][]string, 4)
-		}
-		tr.servedOrderByLiveLogin[liveKey] = append(tr.servedOrderByLiveLogin[liveKey], mockName)
-	}
-	tr.mu.Unlock()
-}
-
 // lastServedReadForLiveLogin returns the most recently cross-served read-only
 // recording in fits for liveKey so repeated reads (cold cache / retry) under
 // one CI login saturate on the last read while extra writes stay refused.

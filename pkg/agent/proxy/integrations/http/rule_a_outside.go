@@ -1917,7 +1917,12 @@ func (h *HTTP) selectOutsideRuleASecondLookFromStore(
 	}
 	allowDiskStream := !integrations.ExactServing(db) || integrations.RecordedWindowScheduleOf(db) != nil
 	if allowDiskStream || strictPoolOnly {
-		if sess, err := db.GetSessionMocks(); err == nil {
+		if startup, err := db.GetStartupMocks(); err == nil {
+			for _, m := range startup {
+				addMock(m)
+			}
+		}
+		if sess, err := db.GetSessionScopedMocks(); err == nil {
 			for _, m := range sess {
 				addMock(m)
 			}

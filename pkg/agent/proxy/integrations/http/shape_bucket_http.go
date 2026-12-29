@@ -906,10 +906,6 @@ func flattenHTTPBucketJSON(raw []byte) (vals map[string]string, nulls map[string
 	return vals, nulls, unsafes, true
 }
 
-func httpBucketLoginHash(hdr map[string]string, body string) uint64 {
-	return httpBucketLoginHashFiltered(hdr, body, nil, nil, nil, nil)
-}
-
 func httpBucketLoginHashForMockWithNoise(m *models.Mock, body string, headerNoise map[string][]string) uint64 {
 	return httpBucketLoginHashForMockWithNC(m, body, headerNoise, nil)
 }
@@ -1046,10 +1042,6 @@ func httpBucketLoginHashFiltered(hdr map[string]string, body string, noise []str
 		_, _ = h.Write([]byte{0})
 	}
 	return h.Sum64()
-}
-
-func httpBucketLoginHashFromHeader(hdr map[string][]string, body string) uint64 {
-	return httpBucketLoginHashFromHeaderWithNoise(hdr, body, nil)
 }
 
 func httpBucketLoginHashFromHeaderWithNoise(hdr map[string][]string, body string, headerNoise map[string][]string) uint64 {

@@ -181,7 +181,10 @@ func TestOneLoginCITracker_TryClaimForLiveLogin_AtomicWriteAndReadRepeat(t *test
 	if !tr.tryClaimForLiveLogin("ci-key", "ship-2", false) {
 		t.Fatal("second distinct write mock must claim cleanly")
 	}
-	if !tr.tryClaimForLiveLogin("ci-key", "read-1", true) || !tr.tryClaimForLiveLogin("ci-key", "read-1", true) {
+	if !tr.tryClaimForLiveLogin("ci-key", "read-1", true) {
+		t.Fatal("first read-only claim must succeed")
+	}
+	if !tr.tryClaimForLiveLogin("ci-key", "read-1", true) {
 		t.Fatal("read-only repeat claim must allow repeated serves")
 	}
 }

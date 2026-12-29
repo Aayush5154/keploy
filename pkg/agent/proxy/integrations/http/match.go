@@ -31,7 +31,6 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mismatch"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/sigv4"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/envrewrite"
@@ -1161,10 +1160,8 @@ func (h *HTTP) isHTTPOutsideTestWithCache(db, base integrations.MockMemDb) bool 
 //
 // Serving a masked dependency answer never disables exact matching.
 func httpStoreExactMatching(db integrations.MockMemDb) bool {
-	if db != nil {
-		if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
-			return integrations.ExactMatching(db)
-		}
+	if _, hasReader := db.(integrations.ExactMatchingReader); hasReader {
+		return integrations.ExactMatching(db)
 	}
 	return provenswitch.ExactMatching()
 }
@@ -10189,7 +10186,7 @@ func formValuesMatch(raw []string, patterns []string) bool {
 // to the shared schema-noise engine so HTTP, Pulsar and the on-disk persistence
 // all merge learned noise through one implementation.
 func mergeReqBodyNoise(existing, detected map[string][]string) map[string][]string {
-	return schemanoise.MergeLearned(existing, detected)
+	return mocknoise.MergeLearned(existing, detected)
 }
 
 // buildHTTPMismatchReport finds the closest HTTP mock to the given request
@@ -10949,7 +10946,14 @@ func recordedSetHasDestinationCtx(ctx context.Context, mockDb integrations.MockM
 	if ctx != nil && ctx.Err() != nil {
 		return false
 	}
-	if sess, err := mockDb.GetSessionMocks(); err == nil {
+	if startup, err := mockDb.GetStartupMocks(); err == nil {
+		for _, m := range startup {
+			if m != nil && m.Kind == models.HTTP && sameOutsideHostPort(target, recordedDestination(m)) {
+				return true
+			}
+		}
+	}
+	if sess, err := mockDb.GetSessionScopedMocks(); err == nil {
 		for _, m := range sess {
 			if m != nil && m.Kind == models.HTTP && sameOutsideHostPort(target, recordedDestination(m)) {
 				return true
@@ -12055,19 +12059,6 @@ func outsideLoginLeafKey(diffPath string) (string, bool) {
 	}
 	rest = strings.ToLower(strings.TrimSpace(rest))
 	return rest, rest != ""
-}
-
-func isOutsideLoginTokenValue(recVal, liveVal string) bool {
-	if liveVal == "" {
-		return false
-	}
-	if strings.Contains(recVal, "[REDACTED]") || authid.IsMasked(recVal) {
-		return true
-	}
-	if strings.Count(liveVal, ".") == 2 && len(liveVal) >= 24 {
-		return true
-	}
-	return len(liveVal) >= 16 && (len(recVal) >= 16 || recVal == "")
 }
 
 func isOutsideLoginEphemeralSessionPair(recVal string, recAt time.Time, liveVal string, liveNow time.Time) bool {

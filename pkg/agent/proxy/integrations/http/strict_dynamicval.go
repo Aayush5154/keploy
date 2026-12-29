@@ -1946,21 +1946,6 @@ type dynamicValOutcome struct {
 //     test win over recorded order and match the same freshly minted value;
 //     matched non-credential, non-timestamp IDs are echoed into a fresh copy of
 //     the served response.
-func (h *HTTP) strictDynamicValServe(
-	ctx context.Context,
-	input *req,
-	live destination,
-	pool []*models.Mock,
-	own func(*models.Mock) bool,
-	mockDb integrations.MockMemDb,
-	n strictNoise,
-	statefulMocks bool,
-	near *nearest,
-	cachedDiffs map[*models.Mock][]strictField,
-) (served *models.Mock, answered *answeredSequence, retry bool, err error) {
-	return h.strictDynamicValServeMode(ctx, input, live, pool, own, mockDb, n, statefulMocks, near, cachedDiffs, false, nil)
-}
-
 func (h *HTTP) strictDynamicValServeMode(
 	ctx context.Context,
 	input *req,

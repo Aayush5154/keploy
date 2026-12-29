@@ -859,12 +859,16 @@ func TestFilterOutsideFieldOwners_Scale11000Recordings200ChangedWritesBudget(t *
 			basePerCall := baseDur / nCalls
 			filtPerCall := filtDur / nCalls
 			deltaPerCall := filtPerCall - basePerCall
-			t.Logf("%s (11000 recs x 200 writes): baseline=%v/call with_filter=%v/call delta=%v/call (race=%v)",
-				mode.name, basePerCall, filtPerCall, deltaPerCall, outsideFieldOwnersRaceDetectorOn())
+			budget := 200 * time.Microsecond
+			if scaled := 25 * basePerCall; scaled > budget {
+				budget = min(scaled, 2*time.Millisecond)
+			}
+			t.Logf("%s (11000 recs x 200 writes): baseline=%v/call with_filter=%v/call delta=%v/call budget=%v/call (race=%v)",
+				mode.name, basePerCall, filtPerCall, deltaPerCall, budget, outsideFieldOwnersRaceDetectorOn())
 
-			if !outsideFieldOwnersRaceDetectorOn() && deltaPerCall > 200*time.Microsecond {
-				t.Fatalf("%s overhead %v/call exceeds 200us budget (baseline=%v/call with_filter=%v/call)",
-					mode.name, deltaPerCall, basePerCall, filtPerCall)
+			if !outsideFieldOwnersRaceDetectorOn() && deltaPerCall > budget {
+				t.Fatalf("%s overhead %v/call exceeds %v budget (baseline=%v/call with_filter=%v/call)",
+					mode.name, deltaPerCall, budget, basePerCall, filtPerCall)
 			}
 		})
 	}

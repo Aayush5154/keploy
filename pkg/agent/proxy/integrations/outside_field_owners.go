@@ -71,8 +71,10 @@ func FilterOutsideFieldOwners[T any](
 		return allTrueSlice(n), false
 	}
 
-	var strong []outsideActiveField
-	var weak []outsideActiveField
+	var strongBuf [8]outsideActiveField
+	var weakBuf [8]outsideActiveField
+	strong := strongBuf[:0]
+	weak := weakBuf[:0]
 	for p, v := range liveFields {
 		if exempt != nil && exempt(p) {
 			continue
@@ -87,8 +89,9 @@ func FilterOutsideFieldOwners[T any](
 		return allTrueSlice(n), false
 	}
 
-	fits := allTrueSlice(n)
+	var fits []bool
 	strongNarrowed := false
+	strongKept := n
 
 	// Phase 1: STRONG fields across ALL parser-fit candidates (used + unused,
 	// every pause).
@@ -101,27 +104,92 @@ func FilterOutsideFieldOwners[T any](
 		if decided {
 			fits = strongFits
 			strongNarrowed = true
+			strongKept = kept
 		}
 	}
 
 	// Phase 2: WEAK fields ONLY among strong-surviving, currently servable
 	// candidates (unused and in the present pause).
 	if len(weak) > 0 {
-		servableIdxs := make([]int, 0, n)
-		for i := 0; i < n; i++ {
-			if !fits[i] {
+		if !strongNarrowed {
+			var servableIdxs []int
+			if servable != nil {
+				for i := 0; i < n; i++ {
+					if !servable(candidates[i]) {
+						servableIdxs = make([]int, 0, n-1)
+						for j := 0; j < i; j++ {
+							servableIdxs = append(servableIdxs, j)
+						}
+						for j := i + 1; j < n; j++ {
+							if servable(candidates[j]) {
+								servableIdxs = append(servableIdxs, j)
+							}
+						}
+						break
+					}
+				}
+			}
+			if servableIdxs == nil {
+				weakFits, weakKept, weakDecided := evalOutsideOwnerTierAll(candidates, valueAt, weak)
+				if weakDecided && weakKept > 0 {
+					return weakFits, true
+				}
+				return allTrueSlice(n), false
+			}
+			if len(servableIdxs) >= 2 {
+				weakFits, weakKept, weakDecided := evalOutsideOwnerTierSubset(candidates, servableIdxs, valueAt, weak)
+				if weakDecided && weakKept > 0 {
+					fits = allTrueSlice(n)
+					for pos, idx := range servableIdxs {
+						if !weakFits[pos] {
+							fits[idx] = false
+						}
+					}
+					return fits, true
+				}
+			}
+			return allTrueSlice(n), false
+		}
+		if len(weak) == 1 {
+			path := weak[0].path
+			want := weak[0].val
+			servableCount := 0
+			matchedCount := 0
+			var weakMatched []bool
+			for i, ok := range fits {
+				if !ok {
+					continue
+				}
+				if servable != nil && !servable(candidates[i]) {
+					continue
+				}
+				servableCount++
+				if rv, rok := valueAt(candidates[i], path); rok && rv == want {
+					if weakMatched == nil {
+						weakMatched = make([]bool, n)
+					}
+					weakMatched[i] = true
+					matchedCount++
+				}
+			}
+			if servableCount >= 2 && matchedCount > 0 && matchedCount < servableCount {
+				for i, ok := range fits {
+					if ok && !weakMatched[i] && (servable == nil || servable(candidates[i])) {
+						fits[i] = false
+					}
+				}
+				return fits, true
+			}
+			return fits, true
+		}
+		servableIdxs := make([]int, 0, strongKept)
+		for i, ok := range fits {
+			if !ok {
 				continue
 			}
 			if servable == nil || servable(candidates[i]) {
 				servableIdxs = append(servableIdxs, i)
 			}
-		}
-		if len(servableIdxs) == n && !strongNarrowed {
-			weakFits, weakKept, weakDecided := evalOutsideOwnerTierAll(candidates, valueAt, weak)
-			if weakDecided && weakKept > 0 {
-				return weakFits, true
-			}
-			return fits, false
 		}
 		if len(servableIdxs) >= 2 {
 			weakFits, weakKept, weakDecided := evalOutsideOwnerTierSubset(candidates, servableIdxs, valueAt, weak)
@@ -141,7 +209,7 @@ func FilterOutsideFieldOwners[T any](
 	if strongNarrowed {
 		return fits, true
 	}
-	return fits, false
+	return allTrueSlice(n), false
 }
 
 type outsideActiveField struct {
@@ -396,22 +464,99 @@ func evalOutsideOwnerTierAll[T any](
 ) ([]bool, int, bool) {
 	n := len(candidates)
 	m := len(fields)
+	if m == 1 {
+		path := fields[0].path
+		want := fields[0].val
+		var fits []bool
+		kept := 0
+		for i := range candidates {
+			if rv, ok := valueAt(candidates[i], path); ok && rv == want {
+				if fits == nil {
+					fits = make([]bool, n)
+				}
+				fits[i] = true
+				kept++
+			}
+		}
+		if kept == 0 {
+			return nil, n, false
+		}
+		return fits, kept, kept < n
+	}
+	if m == 2 {
+		p0, v0 := fields[0].path, fields[0].val
+		p1, v1 := fields[1].path, fields[1].val
+		masks := make([]uint8, n)
+		var ownerMask uint8
+		for i := range candidates {
+			var cm uint8
+			if rv, ok := valueAt(candidates[i], p0); ok && rv == v0 {
+				cm |= 1
+			}
+			if rv, ok := valueAt(candidates[i], p1); ok && rv == v1 {
+				cm |= 2
+			}
+			if cm != 0 {
+				masks[i] = cm
+				ownerMask |= cm
+			}
+		}
+		if ownerMask == 0 {
+			return nil, n, false
+		}
+		fits := make([]bool, n)
+		kept := 0
+		for i, cm := range masks {
+			if cm == ownerMask {
+				fits[i] = true
+				kept++
+			}
+		}
+		return fits, kept, kept > 0 && kept < n
+	}
+	if m <= 8 {
+		masks := make([]uint8, n)
+		var ownerMask uint8
+		for i := range candidates {
+			c := candidates[i]
+			var cm uint8
+			for k := 0; k < m; k++ {
+				if rv, ok := valueAt(c, fields[k].path); ok && rv == fields[k].val {
+					cm |= uint8(1) << uint(k)
+				}
+			}
+			if cm != 0 {
+				masks[i] = cm
+				ownerMask |= cm
+			}
+		}
+		if ownerMask == 0 {
+			return nil, n, false
+		}
+		fits := make([]bool, n)
+		kept := 0
+		for i, cm := range masks {
+			if cm == ownerMask {
+				fits[i] = true
+				kept++
+			}
+		}
+		return fits, kept, kept > 0 && kept < n
+	}
 	if m <= 64 {
 		masks := make([]uint64, n)
 		var ownerMask uint64
-		for k := 0; k < m; k++ {
-			path := fields[k].path
-			want := fields[k].val
-			bit := uint64(1) << uint(k)
-			hasOwner := false
-			for i := range candidates {
-				if rv, ok := valueAt(candidates[i], path); ok && rv == want {
-					masks[i] |= bit
-					hasOwner = true
+		for i := range candidates {
+			c := candidates[i]
+			var cm uint64
+			for k := 0; k < m; k++ {
+				if rv, ok := valueAt(c, fields[k].path); ok && rv == fields[k].val {
+					cm |= uint64(1) << uint(k)
 				}
 			}
-			if hasOwner {
-				ownerMask |= bit
+			if cm != 0 {
+				masks[i] = cm
+				ownerMask |= cm
 			}
 		}
 		if ownerMask == 0 {
@@ -481,22 +626,100 @@ func evalOutsideOwnerTierSubset[T any](
 ) ([]bool, int, bool) {
 	kCount := len(idxs)
 	m := len(fields)
+	if m == 1 {
+		path := fields[0].path
+		want := fields[0].val
+		var fits []bool
+		kept := 0
+		for pos, idx := range idxs {
+			if rv, ok := valueAt(candidates[idx], path); ok && rv == want {
+				if fits == nil {
+					fits = make([]bool, kCount)
+				}
+				fits[pos] = true
+				kept++
+			}
+		}
+		if kept == 0 {
+			return nil, kCount, false
+		}
+		return fits, kept, kept < kCount
+	}
+	if m == 2 {
+		p0, v0 := fields[0].path, fields[0].val
+		p1, v1 := fields[1].path, fields[1].val
+		masks := make([]uint8, kCount)
+		var ownerMask uint8
+		for pos, idx := range idxs {
+			c := candidates[idx]
+			var cm uint8
+			if rv, ok := valueAt(c, p0); ok && rv == v0 {
+				cm |= 1
+			}
+			if rv, ok := valueAt(c, p1); ok && rv == v1 {
+				cm |= 2
+			}
+			if cm != 0 {
+				masks[pos] = cm
+				ownerMask |= cm
+			}
+		}
+		if ownerMask == 0 {
+			return nil, kCount, false
+		}
+		fits := make([]bool, kCount)
+		kept := 0
+		for pos, cm := range masks {
+			if cm == ownerMask {
+				fits[pos] = true
+				kept++
+			}
+		}
+		return fits, kept, kept > 0 && kept < kCount
+	}
+	if m <= 8 {
+		masks := make([]uint8, kCount)
+		var ownerMask uint8
+		for pos, idx := range idxs {
+			c := candidates[idx]
+			var cm uint8
+			for k := 0; k < m; k++ {
+				if rv, ok := valueAt(c, fields[k].path); ok && rv == fields[k].val {
+					cm |= uint8(1) << uint(k)
+				}
+			}
+			if cm != 0 {
+				masks[pos] = cm
+				ownerMask |= cm
+			}
+		}
+		if ownerMask == 0 {
+			return nil, kCount, false
+		}
+		fits := make([]bool, kCount)
+		kept := 0
+		for pos, cm := range masks {
+			if cm == ownerMask {
+				fits[pos] = true
+				kept++
+			}
+		}
+		return fits, kept, kept > 0 && kept < kCount
+	}
 	if m <= 64 {
 		masks := make([]uint64, kCount)
 		var ownerMask uint64
-		for k := 0; k < m; k++ {
-			path := fields[k].path
-			want := fields[k].val
-			bit := uint64(1) << uint(k)
-			hasOwner := false
-			for pos, idx := range idxs {
-				if rv, ok := valueAt(candidates[idx], path); ok && rv == want {
-					masks[pos] |= bit
-					hasOwner = true
+		for pos, idx := range idxs {
+			c := candidates[idx]
+			var cm uint64
+			for k := 0; k < m; k++ {
+				if rv, ok := valueAt(c, fields[k].path); ok && rv == fields[k].val {
+					cm |= uint64(1) << uint(k)
 				}
 			}
-			if hasOwner {
-				ownerMask |= bit
+			if cm != 0 {
+				masks[pos] = cm
+				ownerMask |= cm
 			}
 		}
 		if ownerMask == 0 {

@@ -435,7 +435,6 @@ func isIPv4Octet(seg string) bool {
 
 func matchDotSeparatedPhone(segs []string, start int) (int, bool) {
 	digits := 0
-	end := start
 	for j := start; j < len(segs) && j < start+4; j++ {
 		s := segs[j]
 		if j == start && strings.HasPrefix(s, "+") {
@@ -445,9 +444,8 @@ func matchDotSeparatedPhone(segs []string, start int) (int, bool) {
 			break
 		}
 		digits += len(s)
-		end = j
-		if end-start >= 2 && digits >= 10 {
-			return end, true
+		if j-start >= 2 && digits >= 10 {
+			return j, true
 		}
 	}
 	return start, false

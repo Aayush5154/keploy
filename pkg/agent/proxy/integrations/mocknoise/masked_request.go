@@ -173,7 +173,7 @@ func classifyPIIFieldsDirection(raw string) (hasComparedReq, allNonCompared bool
 		switch {
 		case hasAnyPrefix(lp, "request.", "req.", "httpreq.", "http_req.", "http2req.", "http2_req.", "grpcreq.", "grpc_req."):
 			if hdr, isHdr := extractRequestHeaderFieldName(lp); isHdr {
-				if hdr == "" || models.IsRequestMeaningHeader(hdr) {
+				if hdr == "" || isComparedRequestHeader(hdr) {
 					hasComparedReq = true
 					allNonCompared = false
 				}
@@ -543,9 +543,17 @@ func (m requestNoiseMatcher) matchesURL(raw string) bool {
 	return m.matchesEncodedText(raw)
 }
 
+// isComparedRequestHeader reports whether header name k is compared by value
+// by HTTP/1.1, HTTP/2, or gRPC request matchers (RequestMeaningHeaders plus
+// RequestTenantHeaders such as X-Tenant / X-Tenant-Id). Uncompared auth and
+// transport headers such as Authorization, X-Api-Key, and Cookie return false.
+func isComparedRequestHeader(k string) bool {
+	return models.IsRequestMeaningHeader(k) || models.IsTenantWallHeader(k)
+}
+
 func (m requestNoiseMatcher) matchesComparedHeaderValues(headers map[string]string) bool {
 	for k, v := range headers {
-		if models.IsRequestMeaningHeader(k) && m.matchesEncodedText(v) {
+		if isComparedRequestHeader(k) && m.matchesEncodedText(v) {
 			return true
 		}
 	}
@@ -554,7 +562,7 @@ func (m requestNoiseMatcher) matchesComparedHeaderValues(headers map[string]stri
 
 func (m requestNoiseMatcher) matchesUncomparedHeaderValues(headers map[string]string) bool {
 	for k, v := range headers {
-		if !models.IsRequestMeaningHeader(k) && m.matchesEncodedText(v) {
+		if !isComparedRequestHeader(k) && m.matchesEncodedText(v) {
 			return true
 		}
 	}
@@ -1173,12 +1181,17 @@ func genericPayloadsMatchNoise(payloads []models.Payload, m requestNoiseMatcher)
 			if m.matchesEncodedText(msg.Data) {
 				return true
 			}
-			if msg.Type != "String" && msg.Type != "string" {
+			if strings.Contains(msg.Data, `"rawBodyB64"`) && jsonBase64FieldMatches(msg.Data, `"rawBodyB64"`, m) {
+				return true
+			}
+			if strings.Contains(msg.Data, `"payloadData"`) && jsonBase64FieldMatches(msg.Data, `"payloadData"`, m) {
+				return true
+			}
+			if strings.Contains(msg.Data, `"metadataData"`) && jsonBase64FieldMatches(msg.Data, `"metadataData"`, m) {
+				return true
+			}
+			if msg.Type != "String" && msg.Type != "string" && msg.Type != "json" && msg.Type != "JSON" {
 				if raw, ok := decodeBase64Payload(msg.Data); ok && m.matchesBytes(raw) {
-					return true
-				}
-			} else if strings.Contains(msg.Data, `"rawBodyB64"`) {
-				if rawBodyB64Matches(msg.Data, m) {
 					return true
 				}
 			}
@@ -1203,8 +1216,7 @@ func decodeBase64Payload(s string) ([]byte, bool) {
 	return nil, false
 }
 
-func rawBodyB64Matches(doc string, m requestNoiseMatcher) bool {
-	const key = `"rawBodyB64"`
+func jsonBase64FieldMatches(doc, key string, m requestNoiseMatcher) bool {
 	for off := 0; off < len(doc); {
 		idx := strings.Index(doc[off:], key)
 		if idx < 0 {

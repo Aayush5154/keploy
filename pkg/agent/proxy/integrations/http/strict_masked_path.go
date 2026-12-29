@@ -460,14 +460,20 @@ func httpMockCanIndexPerPlace(m *models.Mock) (*mocknoise.RequestPlaceMatcher, b
 		rpm:        rpm,
 		perPlaceOK: perPlaceOK,
 	}
-	if _, loaded := httpPerPlaceCache.LoadOrStore(addr, entry); !loaded {
+	prev, loaded := httpPerPlaceCache.LoadOrStore(addr, entry)
+	needCleanup := !loaded
+	if loaded {
+		httpPerPlaceCache.Store(addr, entry)
+		if prev.(*httpPerPlaceCacheEntry).mock != wm {
+			needCleanup = true
+		}
+	}
+	if needCleanup {
 		runtime.AddCleanup(m, func(k httpPerPlaceCleanupKey) {
 			if cur, ok := httpPerPlaceCache.Load(k.addr); ok && cur.(*httpPerPlaceCacheEntry).mock == k.mock {
 				httpPerPlaceCache.Delete(k.addr)
 			}
 		}, httpPerPlaceCleanupKey{addr: addr, mock: wm})
-	} else {
-		httpPerPlaceCache.Store(addr, entry)
 	}
 	return rpm, perPlaceOK
 }

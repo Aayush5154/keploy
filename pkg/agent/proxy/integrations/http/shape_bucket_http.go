@@ -2556,9 +2556,14 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		return httpBucketNarrowed, fallbackOwn, "", true
 	}
+	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
+	hasMaskedFakes := !outsideTest && fakes != nil && fakes.HasAny()
 	claimFallbackOwnOrRefuse := func() (httpShapeBucketOutcome, []*models.Mock, string) {
 		if out, cands, preRes, ok := claimUnusedFallbackOwn(); ok {
 			return out, cands, preRes
+		}
+		if hasMaskedFakes && len(perTestMocks) > 0 {
+			return httpBucketFallback, nil, ""
 		}
 		return httpBucketRefuse, nil, ""
 	}
@@ -3522,9 +3527,15 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 				}
 			}
 		}
-		onlyUndecided := echoOnlyUndecided || openDataWriteNoMatch || openDataReadNoMatch
+		onlyUndecided := !beforeFirst && (echoOnlyUndecided || openDataWriteNoMatch || openDataReadNoMatch)
 		if onlyUndecided && hasStageEpoch && undCache != nil {
 			if cachedNames, overflow, ok := undCache.lookup(stageEpoch, spec.shape); ok && !overflow && len(cachedNames) == 0 {
+				if hasMaskedFakes && len(perTestMocks) > 0 {
+					return httpBucketFallback, nil, ""
+				}
+				if len(fallbackOwn) > 0 {
+					return claimFallbackOwnOrRefuse()
+				}
 				return httpBucketRefuse, nil, ""
 			}
 		}
@@ -3585,7 +3596,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		viewTagStr := viewB.String()
 		waveSlot := httpBucketWaveLastSlotFor(rootDb, spec.shape+"\x00"+viewTagStr)
 		baseStreamFn := streamFn
-		if onlyUndecided && hasStageEpoch && undCache != nil {
+		if onlyUndecided && !hasMaskedFakes && len(fallbackOwn) == 0 && hasStageEpoch && undCache != nil {
 			if cachedNames, overflow, ok := undCache.lookup(stageEpoch, spec.shape); ok && !overflow {
 				namesCopy := cachedNames
 				baseStreamFn = func(sctx context.Context, visit func(*models.Mock) bool) error {

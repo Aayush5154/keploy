@@ -2709,9 +2709,11 @@ func mysqlRunShapeBucketQuery(
 		BaseDynamicOpts:   baseOpts,
 	}
 	if isWrite && !atAppStart && idx.Complete && !idx.Truncated {
-		if wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, shapeKey, tag); wMeta != nil &&
-			mysqlWriteUUIDRepeatRefusesSlots(wMeta, idx, liveSlots, qOpts) {
-			return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+		if wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, shapeKey, tag); wMeta != nil {
+			wholeShapeKey := strings.TrimSuffix(shapeKey, "|r1")
+			if mysqlWriteUUIDRepeatRefusesWithWholeLoosen(ctx, mockDb, req, liveSQL, decodeCtx, wholeShapeKey, scope, wMeta, idx, liveSlots, qOpts) {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+			}
 		}
 	}
 	res := idx.Query(liveSlots, qOpts)

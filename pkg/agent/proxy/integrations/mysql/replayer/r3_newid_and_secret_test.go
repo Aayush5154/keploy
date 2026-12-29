@@ -1706,3 +1706,123 @@ func TestMySQL_R36_CollidingUnnamedExecDisqualifiesEqualAnswer(t *testing.T) {
 		t.Fatalf("colliding unnamed EXECUTE with differing answer must fail closed, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 	}
 }
+
+// TestMySQL_R37_SplitJobBetweenPauseAndTest_Over64ShapeBucketParity verifies
+// that write shapes with >64 outside recordings (hitting ShapeBucketIndex)
+// apply the exact same whole-set split-job loosen check as <=64 shapes:
+// a pause singleton whose second occurrence sits inside a test is confirmed,
+// while a true one-time customer UUID still refuses.
+func TestMySQL_R37_SplitJobBetweenPauseAndTest_Over64ShapeBucketParity(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+		{TestCase: "T3", Start: t0.Add(70 * time.Second), End: t0.Add(75 * time.Second)},
+	}
+	const sqlText = "INSERT INTO job_runs_r37 (job_id, step) VALUES (?, ?)"
+
+	mkWrite := func(name, jobID, step string, ts time.Time, sortOrd int64) *models.Mock {
+		m := mkBareOKExecWriteMock(name, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: jobID},
+			{Type: uint16(mysql.FieldTypeVarString), Value: step},
+		}, ts, sortOrd)
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		return m
+	}
+
+	for _, tc := range []struct {
+		name          string
+		splitHasTest2 bool
+		wantConfirmed bool
+	}{
+		{name: "over64_split_job_pause_and_test_confirmed", splitHasTest2: true, wantConfirmed: true},
+		{name: "over64_true_onetime_singleton_refused", splitHasTest2: false, wantConfirmed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+			var allMocks []*models.Mock
+			var poolNames []string
+			ord := int64(1)
+			// 34 jobs x 2 steps in pause 1 = 68 pause recordings (>64 ShapeBucket threshold).
+			for i := 0; i < 34; i++ {
+				jid := r11UUID(9410000 + i)
+				for s, step := range []string{"start", "done"} {
+					m := mkWrite(fmt.Sprintf("p1-j%02d-%s", i, step), jid, step, t0.Add(20*time.Second+time.Duration(i*2+s)*time.Millisecond), ord)
+					ord++
+					allMocks = append(allMocks, m)
+					poolNames = append(poolNames, m.Name)
+				}
+			}
+			// One job started in pause 1 (singleton in pause 1 -> 69 pause recordings).
+			splitID := r11UUID(9420001)
+			mSplitPause := mkWrite("p1-split-start", splitID, "start", t0.Add(25*time.Second), ord)
+			ord++
+			allMocks = append(allMocks, mSplitPause)
+			poolNames = append(poolNames, mSplitPause.Name)
+
+			// When splitHasTest2 is true, its second occurrence sits inside T2;
+			// otherwise it is a true one-time UUID (must refuse new UUIDs).
+			if tc.splitHasTest2 {
+				mSplitTest := mkWrite("t2-split-done", splitID, "done", t0.Add(42*time.Second), ord)
+				allMocks = append(allMocks, mSplitTest)
+			}
+
+			for _, m := range allMocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add %s: %v", m.Name, err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+
+			pw, err := proxy.NewExactPoolWindow(disk, 256<<10, poolNames, false, t0, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewExactPoolWindow: %v", err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ServeExactPool("gap1", poolNames)
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9499999)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "start"},
+			})
+			dc.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+			if tc.wantConfirmed {
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("over-64 split job (pause+test) must confirm new UUID, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+				}
+			} else if err != nil || ok || resp != nil {
+				t.Fatalf("over-64 true one-time singleton must refuse new UUID, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+			}
+		})
+	}
+}

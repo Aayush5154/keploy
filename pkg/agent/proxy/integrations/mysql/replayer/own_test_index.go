@@ -985,18 +985,29 @@ func getOrBuildMySQLOwnTestIndex(mockDb integrations.MockMemDb) *mysqlOwnTestInd
 	}
 	st.mu.Unlock()
 
-	ownMocks, err := mockDb.GetPerTestMocksInWindow()
-	if err != nil {
-		return nil
-	}
+	var ownMocks []*models.Mock
 	if integrations.ExactServing(mockDb) {
-		filtered := make([]*models.Mock, 0, len(ownMocks))
-		for _, m := range ownMocks {
-			if m != nil && integrations.OwnedByOpenTest(mockDb, m) {
-				filtered = append(filtered, m)
+		if l, okL := mockDb.(integrations.OwnedLister); okL {
+			if _, owned, okOwn := l.OwnedRecordings(); okOwn {
+				ownMocks = owned
 			}
 		}
-		ownMocks = filtered
+	}
+	if ownMocks == nil {
+		var err error
+		ownMocks, err = mockDb.GetPerTestMocksInWindow()
+		if err != nil {
+			return nil
+		}
+		if integrations.ExactServing(mockDb) {
+			filtered := make([]*models.Mock, 0, len(ownMocks))
+			for _, m := range ownMocks {
+				if m != nil && integrations.OwnedByOpenTest(mockDb, m) {
+					filtered = append(filtered, m)
+				}
+			}
+			ownMocks = filtered
+		}
 	}
 	var built *mysqlOwnTestIndex
 	if len(ownMocks) >= mysqlOwnTestIndexMinMocks {

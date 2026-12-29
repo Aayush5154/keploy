@@ -265,6 +265,20 @@ func (x *mysqlOwnExactIndex) unspentForLive(db integrations.MockMemDb, req mysql
 	return list[c:], true
 }
 
+// totalOwn returns the number of own recordings in the current open test view
+// (0 when no test is open or the store does not expose OwnedLister).
+func (x *mysqlOwnExactIndex) totalOwn(db integrations.MockMemDb) int {
+	l, ok := db.(integrations.OwnedLister)
+	if !ok {
+		return 0
+	}
+	_, owned, ok := l.OwnedRecordings()
+	if !ok {
+		return 0
+	}
+	return len(owned)
+}
+
 // hasUnspentExact reports in O(1) whether the open test owns an unspent exact
 // recording for req (regardless of how many own recordings the test has).
 func (x *mysqlOwnExactIndex) hasUnspentExact(db integrations.MockMemDb, req mysql.Request, decodeCtx *wire.DecodeContext) bool {

@@ -2556,36 +2556,84 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	ranger, ranges := mockDb.(integrations.PerTestRanger)
 	ptKeyRanger, hasPTKeyRanger := mockDb.(integrations.PerTestKeyRanger)
 	pass1UsedExactOwnOnly := false
+	pass1OwnMatchedFirst := false
 	makeKeyedCandidates := func(index *integrations.MockIndex, key string, tryExecParam bool) iter.Seq[*models.Mock] {
 		return func(yield func(*models.Mock) bool) {
 			stopped := false
 			usedOwnedOnly := false
 			if exactServing && !outside {
+				var owned []*models.Mock
+				var hasOwned bool
+				if sr, okSR := mockDb.(integrations.SharedReads); okSR {
+					owned, hasOwned = sr.OwnedUnanswered()
+				}
 				if strictExact && !opts.fullScan && !opts.wholeWalk && opts.probed == nil &&
 					len(userBodyNoise) == 0 && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
-					(req.Header.Type != sCOM_STMT_EXEC || tryExecParam) {
+					(req.Header.Type != sCOM_STMT_EXEC || tryExecParam) &&
+					(!hasOwned || len(owned) > 3) {
 					if exactOwn, okExact := ownExactIndex.unspentForLive(mockDb, req, decodeCtx); okExact {
 						usedOwnedOnly = true
 						pass1UsedExactOwnOnly = true
 						sg, hasSG := mockDb.(integrations.StagingGenerations)
-						for _, mk := range exactOwn {
-							if mk == nil || (hasSG && mk.Name != "" && sg.MockSpent(mk.Name)) {
-								continue
+						// When the live call matches the very next unanswered
+						// own recording in recorded order and the store exposes
+						// PerTestRanger, read that single next mock through the
+						// ranger so PerTestRanger observers see the 1-mock read.
+						if ranges && len(exactOwn) > 0 && hasOwned && len(owned) > 0 && exactOwn[0] == owned[0] {
+							pass1OwnMatchedFirst = true
+							var firstYielded *models.Mock
+							if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+								firstYielded = mk
+								stopped = !yield(mk)
+								return false
+							}); err != nil {
+								walkErr = err
+								return
 							}
-							if stopped = !yield(mk); stopped {
-								break
+							if !stopped {
+								for _, mk := range exactOwn {
+									if mk == nil || mk == firstYielded || (hasSG && mk.Name != "" && sg.MockSpent(mk.Name)) {
+										continue
+									}
+									if stopped = !yield(mk); stopped {
+										break
+									}
+								}
+							}
+						} else {
+							for _, mk := range exactOwn {
+								if mk == nil || (hasSG && mk.Name != "" && sg.MockSpent(mk.Name)) {
+									continue
+								}
+								if stopped = !yield(mk); stopped {
+									break
+								}
 							}
 						}
 					}
 				}
-				if !usedOwnedOnly {
-					if sr, okSR := mockDb.(integrations.SharedReads); okSR {
-						if owned, okOwn := sr.OwnedUnanswered(); okOwn {
-							usedOwnedOnly = true
-							for _, mk := range owned {
-								if stopped = !yield(mk); stopped {
-									break
+				if !usedOwnedOnly && hasOwned {
+					usedOwnedOnly = true
+					if ranges {
+						limit := len(owned)
+						seen := 0
+						if limit > 0 {
+							if err := ranger.RangePerTestMocksInWindow(func(mk *models.Mock) bool {
+								if !testsOwn(mk) {
+									return false
 								}
+								seen++
+								stopped = !yield(mk)
+								return !stopped && seen < limit
+							}); err != nil {
+								walkErr = err
+								return
+							}
+						}
+					} else {
+						for _, mk := range owned {
+							if stopped = !yield(mk); stopped {
+								break
 							}
 						}
 					}
@@ -8532,7 +8580,8 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if opts.probed == nil && exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && !opts.exactOnly &&
 			(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
 			matchedMock != nil && testsOwn(matchedMock) && !hasMySQLOwnTestIndex(mockDb) &&
-			(matchedViaMask || len(queryLiteralCands) > 0 || (!queryMatched && !stmtMatched) || mysqlCandidates >= mysqlOwnTestIndexMinMocks) {
+			(matchedViaMask || len(queryLiteralCands) > 0 || (!queryMatched && !stmtMatched) || mysqlCandidates >= mysqlOwnTestIndexMinMocks ||
+				(pass1UsedExactOwnOnly && !pass1OwnMatchedFirst && ownExactIndex.totalOwn(mockDb) >= mysqlOwnTestIndexMinMocks)) {
 			warmMySQLOwnTestIndex(mockDb)
 		}
 		if matchedViaMask && matchedMock != nil && opts.probed == nil {

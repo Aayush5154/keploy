@@ -5639,7 +5639,6 @@ func TestMySQL_R25_2312_OpenTest_VisitedCountFlatAt3800And30000(t *testing.T) {
 		}
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		mm.SeedRecordedWindows(windows)
@@ -5662,6 +5661,7 @@ func TestMySQL_R25_2312_OpenTest_VisitedCountFlatAt3800And30000(t *testing.T) {
 	measure := func(t *testing.T, totalWorker int) (prepVisited, ownExecVisited, pollVisited int) {
 		t.Helper()
 		mm, ownIDs := buildSet(t, totalWorker)
+		defer mm.Close()
 
 		// 1. PREPARE for ownSQL (must NOT walk 3,800 / 30,000 worker data mocks!)
 		prepReq := mysql.Request{
@@ -5921,7 +5921,7 @@ func TestMySQL_R25_2315_OpenTest_OwnVisitedCountFlatAt5And50And200(t *testing.T)
 		}
 
 		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-		t.Cleanup(mm.Close)
+		defer mm.Close()
 		mm.SetExactMatching(true)
 		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
 		mm.SeedRecordedWindows(windows)

@@ -514,6 +514,35 @@ jobs:
       - name: Running Race Detector (replay)
         run: go test -race -count=1 -timeout 20m ./pkg/service/replay/
 
+  # Standalone open-test marked-outside and 200-caller peak memory bound table
+  # (INBOX 01:25 #5 / 01:29 #3). Runs alone so no sibling package competes for
+  # heap/CPU during the 200-caller bursts, and greps --- PASS: so a skipped or
+  # renamed test fails closed.
+  open-marked-table:
+    timeout-minutes: 15
+    name: go-test-open-marked-table
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/go-test-setup
+
+      - name: Running Shared Open-Test Marked-Outside Table
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=/tmp/open-marked-table.out
+          KEPLOY_PROVEN=1 go test -count=1 -timeout 10m -v -run '^Test.*OpenMarkedTable' ./pkg/agent/proxy/integrations/fastpathtest/ | tee "$out"
+          for name in TestOpenMarkedTable_ConformantAdapter TestOpenMarkedTable_CatchesAllElevenBugClasses; do
+            if ! grep -q -- "--- PASS: ${name} " "$out"; then
+              echo "FAIL: ${name} did not run and pass" >&2
+              exit 1
+            fi
+          done
+
   # Stable gate check preserving the `go-test` check name for branch protection
   # and PR reviewers. Fails closed if any shard or race job fails, cancels, or
   # is skipped.
@@ -531,6 +560,7 @@ jobs:
       - race-proxy
       - race-mapdb
       - race-replay
+      - open-marked-table
     env:
       NEEDS_JSON: ${{ toJSON(needs) }}
     steps:

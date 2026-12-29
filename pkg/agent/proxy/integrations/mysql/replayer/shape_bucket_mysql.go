@@ -3630,6 +3630,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 		var (
 			curGapUnused *models.Mock
 			anyGapUnused *models.Mock
+			curGapSpent  *models.Mock
 			lastSpent    *models.Mock
 		)
 		for _, name := range readNames {
@@ -3641,7 +3642,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 				continue
 			}
 			if !isUsed(m.Name) {
-				if outside && hasCurPause && sched != nil {
+				if hasCurPause && curPause > 0 && sched != nil {
 					if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
 						curGapUnused = m
 						break
@@ -3654,12 +3655,20 @@ func tryMySQLExactKeyBeforeShapeBucket(
 					break
 				}
 			} else {
+				if hasCurPause && curPause > 0 && sched != nil {
+					if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
+						curGapSpent = m
+					}
+				}
 				lastSpent = m
 			}
 		}
 		found := curGapUnused
 		if found == nil {
 			found = anyGapUnused
+		}
+		if found == nil {
+			found = curGapSpent
 		}
 		if found == nil {
 			found = lastSpent

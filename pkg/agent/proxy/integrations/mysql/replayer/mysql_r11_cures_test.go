@@ -3711,3 +3711,331 @@ func TestMySQL_R20_MeasureBgWriteReloadLatency(t *testing.T) {
 		t.Logf("BG_WRITE_MEASURE call=%d dur=%v diskLoads=%d", i, dur, loadsDelta)
 	}
 }
+
+// TestMySQL_R21_Poll40_PresentPausePreferred_GapAndOpen reproduces INBOX 20:46
+// #2 / poll40-mysql-2e952cd9.log: 20 copies of answer A across pauses 1-2 and
+// 20 copies of answer B across pauses 3-4, asked 5 times in pause 3 (gap) and
+// with test 4 open (open), for both COM_STMT_EXECUTE and COM_QUERY. Every call
+// must return B (present pause), never A (older pause).
+func TestMySQL_R21_Poll40_PresentPausePreferred_GapAndOpen(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+	}
+	gapStarts := []time.Time{
+		t0.Add(2 * time.Minute),  // pause 1 -> A
+		t0.Add(12 * time.Minute), // pause 2 -> A
+		t0.Add(22 * time.Minute), // pause 3 -> B
+		t0.Add(32 * time.Minute), // pause 4 -> B
+	}
+
+	const querySQL = "SELECT val FROM poll40_r21 WHERE id = '550e8400-e29b-41d4-a716-000003000001'"
+	const execSQL = "SELECT val FROM poll40_r21 WHERE id = ?"
+	const execID = "550e8400-e29b-41d4-a716-000003000001"
+
+	for _, kind := range []string{"query", "exec"} {
+		for _, state := range []string{"gap", "open"} {
+			t.Run(kind+"/"+state, func(t *testing.T) {
+				mocks := make([]*models.Mock, 0, 40)
+				var seq int64 = 1
+				for g := 0; g < 4; g++ {
+					ans := "own-3000001" // A in pauses 1-2
+					if g >= 2 {
+						ans = "own-3000269" // B in pauses 3-4
+					}
+					for i := 0; i < 10; i++ {
+						ts := gapStarts[g].Add(time.Duration(i) * time.Millisecond)
+						name := fmt.Sprintf("poll40-%s-g%d-%02d", kind, g+1, i)
+						var m *models.Mock
+						if kind == "query" {
+							m = r11QueryMock(name, querySQL, ans, ts, seq)
+						} else {
+							m = mkCountedSelectExecMock(name, execSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: execID}}, ans, ts, seq)
+							m.Spec.Metadata["database"] = "shop"
+							m.Spec.Metadata["connID"] = "c1"
+							m.TestModeInfo.Lifetime = models.LifetimePerTest
+						}
+						seq++
+						mocks = append(mocks, m)
+					}
+				}
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				names := make([]string, len(mocks))
+				for i, m := range mocks {
+					names[i] = m.Name
+				}
+				for _, tc := range []struct {
+					name string
+					end  time.Time
+				}{
+					{"T1", windows[0].End},
+					{"T2", windows[1].End},
+					{"T3", windows[2].End},
+				} {
+					mm.ServeExactTest(tc.name, nil)
+					mm.ReleaseExactTest(tc.name, tc.end)
+				}
+				if state == "gap" {
+					mm.ServeExactPool("gap3", names)
+				} else {
+					mm.ServeExactWorker(names)
+					mm.ServeExactTest("T4", []*models.Mock{})
+				}
+
+				for step := 0; step < 5; step++ {
+					var req mysql.Request
+					var dc *wire.DecodeContext
+					if kind == "query" {
+						req, dc = mkPauseQueryLive(querySQL)
+					} else {
+						req, dc = mkPauseExecLive(execSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: execID}})
+					}
+					dc.Database = "shop"
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil || !ok || resp == nil {
+						t.Fatalf("%s/%s step %d: want ok, got ok=%v err=%v miss=%s", kind, state, step, ok, err, miss)
+					}
+					if got := firstRowString(resp); got != "own-3000269" {
+						t.Fatalf("%s/%s step %d: got %q (old pause!), want %q (pause 3)", kind, state, step, got, "own-3000269")
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestMySQL_R21_Poll40_EarlierOrLaterPauseOnly_StillServed verifies INBOX
+// 20:55 #2(b): "present pause first" must never become "present pause only".
+// A read recorded ONLY in an earlier pause (pause 1) or ONLY in a later pause
+// (pause 4) is still served in both pause 3 (gap) and test 4 (open), for both
+// COM_QUERY and COM_STMT_EXECUTE.
+func TestMySQL_R21_Poll40_EarlierOrLaterPauseOnly_StillServed(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+	}
+	earlyTS := t0.Add(2 * time.Minute) // pause 1 only
+	lateTS := t0.Add(32 * time.Minute) // pause 4 only
+
+	for _, kind := range []string{"query", "exec"} {
+		for _, state := range []string{"gap", "open"} {
+			for _, tc := range []struct {
+				label string
+				ts    time.Time
+				want  string
+			}{
+				{"earlier_pause_only", earlyTS, "own-early-p1"},
+				{"later_pause_only", lateTS, "own-late-p4"},
+			} {
+				t.Run(kind+"/"+state+"/"+tc.label, func(t *testing.T) {
+					const qSQL = "SELECT val FROM poll40_only_r21 WHERE id = '550e8400-e29b-41d4-a716-000003000099'"
+					const eSQL = "SELECT val FROM poll40_only_r21 WHERE id = ?"
+					const eID = "550e8400-e29b-41d4-a716-000003000099"
+					var m *models.Mock
+					if kind == "query" {
+						m = r11QueryMock("only-"+tc.label, qSQL, tc.want, tc.ts, 1)
+					} else {
+						m = mkCountedSelectExecMock("only-"+tc.label, eSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: eID}}, tc.want, tc.ts, 1)
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["connID"] = "c1"
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+					}
+					mocks := []*models.Mock{m}
+					mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+					t.Cleanup(mm.Close)
+					mm.SetExactMatching(true)
+					mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+					mm.SeedRecordedWindows(windows)
+					mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+					ks := dynamicval.NewKnownSet()
+					ks.Freeze()
+					mm.SetInboundOrigin(ks, false)
+
+					for _, w := range []struct {
+						name string
+						end  time.Time
+					}{
+						{"T1", windows[0].End},
+						{"T2", windows[1].End},
+						{"T3", windows[2].End},
+					} {
+						mm.ServeExactTest(w.name, nil)
+						mm.ReleaseExactTest(w.name, w.end)
+					}
+					if state == "gap" {
+						mm.ServeExactPool("gap3", []string{m.Name})
+					} else {
+						mm.ServeExactWorker([]string{m.Name})
+						mm.ServeExactTest("T4", []*models.Mock{})
+					}
+
+					var req mysql.Request
+					var dc *wire.DecodeContext
+					if kind == "query" {
+						req, dc = mkPauseQueryLive(qSQL)
+					} else {
+						req, dc = mkPauseExecLive(eSQL, []mysql.Parameter{{Type: uint16(mysql.FieldTypeVarString), Value: eID}})
+					}
+					dc.Database = "shop"
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil || !ok || resp == nil {
+						t.Fatalf("%s/%s/%s: want served %q, got ok=%v err=%v miss=%s", kind, state, tc.label, tc.want, ok, err, miss)
+					}
+					if got := firstRowString(resp); got != tc.want {
+						t.Fatalf("%s/%s/%s: got %q, want %q", kind, state, tc.label, got, tc.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestMySQL_R21_Poll4500_TwoAnswers_PresentPausePreferred_GapAndOpen reproduces
+// INBOX 21:10 #2: 4,500 equal polls with two answers (2,250 in pause 2 = old A,
+// 2,250 in pause 3 = present B) across both giant off-heap (DiskMocksWithBudget)
+// and in-memory RAM doors, in both gap and open states. Before the cure,
+// giant_exact_bucket.go served pause 2 (A) in both gap and open.
+func TestMySQL_R21_Poll4500_TwoAnswers_PresentPausePreferred_GapAndOpen(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 27, 17, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	const qSQL = "SELECT value FROM own WHERE id='3f2b8c1a-7d4e-4a9b-8c21-poll45000001' AND made<'2026-12-27'"
+
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(0 * time.Minute), End: t0.Add(1 * time.Minute)},
+		{TestCase: "T2", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+		{TestCase: "T3", Start: t0.Add(20 * time.Minute), End: t0.Add(21 * time.Minute)},
+		{TestCase: "T4", Start: t0.Add(30 * time.Minute), End: t0.Add(31 * time.Minute)},
+	}
+	pause2At := t0.Add(12 * time.Minute) // pause 2 (after T2): 2,250 copies of old answer A
+	pause3At := t0.Add(22 * time.Minute) // pause 3 (after T3): 2,250 copies of present answer B
+
+	buildMocks := func() []*models.Mock {
+		out := make([]*models.Mock, 0, 4500)
+		var seq int64 = 1
+		for i := 0; i < 2250; i++ {
+			m := r11QueryMock(fmt.Sprintf("p4500-a-%04d", i), qSQL, "own-3000001", pause2At.Add(time.Duration(i)*time.Microsecond), seq)
+			seq++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			out = append(out, m)
+		}
+		for i := 0; i < 2250; i++ {
+			m := r11QueryMock(fmt.Sprintf("p4500-b-%04d", i), qSQL, "own-3002225", pause3At.Add(time.Duration(i)*time.Microsecond), seq)
+			seq++
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			out = append(out, m)
+		}
+		return out
+	}
+
+	for _, offHeap := range []bool{true, false} {
+		door := "disk"
+		if !offHeap {
+			door = "ram"
+		}
+		for _, state := range []string{"gap", "open"} {
+			t.Run(door+"/"+state, func(t *testing.T) {
+				mocks := buildMocks()
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+
+				names := make([]string, 0, len(mocks))
+				for _, m := range mocks {
+					names = append(names, m.Name)
+				}
+				if offHeap {
+					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+					if err != nil {
+						t.Fatalf("NewDiskMocksWithBudget: %v", err)
+					}
+					t.Cleanup(func() { _ = disk.Close() })
+					disk.SetIndexBudget(64 << 20)
+					disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+					for i, m := range mocks {
+						if err := disk.Add(m); err != nil {
+							t.Fatalf("disk.Add %d: %v", i, err)
+						}
+					}
+					if err := disk.Flush(); err != nil {
+						t.Fatalf("disk.Flush: %v", err)
+					}
+					disk.Finalize()
+					pw, err := proxy.NewExactPoolWindow(disk, 64<<10, names, false, t0, zap.NewNop())
+					if err != nil {
+						t.Fatalf("NewExactPoolWindow: %v", err)
+					}
+					mm.SetExactPoolWindow(pw)
+					mm.SetRecordedAll(disk.RangeAll)
+					mm.SetRecordingSource(disk.RangeKeys)
+					mm.SetAppStartRecordingSource(disk.RangeKeys)
+					mm.SetRecordedOfKind(disk.RangeKind)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+				} else {
+					mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+				}
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				for _, tc := range []struct {
+					name string
+					end  time.Time
+				}{
+					{"T1", windows[0].End},
+					{"T2", windows[1].End},
+					{"T3", windows[2].End},
+				} {
+					mm.ServeExactTest(tc.name, nil)
+					mm.ReleaseExactTest(tc.name, tc.end)
+				}
+				if state == "gap" {
+					mm.ServeExactPool("gap3", names)
+				} else {
+					mm.ServeExactWorker(names)
+					mm.ServeExactTest("T4", []*models.Mock{})
+				}
+
+				for step := 0; step < 5; step++ {
+					req, dc := mkPauseQueryLive(qSQL)
+					dc.Database = "shop"
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil || !ok || resp == nil {
+						t.Fatalf("%s/%s step %d: want ok, got ok=%v err=%v miss=%s", door, state, step, ok, err, miss)
+					}
+					if got := firstRowString(resp); got != "own-3002225" {
+						t.Fatalf("%s/%s step %d: got %q (old pause 2!), want %q (present pause 3)", door, state, step, got, "own-3002225")
+					}
+				}
+			})
+		}
+	}
+}

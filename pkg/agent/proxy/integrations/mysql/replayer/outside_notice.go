@@ -338,11 +338,102 @@ func (s *mysqlOutsideSnapshot) hasOtherMatchingExecStmt(liveStmt string, allowRe
 			continue
 		}
 		if sqlCouldDifferInDynamicTable(st, liveFold) {
-			return true
+			if pairs, ok := extractSQLDifferingTablePairs(st, liveFold); ok && len(pairs) > 0 {
+				allStatic := true
+				for _, tp := range pairs {
+					if mysqlTablePairMayBeDynamic(tp[0], tp[1]) {
+						allStatic = false
+						break
+					}
+				}
+				if !allStatic {
+					return true
+				}
+			}
 		}
 		if allowReorder && liveVerb != "" && firstASCIIWordUpper(st) == liveVerb && sqlCouldDifferInReorderedWriteCols(st, liveFold) {
 			return true
 		}
+	}
+	return false
+}
+
+// mysqlTablePairMayBeDynamic reports whether two differing table names could
+// plausibly be a dynamic table rename (dated/numbered/UUID/hex/weekday/month
+// suffix or short random tag) rather than two static schema table names like
+// list2357_flat_r vs list2357_nested_r whose differing segments are plain words.
+func mysqlTablePairMayBeDynamic(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return false
+	}
+	la, lb := strings.ToLower(a), strings.ToLower(b)
+	p := 0
+	for p < len(la) && p < len(lb) && la[p] == lb[p] {
+		p++
+	}
+	sa, sb := len(la), len(lb)
+	for sa > p && sb > p && la[sa-1] == lb[sb-1] {
+		sa--
+		sb--
+	}
+	da, db := la[p:sa], lb[p:sb]
+	// Any digit in the differing part (dates, partitions, UUIDs, hex, counters)
+	// stays eligible for full dynamic table evaluation.
+	hasDigit := func(s string) bool {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= '0' && s[i] <= '9' {
+				return true
+			}
+		}
+		return false
+	}
+	if hasDigit(da) || hasDigit(db) {
+		return true
+	}
+	// If either full identifier is a plain ASCII word pair with no digits in
+	// the differing portion, only keep weekday/month names or hex/random tags
+	// (6+ pure hex chars) eligible; ordinary static words (flat vs nested)
+	// cannot match as dynamic table names.
+	isPlainLowerWord := func(s string) bool {
+		if len(s) < 2 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if (s[i] < 'a' || s[i] > 'z') && s[i] != '_' {
+				return false
+			}
+		}
+		return true
+	}
+	if !isPlainLowerWord(da) || !isPlainLowerWord(db) {
+		return true
+	}
+	if mysqlIsCalendarWordToken(da) && mysqlIsCalendarWordToken(db) {
+		return true
+	}
+	// Pure hex tokens of length >= 6 (e.g. random hex suffix without digits)
+	// stay eligible.
+	isAllHex := func(s string) bool {
+		if len(s) < 6 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < 'a' || s[i] > 'f' {
+				return false
+			}
+		}
+		return true
+	}
+	return isAllHex(da) || isAllHex(db)
+}
+
+func mysqlIsCalendarWordToken(s string) bool {
+	switch strings.ToLower(strings.Trim(s, "_-")) {
+	case "mon", "tue", "tues", "wed", "thu", "thur", "thurs", "fri", "sat", "sun",
+		"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+		"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+		"january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december":
+		return true
 	}
 	return false
 }

@@ -207,7 +207,43 @@ func sameJSONStringValueVerdictCached(
 	return sameJSONValueVerdict(ctx, rv, lv, "", 0, allowUnorderedArrays, leafEval, &orderedNodes)
 }
 
+type mysqlStrictJSONCacheEntry struct {
+	val any
+	ok  bool
+}
+
+var (
+	mysqlStrictJSONCacheMu sync.RWMutex
+	mysqlStrictJSONCache   map[string]mysqlStrictJSONCacheEntry
+)
+
+const (
+	mysqlStrictJSONCacheMaxEntries = 1024
+	mysqlStrictJSONCacheMaxBytes   = 4096
+)
+
 func decodeStrictJSONContainer(s string) (any, bool) {
+	if len(s) > 0 && len(s) <= mysqlStrictJSONCacheMaxBytes {
+		mysqlStrictJSONCacheMu.RLock()
+		if e, hit := mysqlStrictJSONCache[s]; hit {
+			mysqlStrictJSONCacheMu.RUnlock()
+			return e.val, e.ok
+		}
+		mysqlStrictJSONCacheMu.RUnlock()
+	}
+	v, ok := decodeStrictJSONContainerUncached(s)
+	if len(s) > 0 && len(s) <= mysqlStrictJSONCacheMaxBytes {
+		mysqlStrictJSONCacheMu.Lock()
+		if mysqlStrictJSONCache == nil || len(mysqlStrictJSONCache) >= mysqlStrictJSONCacheMaxEntries {
+			mysqlStrictJSONCache = make(map[string]mysqlStrictJSONCacheEntry, 128)
+		}
+		mysqlStrictJSONCache[s] = mysqlStrictJSONCacheEntry{val: v, ok: ok}
+		mysqlStrictJSONCacheMu.Unlock()
+	}
+	return v, ok
+}
+
+func decodeStrictJSONContainerUncached(s string) (any, bool) {
 	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
 	var v any
@@ -268,6 +304,7 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 		overall := dynamicval.VerdictAppMinted
 		unclearReason := ""
 		var unmatchedA []string
+		var nestedKeys []string
 		for k, valA := range av {
 			valB, exists := bv[k]
 			if !exists {
@@ -277,7 +314,27 @@ func sameJSONValueVerdict(ctx context.Context, a, b any, key string, depth int, 
 				unmatchedA = append(unmatchedA, k)
 				continue
 			}
+			switch valA.(type) {
+			case map[string]any, []any:
+				nestedKeys = append(nestedKeys, k)
+				continue
+			}
 			v, r := sameJSONValueVerdict(ctx, valA, valB, k, depth+1, allowUnorderedArrays, leafEval, orderedNodes)
+			if v == dynamicval.VerdictDifferent {
+				return dynamicval.VerdictDifferent, r
+			}
+			if v == dynamicval.VerdictUnclear {
+				if isMySQLStructuralUnclearReason(r) {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = r
+				} else if overall != dynamicval.VerdictUnclear {
+					overall = dynamicval.VerdictUnclear
+					unclearReason = r
+				}
+			}
+		}
+		for _, k := range nestedKeys {
+			v, r := sameJSONValueVerdict(ctx, av[k], bv[k], k, depth+1, allowUnorderedArrays, leafEval, orderedNodes)
 			if v == dynamicval.VerdictDifferent {
 				return dynamicval.VerdictDifferent, r
 			}

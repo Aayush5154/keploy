@@ -4435,6 +4435,23 @@ func sqlCouldDifferInDynamicTable(recSQL, liveSQL string) (could bool) {
 	return false
 }
 
+type mysqlTablePairsCacheKey struct {
+	recSQL  string
+	liveSQL string
+}
+
+type mysqlTablePairsCacheVal struct {
+	pairs [][2]string
+	ok    bool
+}
+
+var (
+	mysqlTablePairsCacheMu sync.RWMutex
+	mysqlTablePairsCache   map[mysqlTablePairsCacheKey]mysqlTablePairsCacheVal
+)
+
+const mysqlTablePairsCacheMax = 512
+
 // extractSQLDifferingTablePairs parses recSQL and liveSQL with Vitess and
 // returns the ordered differing (recordedTableName, liveTableName) pairs ONLY
 // when both statements have the exact same AST structure (same database
@@ -4444,6 +4461,30 @@ func extractSQLDifferingTablePairs(recSQL, liveSQL string) (pairs [][2]string, o
 	if !sqlCouldDifferInDynamicTable(recSQL, liveSQL) {
 		return nil, false
 	}
+	cacheable := len(recSQL) <= 2048 && len(liveSQL) <= 2048
+	if cacheable {
+		ck := mysqlTablePairsCacheKey{recSQL: recSQL, liveSQL: liveSQL}
+		mysqlTablePairsCacheMu.RLock()
+		v, hit := mysqlTablePairsCache[ck]
+		mysqlTablePairsCacheMu.RUnlock()
+		if hit {
+			return v.pairs, v.ok
+		}
+	}
+	pairs, ok = extractSQLDifferingTablePairsUncached(recSQL, liveSQL)
+	if cacheable {
+		ck := mysqlTablePairsCacheKey{recSQL: recSQL, liveSQL: liveSQL}
+		mysqlTablePairsCacheMu.Lock()
+		if mysqlTablePairsCache == nil || len(mysqlTablePairsCache) >= mysqlTablePairsCacheMax {
+			mysqlTablePairsCache = make(map[mysqlTablePairsCacheKey]mysqlTablePairsCacheVal, 64)
+		}
+		mysqlTablePairsCache[ck] = mysqlTablePairsCacheVal{pairs: pairs, ok: ok}
+		mysqlTablePairsCacheMu.Unlock()
+	}
+	return pairs, ok
+}
+
+func extractSQLDifferingTablePairsUncached(recSQL, liveSQL string) (pairs [][2]string, ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			pairs, ok = nil, false

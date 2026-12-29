@@ -3567,18 +3567,24 @@ type mysqlCaseEPrepKey struct {
 	stmtID uint32
 }
 
+type mysqlCaseEPrepSets struct {
+	matched  map[mysqlCaseEPrepKey]struct{}
+	collided map[mysqlCaseEPrepKey]struct{}
+	other    map[mysqlCaseEPrepKey]struct{}
+}
+
 func loadMySQLCaseEPreparedStmtIDs(
 	ctx context.Context,
 	rootDb integrations.MockMemDb,
 	liveSQL string,
 	normShape string,
-) (map[mysqlCaseEPrepKey]struct{}, bool) {
+) (mysqlCaseEPrepSets, bool) {
 	if rootDb == nil || liveSQL == "" {
-		return nil, false
+		return mysqlCaseEPrepSets{}, false
 	}
 	id := sqlStatementIdentity(liveSQL)
 	if id == "" {
-		return nil, false
+		return mysqlCaseEPrepSets{}, false
 	}
 	var (
 		matched      map[mysqlCaseEPrepKey]struct{}
@@ -3645,27 +3651,42 @@ func loadMySQLCaseEPreparedStmtIDs(
 	if rErr != nil || (ctx != nil && ctx.Err() != nil) {
 		aborted = true
 	}
-	if aborted || len(matched) == 0 {
-		return nil, aborted
+	if aborted {
+		return mysqlCaseEPrepSets{}, true
 	}
+	var collided map[mysqlCaseEPrepKey]struct{}
 	for pk := range other {
-		delete(matched, pk)
+		if _, had := matched[pk]; had {
+			delete(matched, pk)
+			if collided == nil {
+				collided = make(map[mysqlCaseEPrepKey]struct{}, 4)
+			}
+			collided[pk] = struct{}{}
+		}
 	}
 	for pk := range matched {
 		if pk.connID == "" {
 			if _, conflict := otherStmtIDs[pk.stmtID]; conflict {
 				delete(matched, pk)
+				if collided == nil {
+					collided = make(map[mysqlCaseEPrepKey]struct{}, 4)
+				}
+				collided[pk] = struct{}{}
 			}
 		}
 	}
-	return matched, false
+	return mysqlCaseEPrepSets{
+		matched:  matched,
+		collided: collided,
+		other:    other,
+	}, false
 }
 
 func extractMySQLCaseEReadMockVals(
 	m *models.Mock,
 	reqType, wantShape string,
 	wantSlots int,
-	prepIDs map[mysqlCaseEPrepKey]struct{},
+	prepSets mysqlCaseEPrepSets,
 	knownNames map[string]struct{},
 ) ([]string, bool, bool) {
 	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
@@ -3712,23 +3733,43 @@ func extractMySQLCaseEReadMockVals(
 				return nil, false, false
 			}
 		} else {
+			connID := ""
+			if m.Spec.Metadata != nil {
+				connID = m.Spec.Metadata["connID"]
+			}
+			pk := mysqlCaseEPrepKey{connID: connID, stmtID: ep.StatementID}
+			pkNoConn := mysqlCaseEPrepKey{connID: "", stmtID: ep.StatementID}
 			matchedPrep := false
 			if m.Name != "" && knownNames != nil {
 				_, matchedPrep = knownNames[m.Name]
 			}
-			if !matchedPrep && len(prepIDs) > 0 {
-				connID := ""
-				if m.Spec.Metadata != nil {
-					connID = m.Spec.Metadata["connID"]
-				}
-				if _, ok := prepIDs[mysqlCaseEPrepKey{connID: connID, stmtID: ep.StatementID}]; ok {
+			if !matchedPrep && len(prepSets.matched) > 0 {
+				if _, ok := prepSets.matched[pk]; ok {
 					matchedPrep = true
 				} else if connID != "" {
-					_, matchedPrep = prepIDs[mysqlCaseEPrepKey{connID: "", stmtID: ep.StatementID}]
+					_, matchedPrep = prepSets.matched[pkNoConn]
 				}
 			}
 			if !matchedPrep {
-				return nil, false, false
+				if _, isColl := prepSets.collided[pk]; isColl {
+					return nil, false, true
+				}
+				if connID != "" {
+					if _, isColl := prepSets.collided[pkNoConn]; isColl {
+						return nil, false, true
+					}
+				}
+				if _, isOther := prepSets.other[pk]; isOther {
+					return nil, false, false
+				}
+				if connID != "" {
+					if _, isOther := prepSets.other[pkNoConn]; isOther {
+						return nil, false, false
+					}
+				}
+				// Missing PREPARE for an unnamed EXECUTE: fail closed so an
+				// unattributed recording cannot hide a differing answer.
+				return nil, false, true
 			}
 		}
 		if len(ep.Parameters) != wantSlots {
@@ -3787,11 +3828,11 @@ func buildMySQLReadEqualAnswerEntry(
 		seen[i] = make(map[string]struct{}, 16)
 	}
 
-	var prepIDs map[mysqlCaseEPrepKey]struct{}
+	var prepSets mysqlCaseEPrepSets
 	var knownNames map[string]struct{}
 	if reqType == comStmtExecute {
 		var prepAborted bool
-		prepIDs, prepAborted = loadMySQLCaseEPreparedStmtIDs(ctx, rootDb, liveSQL, normShape)
+		prepSets, prepAborted = loadMySQLCaseEPreparedStmtIDs(ctx, rootDb, liveSQL, normShape)
 		if prepAborted {
 			incomplete = true
 			aborted = true
@@ -3821,7 +3862,7 @@ func buildMySQLReadEqualAnswerEntry(
 			}
 			seenMockNames[m.Name] = struct{}{}
 		}
-		vals, matched, sameShape := extractMySQLCaseEReadMockVals(m, reqType, normShape, numSlots, prepIDs, knownNames)
+		vals, matched, sameShape := extractMySQLCaseEReadMockVals(m, reqType, normShape, numSlots, prepSets, knownNames)
 		if !matched {
 			if sameShape {
 				incomplete = true

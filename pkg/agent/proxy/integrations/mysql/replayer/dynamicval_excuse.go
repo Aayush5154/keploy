@@ -1833,13 +1833,15 @@ func lookupMySQLOutsideWriteGapRepeat(mockDb integrations.MockMemDb, req mysql.R
 	if resp == nil {
 		return nil
 	}
-	if prevGap, used := state.outsideWriteGapUsed[key]; used && prevGap == gapID {
-		return nil
+	if !mysqlRespIsPlainOKNoData(resp) {
+		if prevGap, used := state.outsideWriteGapUsed[key]; used && prevGap == gapID {
+			return nil
+		}
+		if state.outsideWriteGapUsed == nil {
+			state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
+		}
+		state.outsideWriteGapUsed[key] = gapID
 	}
-	if state.outsideWriteGapUsed == nil {
-		state.outsideWriteGapUsed = make(map[[32]byte]mysqlOutsideGapID, 16)
-	}
-	state.outsideWriteGapUsed[key] = gapID
 	cp := *resp
 	return &cp
 }

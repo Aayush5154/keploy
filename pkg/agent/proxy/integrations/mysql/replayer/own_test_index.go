@@ -3446,6 +3446,7 @@ func mysqlMarkedExecFitsUnmarkedParamsAndClock(
 	mockDb integrations.MockMemDb,
 	cand *models.Mock,
 	req mysql.Request,
+	userBodyNoise map[string][]string,
 ) bool {
 	if cand == nil || len(cand.Spec.MySQLRequests) == 0 || req.Header == nil || req.Header.Type != comStmtExecute {
 		return false
@@ -3465,6 +3466,9 @@ func mysqlMarkedExecFitsUnmarkedParamsAndClock(
 			return false
 		}
 		if mysqlMockSlotMarkedNoiseWithVal(cand, false, k, rv, rv) {
+			if mysqlLearnedMarkBlocksOutsideSlot(mockDb, cand, false, k, rv, lv, userBodyNoise) {
+				return false
+			}
 			continue
 		}
 		if rNull != lNull {

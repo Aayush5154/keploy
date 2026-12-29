@@ -124,10 +124,14 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 	fakes *mocknoise.DeliveredFakes,
 ) *mysqlLearnedMarkOpenShapeIdx {
 	allOpen := mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL)
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
 	// Shared single reader: extractMySQLClearEntriesFromMock (same reader
 	// passed by masked_shape_fallback_mysql.go).
 	rule5 := integrations.NewLearnedMarkRule5Lookup(
-		mockDb, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
+		rootDb, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
 	)
 	fieldsByMock := make(map[*models.Mock]map[string][]string, len(allOpen))
 	maskedNCByMock := make(map[*models.Mock]*util.NoiseChecker, len(allOpen))
@@ -751,4 +755,83 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		return learned
 	}
 	return out
+}
+
+// mysqlLearnedMarkBlocksOutsideSlot reports whether a learned ReqBodyNoise mark
+// at slotIdx on outside/pause recording m is refused by Rule 5 (repeating
+// multi-distinct non-exempt field across the whole set) when not covered by
+// userBodyNoise or request-side masking / delivered fakes. Uses the exact same
+// shared ClearIDEntry reader (extractMySQLClearEntriesFromMock) as
+// masked_shape_fallback_mysql.go and newMySQLLearnedMarkContext.
+func mysqlLearnedMarkBlocksOutsideSlot(
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	isQuery bool,
+	slotIdx int,
+	recVal, liveVal string,
+	userBodyNoise map[string][]string,
+) bool {
+	if mockDb == nil || m == nil || slotIdx < 0 || recVal == liveVal || !mysqlExactMatching(mockDb) {
+		return false
+	}
+	reqType := comStmtExecute
+	field := fmt.Sprintf("param.%d", slotIdx)
+	if isQuery {
+		reqType = comQuery
+		field = fmt.Sprintf("lit.%d", slotIdx)
+	}
+	if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
+		return false
+	}
+	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
+	mockNC := mysqlMaskedNoiseChecker(m)
+	if mysqlValsMaskedOrObfuscated([]string{liveVal}, fakes, mockNC) {
+		return false
+	}
+	if mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
+		return false
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	var fallbackMocks []*models.Mock
+	if _, hasGen := integrations.RecordedSetGenOf(rootDb); !hasGen {
+		if f, err := rootDb.GetFilteredMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, f...)
+		}
+		if u, err := rootDb.GetUnFilteredMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, u...)
+		}
+	}
+	rule5 := integrations.NewLearnedMarkRule5Lookup(
+		rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, nil,
+	)
+	return rule5.RefusesField(m, field, recVal, liveVal)
+}
+
+// mysqlOutsideSlotMarkedAllowed reports whether slotIdx on outside/pause
+// recording m may be excused by user noise, request-side masking, or a learned
+// ReqBodyNoise mark that Rule 5 does not refuse.
+func mysqlOutsideSlotMarkedAllowed(
+	mockDb integrations.MockMemDb,
+	m *models.Mock,
+	isQuery bool,
+	slotIdx int,
+	recVal, liveVal string,
+	userBodyNoise map[string][]string,
+) bool {
+	reqType := comStmtExecute
+	field := fmt.Sprintf("param.%d", slotIdx)
+	if isQuery {
+		reqType = comQuery
+		field = fmt.Sprintf("lit.%d", slotIdx)
+	}
+	if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
+		return true
+	}
+	if !mysqlMockSlotMarkedNoiseWithVal(m, isQuery, slotIdx, recVal, liveVal) {
+		return false
+	}
+	return !mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQuery, slotIdx, recVal, liveVal, userBodyNoise)
 }

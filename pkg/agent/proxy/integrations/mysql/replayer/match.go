@@ -712,6 +712,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 				}
 			}
 			if mysqlCommandIsWrite(req, decodeCtx) {
+				if mysqlRespIsPlainOKNoData(entry.resp) && (noiseEngine == nil || !noiseEngine.DetectionEnabled()) {
+					return nil, entry.resp, true, false
+				}
 				return nil, nil, true, true
 			}
 			return nil, entry.resp, true, false
@@ -3666,10 +3669,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// reads it.
 	gate = newStrictGate(noiseEngine, logger, req.Header.Type, &req.PacketBundle, liveStatementParams, liveStmtQuery, userBodyNoise)
 	gate.bodiesBuilt, gate.compared, gate.docsMade = opts.bodiesBuilt, opts.compared, opts.docsMade
-	if sameStatementOnly && !opts.exactOnly && !isMySQLLearnRound(ctx) {
+	if (sameStatementOnly || outside || opts.outsideSecondLook) && !opts.exactOnly && !isMySQLLearnRound(ctx) && mysqlExactMatching(mockDb) {
 		gate.learnedMarkFn = func() *mysqlLearnedMarkContext {
 			return newMySQLLearnedMarkContext(mockDb, req, liveStatement, liveStmtQuery, liveStatementParams, decodeCtx, userBodyNoise)
 		}
+	}
+	if sameStatementOnly && !opts.exactOnly && !isMySQLLearnRound(ctx) {
 		switch req.Header.Type {
 		case sCOM_QUERY:
 			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
@@ -4414,6 +4419,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				slEval = *opts.outsideSecondLookEval
 			} else {
 				slEval = newMySQLOutsideSecondLookEval(mockDb, req, slSQL, liveStatementParams, decodeCtx, slIsWriteCmd)
+				slEval.userBodyNoise = userBodyNoise
 				if opts.outsideSecondLookEval != nil {
 					*opts.outsideSecondLookEval = slEval
 				}
@@ -7472,7 +7478,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					for _, cand := range oslCands {
 						if cand != nil && len(cand.Spec.MySQLResponses) > 0 && mysqlMockHasRequestMaskOrNoise(cand) &&
 							!mysqlMockBelongsToOtherTestForDB(mockDb, cand, outside) &&
-							mysqlMarkedExecFitsUnmarkedParamsAndClock(ctx, mockDb, cand, req) {
+							mysqlMarkedExecFitsUnmarkedParamsAndClock(ctx, mockDb, cand, req, userBodyNoise) {
 							markedOsl = append(markedOsl, cand)
 						}
 					}

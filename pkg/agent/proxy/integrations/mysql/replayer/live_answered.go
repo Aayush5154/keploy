@@ -2092,6 +2092,7 @@ type mysqlOutsideSecondLookEval struct {
 	liveStatementParams int
 	decodeCtx           *wire.DecodeContext
 	isWrite             bool
+	userBodyNoise       map[string][]string
 
 	heavyInit   bool
 	baseOpts    dynamicval.Options
@@ -2617,13 +2618,17 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			}
 			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rv) || !isMySQLPlainNumber(lv) ||
 				(isMySQLAtAppStart(ev.mockDb) && equalLitSlots > 0 && len(rv) >= 9 && len(lv) >= 9)
+			if mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) &&
+				mysqlLearnedMarkBlocksOutsideSlot(ev.mockDb, m, true, k, rv, lv, ev.userBodyNoise) {
+				return false
+			}
 			if !ev.isWrite && (role != mysqlSlotRoleFilter || !ev.hasRowKey) &&
-				!mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) &&
+				!mysqlOutsideSlotMarkedAllowed(ev.mockDb, m, true, k, rv, lv, ev.userBodyNoise) &&
 				looksLikeMySQLUUID36(rv) && looksLikeMySQLUUID36(lv) &&
 				!ev.hasSingleRecordedValueInSet(m, k) {
 				return false
 			}
-			if !mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, lv) &&
+			if !mysqlOutsideSlotMarkedAllowed(ev.mockDb, m, true, k, rv, lv, ev.userBodyNoise) &&
 				!mysqlOutsideSlotIsListOrderOnly(ctx, rv, lv) &&
 				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rv, lv, cOpts) &&
 				(!allowSingle || !ev.singleRecordedSlot(m, k)) {
@@ -2698,13 +2703,17 @@ func (ev *mysqlOutsideSecondLookEval) allowedUncached(ctx context.Context, m *mo
 			}
 			allowSingle := !ev.isWrite || !isMySQLPlainNumber(rs) || !isMySQLPlainNumber(ls) ||
 				(isMySQLAtAppStart(ev.mockDb) && equalParamSlots > 0 && len(rs) >= 9 && len(ls) >= 9)
+			if mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) &&
+				mysqlLearnedMarkBlocksOutsideSlot(ev.mockDb, m, false, k, rs, ls, ev.userBodyNoise) {
+				return false
+			}
 			if !ev.isWrite && (role != mysqlSlotRoleFilter || !ev.hasRowKey) &&
-				!mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) &&
+				!mysqlOutsideSlotMarkedAllowed(ev.mockDb, m, false, k, rs, ls, ev.userBodyNoise) &&
 				looksLikeMySQLUUID36(rs) && looksLikeMySQLUUID36(ls) &&
 				!ev.hasSingleRecordedValueInSet(m, k) {
 				return false
 			}
-			if !mysqlMockSlotMarkedNoiseWithVal(m, false, k, rs, ls) &&
+			if !mysqlOutsideSlotMarkedAllowed(ev.mockDb, m, false, k, rs, ls, ev.userBodyNoise) &&
 				!mysqlOutsideSlotIsListOrderOnly(ctx, rs, ls) &&
 				!mysqlOutsideSlotDiffAllowed(ctx, ev.mockDb, m, colName, role, ev.hasRowKey, ev.isWrite, rs, ls, cOpts) &&
 				(!allowSingle || !ev.singleRecordedSlot(m, k)) {

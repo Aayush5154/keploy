@@ -3667,6 +3667,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	gate = newStrictGate(noiseEngine, logger, req.Header.Type, &req.PacketBundle, liveStatementParams, liveStmtQuery, userBodyNoise)
 	gate.bodiesBuilt, gate.compared, gate.docsMade = opts.bodiesBuilt, opts.compared, opts.docsMade
 	if sameStatementOnly && !opts.exactOnly && !isMySQLLearnRound(ctx) {
+		gate.learnedMarkFn = func() *mysqlLearnedMarkContext {
+			return newMySQLLearnedMarkContext(mockDb, req, liveStatement, liveStmtQuery, liveStatementParams, decodeCtx, userBodyNoise)
+		}
 		switch req.Header.Type {
 		case sCOM_QUERY:
 			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {

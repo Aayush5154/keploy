@@ -293,6 +293,23 @@ type strictGate struct {
 	shapeReqBodyNoise map[string][]string
 	shapeNoiseFn      func() map[string][]string
 	shapeNoiseLoaded  bool
+
+	learnedMarkCtx    *mysqlLearnedMarkContext
+	learnedMarkFn     func() *mysqlLearnedMarkContext
+	learnedMarkLoaded bool
+}
+
+func (g *strictGate) getLearnedMarkCtx() *mysqlLearnedMarkContext {
+	if g == nil {
+		return nil
+	}
+	if !g.learnedMarkLoaded {
+		g.learnedMarkLoaded = true
+		if g.learnedMarkFn != nil {
+			g.learnedMarkCtx = g.learnedMarkFn()
+		}
+	}
+	return g.learnedMarkCtx
 }
 
 func (g *strictGate) shapeNoise() map[string][]string {
@@ -313,53 +330,68 @@ func (g *strictGate) mockWithShapeNoise(mock *models.Mock) *models.Mock {
 		return nil
 	}
 	shapeNoise := g.shapeNoise()
-	if len(shapeNoise) == 0 {
+	if len(mock.Spec.ReqBodyNoise) == 0 && len(shapeNoise) == 0 {
 		return mock
 	}
-	if len(mock.Spec.ReqBodyNoise) == 0 {
-		cp := *mock
-		cp.Spec.ReqBodyNoise = shapeNoise
-		return &cp
-	}
-	needsMerge := false
-	for k, pats := range shapeNoise {
-		existing, ok := mock.Spec.ReqBodyNoise[k]
-		if !ok {
-			needsMerge = true
-			break
-		}
-		if len(existing) == 0 {
-			continue
-		}
-		if len(pats) == 0 {
-			needsMerge = true
-			break
-		}
-		for _, p := range pats {
-			found := false
-			for _, ep := range existing {
-				if ep == p {
-					found = true
+	effective := mock.Spec.ReqBodyNoise
+	copied := false
+	if len(shapeNoise) > 0 {
+		if len(mock.Spec.ReqBodyNoise) == 0 {
+			effective = shapeNoise
+			copied = true
+		} else {
+			needsMerge := false
+			for k, pats := range shapeNoise {
+				existing, ok := mock.Spec.ReqBodyNoise[k]
+				if !ok {
+					needsMerge = true
+					break
+				}
+				if len(existing) == 0 {
+					continue
+				}
+				if len(pats) == 0 {
+					needsMerge = true
+					break
+				}
+				for _, p := range pats {
+					found := false
+					for _, ep := range existing {
+						if ep == p {
+							found = true
+							break
+						}
+					}
+					if !found {
+						needsMerge = true
+						break
+					}
+				}
+				if needsMerge {
 					break
 				}
 			}
-			if !found {
-				needsMerge = true
-				break
+			if needsMerge {
+				merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
+				mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
+				mergeMySQLReqBodyNoise(merged, shapeNoise)
+				effective = merged
+				copied = true
 			}
 		}
-		if needsMerge {
-			break
+	}
+	if lctx := g.getLearnedMarkCtx(); lctx != nil && len(effective) > 0 {
+		filtered := lctx.filterLearnedNoise(mock, effective)
+		if len(filtered) != len(effective) {
+			effective = filtered
+			copied = true
 		}
 	}
-	if !needsMerge {
+	if !copied {
 		return mock
 	}
-	merged := make(map[string][]string, len(mock.Spec.ReqBodyNoise)+len(shapeNoise))
-	mergeMySQLReqBodyNoise(merged, mock.Spec.ReqBodyNoise)
-	mergeMySQLReqBodyNoise(merged, shapeNoise)
 	cp := *mock
-	cp.Spec.ReqBodyNoise = merged
+	cp.Spec.ReqBodyNoise = effective
 	return &cp
 }
 

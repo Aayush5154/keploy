@@ -448,7 +448,7 @@ func pickMySQLMaskedOwnFallbackExec(
 		liveEntries,
 		ownUnused,
 		lookup,
-		extractFromMock,
+		extractMySQLClearEntriesFromMock,
 	)
 	if !ok || picked == nil {
 		return nil, nil
@@ -690,7 +690,7 @@ func pickMySQLMaskedOwnFallbackQuery(
 		liveEntries,
 		ownUnused,
 		lookup,
-		extractMySQLQueryClearEntriesFromMock,
+		extractMySQLClearEntriesFromMock,
 	)
 	if !ok || picked == nil {
 		return nil, nil
@@ -705,6 +705,44 @@ func pickMySQLMaskedOwnFallbackQuery(
 		MockName: picked.Name,
 		Field:    field,
 		Reason:   integrations.UncertainReasonChangingValue,
+	}
+}
+
+// extractMySQLClearEntriesFromMock is the single shared ClearIDEntry reader
+// for models.MySQL, used by BOTH the masked shape fallback
+// (pickMySQLMaskedOwnFallbackExec / pickMySQLMaskedOwnFallbackQuery) and the
+// learned-mark Rules 1 to 5 helper (newMySQLLearnedMarkContext in
+// learned_mark_rules_mysql.go) so whole-shape repeat statistics cached per
+// (store, setGen, models.MySQL) stay identical regardless of call order.
+func extractMySQLClearEntriesFromMock(m *models.Mock) []integrations.ClearIDEntry {
+	if m == nil || len(m.Spec.MySQLRequests) == 0 {
+		return nil
+	}
+	r0 := &m.Spec.MySQLRequests[0]
+	if r0.Header == nil {
+		return nil
+	}
+	switch r0.Header.Type {
+	case comStmtExecute:
+		pkt, _ := r0.Message.(*mysql.StmtExecutePacket)
+		if pkt == nil {
+			return nil
+		}
+		nParams := -1
+		if q := r0.StoredQuery(); q != "" {
+			if c := countSQLPlaceholders(sqlStatementIdentity(q)); c > 0 {
+				nParams = c
+			}
+		}
+		return extractMySQLExecClearEntries(pkt, nParams)
+	case comQuery:
+		qp, _ := r0.Message.(*mysql.QueryPacket)
+		if qp == nil {
+			return nil
+		}
+		return extractMySQLQueryClearEntries(sqlStatementIdentity(qp.Query))
+	default:
+		return nil
 	}
 }
 

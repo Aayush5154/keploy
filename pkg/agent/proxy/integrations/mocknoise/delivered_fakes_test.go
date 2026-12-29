@@ -527,3 +527,57 @@ func TestDeliveredFakes_GenericResponsesBase64BinaryAndTDSUTF16LE(t *testing.T) 
 		}
 	})
 }
+
+func TestDeliveredFakes_IsDerivedFromLiveFake(t *testing.T) {
+	var nilDF *DeliveredFakes
+	if nilDF.IsDerivedFromLiveFake("8841") {
+		t.Fatal("nil receiver must return false")
+	}
+	emptyDF := NewDeliveredFakes()
+	if emptyDF.IsDerivedFromLiveFake("8841") {
+		t.Fatal("empty DeliveredFakes must return false")
+	}
+
+	df := NewDeliveredFakes()
+	df.AddLiteral("+1-555-019-8841")
+	df.AddLiteral("+14155559922")
+	df.AddLiteral("Fake.Alice@Example.com")
+	df.AddLiteral("cust-1001@example.com")
+	df.AddLiteral("Jane Doe")
+
+	// SHA-256 of "fake.alice@example.com"
+	h := sha256.Sum256([]byte("fake.alice@example.com"))
+	hexHash := hex.EncodeToString(h[:])
+
+	cases := []struct {
+		name string
+		val  string
+		want bool
+	}{
+		{name: "formatted_phone_last4", val: "8841", want: true},
+		{name: "formatted_phone_digits_suffix", val: "0198841", want: true},
+		{name: "e164_unformatted_phone_last4", val: "9922", want: true},
+		{name: "e164_unformatted_phone_prefix", val: "141555", want: true},
+		{name: "email_local_part", val: "Fake.Alice", want: true},
+		{name: "email_domain", val: "Example.com", want: true},
+		{name: "email_word_token", val: "alice", want: true},
+		{name: "first_name", val: "Jane", want: true},
+		{name: "url_escaped_local_part", val: "Fake.Alice%40Example.com", want: true},
+		{name: "truncated_sha256_prefix_16", val: hexHash[:16], want: true},
+		{name: "truncated_sha256_suffix_12", val: hexHash[len(hexHash)-12:], want: true},
+		{name: "too_short_3_chars", val: "884", want: false},
+		{name: "too_short_hex_7_chars", val: hexHash[:7], want: false},
+		{name: "unrelated_customer_id", val: "cust-c", want: false},
+		{name: "unrelated_4_digits", val: "1234", want: false},
+		{name: "unbounded_partial_prefix_no_false_positive", val: "cust-1", want: false},
+		{name: "unbounded_substring_no_false_positive", val: "xamp", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := df.IsDerivedFromLiveFake(tc.val); got != tc.want {
+				t.Fatalf("IsDerivedFromLiveFake(%q) = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+}

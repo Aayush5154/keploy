@@ -805,6 +805,119 @@ func (d *DeliveredFakes) matchesCandidateLocked(s string) bool {
 	return false
 }
 
+// IsDerivedFromLiveFake reports whether liveVal (>= minDeliveredFakeExactLen
+// bytes) is a cut or derived fragment of a fake value delivered to this open
+// test -- for example phone_last4 ("8841") sliced from a delivered fake phone
+// ("+1-555-019-8841" or "+15550198841"), an email local-part or domain, a
+// bounded word/token inside a delivered fake, a digits-only prefix or suffix
+// of a formatted fake, or an >=8-hex prefix or suffix of a delivered fake's
+// SHA-256 hex digest.
+//
+// Safe for concurrent use and nil-receiver safe. Returns false when liveVal is
+// shorter than minDeliveredFakeExactLen (4 bytes) so short unrelated tokens
+// never match.
+func (d *DeliveredFakes) IsDerivedFromLiveFake(liveVal string) bool {
+	if d == nil || !d.hasAny.Load() || len(liveVal) < minDeliveredFakeExactLen {
+		return false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.lower) == 0 && len(d.hashes) == 0 {
+		return false
+	}
+	if d.isDerivedFromCandidateLocked(liveVal) {
+		return true
+	}
+	if strings.ContainsAny(liveVal, "%+") {
+		if q, err := url.QueryUnescape(liveVal); err == nil && q != liveVal && len(q) >= minDeliveredFakeExactLen && d.isDerivedFromCandidateLocked(q) {
+			return true
+		}
+		if p, err := url.PathUnescape(liveVal); err == nil && p != liveVal && len(p) >= minDeliveredFakeExactLen && d.isDerivedFromCandidateLocked(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *DeliveredFakes) isDerivedFromCandidateLocked(s string) bool {
+	if len(s) < minDeliveredFakeExactLen {
+		return false
+	}
+	low := strings.ToLower(s)
+	allDigits := isAllASCIIDigits(low)
+	for lowLit := range d.lower {
+		if len(lowLit) >= len(low) && containsBoundedToken(lowLit, low) {
+			return true
+		}
+		if allDigits {
+			if litDigits := asciiDigitsOnly(lowLit); len(litDigits) >= len(low) &&
+				(strings.HasPrefix(litDigits, low) || strings.HasSuffix(litDigits, low)) {
+				return true
+			}
+		}
+	}
+	if len(low) >= 8 && len(low) <= 64 && isAllLowerHex(low) {
+		for _, h := range d.hashes {
+			if strings.HasPrefix(h, low) || strings.HasSuffix(h, low) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiDigitsOnly(s string) string {
+	var buf [64]byte
+	n := 0
+	var extra []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			if extra != nil {
+				extra = append(extra, s[i])
+			} else if n < len(buf) {
+				buf[n] = s[i]
+				n++
+			} else {
+				extra = make([]byte, n+1, len(s))
+				copy(extra, buf[:n])
+				extra[n] = s[i]
+			}
+		}
+	}
+	if extra != nil {
+		return string(extra)
+	}
+	if n == 0 {
+		return ""
+	}
+	return string(buf[:n])
+}
+
+func isAllLowerHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *DeliveredFakes) matchesExactCandidateLocked(s string) bool {
 	if s == "" {
 		return false

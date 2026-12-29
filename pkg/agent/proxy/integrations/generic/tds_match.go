@@ -1737,6 +1737,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 	if hasSQLText && !hasRealCol && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) &&
 		isUnnamedPlainNumberAllowed(sess, recVal, liveVal) {
 		sess.usedUnnamedPlainNumber = true
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "tds_unnamed_num")
 	}
 	v := matchTDSBoundParamValue(sess, fieldName, recVal, liveVal)
@@ -1751,6 +1752,7 @@ func matchTDSParamOrNumber(sess *dynamicMatchSession, fieldName, recVal, liveVal
 		}
 	}
 	if v.isRefused() && v.fromUnclearWrite && isTDSPrefixedRandomCodePair(recVal, liveVal, sess.opts) {
+		sess.noteBareReceiptScalarDiff(fieldName, recVal, liveVal)
 		return sess.markUnclear(fieldName, "prefixed_random_code_unclear")
 	}
 	if v.isRefused() && hasSQLText && isTDSSQLNumericLiteral(recVal) && isTDSSQLNumericLiteral(liveVal) {
@@ -1968,7 +1970,6 @@ func isTDSWriteWhereKeyUnclearRefusal(sess *dynamicMatchSession, col, recVal, li
 }
 
 func tdsSQLUpdateDeleteWhereIndex(toks []tdsSQLTok) (isUpdateOrDelete bool, whereIdx int) {
-	whereIdx = -1
 	for i, tok := range toks {
 		if tok.kind != tdsSQLTokWord {
 			continue
@@ -2029,19 +2030,6 @@ func isPlausibleTDSSQLText(s string) bool {
 		}
 	}
 	return asciiLetter > 0 && asciiPrintable*2 >= total
-}
-
-// matchTDSPackets compares MS-TDS 0x01 (SQL_BATCH) and 0x03 (RPC Request)
-// frames structurally so changed customer/payer/value parameters in UTF-16LE
-// SQL Server queries are refused while dynamic timestamps/UUIDs and varying
-// nvarchar(N) declaration sizes serve cleanly.
-func matchTDSPackets(sess *dynamicMatchSession, recRaw, liveRaw []byte) (bool, genericMatchVerdict) {
-	recIsBatchOrRPC := len(recRaw) >= 8 && (recRaw[0] == 0x01 || recRaw[0] == 0x03)
-	liveIsBatchOrRPC := len(liveRaw) >= 8 && (liveRaw[0] == 0x01 || liveRaw[0] == 0x03)
-	if !recIsBatchOrRPC || !liveIsBatchOrRPC {
-		return false, genericMatchVerdict{}
-	}
-	return matchTDSPacketsWithInfo(sess, buildPreparedTDSInfo(recRaw), buildPreparedTDSInfo(liveRaw))
 }
 
 func matchTDSPacketsWithPrep(sess *dynamicMatchSession, recPrep, livePrep *preparedGenericPayload) (bool, genericMatchVerdict) {
@@ -2241,6 +2229,31 @@ func matchTDSPacketsWithInfo(sess *dynamicMatchSession, recInfo, liveInfo *prepa
 			continue
 		}
 		if rp.val == lp.val || inListEqualIdx[i] {
+			if sess.outsideRecording && rp.val == lp.val && isTDSWeekdayFieldName(judgeField) && (!sess.opts.Now.IsZero() || sess.hasCallDate) {
+				recDate, liveDate, hasDate := sess.recCallDate, sess.liveCallDate, sess.hasCallDate
+				if !hasDate {
+					for j := range recRPC.params {
+						if j == stmtIdx || j == declIdx || recRPC.params[j].isNull || liveRPC.params[j].isNull {
+							continue
+						}
+						if pdR := integrations.ParseShapeBucketDate(recRPC.params[j].val, 0); pdR.Kind == 1 || pdR.Kind == 2 {
+							if pdL := integrations.ParseShapeBucketDate(liveRPC.params[j].val, 0); pdL.Kind == 1 || pdL.Kind == 2 {
+								recDate = time.Unix(int64(pdR.DayEpoch)*86400, 0).UTC()
+								liveDate = time.Unix(int64(pdL.DayEpoch)*86400, 0).UTC()
+								hasDate = true
+								break
+							}
+						}
+					}
+				}
+				recFitted := (hasDate && tdsWeekdayPairFitsDates("", time.Time{}, rp.val, recDate, time.UTC)) ||
+					(!sess.opts.RecordedAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, rp.val, sess.opts.RecordedAt, sess.opts.AppZone))
+				liveFitted := (hasDate && tdsWeekdayPairFitsDates("", time.Time{}, lp.val, liveDate, time.UTC)) ||
+					(!sess.opts.Now.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, lp.val, sess.opts.Now, sess.opts.AppZone))
+				if recFitted && !liveFitted {
+					return true, refuseGeneric(reasonDynamicVal, judgeField)
+				}
+			}
 			sess.noteEqualLeaf(judgeField, lp.val)
 			continue
 		}
@@ -2858,58 +2871,85 @@ func tdsSetUUIDBelongsToOtherMock(db integrations.MockMemDb, echo *genericDynami
 	if db == nil || echo == nil || needles == nil || len(needles.knownStrings) == 0 {
 		return false
 	}
-	echo.mu.Lock()
-	scanned := echo.tdsSetUUIDScanned
-	owners := echo.tdsSetUUIDOwners
-	echo.mu.Unlock()
-	if !scanned {
-		built := make(map[string]string, 64)
-		loadErr := false
-		// Capping at maxTDSSetUUIDOwners still marks the walk scanned on a
-		// whole, error-free pass so giant sets do not re-walk on every call.
-		whole, rangeErr := integrations.RangeAllRecordedSetRequestsOnly(db, func(name string, load func() (*models.Mock, error)) bool {
-			if len(built) >= maxTDSSetUUIDOwners {
-				return false
-			}
-			mk, err := load()
-			if err != nil {
-				loadErr = true
-				return true
-			}
-			if mk == nil || mk.Kind != models.GENERIC || len(mk.Spec.GenericRequests) == 0 {
-				return true
-			}
-			raw, ok := recordedPayloadsBytes(mk.Spec.GenericRequests, maxGenericDynamicValBytes)
-			if !ok || len(raw) < 8 || (raw[0] != 0x01 && raw[0] != 0x03) {
-				return true
-			}
-			mName := name
-			if mName == "" {
-				mName = mk.Name
-			}
-			extractTDSPayloadUUIDKeys(raw, func(k string) {
-				if k == "" || len(built) >= maxTDSSetUUIDOwners {
-					return
-				}
-				if prev, exists := built[k]; !exists {
-					built[k] = mName
-				} else if prev != mName {
-					built[k] = "\x00"
-				}
-			})
-			return true
-		})
+	recGen, hasGen := integrations.RecordedSetGenOf(db)
+	var owners map[string]string
+	for {
 		echo.mu.Lock()
-		if echo.epoch == echoEpoch && whole && rangeErr == nil && !loadErr {
-			if !echo.tdsSetUUIDScanned {
+		if echo.tdsSetUUIDScanned && (!hasGen || (echo.tdsSetUUIDHasGen && echo.tdsSetUUIDGen == recGen)) {
+			owners = echo.tdsSetUUIDOwners
+			echo.mu.Unlock()
+			break
+		}
+		if wait := echo.tdsSetUUIDWait; wait != nil {
+			echo.mu.Unlock()
+			<-wait
+			continue
+		}
+		wait := make(chan struct{})
+		echo.tdsSetUUIDWait = wait
+		echo.mu.Unlock()
+
+		// Single-flight disk walk with ZERO echo locks held so test-boundary
+		// callbacks (swapMu -> echo.mu) never deadlock against Range* (swapMu.RLock).
+		owners = func() map[string]string {
+			var built map[string]string
+			defer func() {
+				echo.mu.Lock()
+				if echo.tdsSetUUIDWait == wait {
+					echo.tdsSetUUIDWait = nil
+				}
+				close(wait)
+				echo.mu.Unlock()
+			}()
+			built = make(map[string]string, 64)
+			loadErr := false
+			// Capping at maxTDSSetUUIDOwners still marks the walk scanned on a
+			// whole, error-free pass so giant sets do not re-walk on every call.
+			whole, rangeErr := integrations.RangeAllRecordedSetRequestsOnly(db, func(name string, load func() (*models.Mock, error)) bool {
+				if len(built) >= maxTDSSetUUIDOwners {
+					return false
+				}
+				mk, err := load()
+				if err != nil {
+					loadErr = true
+					return true
+				}
+				if mk == nil || mk.Kind != models.GENERIC || len(mk.Spec.GenericRequests) == 0 {
+					return true
+				}
+				raw, ok := recordedPayloadsBytes(mk.Spec.GenericRequests, maxGenericDynamicValBytes)
+				if !ok || len(raw) < 8 || (raw[0] != 0x01 && raw[0] != 0x03) {
+					return true
+				}
+				mName := name
+				if mName == "" {
+					mName = mk.Name
+				}
+				extractTDSPayloadUUIDKeys(raw, func(k string) {
+					if k == "" || len(built) >= maxTDSSetUUIDOwners {
+						return
+					}
+					if prev, exists := built[k]; !exists {
+						built[k] = mName
+					} else if prev != mName {
+						built[k] = "\x00"
+					}
+				})
+				return true
+			})
+			afterGen, afterHasGen := integrations.RecordedSetGenOf(db)
+			echo.mu.Lock()
+			genMatches := (hasGen && afterHasGen && afterGen == recGen) || (!hasGen && echo.epoch == echoEpoch)
+			if genMatches && whole && rangeErr == nil && !loadErr {
 				echo.tdsSetUUIDOwners = built
 				echo.tdsSetUUIDScanned = true
+				echo.tdsSetUUIDGen = recGen
+				echo.tdsSetUUIDHasGen = hasGen
 			}
-			owners = echo.tdsSetUUIDOwners
-		} else {
-			owners = built
-		}
-		echo.mu.Unlock()
+			echo.mu.Unlock()
+			return built
+		}()
+		break
 	}
 	if len(owners) == 0 {
 		return false

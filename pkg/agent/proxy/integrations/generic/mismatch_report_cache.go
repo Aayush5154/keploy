@@ -106,7 +106,7 @@ func (c *genericMismatchCache) armWhenRestaged(db integrations.MockMemDb) {
 }
 
 func genericMismatchCacheRetained(db integrations.MockMemDb) (entries int, poolLen int) {
-	if kept, ok := integrations.Keep(db, genericMismatchCacheSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericMismatchCacheSlot{}, func() any {
 		return &genericMismatchCache{}
 	}); ok {
 		c := kept.(*genericMismatchCache)
@@ -313,7 +313,7 @@ func buildGenericMismatchReportCached(
 			pauseIdx:   curPause,
 			testName:   testName,
 		}
-		if kept, ok := integrations.Keep(mockDb, genericMismatchCacheSlot{}, func() any {
+		if kept, ok := integrations.Keep(genericKeepDB(mockDb), genericMismatchCacheSlot{}, func() any {
 			return &genericMismatchCache{}
 		}); ok {
 			cache := kept.(*genericMismatchCache)

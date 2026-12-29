@@ -292,6 +292,60 @@ func TestMatchMaskedValue_OrderAndSoundness(t *testing.T) {
 		if res := MatchMaskedValue(answerMasked, "cmd.filter.customer_id", "1500001", "1500002"); res.Matched {
 			t.Fatalf("modern recording with mask elsewhere must refuse unlisted customer_id, got %+v", res)
 		}
+		// Older recordings without Mock.Noise (keployRedaction: "v1" / "keyed-v1"
+		// / "sealed-v1", legacy keployPII+keployPIIFields, keployPIIFields-only)
+		// must continue allowing the registered detector as before; bare keployPII
+		// and blanked stamps must still refuse.
+		for _, oldCase := range []struct {
+			name string
+			meta map[string]string
+			want bool
+		}{
+			{
+				name: "keployRedaction v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "v1"},
+				want: true,
+			},
+			{
+				name: "keployRedaction keyed-v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "keyed-v1 kid-1"},
+				want: true,
+			},
+			{
+				name: "keployRedaction sealed-v1 without Noise",
+				meta: map[string]string{RedactionMetadataKey: "sealed-v1"},
+				want: true,
+			},
+			{
+				name: "legacy keployPII with keployPIIFields and no Noise",
+				meta: map[string]string{PIIMetadataKey: "v1:legacy", PIIFieldsMetadataKey: "email: body.email"},
+				want: true,
+			},
+			{
+				name: "keployPIIFields only without Noise",
+				meta: map[string]string{PIIFieldsMetadataKey: "email: body.email"},
+				want: true,
+			},
+			{
+				name: "bare keployPII stamp refuses even with detector registered",
+				meta: map[string]string{PIIMetadataKey: "v1:9f86d081884c7d65"},
+				want: false,
+			},
+			{
+				name: "blanked keployPII stamp refuses detector fallback",
+				meta: map[string]string{PIIMetadataKey: PIIBlankedStamp},
+				want: false,
+			},
+		} {
+			mOld := &models.Mock{
+				Name: oldCase.name,
+				Spec: models.MockSpec{Metadata: oldCase.meta},
+			}
+			res := MatchMaskedValue(mOld, "body.secret_field", "zqxk@wmbp.com", "user@acme.com")
+			if res.Matched != oldCase.want {
+				t.Fatalf("%s: Matched = %v, want %v (res=%+v)", oldCase.name, res.Matched, oldCase.want, res)
+			}
+		}
 		RegisterMaskedValueDetector(nil)
 		unmasked := &models.Mock{Name: "plain-unmasked"}
 		if res := MatchMaskedValue(unmasked, "cmd.projection.name.$numberInt", "2", "1"); res.Matched {

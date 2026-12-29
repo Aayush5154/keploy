@@ -514,3 +514,428 @@ func TestMySQL_HBeatTwo_PartialPauseWindowUsesWholeShape(t *testing.T) {
 		t.Fatalf("hbeattwo p1 with partial window {A,B,A} must confirm using whole-shape summary, got ok=%v err=%v miss=%s", ok, err, miss)
 	}
 }
+
+// TestMySQL_WriteRepeatGuard_WholeShapeOnlyLoosens_RunAAndRunB verifies that
+// whole-shape inspection only loosens false singletons (such as hbeattwo p1)
+// and never adds refusals over the local pause/open-test candidates:
+//   - Run A (audit/outbox table, <16 recs, no window): tests write repeating +
+//     singleton request IDs while pause writes carry all-distinct run UUIDs ->
+//     a new run UUID in the pause must confirm.
+//   - Run B (cut job worker, <16 recs, no window): pause 1 holds completed jobs
+//     {j1,j1,j2,j2} while a later pause holds a cut job {j9} -> a new job UUID
+//     in pause 1 must confirm.
+func TestMySQL_WriteRepeatGuard_WholeShapeOnlyLoosens_RunAAndRunB(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(45 * time.Second)},
+	}
+
+	// Run A: audit_log with repeating + singleton request_ids inside tests,
+	// all-distinct run UUIDs in pause 1 (<16 recs, no memory window).
+	t.Run("run_a_audit_table_distinct_in_pause_confirms", func(t *testing.T) {
+		const sqlText = "INSERT INTO audit_log (request_id, action) VALUES (?, ?)"
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		// Test-owned recordings: req1 twice ("created", "paid"), req2 once.
+		testMocks := []struct {
+			name, id, action string
+			at               time.Time
+			ord              int64
+		}{
+			{"t1-r1-a", r11UUID(7810001), "created", t0.Add(11 * time.Second), 1},
+			{"t1-r1-b", r11UUID(7810001), "paid", t0.Add(12 * time.Second), 2},
+			{"t1-r2-a", r11UUID(7810002), "created", t0.Add(13 * time.Second), 3},
+		}
+		for _, tm := range testMocks {
+			m := mkBareOKExecWriteMock(tm.name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: tm.id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tm.action},
+			}, tm.at, tm.ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", tm.name, err)
+			}
+		}
+		// Pause 1 recordings: 2 distinct scheduled-job run UUIDs (all distinct).
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		for i := 0; i < 2; i++ {
+			m := mkBareOKExecWriteMock(fmt.Sprintf("p1-job-%d", i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7820001 + i)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "tick"},
+			}, t0.Add(20*time.Second+time.Duration(i)*time.Second), int64(10+i))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", m.Name, err)
+			}
+			p1Mocks = append(p1Mocks, m)
+			p1Names = append(p1Names, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7890001)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "tick"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("Run A: distinct scheduled-job UUID in pause 1 must confirm even when tests repeat request_id, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// Run B: worker writes started/done for each job; pause 1 holds completed
+	// jobs {j1,j1,j2,j2} while a later pause holds a cut job {j9} (<16 recs,
+	// no memory window). A new job in pause 1 must confirm.
+	t.Run("run_b_cut_job_in_later_pause_does_not_refuse_p1", func(t *testing.T) {
+		const sqlText = "INSERT INTO job_events (job_id, phase) VALUES (?, ?)"
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		recs := []struct {
+			name, id, phase string
+			at              time.Time
+			ord             int64
+			inP1            bool
+		}{
+			{"p1-j1-s", r11UUID(7910001), "started", t0.Add(20 * time.Second), 1, true},
+			{"p1-j1-d", r11UUID(7910001), "done", t0.Add(21 * time.Second), 2, true},
+			{"p1-j2-s", r11UUID(7910002), "started", t0.Add(22 * time.Second), 3, true},
+			{"p1-j2-d", r11UUID(7910002), "done", t0.Add(23 * time.Second), 4, true},
+			{"p2-j9-cut", r11UUID(7910009), "started", t0.Add(50 * time.Second), 5, false},
+		}
+		for _, r := range recs {
+			m := mkBareOKExecWriteMock(r.name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.phase},
+			}, r.at, r.ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", r.name, err)
+			}
+			if r.inP1 {
+				p1Mocks = append(p1Mocks, m)
+				p1Names = append(p1Names, m.Name)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7990001)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "started"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("Run B: cut job in later pause must not refuse new job in pause 1, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// Run A (open test, BGW path): while test T2 is open (no own writes of
+	// this shape), T1's repeating+singleton audit_log recordings must not cause
+	// a distinct background job UUID in T2 to be refused.
+	t.Run("run_a_open_test_bg_write_confirms", func(t *testing.T) {
+		const sqlText = "INSERT INTO audit_log (request_id, action) VALUES (?, ?)"
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		testMocks := []struct {
+			name, id, action string
+			at               time.Time
+			ord              int64
+		}{
+			{"t1-r1-a", r11UUID(7830001), "created", t0.Add(11 * time.Second), 1},
+			{"t1-r1-b", r11UUID(7830001), "paid", t0.Add(12 * time.Second), 2},
+			{"t1-r2-a", r11UUID(7830002), "created", t0.Add(13 * time.Second), 3},
+		}
+		for _, tm := range testMocks {
+			m := mkBareOKExecWriteMock(tm.name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: tm.id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: tm.action},
+			}, tm.at, tm.ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", tm.name, err)
+			}
+		}
+		var bgMocks []*models.Mock
+		var bgNames []string
+		for i := 0; i < 2; i++ {
+			m := mkBareOKExecWriteMock(fmt.Sprintf("bg-job-%d", i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7840001 + i)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "tick"},
+			}, t0.Add(20*time.Second+time.Duration(i)*time.Second), int64(10+i))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", m.Name, err)
+			}
+			bgMocks = append(bgMocks, m)
+			bgNames = append(bgNames, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, bgMocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactWorker(bgNames)
+		mm.ServeExactTest("T2", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7895001)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "tick"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("Run A (open test BGW): distinct background UUID in T2 must confirm even when T1 repeats request_id, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// Negative control (onew-): when BOTH the pause and the whole shape have a
+	// repeating customer UUID plus a singleton customer UUID, a never-recorded
+	// UUID in pause 1 must stay refused.
+	t.Run("onew_local_and_whole_both_refuse", func(t *testing.T) {
+		const sqlText = "INSERT INTO customer_events (customer_id, kind) VALUES (?, ?)"
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		recs := []struct {
+			name, id, kind string
+			at             time.Time
+			ord            int64
+		}{
+			{"p1-c1-a", r11UUID(7950001), "signup", t0.Add(20 * time.Second), 1},
+			{"p1-c1-b", r11UUID(7950001), "verify", t0.Add(21 * time.Second), 2},
+			{"p1-c2-a", r11UUID(7950002), "signup", t0.Add(22 * time.Second), 3},
+		}
+		for _, r := range recs {
+			m := mkBareOKExecWriteMock(r.name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.kind},
+			}, r.at, r.ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", r.name, err)
+			}
+			p1Mocks = append(p1Mocks, m)
+			p1Names = append(p1Names, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7959999)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "signup"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || ok || resp != nil {
+			t.Fatalf("onew negative control must refuse never-recorded customer UUID, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+		}
+	})
+
+	// Cancelled-context non-poisoning: a cancelled ctx on the first call must
+	// not cache an incomplete/empty summary that breaks the next live call on
+	// the same MockManager.
+	t.Run("cancelled_ctx_does_not_poison_whole_shape_cache", func(t *testing.T) {
+		const sqlText = "INSERT INTO job_hb (pod_id, ts) VALUES (?, ?)"
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		podA := r11UUID(7960001)
+		podB := r11UUID(7960002)
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		for i := 0; i < 6; i++ {
+			id := podA
+			if i%2 == 1 {
+				id = podB
+			}
+			ts := t0.Add(20*time.Second + time.Duration(i)*time.Second)
+			if i >= 3 {
+				ts = t0.Add(50*time.Second + time.Duration(i)*time.Second)
+			}
+			m := mkBareOKExecWriteMock(fmt.Sprintf("hb-cancel-%d", i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: ts.Format(time.RFC3339)},
+			}, ts, int64(i+1))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %d: %v", i, err)
+			}
+			if i < 3 {
+				p1Mocks = append(p1Mocks, m)
+				p1Names = append(p1Names, m.Name)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(7969999)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveNow.Format(time.RFC3339)},
+		})
+		dc.Database = "shop"
+
+		cancelledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, _, _, _ = replayer.MatchForTest(cancelledCtx, zap.NewNop(), req, mm, dc)
+
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("live call after cancelled ctx must still loosen via whole-shape summary, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+}

@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
@@ -277,17 +278,22 @@ type strictGate struct {
 	noiseSetsMade *int
 
 	// Cached decoded body maps and parsed JSON container parameters so the
-	// live body and its JSON parameters are decoded ONCE per call and
-	// recorded bodies are kept across candidates/tiers (Point 25 / M2).
+	// live body and its JSON parameters are decoded once per call, while
+	// candidate decodes keep only the active candidate's scratch (dropped
+	// immediately on the next candidate so concurrent startup calls never
+	// retain unbounded decoded trees per caller).
 	liveBodyMap     map[string]any
 	liveBodyMapOK   bool
 	liveBodyMapRead bool
 	legacyBodyMap   map[string]any
 	legacyBodyMapOK bool
 	legacyBodyMapRd bool
-	recBodyMaps     map[*models.Mock]map[string]any
+	lastRecBodyMock *models.Mock
+	lastRecBodyMap  map[string]any
+	lastRecBodyOK   bool
 	liveJSONCache   map[string]cachedJSONVal
-	recJSONLocal    map[recJSONCacheKey]cachedJSONVal
+	lastRecJSONMock *models.Mock
+	lastRecJSON     map[string]cachedJSONVal
 	recJSONCache    *mysqlRecJSONCache
 
 	shapeReqBodyNoise map[string][]string
@@ -414,35 +420,34 @@ func (g *strictGate) liveBodyMapFor(mock *models.Mock) (map[string]any, bool) {
 	return g.liveBodyMap, g.liveBodyMapOK
 }
 
+var mysqlRecBodyDecodeCount atomic.Int64
+
 func (g *strictGate) recBodyMapFor(mock *models.Mock) (map[string]any, bool) {
 	if mock == nil {
 		return nil, false
 	}
-	if g.recBodyMaps != nil {
-		if m, ok := g.recBodyMaps[mock]; ok {
-			return m, m != nil
-		}
+	if g.lastRecBodyMock == mock {
+		return g.lastRecBodyMap, g.lastRecBodyOK
 	}
 	if g.recJSONCache != nil {
 		if m, found := g.recJSONCache.getBodyMap(mock); found {
-			if g.recBodyMaps == nil {
-				g.recBodyMaps = make(map[*models.Mock]map[string]any, 4)
-			}
-			g.recBodyMaps[mock] = m
+			g.lastRecBodyMock = mock
+			g.lastRecBodyMap = m
+			g.lastRecBodyOK = m != nil
 			return m, m != nil
 		}
 	}
 	recBytes, recOK := g.recordedBody(mock)
 	var m map[string]any
 	if recOK {
+		mysqlRecBodyDecodeCount.Add(1)
 		m, _ = decodeJSONBodyMap(recBytes)
 	}
-	if g.recBodyMaps == nil {
-		g.recBodyMaps = make(map[*models.Mock]map[string]any, 4)
-	}
-	g.recBodyMaps[mock] = m
+	g.lastRecBodyMock = mock
+	g.lastRecBodyMap = m
+	g.lastRecBodyOK = m != nil
 	if g.recJSONCache != nil && m != nil {
-		g.recJSONCache.setBodyMap(mock, m)
+		g.recJSONCache.setBodyMap(mock, m, len(recBytes))
 	}
 	return m, m != nil
 }
@@ -462,29 +467,32 @@ func (g *strictGate) cachedLiveJSON(path, raw string) (any, bool) {
 }
 
 func (g *strictGate) cachedRecJSON(mock *models.Mock, path, raw string) (any, bool) {
-	key := recJSONCacheKey{mock: mock, path: path}
-	if g.recJSONLocal != nil {
-		if v, ok := g.recJSONLocal[key]; ok {
+	if g.lastRecJSONMock != mock {
+		g.lastRecJSONMock = mock
+		g.lastRecJSON = nil
+	} else if g.lastRecJSON != nil {
+		if v, ok := g.lastRecJSON[path]; ok {
 			return v.parsed, v.ok
 		}
 	}
+	key := recJSONCacheKey{mock: mock, path: path}
 	if g.recJSONCache != nil {
 		if v, found := g.recJSONCache.getJSON(key); found {
-			if g.recJSONLocal == nil {
-				g.recJSONLocal = make(map[recJSONCacheKey]cachedJSONVal, 4)
+			if g.lastRecJSON == nil {
+				g.lastRecJSON = make(map[string]cachedJSONVal, 4)
 			}
-			g.recJSONLocal[key] = v
+			g.lastRecJSON[path] = v
 			return v.parsed, v.ok
 		}
 	}
 	parsed, ok := decodeStrictJSONContainer(raw)
 	v := cachedJSONVal{parsed: parsed, ok: ok}
-	if g.recJSONLocal == nil {
-		g.recJSONLocal = make(map[recJSONCacheKey]cachedJSONVal, 4)
+	if g.lastRecJSON == nil {
+		g.lastRecJSON = make(map[string]cachedJSONVal, 4)
 	}
-	g.recJSONLocal[key] = v
+	g.lastRecJSON[path] = v
 	if g.recJSONCache != nil {
-		g.recJSONCache.setJSON(key, v)
+		g.recJSONCache.setJSON(key, v, len(raw))
 	}
 	return parsed, ok
 }

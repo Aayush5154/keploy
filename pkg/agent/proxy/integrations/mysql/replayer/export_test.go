@@ -563,3 +563,9 @@ func LearnedMarkOpenIdxParityForTest(
 	}
 	return prewarmed, cachedCtx.filterLearnedNoise(cand, learned), uncachedCtx.filterLearnedNoise(cand, learned)
 }
+
+// MySQLRecBodyDecodeCountForTest returns the cumulative number of recorded
+// JSON body decodes performed by strictGate.recBodyMapFor.
+func MySQLRecBodyDecodeCountForTest() int64 {
+	return mysqlRecBodyDecodeCount.Load()
+}

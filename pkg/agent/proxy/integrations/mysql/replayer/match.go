@@ -2902,6 +2902,30 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		singleMock, bucket := outsideSnap.lookup(outsideIdxKind, outsideScanKey, outsideCache)
 		outsideKeyedExactMissed = singleMock == nil && len(bucket) == 0
+		if outsideKeyedExactMissed && opts.exactOnly && !giantMySQL && outsideSnap != nil && req.Header.Type == sCOM_QUERY &&
+			!opts.fullScan && !opts.wholeWalk && opts.probed == nil && opts.examined == nil {
+			// Exact-only app-start probe already proved via outsideSnap's O(1)
+			// query index that no exact COM_QUERY match exists in RAM; skip
+			// walking the full same-shape bucket.
+			usedOutsideShapePass = true
+			firstPass, windowPass = false, false
+			candidates = func(yield func(*models.Mock) bool) {
+				for _, mk := range outsideAheadMocks {
+					if mk == nil || outsideCache.isDeleted(mk.Name) {
+						continue
+					}
+					if !yield(mk) {
+						return
+					}
+				}
+				for _, mk := range connectionTier {
+					if !yield(mk) {
+						return
+					}
+				}
+			}
+			break
+		}
 		if outsideKeyedExactMissed && !giantMySQL && outsideSnap != nil && req.Header.Type == sCOM_QUERY &&
 			!opts.fullScan && !opts.wholeWalk && opts.probed == nil && opts.examined == nil &&
 			(strictExact || opts.outsideSecondLook) {
@@ -2997,6 +3021,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							} else if len(pList) > 0 {
 								execBucket = pList
 								exactParamHit = true
+							} else if opts.exactOnly && !outsideSnap.hasUnnamedExec(outsideCache) {
+								// Exact-only app-start probe already proved in
+								// O(1) that no exact (stmt, params) match
+								// exists in RAM; avoid scanning the shape bucket.
+								execBucket = nil
 							}
 						}
 					}

@@ -946,6 +946,7 @@ func TestMySQL_WriteRepeatGuard_WholeShapeOnlyLoosens_RunAAndRunB(t *testing.T) 
 //     carries the SQL text for (connID, stmtID))
 //   - legacy mocks omit database/user metadata
 //   - auto-replay attaches ReqBodyNoise on body.parameters.0.value (no PII mask)
+//
 // Plus negative controls: cross-DB, differing answers, and PII-masked mocks
 // must still refuse.
 func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.T) {
@@ -1020,12 +1021,12 @@ func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.
 						},
 						// No Meta[MetaQuery]: legacy v3.13.23 recording.
 						Message: &mysql.StmtExecutePacket{
-							Status:         0x17,
-							StatementID:    stmtID,
-							Flags:          0,
-							IterationCount: 1,
+							Status:            0x17,
+							StatementID:       stmtID,
+							Flags:             0,
+							IterationCount:    1,
 							NewParamsBindFlag: 1,
-							ParameterCount: 1,
+							ParameterCount:    1,
 							Parameters: []mysql.Parameter{{
 								Type:  uint16(mysql.FieldTypeVarString),
 								Value: val,
@@ -1251,6 +1252,76 @@ func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.
 		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 		if err != nil || !ok || resp == nil {
 			t.Fatalf("giant 300-mock prepared equal-answer read must confirm in pause, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// StmtID collision guard: if a different COM_STMT_PREPARE reuses the same
+	// (connID, stmtID) as the target query, unnamed COM_STMT_EXECUTE mocks on
+	// that colliding (connID, stmtID) must be excluded (fail closed).
+	t.Run("negative_legacy_unnamed_stmtid_collision_excluded", func(t *testing.T) {
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		prepTarget := mkPrep("prep-target", 1, t0.Add(1*time.Second), 1)
+		prepOther := mkPrep("prep-other", 1, t0.Add(2*time.Second), 2)
+		prepOther.Spec.MySQLRequests[0].Message = &mysql.StmtPreparePacket{
+			Command: 0x16,
+			Query:   "SELECT status FROM orders WHERE id = ?",
+		}
+		if err := disk.Add(prepTarget); err != nil {
+			t.Fatalf("disk.Add prepTarget: %v", err)
+		}
+		if err := disk.Add(prepOther); err != nil {
+			t.Fatalf("disk.Add prepOther: %v", err)
+		}
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		p1Mocks = append(p1Mocks, prepTarget, prepOther)
+		p1Names = append(p1Names, prepTarget.Name, prepOther.Name)
+		for i := 0; i < 6; i++ {
+			at := t0.Add(20*time.Second + time.Duration(i)*100*time.Millisecond)
+			m := mkLegacyUnnamedExec(fmt.Sprintf("coll-exec-%02d", i), 1, r11UUID(8710001+i), 0, at, int64(10+i), "", false, false)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %d: %v", i, err)
+			}
+			p1Mocks = append(p1Mocks, m)
+			p1Names = append(p1Names, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8790001)},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || ok || resp != nil {
+			t.Fatalf("colliding (connID, stmtID) across two PREPAREs must fail closed, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 		}
 	})
 }

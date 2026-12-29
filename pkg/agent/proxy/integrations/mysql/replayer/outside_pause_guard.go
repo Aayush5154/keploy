@@ -3580,10 +3580,15 @@ func loadMySQLCaseEPreparedStmtIDs(
 	if id == "" {
 		return nil, false
 	}
-	var out map[mysqlCaseEPrepKey]struct{}
+	var (
+		matched      map[mysqlCaseEPrepKey]struct{}
+		other        map[mysqlCaseEPrepKey]struct{}
+		otherStmtIDs map[uint32]struct{}
+	)
 	aborted := false
-	seen := make(map[string]struct{}, 8)
-	_, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, []string{mysqlPrepExactKeyPrefix + id}, func(name string, load func() (*models.Mock, error)) bool {
+	seen := make(map[string]struct{}, 16)
+	keys := []string{mysqlConnPrepKey, mysqlPrepExactKeyPrefix + id}
+	_, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, keys, func(name string, load func() (*models.Mock, error)) bool {
 		if ctx != nil && ctx.Err() != nil {
 			aborted = true
 			return false
@@ -3610,10 +3615,6 @@ func loadMySQLCaseEPreparedStmtIDs(
 		if !okP || pp == nil || pp.Query == "" {
 			return true
 		}
-		norm := fastSQLStatementIdentity(pp.Query)
-		if norm == "" || "E\x00"+foldKey(norm) != normShape || !sqlIsReadOnly(norm) {
-			return true
-		}
 		pr, okR := m.Spec.MySQLResponses[0].Message.(*mysql.StmtPrepareOkPacket)
 		if !okR || pr == nil || pr.StatementID == 0 {
 			return true
@@ -3622,16 +3623,42 @@ func loadMySQLCaseEPreparedStmtIDs(
 		if m.Spec.Metadata != nil {
 			connID = m.Spec.Metadata["connID"]
 		}
-		if out == nil {
-			out = make(map[mysqlCaseEPrepKey]struct{}, 4)
+		pk := mysqlCaseEPrepKey{connID: connID, stmtID: pr.StatementID}
+		norm := fastSQLStatementIdentity(pp.Query)
+		if norm != "" && "E\x00"+foldKey(norm) == normShape && sqlIsReadOnly(norm) {
+			if matched == nil {
+				matched = make(map[mysqlCaseEPrepKey]struct{}, 4)
+			}
+			matched[pk] = struct{}{}
+		} else {
+			if other == nil {
+				other = make(map[mysqlCaseEPrepKey]struct{}, 4)
+			}
+			other[pk] = struct{}{}
+			if otherStmtIDs == nil {
+				otherStmtIDs = make(map[uint32]struct{}, 4)
+			}
+			otherStmtIDs[pr.StatementID] = struct{}{}
 		}
-		out[mysqlCaseEPrepKey{connID: connID, stmtID: pr.StatementID}] = struct{}{}
 		return true
 	})
 	if rErr != nil || (ctx != nil && ctx.Err() != nil) {
 		aborted = true
 	}
-	return out, aborted
+	if aborted || len(matched) == 0 {
+		return nil, aborted
+	}
+	for pk := range other {
+		delete(matched, pk)
+	}
+	for pk := range matched {
+		if pk.connID == "" {
+			if _, conflict := otherStmtIDs[pk.stmtID]; conflict {
+				delete(matched, pk)
+			}
+		}
+	}
+	return matched, false
 }
 
 func extractMySQLCaseEReadMockVals(

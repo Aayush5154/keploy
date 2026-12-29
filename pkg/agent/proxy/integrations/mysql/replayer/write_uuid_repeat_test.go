@@ -56,6 +56,71 @@ func TestMySQL_BareReceiptWrite_RepeatingUUIDRefused_DistinctUUIDConfirmed(t *te
 			mode = "open"
 		}
 
+		// (a0) Ordinary number repeated 300 times in plain column: an ordinary
+		// number stays on the existing refusal path, never app-made per start.
+		t.Run("a_plain_one_customer_refused_"+mode, func(t *testing.T) {
+			const sqlText = "INSERT INTO audit_log(id) VALUES (?)"
+			const recCustNum = "1001"
+			const nRecs = 300
+			allMocks := make([]*models.Mock, 0, nRecs)
+			poolNames := make([]string, 0, nRecs)
+			for i := 0; i < nRecs; i++ {
+				name := fmt.Sprintf("ordnum-%03d", i)
+				ts := pauseAt[i%len(pauseAt)].Add(time.Duration(i) * time.Millisecond)
+				m := mkBareOKExecWriteMock(name, sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: recCustNum},
+				}, ts, int64(i+1))
+				allMocks = append(allMocks, m)
+				poolNames = append(poolNames, name)
+			}
+			mm, _, _, _ := setupMySQLBodyKeyDiskEnv(t, allMocks, poolNames, windows, t0, liveNow, openTest, 64<<20)
+
+			for c := 0; c < 5; c++ {
+				req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("%d", 2002+c)},
+				})
+				dc.Database = "shop"
+				resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil {
+					t.Fatalf("a_plain_one_customer (%s) 1x5 caller %d err: %v", mode, c, err)
+				}
+				if ok && resp != nil {
+					t.Fatalf("a_plain_one_customer (%s) 1x5 caller %d: unrecorded ordinary-number customer write was confirmed, want refused", mode, c)
+				}
+			}
+
+			const callers = 200
+			var wg sync.WaitGroup
+			var confirmed atomic.Int64
+			errCh := make(chan error, callers)
+			for c := 0; c < callers; c++ {
+				wg.Add(1)
+				go func(cid int) {
+					defer wg.Done()
+					req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: fmt.Sprintf("%d", 3000+cid)},
+					})
+					dc.Database = "shop"
+					resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if ok && resp != nil {
+						confirmed.Add(1)
+					}
+				}(c)
+			}
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatalf("a_plain_one_customer (%s) 200c err: %v", mode, err)
+			}
+			if got := confirmed.Load(); got != 0 {
+				t.Fatalf("a_plain_one_customer (%s) 200c: confirmed=%d, want 0", mode, got)
+			}
+		})
+
 		// (a1) ONE single boot/instance UUID across all 300 bare-OK recordings:
 		// a new boot UUID confirms (matching v3.13.23 hbeat- 7/7: start, 5/5
 		// pauses, open).

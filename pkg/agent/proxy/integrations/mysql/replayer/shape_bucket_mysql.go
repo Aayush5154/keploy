@@ -1464,12 +1464,10 @@ func isMySQLQuoteMetaByte(c byte) bool {
 	return false
 }
 
-// mysqlMockContainsExactNoiseLiteral reports whether lit literally appears in
-// m's recorded MySQL request or response payload/values. Used when keployPIINoise
-// is absent (and no keployRedaction stamp is present) to verify anchored
-// ^<QuoteMeta(lit)>$ patterns written by appendPIIMockNoise or answer-only PII
-// stamps (such as one3kana- where the masked answer value is not email-shaped).
-func mysqlMockContainsExactNoiseLiteral(m *models.Mock, lit string) bool {
+// mysqlMockRequestContainsExactNoiseLiteral reports whether lit literally
+// appears in m's recorded MySQL request metadata, query text, or parameter
+// values.
+func mysqlMockRequestContainsExactNoiseLiteral(m *models.Mock, lit string) bool {
 	if m == nil || lit == "" {
 		return false
 	}
@@ -1516,6 +1514,25 @@ func mysqlMockContainsExactNoiseLiteral(m *models.Mock, lit string) bool {
 			}
 		}
 	}
+	return false
+}
+
+// mysqlMockResponseContainsExactNoiseLiteral reports whether lit literally
+// appears in m's recorded MySQL response payload or result-set row values.
+func mysqlMockResponseContainsExactNoiseLiteral(m *models.Mock, lit string) bool {
+	if m == nil || lit == "" {
+		return false
+	}
+	valHas := func(v any) bool {
+		switch x := v.(type) {
+		case string:
+			return strings.Contains(x, lit)
+		case []byte:
+			return strings.Contains(string(x), lit)
+		default:
+			return false
+		}
+	}
 	for i := range m.Spec.MySQLResponses {
 		resp := &m.Spec.MySQLResponses[i]
 		if resp.Payload != "" && strings.Contains(resp.Payload, lit) {
@@ -1546,6 +1563,78 @@ func mysqlMockContainsExactNoiseLiteral(m *models.Mock, lit string) bool {
 							return true
 						}
 					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// mysqlMockRequestHasFieldOrCol reports whether m's recorded MySQL request SQL
+// binds or compares a column matching name, or embeds a JSON key named name
+// inside its request literal/parameter values. Used to prevent answer-only
+// literal proofs from covering a PII field that is actually carried in the
+// request (e.g. a secret-only Mock.Noise entry on password_hash when email is
+// also a request column).
+func mysqlMockRequestHasFieldOrCol(m *models.Mock, name string) bool {
+	if m == nil {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(name))
+	if want == "" {
+		return false
+	}
+	jsonNeedle := `"` + want + `"`
+	checkText := func(v any) bool {
+		switch x := v.(type) {
+		case string:
+			return strings.Contains(strings.ToLower(x), jsonNeedle)
+		case []byte:
+			return strings.Contains(strings.ToLower(string(x)), jsonNeedle)
+		default:
+			return false
+		}
+	}
+	for i := range m.Spec.MySQLRequests {
+		req := &m.Spec.MySQLRequests[i]
+		sqlText := ""
+		switch msg := req.Message.(type) {
+		case *mysql.QueryPacket:
+			if msg != nil {
+				sqlText = msg.Query
+				for _, p := range msg.Parameters {
+					if checkText(p.Value) {
+						return true
+					}
+				}
+			}
+		case *mysql.StmtPreparePacket:
+			if msg != nil {
+				sqlText = msg.Query
+			}
+		case *mysql.StmtExecutePacket:
+			if msg != nil {
+				sqlText = req.StoredQuery()
+				for _, p := range msg.Parameters {
+					if checkText(p.Value) {
+						return true
+					}
+				}
+			}
+		}
+		if sqlText != "" {
+			if strings.Contains(strings.ToLower(sqlText), jsonNeedle) {
+				return true
+			}
+			fnames := extractSQLValueFieldNames(sqlText)
+			for _, c := range fnames.paramCols {
+				if strings.EqualFold(strings.TrimSpace(c), want) {
+					return true
+				}
+			}
+			for _, c := range fnames.litCols {
+				if strings.EqualFold(strings.TrimSpace(c), want) {
+					return true
 				}
 			}
 		}
@@ -1601,12 +1690,18 @@ func mysqlNoisePatternMatchesPIIKind(kind, pat string) bool {
 	}
 }
 
+type mysqlPIIFieldEntry struct {
+	kind string
+	col  string
+}
+
 // mysqlPIIFieldsCoverage parses a raw keployPIIFields header and reports the
-// request-side PII kinds alongside whether the header is truncated ("and more",
-// "...", "a field"), empty/unparseable, or lists any entry without a concrete
-// field path. MySQL's recorder does not emit side-prefixed response labels, so
-// entries like "email: response.email" stay treated as possible request fields.
-func mysqlPIIFieldsCoverage(raw string) (reqKinds []string, truncated bool) {
+// declared PII kind + leaf column/field name alongside whether the header is
+// truncated ("and more", "...", "a field"), empty/unparseable, or lists any
+// entry without a concrete field path. MySQL's recorder does not emit
+// side-prefixed response labels, so entries like "email: response.email" stay
+// treated as possible request fields.
+func mysqlPIIFieldsCoverage(raw string) (reqEntries []mysqlPIIFieldEntry, truncated bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, true
@@ -1638,36 +1733,50 @@ func mysqlPIIFieldsCoverage(raw string) (reqKinds []string, truncated bool) {
 		case "request", "req", "response", "resp", "body", "query", "sql", "mysql", "mysql.query", "mysql.body", "mysql.param", "mysql.params", "mysql.parameters", "request.body", "request.query":
 			return nil, true
 		}
-		reqKinds = append(reqKinds, kindPart)
+		colLeaf := lp
+		if dot := strings.LastIndexByte(colLeaf, '.'); dot >= 0 {
+			colLeaf = colLeaf[dot+1:]
+		}
+		reqEntries = append(reqEntries, mysqlPIIFieldEntry{kind: kindPart, col: colLeaf})
 	}
-	return reqKinds, false
+	return reqEntries, false
 }
 
-// mysqlPIIKindsCoveredByNoise reports whether every request-side PII kind in
-// reqKinds is matched by a distinct literal pattern in noisePatterns (either
-// matching the declared PII kind directly or, for an anchored ^<QuoteMeta>$
-// literal emitted without keployRedaction, standing verbatim inside m's
-// recorded MySQL request or response).
-func mysqlPIIKindsCoveredByNoise(m *models.Mock, reqKinds, noisePatterns []string) bool {
-	if len(reqKinds) == 0 {
+// mysqlPIIKindsCoveredByNoise reports whether every PII entry in reqEntries is
+// covered per-place by a distinct literal pattern in noisePatterns:
+//   - Either the pattern directly matches the declared PII kind format (e.g.
+//     anchored or plain fake email for kind "email"), OR
+//   - For an answer-only anchored ^<QuoteMeta>$ literal emitted without
+//     keployPIINoise (e.g. one3kana- PIISTAMP=answer), the literal stands
+//     verbatim in m's MySQL response, does NOT stand in m's request, and NO
+//     request column/JSON field carries the listed PII column or kind name.
+//
+// A request-side redacted secret (e.g. password_hash) can never count as proof
+// that another PII place (e.g. email) is covered.
+func mysqlPIIKindsCoveredByNoise(m *models.Mock, reqEntries []mysqlPIIFieldEntry, noisePatterns []string) bool {
+	if len(reqEntries) == 0 {
 		return true
 	}
-	if len(noisePatterns) < len(reqKinds) {
+	if len(noisePatterns) < len(reqEntries) {
 		return false
 	}
 	used := make([]bool, len(noisePatterns))
-	for _, kind := range reqKinds {
+	for _, entry := range reqEntries {
 		matched := false
 		for i, pat := range noisePatterns {
 			if used[i] {
 				continue
 			}
-			if mysqlNoisePatternMatchesPIIKind(kind, pat) {
+			if mysqlNoisePatternMatchesPIIKind(entry.kind, pat) {
 				used[i] = true
 				matched = true
 				break
 			}
-			if lit, anchored, ok := mysqlExtractExactNoiseLiteral(pat); ok && anchored && mysqlMockContainsExactNoiseLiteral(m, lit) {
+			if lit, anchored, ok := mysqlExtractExactNoiseLiteral(pat); ok && anchored &&
+				mysqlMockResponseContainsExactNoiseLiteral(m, lit) &&
+				!mysqlMockRequestContainsExactNoiseLiteral(m, lit) &&
+				!mysqlMockRequestHasFieldOrCol(m, entry.col) &&
+				!mysqlMockRequestHasFieldOrCol(m, entry.kind) {
 				used[i] = true
 				matched = true
 				break
@@ -2261,6 +2370,7 @@ type mysqlShapeBucketResult struct {
 	outcome    mysqlShapeBucketOutcome
 	candidates []*models.Mock
 	served     *models.Mock
+	noConsume  bool
 }
 
 func mysqlShapeBucketWinKeysTag(keys []string) string {
@@ -2691,6 +2801,11 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
+		if !isWrite && hydrateOne != nil {
+			if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveSQL, liveParams, decodeCtx, nil); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 {
+				return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: eaMock, noConsume: true}
+			}
+		}
 		if atAppStart && (!isWrite || !isLockTable) {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 		}

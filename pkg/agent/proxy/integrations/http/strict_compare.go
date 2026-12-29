@@ -2500,10 +2500,11 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 	//     ClosestMock, answeredDiag, backgroundCall) stream exact leaf-level
 	//     diffs with streamPlainJSONDiffs so ranking and background verdicts
 	//     stay identical to full DOM comparison without multi-GB allocations.
-	const (
-		largePlainBodyBoolBytes   = 1 << 20
-		largePlainBodyStreamBytes = 32 << 10
-	)
+	largePlainBodyBoolBytes := 32 << 10
+	if testDisableLargeBodyFastPaths.Load() {
+		largePlainBodyBoolBytes = 1 << 20
+	}
+	const largePlainBodyStreamBytes = 32 << 10
 	streamEligible := len(k.but) == 0 && len(k.clocks) == 0 && len(k.declared) == 0 &&
 		k.n.body.Empty() && k.values == nil && !envrewrite.Active(k.envCtx)
 	if streamEligible && (len(rec) >= largePlainBodyStreamBytes || len(live) >= largePlainBodyStreamBytes) {
@@ -2521,14 +2522,14 @@ func (k strictKnown) bodyDiffsTracked(r *models.HTTPReq, input *req, track *body
 					rOK, lOK   bool
 				)
 				if mask == nil {
-					rSum, rOK = bodyPrint(rec, nil)
+					rSum, rOK = recordedPlainBodyPrintByReq(r)
 					if rOK {
-						lSum, lOK = bodyPrint(live, nil)
+						lSum, lOK = input.cachedPlainBodyPrint()
 					}
 				} else {
-					rSum, rOK = streamBodyPrintMasked(rec, mask)
+					rSum, rOK = recordedMaskedBodyPrintByReq(r, mask)
 					if rOK {
-						lSum, lOK = streamBodyPrintMasked(live, mask)
+						lSum, lOK = input.cachedMaskedBodyPrint(mask)
 					}
 				}
 				if rOK && lOK && rSum != lSum {

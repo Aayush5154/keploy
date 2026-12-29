@@ -2313,8 +2313,8 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 		liveHLogin := buildLiveHeaderLower(input.header)
 		liveHasLogin := liveHasOutsideLoginHeader(input.header)
-		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
-			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || m.TestModeInfo.Concurrent {
+		canUnbeatableStopCore := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket, allowConcurrent bool) bool {
+			if !allowFastBreak || hasEnvRewrites || liveHasBound || !cursorUnserved || (!allowConcurrent && m.TestModeInfo.Concurrent) {
 				return false
 			}
 			if shouldSkipUnbeatableStopForOutsidePause(mockDb, input, own, m) {
@@ -2357,7 +2357,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			if (input.method == "GET" || input.method == "HEAD") && servedTracker != nil && servedTracker.wasServedInReplay(m.Name) {
 				return false
 			}
-			if len(cands) <= 16 && metaIx == nil {
+			if len(cands) <= 16 && metaIx == nil && (testDisableLargeBodyFastPaths.Load() || len(input.body) <= 16*1024) {
 				return false
 			}
 			exactPathOK := cursorKey != "" && (!strings.HasPrefix(cursorKey, "seg:") ||
@@ -2421,6 +2421,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 			return false
 		}
+		canUnbeatableStop := func(m *models.Mock, isOwn, cursorUnserved bool, diffCount int, sourceELB *equalLeafBucket) bool {
+			return canUnbeatableStopCore(m, isOwn, cursorUnserved, diffCount, sourceELB, false)
+		}
 
 		// Resolve fixed equal-leaf bucket (always built over the fixed full
 		// bucket slice, never a shrinking tail).
@@ -2444,9 +2447,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 					full = cands
 				}
 				elb, elbErr = metaIx.equalLeafBucketFor(ctx, metaPK, full, elbNoise)
-			} else if len(cands) > 16 {
+			} else if len(cands) > 16 || (!testDisableLargeBodyFastPaths.Load() && len(input.body) > 16*1024) {
 				routeCands := filterDynamicRouteCandidates(cands, input.method, livePath, liveQuery, n, hasEnvRewrites)
-				if len(routeCands) > 16 {
+				if len(routeCands) > 16 || (!testDisableLargeBodyFastPaths.Load() && len(input.body) > 16*1024 && len(routeCands) >= 2) {
 					elb, elbErr = buildEqualLeafBucket(ctx, routeCands, nil, elbNoise)
 				}
 			}
@@ -2458,6 +2461,7 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		var seen map[*models.Mock]struct{}
 		outsideReadMemo := newOutsideReadPoolMemo(ctx)
 		judgedSteps := 0
+		bestConcurrentEq := 0
 		evalOne := func(m *models.Mock, nonDateEqualLeaves, maxEqual int, cursorUnserved bool, sourceELB *equalLeafBucket) (stopNow bool, err error) {
 			if m == nil || m.Spec.HTTPReq == nil || hasVariables(m) {
 				return false, nil
@@ -2777,6 +2781,28 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				brokeEarly = true
 				return true, nil
 			}
+			// Concurrent recordings of the same test still tie-break by ViewIndex
+			// among equal-leaf ties, so keep scanning proposals at the same
+			// nonDateEqualLeaves count, but stop before evaluating strictly
+			// lower-equal-leaf (e.g. 0-leaf filler) proposals. Guard against
+			// pre-maxEqual tie-breakers (hasDatedShortNum and marked moved-date
+			// effDiff) so ON-vs-OFF choice stays identical.
+			if !testDisableLargeBodyFastPaths.Load() && m.TestModeInfo.Concurrent && sourceELB != nil && isOwn && cand.equalLeaves > 0 && cand.diffCount <= 1 &&
+				!cand.hasDatedShortNum &&
+				canUnbeatableStopCore(m, isOwn, cursorUnserved, cand.diffCount, sourceELB, true) {
+				markedDateSafe := marks.isEmpty() || !urlPathHasClockDateOrTime(livePath)
+				if markedDateSafe && !marks.isEmpty() {
+					for _, lh := range getLiveLeaves() {
+						if lh&equalLeafDateBit != 0 {
+							markedDateSafe = false
+							break
+						}
+					}
+				}
+				if markedDateSafe && cand.equalLeaves > bestConcurrentEq {
+					bestConcurrentEq = cand.equalLeaves
+				}
+			}
 			return false, nil
 		}
 
@@ -2841,6 +2867,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			}
 			runProposals := func(props []equalLeafProposal, maxEq int, requireUnserved bool) error {
 				for pi, prop := range props {
+					if bestConcurrentEq > 0 && prop.nonDateEqualLeaves < bestConcurrentEq {
+						brokeEarly = true
+						break
+					}
 					if judgedSteps >= maxDynamicJudgeSteps {
 						break
 					}
@@ -3000,6 +3030,9 @@ func (h *HTTP) strictDynamicValServeModeCore(
 								return remErr
 							}
 							if remELB != nil {
+								// Reset bestConcurrentEq per ELB because remELB has its own
+								// ubiquity table and nonDateEqualLeaves scale.
+								bestConcurrentEq = 0
 								remSkipped := false
 								remEligible := func(m *models.Mock, reqUnserved bool) bool {
 									if seen != nil {
@@ -3018,6 +3051,10 @@ func (h *HTTP) strictDynamicValServeModeCore(
 								}
 								runRemProposals := func(props []equalLeafProposal, maxEq int, reqUnserved bool) error {
 									for pi, prop := range props {
+										if bestConcurrentEq > 0 && prop.nonDateEqualLeaves < bestConcurrentEq {
+											brokeEarly = true
+											break
+										}
 										if judgedSteps >= maxDynamicJudgeSteps {
 											break
 										}

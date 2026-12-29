@@ -4085,9 +4085,29 @@ func mayBeLettersOnlyBase64JSON(tok string) bool {
 	return false
 }
 
+func canCacheKnownToken(rawTok, tok string) bool {
+	if len(rawTok) == 0 || len(rawTok) > 64 {
+		return false
+	}
+	end := len(rawTok)
+	segStart := end
+	for segStart > 0 && ((rawTok[segStart-1] >= 'a' && rawTok[segStart-1] <= 'z') || (rawTok[segStart-1] >= 'A' && rawTok[segStart-1] <= 'Z')) {
+		segStart--
+	}
+	if segStart < end {
+		seg := rawTok[segStart:end]
+		if seg == "year" || seg == "y" || isEnglishMonthName(seg) {
+			return false
+		}
+	}
+	return !isKnownSetSkippedDate(tok)
+}
+
 func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit func(tok string), emitSkippedDate func(tok string), onDecoded func(dec []byte, isJWT bool)) {
 	i := 0
 	n := len(text)
+	useDedup := n > 4096 && onDecoded == nil
+	var seenTok [128]string
 	for i < n {
 		for i < n {
 			if step, esc := isJSONEscapeSplit(text, i); esc {
@@ -4107,6 +4127,20 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 		if i <= start {
 			continue
 		}
+		rawTok := text[start:i]
+		var cacheSlot uint32
+		checkCache := useDedup && len(rawTok) <= 64
+		if checkCache {
+			var h uint32 = 2166136261
+			for k := 0; k < len(rawTok); k++ {
+				h ^= uint32(rawTok[k])
+				h *= 16777619
+			}
+			cacheSlot = h & 127
+			if seenTok[cacheSlot] == rawTok {
+				continue
+			}
+		}
 		if subStart, spanLen := findExtraDateFormSpanInToken(text, start, i); spanLen > 0 {
 			if subStart > start {
 				if pfx := strings.TrimRight(strings.TrimLeft(text[start:subStart], ":"), ":/"); pfx != "" {
@@ -4122,7 +4156,7 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 			}
 			continue
 		}
-		tok := strings.TrimLeft(text[start:i], ":")
+		tok := strings.TrimLeft(rawTok, ":")
 		// Preserve space-separated SQL/Python datetimes as a single token so
 		// recording-day timestamps don't emit bare dates into KnownSet,
 		// while still indexing the full datetime for inbound text (!skipTimestamps).
@@ -4144,6 +4178,9 @@ func extractKnownTokensDepth(text string, skipTimestamps bool, depth int, emit f
 			if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok {
 				emitSingleTokenDepth(decoded, skipTimestamps, depth, emit, emitSkippedDate, onDecoded)
 			}
+		}
+		if checkCache && canCacheKnownToken(rawTok, tok) {
+			seenTok[cacheSlot] = rawTok
 		}
 	}
 }
@@ -4341,17 +4378,22 @@ func asciiLowerShort(s string, buf *[9]byte) (string, bool) {
 	if len(s) < 3 || len(s) > 9 {
 		return "", false
 	}
+	hasUpper := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 0x80 {
 			return strings.ToLower(s), true
 		}
 		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
 			c += 'a' - 'A'
 		} else if c < 'a' || c > 'z' {
 			return "", false
 		}
 		buf[i] = c
+	}
+	if !hasUpper {
+		return s, true
 	}
 	return string(buf[:len(s)]), true
 }

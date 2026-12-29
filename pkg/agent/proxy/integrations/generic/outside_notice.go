@@ -3,10 +3,12 @@ package generic
 import (
 	"reflect"
 	"sort"
+	"strconv"
 	"sync"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.uber.org/zap"
@@ -49,6 +51,8 @@ type genericOutsideSnapshot struct {
 
 	prefixOnce          sync.Once
 	prefixSpecs         []recordedSpec
+	poolByNameOnce      sync.Once
+	poolByName          map[string]*models.Mock
 	ruleAPoolMetaOnce   sync.Once
 	ruleAPoolMeta       *outsideRuleAPoolMetaCache
 	rootOwnedOnce       sync.Once
@@ -111,6 +115,13 @@ func (s *genericOutsideSnapshot) getRootOwned(mockDb integrations.MockMemDb) map
 	return s.rootOwned
 }
 
+func (s *genericOutsideSnapshot) allMocksOwnedByTest(mockDb integrations.MockMemDb) bool {
+	if s == nil || mockDb == nil || len(s.pool) == 0 || mockDb != unwrapGenericRootDB(mockDb) || genericBeforeFirstTest(mockDb) {
+		return false
+	}
+	return len(s.getRootOwned(mockDb)) >= len(s.pool)
+}
+
 func (s *genericOutsideSnapshot) getRootConfigFilteredOutside(mockDb integrations.MockMemDb) []*models.Mock {
 	if s == nil || mockDb == nil {
 		return nil
@@ -170,6 +181,32 @@ func (s *genericOutsideSnapshot) filterNonOwnedBucket(mockDb integrations.MockMe
 	actual, _ := s.rootNonOwnedBuckets.LoadOrStore(key, nonOwnedBucketEntry{list: out, filtered: filtered})
 	ent := actual.(nonOwnedBucketEntry)
 	return ent.list, ent.filtered
+}
+
+func (s *genericOutsideSnapshot) getPoolByName() map[string]*models.Mock {
+	if s == nil {
+		return nil
+	}
+	s.poolByNameOnce.Do(func() {
+		total := len(s.unfiltered) + len(s.filtered)
+		m := make(map[string]*models.Mock, total)
+		for _, mk := range s.unfiltered {
+			if mk != nil && mk.Name != "" {
+				if _, exists := m[mk.Name]; !exists {
+					m[mk.Name] = mk
+				}
+			}
+		}
+		for _, mk := range s.filtered {
+			if mk != nil && mk.Name != "" {
+				if _, exists := m[mk.Name]; !exists {
+					m[mk.Name] = mk
+				}
+			}
+		}
+		s.poolByName = m
+	})
+	return s.poolByName
 }
 
 func (s *genericOutsideSnapshot) getRuleAPoolMeta() *outsideRuleAPoolMetaCache {
@@ -272,11 +309,49 @@ func (c *genericOutsideCache) retainedCount() int {
 	return n
 }
 
+// outsideNonKeptViewRev returns the view's OutsidePoolRevision when it is a
+// per-connection/worker non-kept revision (e.g. *scopedMockDb), or 0 when the
+// store uses a shared kept generation. Used to isolate per-view state when
+// scopedMockDb.Keep forwards to its shared *MockManager (INBOX 21:42 Audit 9).
+func outsideNonKeptViewRev(db integrations.MockMemDb) uint64 {
+	if db == nil {
+		return 0
+	}
+	if rev, ok := integrations.OutsidePoolRevision(db, models.GENERIC); ok && rev != 0 && !integrations.KeptGeneration(rev) {
+		return rev
+	}
+	return 0
+}
+
+func outsideNonKeptViewIdentity(db integrations.MockMemDb) (string, bool) {
+	rev := outsideNonKeptViewRev(db)
+	if rev == 0 {
+		return "", false
+	}
+	view := unwrapGenericCacheView(db)
+	var ptr uintptr
+	if view != nil {
+		rv := reflect.ValueOf(view)
+		if rv.Kind() == reflect.Pointer {
+			ptr = rv.Pointer()
+		}
+	}
+	return strconv.FormatUint(uint64(ptr), 16) + ":" + strconv.FormatUint(rev, 10), true
+}
+
+func outsideServedKey(db integrations.MockMemDb, name string) string {
+	if id, ok := outsideNonKeptViewIdentity(db); ok {
+		return id + "\x00" + name
+	}
+	return name
+}
+
 func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 	if db == nil || m == nil || m.Name == "" {
 		return
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kdb := genericKeepDB(db)
+	kept, ok := integrations.Keep(kdb, genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {
@@ -284,11 +359,12 @@ func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 	}
 	c := kept.(*genericOutsideCache)
 	ep := outsideNoticeEpoch(db)
+	key := outsideServedKey(db, m.Name)
 	c.mu.Lock()
 	if !c.armed {
 		c.armed = true
 		c.mu.Unlock()
-		c.armWhenRestaged(db)
+		c.armWhenRestaged(kdb)
 		c.mu.Lock()
 	}
 	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
@@ -301,7 +377,7 @@ func markOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 		c.servedNames = make(map[string]struct{})
 	}
 	if len(c.servedNames) < 4096 {
-		c.servedNames[m.Name] = struct{}{}
+		c.servedNames[key] = struct{}{}
 	}
 	c.mu.Unlock()
 }
@@ -310,7 +386,7 @@ func isOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	if db == nil || m == nil || m.Name == "" {
 		return false
 	}
-	kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	})
 	if !ok {
@@ -318,12 +394,13 @@ func isOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	}
 	c := kept.(*genericOutsideCache)
 	ep := outsideNoticeEpoch(db)
+	key := outsideServedKey(db, m.Name)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stagingEpoch != 0 && ep != c.stagingEpoch {
 		return false
 	}
-	_, seen := c.servedNames[m.Name]
+	_, seen := c.servedNames[key]
 	return seen
 }
 
@@ -497,7 +574,7 @@ func buildGenericOutsideSnapshot(pool, ahead []*models.Mock, sortBuckets bool, i
 				continue
 			}
 			snap.pool = append(snap.pool, m)
-			hasNoise := len(m.Noise) > 0
+			hasNoise := mocknoise.HasMaskedRequestValues(m)
 			if m.TestModeInfo.IsFiltered {
 				snap.filtered = append(snap.filtered, m)
 				if !hasNoise {
@@ -548,7 +625,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 	canCache := hasRev && rev != 0 && integrations.KeptGeneration(rev)
 	var cache *genericOutsideCache
 	if canCache {
-		if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+		if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 			return &genericOutsideCache{}
 		}); ok {
 			cache = kept.(*genericOutsideCache)
@@ -664,7 +741,7 @@ func getGenericOutsideSnapshot(db integrations.MockMemDb) (*genericOutsideSnapsh
 // genericOutsideCacheBuilds returns the number of outside-pool index builds
 // performed for db (for tests verifying O(1) revision caching).
 func genericOutsideCacheBuilds(db integrations.MockMemDb) int64 {
-	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	}); ok {
 		return kept.(*genericOutsideCache).buildCount()
@@ -673,7 +750,7 @@ func genericOutsideCacheBuilds(db integrations.MockMemDb) int64 {
 }
 
 func genericOutsideCacheRetained(db integrations.MockMemDb) int {
-	if kept, ok := integrations.Keep(db, genericOutsideCacheSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideCacheSlot{}, func() any {
 		return &genericOutsideCache{}
 	}); ok {
 		return kept.(*genericOutsideCache).retainedCount()
@@ -926,7 +1003,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]
-			if !eligible(m) || len(m.Noise) > 0 || !isBeforeAppStartCutoff(m, appStartCutoff) {
+			if !eligible(m) || mocknoise.HasMaskedRequestValues(m) || !isBeforeAppStartCutoff(m, appStartCutoff) {
 				continue
 			}
 			if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -943,7 +1020,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 		}
 		for i := len(bucket) - 1; i >= 0; i-- {
 			m := bucket[i]
-			if !eligible(m) || len(m.Noise) > 0 || isBeforeAppStartCutoff(m, appStartCutoff) {
+			if !eligible(m) || mocknoise.HasMaskedRequestValues(m) || isBeforeAppStartCutoff(m, appStartCutoff) {
 				continue
 			}
 			if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -994,7 +1071,7 @@ func pickOutsideGenericLiteralExact(snap *genericOutsideSnapshot, bucket []*mode
 	// return the latest used literal match (O(1) when all entries are identical).
 	for i := len(bucket) - 1; i >= 0; i-- {
 		m := bucket[i]
-		if !eligible(m) || len(m.Noise) > 0 {
+		if !eligible(m) || mocknoise.HasMaskedRequestValues(m) {
 			continue
 		}
 		if req.isRecorded(m.Spec.GenericRequests, nil, true) {
@@ -1274,7 +1351,7 @@ func noteGenericOutsideWriteLimitServe(logger *zap.Logger, db integrations.MockM
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericOutsideLimitNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideLimitNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)
@@ -1332,7 +1409,7 @@ func noteGenericMaskedServe(logger *zap.Logger, db integrations.MockMemDb, mockN
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericMaskedNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericMaskedNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)
@@ -1381,7 +1458,7 @@ func noteGenericOutsideServe(logger *zap.Logger, db integrations.MockMemDb, mock
 	}
 	epoch := outsideNoticeEpoch(db)
 	var first bool
-	if kept, ok := integrations.Keep(db, genericOutsideNoticeSlot{}, func() any {
+	if kept, ok := integrations.Keep(genericKeepDB(db), genericOutsideNoticeSlot{}, func() any {
 		return &outsideNoticeState{}
 	}); ok {
 		first = kept.(*outsideNoticeState).claim(epoch)

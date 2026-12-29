@@ -345,6 +345,49 @@ type WindowMockByNameLoader interface {
 	LoadWindowMockByName(kind models.Kind, name string) (*models.Mock, error)
 }
 
+// RecordedSetMockByNameLoader resolves one recording by (kind, name) in O(1)
+// across the complete staged set (resident trees + on-disk DiskMocks) without
+// active-view filtering or linear scans.
+type RecordedSetMockByNameLoader interface {
+	LoadRecordedSetMockByName(kind models.Kind, name string) (*models.Mock, error)
+}
+
+// LoadRecordedSetMockByName resolves one recording of kind by exact name in
+// O(1) across the complete staged set when db (or its unwrapped base)
+// implements RecordedSetMockByNameLoader. Returns (mock, supported, err).
+func LoadRecordedSetMockByName(db MockMemDb, kind models.Kind, name string) (*models.Mock, bool, error) {
+	if db == nil || kind == "" || name == "" {
+		return nil, false, nil
+	}
+	if l, ok := db.(RecordedSetMockByNameLoader); ok {
+		mk, err := l.LoadRecordedSetMockByName(kind, name)
+		return mk, true, err
+	}
+	type baseProvider interface{ BaseMockDb() MockMemDb }
+	seen := make(map[MockMemDb]struct{}, 4)
+	cur := db
+	for cur != nil {
+		if _, dup := seen[cur]; dup {
+			break
+		}
+		seen[cur] = struct{}{}
+		bp, ok := cur.(baseProvider)
+		if !ok {
+			break
+		}
+		next := bp.BaseMockDb()
+		if next == nil || next == cur {
+			break
+		}
+		if l, ok := next.(RecordedSetMockByNameLoader); ok {
+			mk, err := l.LoadRecordedSetMockByName(kind, name)
+			return mk, true, err
+		}
+		cur = next
+	}
+	return nil, false, nil
+}
+
 // LoadWindowMockByName resolves one visible recording of kind by exact name in
 // O(1) when db (or its unwrapped base) implements WindowMockByNameLoader.
 // Returns (mock, supported, err).

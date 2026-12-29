@@ -5133,11 +5133,18 @@ func (p *Proxy) mockGenericOutgoing(
 		err := errors.New("no generic parser is registered to mock this connection")
 		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
 	}
-	err := genericParser.MockOutgoing(parserCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
-	p.countParserPanic(parserCtx, err, integrations.GENERIC, dstCfg.Addr)
+	srcPid, srcInst := outgoingOpts.SrcPid, outgoingOpts.SrcInstance
+	testCtx := models.WithMockMismatchReporter(parserCtx, func(err error) {
+		p.sendMockNotFoundErrorFrom(parserCtx, err, srcPid, srcInst, dstCfg)
+	})
+	err := genericParser.MockOutgoing(testCtx, srcConn, dstCfg, p.scopedFor(outgoingOpts.SrcPid, m), outgoingOpts)
+	p.countParserPanic(testCtx, err, integrations.GENERIC, dstCfg.Addr)
 	if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) && !isNetworkClosedErr(err) {
+		if models.IsMismatchReported(err) {
+			return reportedMiss{err}
+		}
 		// Send specific error type to error channel for external monitoring
-		return p.mockFailedFrom(parserCtx, logger, err, outgoingOpts.SrcPid, outgoingOpts.SrcInstance, dstCfg)
+		return p.mockFailedFrom(parserCtx, logger, err, srcPid, srcInst, dstCfg)
 	}
 	return nil
 }
@@ -7520,6 +7527,12 @@ func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit f
 // data cohorts.
 func (p *Proxy) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error {
 	return p.stageOn("recordedOfKindPinned", func(m *MockManager) { m.SetRecordedOfKindPinned(src) })
+}
+
+// SetRecordedByName installs the O(1) on-disk by-name loader across all staged
+// DiskMocks on the proxy's mock managers.
+func (p *Proxy) SetRecordedByName(src func(name string) (*models.Mock, error)) error {
+	return p.stageOn("recordedByName", func(m *MockManager) { m.SetRecordedByName(src) })
 }
 
 var _ agent.RecordedOfKindRequestsOnlySetter = (*Proxy)(nil)

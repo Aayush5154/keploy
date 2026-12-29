@@ -57,10 +57,39 @@ func chunksByteStream(chunks [][]byte) byteStream {
 
 // base64PieceValidAndLen validates s with base64.StdEncoding (matching
 // util.DecodeBase64's all-or-nothing behavior on invalid base64) and returns
-// its exact decoded byte length without retaining the decoded bytes.
+// its exact decoded byte length without retaining the decoded bytes or
+// heap-allocating a base64.NewDecoder struct per call.
 func base64PieceValidAndLen(s string, scratch []byte) (int, bool) {
 	if len(s) == 0 {
 		return 0, true
+	}
+	if len(scratch) >= 16 && !strings.ContainsAny(s, "\r\n") {
+		if len(s)%4 != 0 {
+			return 0, false
+		}
+		half := len(scratch) / 2
+		inCap := half &^ 3
+		outBuf := scratch[:half]
+		inBuf := scratch[half : half+inCap]
+		total := 0
+		for off := 0; off < len(s); {
+			rem := len(s) - off
+			chunk := inCap
+			if rem < chunk {
+				chunk = rem
+			}
+			copy(inBuf[:chunk], s[off:off+chunk])
+			n, err := base64.StdEncoding.Decode(outBuf, inBuf[:chunk])
+			if err != nil {
+				return 0, false
+			}
+			off += chunk
+			if off < len(s) && inBuf[chunk-1] == '=' {
+				return 0, false
+			}
+			total += n
+		}
+		return total, true
 	}
 	dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(s))
 	n, err := io.CopyBuffer(io.Discard, dec, scratch)
@@ -72,6 +101,29 @@ func base64PieceValidAndLen(s string, scratch []byte) (int, bool) {
 
 func streamBase64String(s string, scratch []byte, emit func([]byte) bool) bool {
 	if len(s) == 0 {
+		return true
+	}
+	if len(scratch) >= 16 && !strings.ContainsAny(s, "\r\n") && len(s)%4 == 0 {
+		half := len(scratch) / 2
+		inCap := half &^ 3
+		outBuf := scratch[:half]
+		inBuf := scratch[half : half+inCap]
+		for off := 0; off < len(s); {
+			rem := len(s) - off
+			chunk := inCap
+			if rem < chunk {
+				chunk = rem
+			}
+			copy(inBuf[:chunk], s[off:off+chunk])
+			n, err := base64.StdEncoding.Decode(outBuf, inBuf[:chunk])
+			if n > 0 && !emit(outBuf[:n]) {
+				return false
+			}
+			if err != nil {
+				return true
+			}
+			off += chunk
+		}
 		return true
 	}
 	dec := base64.NewDecoder(base64.StdEncoding, strings.NewReader(s))

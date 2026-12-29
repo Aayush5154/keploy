@@ -4,6 +4,7 @@ import (
 	"hash/maphash"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
@@ -19,7 +20,7 @@ var ownExchanges = integrations.NewOwnIndex(models.GENERIC, recordedKey)
 // still recognizes a live masked exchange whose raw bytes differ from the
 // obfuscated bytes hashed by recordedKey.
 var ownMaskedExchanges = integrations.NewOwnIndex(models.GENERIC, func(mk *models.Mock) (uint64, bool) {
-	if mk == nil || len(mk.Noise) == 0 {
+	if mk == nil || len(mk.Noise) == 0 || !mocknoise.HasMaskedRequestValues(mk) {
 		return 0, false
 	}
 	return 1, true

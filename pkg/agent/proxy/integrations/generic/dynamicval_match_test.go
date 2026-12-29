@@ -10935,3 +10935,110 @@ func TestGenericStrict_TopicPrefixMixedFramesAndMaxBoltChunk(t *testing.T) {
 		}
 	})
 }
+
+// TestAudit9_TwoWorkerViewsOnOneManager_ReadWriteInterleave covers INBOX
+// 21:42 #2 (Audit 9): two WorkerViewForTest views on one MockManager perform
+// read (miss) -> write -> call on view 2 -> read on view 1 = the written value,
+// both in an open test and at the start, proving per-view cursors/indices stay
+// isolated and never clobber one another.
+func TestAudit9_TwoWorkerViewsOnOneManager_ReadWriteInterleave(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	mkTextMock := func(name, req, resp string, at time.Time, filtered bool) *models.Mock {
+		lt := models.MetadataLifetimeSession
+		if filtered {
+			lt = models.MetadataLifetimePerTest
+		}
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.GENERIC,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					models.MetadataLifetimeKey: lt,
+				},
+				GenericRequests: []models.Payload{{
+					Origin:  models.FromClient,
+					Message: []models.OutputBinary{{Type: models.String, Data: req}},
+				}},
+				GenericResponses: []models.Payload{{
+					Origin:  models.FromServer,
+					Message: []models.OutputBinary{{Type: models.String, Data: resp}},
+				}},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+			},
+			TestModeInfo: models.TestModeInfo{IsFiltered: filtered},
+		}
+	}
+
+	for _, openTest := range []bool{false, true} {
+		modeName := "at_start"
+		if openTest {
+			modeName = "open_test"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			m1ReadMiss := mkTextMock("a9-w1-get1", "READ cache item-1\n", "MISS\n", now.Add(1*time.Second), true)
+			m1Write := mkTextMock("a9-w1-set", "WRITE cache item-1 val-42\n", "OK\n", now.Add(2*time.Second), true)
+			m1ReadHit := mkTextMock("a9-w1-get2", "READ cache item-1\n", "val-42\n", now.Add(3*time.Second), true)
+			m2Call := mkTextMock("a9-w2-ping", "READ cache item-2\n", "other-99\n", now.Add(4*time.Second), true)
+			m1ReadMiss.TestModeInfo.ID = 1
+			m1Write.TestModeInfo.ID = 2
+			m1ReadHit.TestModeInfo.ID = 3
+			m2Call.TestModeInfo.ID = 4
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mm.Close)
+			all := []*models.Mock{m1ReadMiss, m1Write, m1ReadHit, m2Call}
+			mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+				for _, m := range all {
+					cp := m.DeepCopy()
+					if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+						break
+					}
+				}
+				return nil
+			})
+			winStart := models.BaseTime
+			if openTest {
+				winStart = now
+			}
+			mm.SetMocksWithWindow(nil, all, winStart, now.Add(time.Hour))
+			mm.SetExactMatching(true)
+
+			p := &proxy.Proxy{}
+			p.SetMappedUniverse([]string{"a9-w1-get1", "a9-w1-set", "a9-w1-get2", "a9-w2-ping"})
+			p.SetWorkerScope(201, []string{"a9-w1-get1", "a9-w1-set", "a9-w1-get2"})
+			p.SetWorkerScope(202, []string{"a9-w2-ping"})
+			v1 := p.WorkerViewForTest(201, mm)
+			v2 := p.WorkerViewForTest(202, mm)
+
+			call := func(view integrations.MockMemDb, req string) string {
+				t.Helper()
+				ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(req)}, view)
+				if err != nil || !ok || len(resp) == 0 || len(resp[0].Message) == 0 {
+					t.Fatalf("%s req=%q: ok=%v err=%v resp=%v", modeName, req, ok, err, resp)
+				}
+				return resp[0].Message[0].Data
+			}
+
+			// 1. Read on view 1 -> MISS
+			if got := call(v1, "READ cache item-1\n"); got != "MISS\n" {
+				t.Fatalf("%s step 1 (v1 read 1): got %q, want MISS", modeName, got)
+			}
+			// 2. Write on view 1 -> OK
+			if got := call(v1, "WRITE cache item-1 val-42\n"); got != "OK\n" {
+				t.Fatalf("%s step 2 (v1 write): got %q, want OK", modeName, got)
+			}
+			// 3. Call on view 2 -> other-99 (MUST NOT reset view 1's cursor/index!)
+			if got := call(v2, "READ cache item-2\n"); got != "other-99\n" {
+				t.Fatalf("%s step 3 (v2 call): got %q, want other-99", modeName, got)
+			}
+			// 4. Read on view 1 -> val-42 (the written value, NEVER MISS again!)
+			if got := call(v1, "READ cache item-1\n"); got != "val-42\n" {
+				t.Fatalf("%s step 4 (v1 read 2 after v2): got %q, want val-42", modeName, got)
+			}
+		})
+	}
+}

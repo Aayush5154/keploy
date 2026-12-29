@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -287,7 +288,7 @@ func buildGenericBucketLeafIndex(ctx context.Context, bucket []*models.Mock, ech
 		if mock == nil || len(mock.Spec.GenericRequests) == 0 {
 			continue
 		}
-		if len(mock.Noise) > 0 {
+		if mocknoise.HasMaskedRequestValues(mock) {
 			idx.hasNoise = true
 		}
 		prep := echo.getOrPrepareCandidate(mock, echoEpoch)

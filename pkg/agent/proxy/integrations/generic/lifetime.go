@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	syncMock "go.keploy.io/server/v3/pkg/agent/proxy/syncMock"
 	"go.keploy.io/server/v3/pkg/models"
@@ -55,25 +56,177 @@ func exchangeLifetime(n int) string {
 // store): an exchange that read's view held as its own is never named (the
 // replay ended the call's test under it), nor is any once the replay staged
 // another set, which restaged then reports.
+type notOwnedPerTestIndexKey struct {
+	echoEpoch   uint64
+	callEpoch   uint64
+	poolRev     uint64
+	hasPoolRev  bool
+	outsideView bool
+	testName    string
+}
+
+type notOwnedNoisyEntry struct {
+	mock *models.Mock
+	nc   *util.NoiseChecker
+}
+
+type notOwnedPerTestIndex struct {
+	exactByDigest map[[32]byte][]*models.Mock
+	fallbackMocks []*models.Mock
+	noisyMocks    []notOwnedNoisyEntry
+	restaged      bool
+}
+
+type notOwnedPerTestCall struct {
+	done chan struct{}
+	idx  *notOwnedPerTestIndex
+}
+
+func (s *genericDynamicEchoState) getOrBuildNotOwnedPerTestIndex(
+	mockDb integrations.MockMemDb,
+	sf integrations.StagedFinder,
+	call integrations.CallRound,
+	echoEpoch uint64,
+) *notOwnedPerTestIndex {
+	if s == nil || sf == nil || !call.Read() {
+		return nil
+	}
+	poolRev, hasPoolRev := integrations.OutsidePoolRevision(mockDb, models.GENERIC)
+	testName := ""
+	if sv, hasSV := integrations.SequenceViewOf(mockDb); hasSV {
+		testName = sv.Test
+	}
+	key := notOwnedPerTestIndexKey{
+		echoEpoch:   echoEpoch,
+		callEpoch:   call.Epoch(),
+		poolRev:     poolRev,
+		hasPoolRev:  hasPoolRev,
+		outsideView: integrations.OutsideTestView(mockDb),
+		testName:    testName,
+	}
+	s.notOwnedMu.Lock()
+	if s.notOwnedCache != nil {
+		if cached, hit := s.notOwnedCache[key]; hit {
+			s.notOwnedMu.Unlock()
+			return cached
+		}
+	}
+	if s.notOwnedInFlight != nil {
+		if c, running := s.notOwnedInFlight[key]; running {
+			s.notOwnedMu.Unlock()
+			<-c.done
+			return c.idx
+		}
+	}
+	c := &notOwnedPerTestCall{done: make(chan struct{})}
+	if s.notOwnedInFlight == nil {
+		s.notOwnedInFlight = make(map[notOwnedPerTestIndexKey]*notOwnedPerTestCall)
+	}
+	s.notOwnedInFlight[key] = c
+	s.notOwnedMu.Unlock()
+
+	idx := &notOwnedPerTestIndex{}
+	_, restaged := sf.FindStagedNotOwned(models.GENERIC, call, func(mk *models.Mock) bool {
+		if mk == nil || mk.Spec.Metadata[models.MetadataLifetimeKey] != models.MetadataLifetimePerTest {
+			return false
+		}
+		if len(mk.Noise) > 0 && mocknoise.HasMaskedRequestValues(mk) {
+			idx.noisyMocks = append(idx.noisyMocks, notOwnedNoisyEntry{
+				mock: mk,
+				nc:   util.NewNoiseChecker(mk.Noise),
+			})
+		}
+		if recRaw, okRec := recordedPayloadsBytes(mk.Spec.GenericRequests, 64*1024); okRec {
+			if idx.exactByDigest == nil {
+				idx.exactByDigest = make(map[[32]byte][]*models.Mock, 8)
+			}
+			d := sha256.Sum256(recRaw)
+			idx.exactByDigest[d] = append(idx.exactByDigest[d], mk)
+		} else {
+			idx.fallbackMocks = append(idx.fallbackMocks, mk)
+		}
+		return false
+	})
+	idx.restaged = restaged
+
+	s.mu.Lock()
+	sameEpoch := s.epoch == echoEpoch
+	s.mu.Unlock()
+	s.notOwnedMu.Lock()
+	c.idx = idx
+	delete(s.notOwnedInFlight, key)
+	if !restaged && sameEpoch {
+		if s.notOwnedCache == nil {
+			s.notOwnedCache = make(map[notOwnedPerTestIndexKey]*notOwnedPerTestIndex, 4)
+		}
+		if _, exists := s.notOwnedCache[key]; !exists {
+			s.notOwnedOrder = append(s.notOwnedOrder, key)
+			if len(s.notOwnedOrder) > 4 {
+				evict := s.notOwnedOrder[0]
+				s.notOwnedOrder = s.notOwnedOrder[1:]
+				delete(s.notOwnedCache, evict)
+			}
+		}
+		s.notOwnedCache[key] = idx
+	}
+	close(c.done)
+	s.notOwnedMu.Unlock()
+	return idx
+}
+
 func notOwnedExchange(reqBuffs [][]byte, mockDb integrations.MockMemDb, call integrations.CallRound) (name string, restaged bool) {
 	sf, ok := mockDb.(integrations.StagedFinder)
 	if !ok {
 		return "", false
 	}
+	var digest [32]byte
+	hasDigest := false
 	if !outsideRuleABypassFastPathForTest.Load() {
+		h := sha256.New()
+		for _, chunk := range reqBuffs {
+			_, _ = h.Write(chunk)
+		}
+		copy(digest[:], h.Sum(nil))
+		hasDigest = true
 		if dc, hasDC := mockDb.(integrations.StagedGenericPerTestDigestChecker); hasDC {
-			h := sha256.New()
-			for _, chunk := range reqBuffs {
-				_, _ = h.Write(chunk)
-			}
-			var digest [32]byte
-			copy(digest[:], h.Sum(nil))
 			present, known, moved := dc.HasStagedGenericPerTestDigest(call, digest)
 			if moved {
 				return "", true
 			}
 			if known && !present {
 				return "", false
+			}
+		}
+		// When noise marks disable the store-level exact digest fast path
+		// (known==false, e.g. MARKS=5), singleflight-build a tiny per-test
+		// index ONCE per staging round so 200 concurrent refused callers never
+		// snapshot the 30k unfiltered tree simultaneously.
+		if call.Read() {
+			if echo, echoEp, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
+				if idx := echo.getOrBuildNotOwnedPerTestIndex(mockDb, sf, call, echoEp); idx != nil {
+					if idx.restaged {
+						return "", true
+					}
+					req := newSentRequest(reqBuffs)
+					if hasDigest && len(idx.exactByDigest) > 0 {
+						for _, mk := range idx.exactByDigest[digest] {
+							if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+								return mk.Name, false
+							}
+						}
+					}
+					for _, mk := range idx.fallbackMocks {
+						if req.isRecorded(mk.Spec.GenericRequests, nil, true) {
+							return mk.Name, false
+						}
+					}
+					for _, e := range idx.noisyMocks {
+						if req.isRecordedMasked(e.mock.Spec.GenericRequests, e.nc) {
+							return e.mock.Name, false
+						}
+					}
+					return "", false
+				}
 			}
 		}
 	}

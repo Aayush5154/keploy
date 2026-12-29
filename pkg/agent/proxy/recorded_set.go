@@ -50,6 +50,47 @@ func (m *MockManager) RangeRecordedSet(kind models.Kind, visit func(name string,
 	return m.rangeRecordedSetIn(m.activeReadView(), kind, visit, false)
 }
 
+// LoadRecordedSetMockByName implements integrations.RecordedSetMockByNameLoader:
+// resolves one recording of kind by exact name in O(1) across resident trees
+// and the staged on-disk stores without active-view filtering or linear scans.
+func (m *MockManager) LoadRecordedSetMockByName(kind models.Kind, name string) (*models.Mock, error) {
+	if m == nil || m.closed.Load() || name == "" {
+		return nil, nil
+	}
+	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
+		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+			return cand, nil
+		}
+	}
+	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+		if tr == nil {
+			continue
+		}
+		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
+			if cand != nil {
+				return cand, nil
+			}
+			continue
+		}
+	}
+	m.swapMu.RLock()
+	m.exact.ofKind.mu.Lock()
+	byName := m.exact.ofKind.byNameStaged
+	m.exact.ofKind.mu.Unlock()
+	m.swapMu.RUnlock()
+	if byName == nil {
+		return nil, nil
+	}
+	mk, err := byName(name)
+	if err != nil || mk == nil {
+		return nil, err
+	}
+	if kind != "" && mk.Kind != kind {
+		return nil, nil
+	}
+	return mk, nil
+}
+
 // RangeRecordedSetForAppStart implements integrations.RecordedSetAppStartRanger:
 // hides later-pause timed per-test recordings at app start just like
 // RangeRecordedSet, while returning scannedToEnd=true whenever the underlying

@@ -1122,6 +1122,159 @@ func TestHasMaskedRequestValues_EdgeCases(t *testing.T) {
 			},
 			want: false,
 		},
+		{
+			name: "default obfuscation HTTP1 Authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "POST",
+						URL:    "https://api.example/v1/orders/query",
+						Header: map[string]string{
+							"Authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+							"Content-Type":  "application/json",
+						},
+						Body: `{"customer_id":"1500001"}`,
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"rows":[]}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default obfuscation HTTP2 Authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.HTTP2,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					HTTP2Req: &models.HTTP2Req{
+						Method:    "POST",
+						URL:       "/v2/orders/query",
+						Authority: "api.example",
+						Headers: map[string]string{
+							"authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+							"content-type":  "application/json",
+						},
+						Body: `{"customer_id":"1500001"}`,
+					},
+					HTTP2Resp: &models.HTTP2Resp{StatusCode: 200, Body: `{"rows":[]}`},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "default obfuscation gRPC authorization Bearer anchored Noise returns false",
+			mock: &models.Mock{
+				Kind:  models.GRPC_EXPORT,
+				Noise: []string{`^Bearer kp_redacted_lookalike_9f8e7d6c5b4a$`},
+				Spec: models.MockSpec{
+					GRPCReq: &models.GrpcReq{
+						Headers: models.GrpcHeaders{
+							PseudoHeaders: map[string]string{":path": "/orders.Service/List"},
+							OrdinaryHeaders: map[string]string{
+								"authorization": "Bearer kp_redacted_lookalike_9f8e7d6c5b4a",
+								"content-type":  "application/grpc",
+							},
+						},
+						Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"customer_id":"1500001"}`},
+					},
+					GRPCResp: &models.GrpcResp{Body: models.GrpcLengthPrefixedMessage{DecodedData: `{"rows":[]}`}},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "compared tenant header X-Tenant with masked Noise returns true",
+			mock: &models.Mock{
+				Kind:  models.HTTP,
+				Noise: []string{`^masked-tenant-01$`},
+				Spec: models.MockSpec{
+					HTTPReq: &models.HTTPReq{
+						Method: "GET",
+						URL:    "https://api.example/v1/items",
+						Header: map[string]string{"X-Tenant": "masked-tenant-01"},
+					},
+					HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"ok":true}`},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 payloadData masked in request returns true",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"SEND","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"email":"zqxk@wmbp.com"}`)) + `","metadataData":"` + base64.StdEncoding.EncodeToString([]byte(`topic=orders`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{Type: "json", Data: `{"type":"SEND_RECEIPT"}`}}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 metadataData masked in request returns true",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"SEND","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"id":1}`)) + `","metadataData":"` + base64.StdEncoding.EncodeToString([]byte(`owner=zqxk@wmbp.com`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{Type: "json", Data: `{"type":"SEND_RECEIPT"}`}}},
+					},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "Pulsar json frame with base64 payloadData masked in response only returns false",
+			mock: &models.Mock{
+				Kind:  models.Kind("Pulsar"),
+				Noise: []string{`^zqxk@wmbp\.com$`},
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						PIIMetadataKey:       "v1:abc",
+						PIIFieldsMetadataKey: "email: pulsar.email",
+						PIINoiseMetadataKey:  "1",
+					},
+					GenericRequests: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"FLOW","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"customer_id":"1500001"}`)) + `"}`,
+						}}},
+					},
+					GenericResponses: []models.Payload{
+						{Message: []models.OutputBinary{{
+							Type: "json",
+							Data: `{"type":"MESSAGE","payloadData":"` + base64.StdEncoding.EncodeToString([]byte(`{"email":"zqxk@wmbp.com"}`)) + `"}`,
+						}}},
+					},
+				},
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {

@@ -3983,9 +3983,12 @@ func tryGenericShapeBucketGapRead(
 					return true, nil
 				}
 			}
-		} else if !live.IsTDS && provedMiss && len(allMocks) > genericShapeBucketBigShapeThreshold &&
-			hasUUID && exactRefusable && !knownRecUUID {
-			if len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
+		} else if provedMiss && len(allMocks) > genericShapeBucketBigShapeThreshold {
+			canRefuse := hasUUID && exactRefusable && !knownRecUUID
+			if !canRefuse && live.IsTDS {
+				canRefuse = genericTDSListUUIDsCanFastRefuse(mockDb, liveRaw, baseOpts)
+			}
+			if canRefuse && len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)) == 0 {
 				return true, nil
 			}
 		}

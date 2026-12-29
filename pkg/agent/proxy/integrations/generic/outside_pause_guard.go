@@ -1078,6 +1078,44 @@ func isUUIDShapeToken(s string) bool {
 	return false
 }
 
+// confirmTDSOutsideListWrite confirms SQL Server outside list writes (e.g.
+// INSERT ... OUTPUT INSERTED.no with new/repeated UUIDs) like v3.13.23 in both
+// states with a notice, preferring unused present-pause candidates via atomic
+// storeClaim before falling back to any unused or exhausted recording.
+func confirmTDSOutsideListWrite(
+	ctx context.Context, logger *zap.Logger, root integrations.MockMemDb, cands []*models.Mock,
+	liveRaw []byte, liveShapeKey string, inOpenTest bool, refused map[any]struct{},
+	isUsed func(*models.Mock) bool, allowed func(*models.Mock) bool,
+) (*models.Mock, bool) {
+	curPause, sched, hasSched := integrations.CurrentPauseIndex(root)
+	storeClaim := genericShapeBucketStoreClaimOf(ctx)
+	for _, pass := range []int{0, 1, 2} {
+		for _, m := range cands {
+			if m == nil || (allowed != nil && !allowed(m)) || isRefusedMock(refused, m) || genericRespEchoesForeignRecordedUUID(m, liveRaw) {
+				continue
+			}
+			if pass == 0 && (isUsed(m) || (hasSched && sched != nil && func() bool { p, ok := integrations.RecordingPauseIndex(sched, m); return !ok || p != curPause }())) {
+				continue
+			}
+			if pass == 1 && isUsed(m) {
+				continue
+			}
+			if pass < 2 && storeClaim != nil && storeClaim.claim != nil && storeClaim.claimed != m {
+				if !storeClaim.claim(m) {
+					continue
+				}
+				storeClaim.claimed = m
+			}
+			if logger != nil {
+				logger.Warn("confirming SQL Server outside list write with new UUID to match baseline",
+					zap.String("shape", liveShapeKey), zap.String("mock", m.Name), zap.Bool("openTest", inOpenTest))
+			}
+			return m, pass == 2
+		}
+	}
+	return nil, false
+}
+
 func matchOutsideChangedWritePool(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -1235,6 +1273,14 @@ func matchOutsideChangedWritePool(
 						}
 						if echo != nil && echo.hasBoundLiveVal(scopeKey, hasScope, u) {
 							continue
+						}
+						if livePrep.isTDSPacket() && isTDSOutsideWritePacket(liveRaw) && !isLockShape {
+							allowOutside := func(m *models.Mock) bool {
+								return genericOutsideMockBelongsToNoTest(mockDb, m) || (inOpenTest && integrations.InBackground(mockDb, m.Name))
+							}
+							if chosen, exhausted := confirmTDSOutsideListWrite(ctx, logger, root, st.allSorted, liveRaw, liveShapeKey, inOpenTest, refused, isUsed, allowOutside); chosen != nil {
+								return chosen, exhausted, false, false, nil, scopeKey, hasScope
+							}
 						}
 						return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 					}
@@ -1908,6 +1954,15 @@ func matchOutsideChangedWritePool(
 			}
 		}
 		if allNewListID {
+			if livePrep.isTDSPacket() && isTDSOutsideWritePacket(liveRaw) && !isLockShape {
+				fitMocks := make([]*models.Mock, 0, len(fits))
+				for _, f := range fits {
+					fitMocks = append(fitMocks, f.m)
+				}
+				if chosen, exhausted := confirmTDSOutsideListWrite(ctx, logger, root, fitMocks, liveRaw, liveShapeKey, inOpenTest, refused, isUsed, nil); chosen != nil {
+					return chosen, exhausted, false, false, bindingsByMock[chosen], scopeKey, hasScope
+				}
+			}
 			return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 		}
 	}
@@ -2270,7 +2325,7 @@ func matchOutsideChangedWritePool(
 				if !inOpenTest && !reqBytesContainDateCandidate(liveRaw) && genericRespEchoesForeignRecordedUUID(chosen, liveRaw) {
 					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 				}
-				if genericLiveHasNonDateDynamicDiff(scCheck.res) &&
+				if !livePrep.isTDSPacket() && genericLiveHasNonDateDynamicDiff(scCheck.res) &&
 					genericLiveRawHasDroppedListDynamic(reqBuff, liveRaw, livePrep) &&
 					genericShapeHasDistinctDataAnswers(shapeCands) &&
 					genericWriteListHasNewNonDateID(chosen, liveRaw, baseOpts) {
@@ -2302,6 +2357,17 @@ func matchOutsideChangedWritePool(
 		sc, hasSC := scoredByMock[chosen]
 		return chosen, false, false, hasSC && (!dec.AnswersHasData || exactRepeatSwitchAllowed(sc)), bindingsByMock[chosen], scopeKey, hasScope
 	case integrations.OutsidePauseRefuse:
+		if !atAppStart && livePrep.isTDSPacket() && isTDSOutsideWritePacket(liveRaw) && !isLockShape &&
+			len(fits) > 0 && genericLiveRawHasDroppedListDynamic(reqBuff, liveRaw, livePrep) {
+			fitMocks := make([]*models.Mock, 0, len(fits))
+			for _, f := range fits {
+				fitMocks = append(fitMocks, f.m)
+			}
+			if chosen, exhausted := confirmTDSOutsideListWrite(ctx, logger, root, fitMocks, liveRaw, liveShapeKey, inOpenTest, refused, isUsed, fitAllowed); chosen != nil {
+				noteLimit(chosen)
+				return chosen, exhausted, false, false, bindingsByMock[chosen], scopeKey, hasScope
+			}
+		}
 		// If every fitting recording was previously used as a non-fitting
 		// fallback and we masked an unused non-fitting sibling (e.g. another
 		// tenant/user) to prevent cross-tenant leakage, repeat the caller's own
@@ -3620,8 +3686,8 @@ func matchOpenTestOutsideChangedReadWithRefuse(
 
 	useShared := !outsideRuleABypassFastPathForTest.Load()
 	if useShared && len(bgUnf) > 0 {
-		bkHandled, bkResp, bkChosen, bkShape, bkDefer := tryGenericBodyKeyOpenTDSRead(ctx, logger, mockDb, reqBuff, liveRaw, liveSlots, bgUnf, ownUnf, refused, baseOpts, presentOnly, curPause, sched, hasSched)
-		if bkDefer {
+		bkHandled, bkResp, bkChosen, bkShape, bkDefer, bkRefusedFast := tryGenericBodyKeyOpenTDSRead(ctx, logger, mockDb, reqBuff, liveRaw, liveSlots, bgUnf, ownUnf, refused, baseOpts, presentOnly, curPause, sched, hasSched)
+		if bkDefer || bkRefusedFast {
 			return nil, nil, "", false, false, false
 		}
 		if bkHandled {

@@ -1657,6 +1657,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							runOwnWriteDyn()
 							bgSnapRefuse := false
 							bgReadSnapRefuse := false
+							openReadBKRefusedFast := false
 							if matched == nil && (nonExactClosedWrite || len(nonExactOutsideBg) > 0 || fb < len(snap.bgUnf) || isGenericOutsideWriteRequest(mockDb, reqBuff)) {
 								if isGenericOutsideWriteRequest(mockDb, reqBuff) {
 									bgPool := snap.bgUnf
@@ -1795,12 +1796,16 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 												curP, schedP, hasP := integrations.CurrentPauseIndex(rootDB)
 												liveSlotsBK := extractOutsideReadFilterSlots(liveRaw)
 												if len(liveSlotsBK) > 0 {
-													bkH, bkResp, bkChosen, bkShape, bkDefer := tryGenericBodyKeyOpenTDSRead(ctx, logger, mockDb, reqBuff, liveRaw, liveSlotsBK, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, presentOnly, curP, schedP, hasP)
+													bkH, bkResp, bkChosen, bkShape, bkDefer, bkRefusedFast := tryGenericBodyKeyOpenTDSRead(ctx, logger, mockDb, reqBuff, liveRaw, liveSlotsBK, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, presentOnly, curP, schedP, hasP)
 													if bkH && bkChosen != nil {
 														finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, bkChosen, bkShape, false)
 														return true, bkResp, nil
 													}
-													if bkDefer {
+													if bkRefusedFast {
+														openReadRefused = true
+														bgReadSnapRefuse = true
+														openReadBKRefusedFast = true
+													} else if bkDefer {
 														openReadBKDeferred = true
 													}
 												}
@@ -2033,7 +2038,7 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								return true, responseMock, nil
 							}
 
-							if matched == nil && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && genericExactMatching(mockDb) && isReadReq() && isTDSReadPacketBuf(reqBuff) {
+							if matched == nil && !openReadBKRefusedFast && !outside && !integrations.OutsideTestView(mockDb) && !mockReplay && genericExactMatching(mockDb) && isReadReq() && isTDSReadPacketBuf(reqBuff) {
 								if respRead, chosenRead, shapeKeyRead, _, markSecondLookRead, okRead := matchOpenTestOutsideChangedRead(ctx, logger, mockDb, reqBuff, snap.bgUnf, snap.ownUnf, refused, dynBaseOpts, false); okRead {
 									finalizeOpenTestOutsideReadServe(ctx, logger, mockDb, reqBuff, chosenRead, shapeKeyRead, markSecondLookRead)
 									return true, respRead, nil

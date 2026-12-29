@@ -1097,6 +1097,9 @@ func compareGenericJSONScalarDiff(fieldName, rVal, lVal string, inList, listOnly
 		return false
 	}
 	if inList {
+		if isGenericRequestIDFieldName(fieldName) && (isTDSReadUUIDPair(k, rVal, lVal) || v == dynamicval.VerdictAppMinted) {
+			return false
+		}
 		return true
 	}
 	// Top-level field outside any list: allow top-level UUID/correlation
@@ -1242,7 +1245,10 @@ func collectGenericJSONListUUIDs(v any, inList bool, depth int, nodes *int, out 
 	*nodes++
 	switch x := v.(type) {
 	case map[string]any:
-		for _, elem := range x {
+		for k, elem := range x {
+			if isGenericRequestIDFieldName(k) {
+				continue
+			}
 			collectGenericJSONListUUIDs(elem, inList, depth+1, nodes, out)
 		}
 	case []any:
@@ -1292,9 +1298,13 @@ func isGenericRequestIDFieldName(fieldName string) bool {
 	if idx := strings.LastIndexByte(fieldName, '.'); idx >= 0 {
 		fieldName = fieldName[idx+1:]
 	}
+	if bIdx := strings.IndexByte(fieldName, '['); bIdx >= 0 {
+		fieldName = fieldName[:bIdx]
+	}
 	low := strings.ToLower(strings.TrimSpace(fieldName))
 	switch low {
 	case "request_id", "requestid", "req_id", "reqid",
+		"request_ids", "requestids", "req_ids", "reqids",
 		"correlation_id", "correlationid", "trace_id", "traceid",
 		"span_id", "spanid", "x-request-id", "x-correlation-id",
 		"nonce", "idempotency_key", "idempotencykey":
@@ -1373,7 +1383,7 @@ func compareGenericJSONContainerStrict(prefix string, recNode, liveNode any, inL
 		if (k == dynamicval.KindTimestamp || k == dynamicval.KindMeasured) && v != dynamicval.VerdictDifferent {
 			return false, true
 		}
-		if !inList && allowTopReqID && isGenericRequestIDFieldName(prefix) && (isTDSReadUUIDPair(k, rVal, lVal) || v == dynamicval.VerdictAppMinted) {
+		if allowTopReqID && isGenericRequestIDFieldName(prefix) && (isTDSReadUUIDPair(k, rVal, lVal) || v == dynamicval.VerdictAppMinted) {
 			return false, true
 		}
 		return true, true

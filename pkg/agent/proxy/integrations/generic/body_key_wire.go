@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"hash"
 	"hash/fnv"
 	"strings"
@@ -90,6 +91,7 @@ func isGenericBodyKeyDynamicField(k string) bool {
 	low := strings.ToLower(strings.TrimSpace(k))
 	switch low {
 	case "request_id", "requestid", "req_id", "reqid",
+		"request_ids", "requestids", "req_ids", "reqids",
 		"correlation_id", "correlationid", "trace_id", "traceid",
 		"span_id", "spanid", "x-request-id", "x-correlation-id",
 		"timestamp", "ts", "created_at", "updated_at", "sent_at",
@@ -258,7 +260,7 @@ func extractGenericBodyKeyParts(raw []byte) (genericBodyKeyParts, bool) {
 				_, _ = hc.Write([]byte{0})
 				trimmed := strings.TrimSpace(sl.val)
 				if len(trimmed) >= 2 && (trimmed[0] == '{' || trimmed[0] == '[') {
-					jRes := integrations.ComputeCanonicalJSONBodyKey([]byte(fieldKey), []byte(trimmed), genericBodyKeyJSONOpts)
+					jRes := integrations.ComputeCanonicalJSONBodyKey([]byte(fieldKey), normalizeGenericDynamicRequestIDListJSON([]byte(trimmed)), genericBodyKeyJSONOpts)
 					if jRes.OK {
 						_, _ = hp.Write([]byte{'J'})
 						_, _ = hp.Write(jRes.PrimaryKey[:])
@@ -306,7 +308,7 @@ func extractGenericBodyKeyParts(raw []byte) (genericBodyKeyParts, bool) {
 
 	if jStart, jEnd, okSpan := findGenericEmbeddedJSONSpan(trimmed); okSpan {
 		jBytes := trimmed[jStart : jEnd+1]
-		jRes := integrations.ComputeCanonicalJSONBodyKey(nil, jBytes, genericBodyKeyJSONOpts)
+		jRes := integrations.ComputeCanonicalJSONBodyKey(nil, normalizeGenericDynamicRequestIDListJSON(jBytes), genericBodyKeyJSONOpts)
 		if jRes.OK {
 			_, _ = hp.Write([]byte("GJ:"))
 			_, _ = hc.Write([]byte("GJ:"))
@@ -900,6 +902,85 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 	return loaded, true, false
 }
 
+// normalizeGenericDynamicRequestIDListJSON collapses array-wrapped per-call
+// request-tracking fields (e.g. "request_ids":["<uuid>"]) into a scalar
+// placeholder before ComputeCanonicalJSONBodyKey so BodyKeyIndex hashes the
+// same primary key across changing request_ids values. Zero-alloc fast path
+// when the payload does not mention any plural request-ID key.
+func normalizeGenericDynamicRequestIDListJSON(jBytes []byte) []byte {
+	if !bytes.Contains(jBytes, []byte("ids")) && !bytes.Contains(jBytes, []byte("Ids")) && !bytes.Contains(jBytes, []byte("IDS")) {
+		return jBytes
+	}
+	dec, ok := decodeJSONUseNumber(jBytes)
+	if !ok {
+		return jBytes
+	}
+	changed := false
+	nodes := 0
+	var walk func(any, int)
+	walk = func(node any, depth int) {
+		if depth > 32 || nodes >= maxGenericDynamicJSONNodes {
+			return
+		}
+		nodes++
+		switch x := node.(type) {
+		case map[string]any:
+			for k, v := range x {
+				if arr, okArr := v.([]any); okArr && isGenericRequestIDFieldName(k) {
+					allScalar := true
+					for _, el := range arr {
+						if _, okS := el.(string); !okS {
+							if _, okN := el.(json.Number); !okN {
+								allScalar = false
+								break
+							}
+						}
+					}
+					if allScalar {
+						x[k] = "__req_id__"
+						changed = true
+						continue
+					}
+				}
+				walk(v, depth+1)
+			}
+		case []any:
+			for _, el := range x {
+				walk(el, depth+1)
+			}
+		}
+	}
+	walk(dec, 0)
+	if !changed {
+		return jBytes
+	}
+	out, err := json.Marshal(dec)
+	if err != nil {
+		return jBytes
+	}
+	return out
+}
+
+func genericTDSListUUIDsCanFastRefuse(mockDb integrations.MockMemDb, liveRaw []byte, baseOpts dynamicval.Options) bool {
+	if baseOpts.IsInboundPair != nil && baseOpts.LookupInboundRecHashes == nil {
+		return false
+	}
+	listUUIDs := genericLiveJSONListUUIDs(liveRaw)
+	if len(listUUIDs) == 0 {
+		return false
+	}
+	echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	for _, u := range listUUIDs {
+		if baseOpts.LookupInboundRecHashes != nil && len(baseOpts.LookupInboundRecHashes(u)) > 0 {
+			return false
+		}
+		if echo != nil && echo.hasBoundLiveVal(scopeKey, hasScope, u) {
+			return false
+		}
+	}
+	return true
+}
+
 // tryGenericBodyKeyOpenTDSRead checks the shared BodyKeyIndex ahead of
 // ShapeBucket/full-pool walks for open-test SQL Server reads whose primary
 // business key matches bounded recordings (e.g. a recorded customer calling
@@ -907,8 +988,9 @@ func tryGenericBodyKeyPrimaryReadCandidates(
 // narrowed by used-name tracking). When presentOnly is true and primary hit
 // with a valid non-present-pause match (and no present-pause match),
 // deferToAllPauses is true so the caller skips the slow ShapeBucket wildcard
-// scan and proceeds cleanly to the all-pause lookup. Never issues a hard
-// refusal: misses always return handled=false to fall through normally.
+// scan and proceeds cleanly to the all-pause lookup. On >256 pools when
+// BodyKeyIndex proves a clean miss with zero marked recordings, refusedFast is
+// true so never-recorded customers refuse in O(1) without a second index build.
 func tryGenericBodyKeyOpenTDSRead(
 	ctx context.Context,
 	logger *zap.Logger,
@@ -924,13 +1006,23 @@ func tryGenericBodyKeyOpenTDSRead(
 	curPause int,
 	sched *models.WindowSchedule,
 	hasSched bool,
-) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string, deferToAllPauses bool) {
+) (handled bool, resp []models.Payload, chosen *models.Mock, shapeKey string, deferToAllPauses bool, refusedFast bool) {
 	openUsedFn := func(m *models.Mock) bool {
 		return m != nil && (wasBgMockServed(mockDb, m) || integrations.IsOutsidePoolUsed(mockDb, m.Name))
 	}
-	cands, hitPrimary, _ := tryGenericBodyKeyPrimaryReadCandidates(ctx, logger, mockDb, "open_tds_bk", bgUnf, reqBuff, nil, openUsedFn)
+	cands, hitPrimary, provedMiss := tryGenericBodyKeyPrimaryReadCandidates(ctx, logger, mockDb, "open_tds_bk", bgUnf, reqBuff, nil, openUsedFn)
 	if !hitPrimary || len(cands) == 0 {
-		return false, nil, nil, "", false
+		if provedMiss && len(bgUnf) > genericShapeBucketBigShapeThreshold {
+			if live, okLive := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(mockDb)); okLive {
+				hasUUID := genericLiveHasUUIDSlot(live.Slots)
+				knownRecUUID, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
+				canRefuse := (hasUUID && exactRefusable && !knownRecUUID) || genericTDSListUUIDsCanFastRefuse(mockDb, liveRaw, baseOpts)
+				if canRefuse && len(getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, bgUnf)) == 0 {
+					return false, nil, nil, "", false, true
+				}
+			}
+		}
+		return false, nil, nil, "", false, false
 	}
 	sentReq := newSentRequest(reqBuff)
 	var poolCache *outsideRuleAPoolMetaCache
@@ -966,14 +1058,14 @@ func tryGenericBodyKeyOpenTDSRead(
 	}
 	if winner == nil {
 		if presentOnly && len(otherEligible) > 0 {
-			return false, nil, nil, "", true
+			return false, nil, nil, "", true, false
 		}
-		return false, nil, nil, "", false
+		return false, nil, nil, "", false, false
 	}
 	if claimed && !genericMockInFuturePause(mockDb, winner) {
 		markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, winner)
 	}
 	outResp := make([]models.Payload, len(winner.Spec.GenericResponses))
 	copy(outResp, winner.Spec.GenericResponses)
-	return true, outResp, winner, genericOutsideWriteShape(reqBuff), false
+	return true, outResp, winner, genericOutsideWriteShape(reqBuff), false, false
 }

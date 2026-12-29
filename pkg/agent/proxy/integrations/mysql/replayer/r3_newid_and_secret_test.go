@@ -2,6 +2,7 @@ package replayer_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -2128,4 +2129,40 @@ func TestMySQL_R38_WriteUUIDRepeatWholeSetKnownAndIncomplete(t *testing.T) {
 			})
 		}
 	}
+
+	// Matrix 4: an aborted/errored whole-set scan must NEVER cause
+	// a refusal and must NEVER be cached as a refusal.
+	t.Run("aborted_whole_set_scan_never_refuses", func(t *testing.T) {
+		c1 := r11UUID(9570001)
+		c2 := r11UUID(9570002)
+		cNowhere := r11UUID(9579999)
+		p1 := []*models.Mock{
+			mkAudit(true, "p1-ab-1", c1, "2026-12-28T12:00:20Z", t0.Add(20*time.Second), 1),
+			mkAudit(true, "p1-ab-2", c1, "2026-12-28T12:00:21Z", t0.Add(21*time.Second), 2),
+			mkAudit(true, "p1-ab-3", c2, "2026-12-28T12:00:22Z", t0.Add(22*time.Second), 3),
+		}
+		p1Names := []string{"p1-ab-1", "p1-ab-2", "p1-ab-3"}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		// Simulate an aborted/errored whole-set scan on the indexed recording source.
+		mm.SetRecordingSource(func(kind models.Kind, keys []string, fn func(name string, load func() (*models.Mock, error)) bool) error {
+			return errors.New("simulated whole-set read abort")
+		})
+		mm.SetMocksWithWindow(nil, p1, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", p1Names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkLive(true, false, cNowhere, "2026-12-29T12:00:00Z")
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("aborted whole-set scan must NOT refuse via WRB, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+		}
+	})
 }

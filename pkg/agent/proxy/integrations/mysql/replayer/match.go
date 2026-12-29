@@ -1023,6 +1023,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 			if ccResp, hit := tryMySQLColdCacheRead(ctx, logger, req, held, decodeCtx, noiseEngine, userBodyNoise, restaged); hit {
 				return ccResp, true, nil, nil
 			}
+			if brResp, hit := tryMySQLWholeSetExactBareReceiptWrite(ctx, logger, req, held, decodeCtx, outside, restaged); hit {
+				return brResp, true, nil, nil
+			}
 			if !outside && (!outsidePauseRefused || shapeIndexNeverRecorded) && (restaged == nil || !restaged()) && mysqlCommandIsWrite(req, decodeCtx) {
 				if own == nil {
 					own = ownCommands.Of(held, commandType(req.PacketBundle))
@@ -8744,6 +8747,22 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	} else if !reclaimed && exactReadRepeat && isReadCmd && matchedMock != nil &&
 		mysqlOutsideMockRepeatableReadKnown(mockDb, req, decodeCtx, matchedMock, false) {
 		if !isMockReplay && matchedMock.Name != "" {
+			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
+		}
+	} else if !reclaimed && outside && mysqlExactMatching(mockDb) && !isMockReplay && opts.probed == nil &&
+		matchedMock != nil && !outsideWriteClaimed &&
+		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) &&
+		mysqlCommandIsWrite(req, decodeCtx) &&
+		hasCurPause && curPauseSched != nil &&
+		mysqlRespIsBareOKReceipt(matchedResp) &&
+		func() bool {
+			rp, okRP := integrations.RecordingPauseIndex(curPauseSched, matchedMock)
+			return okRP && rp != curPauseIdx
+		}() {
+		// A byte-equal write with a bare receipt recorded in another pause is
+		// confirmed without consuming that pause's recording so the owning
+		// pause still receives its own recording intact.
+		if matchedMock.Name != "" {
 			_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", matchedMock.Name)
 		}
 	} else if !reclaimed {

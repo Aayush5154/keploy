@@ -807,7 +807,7 @@ func outsideRuleASecondLookWithMeta(
 		if matched == nil && isRootSnap && cachedPoolMeta != nil &&
 			len(unfiltered) >= 64 && len(unfiltered) == len(snap.unfiltered) &&
 			&unfiltered[0] == &snap.unfiltered[0] &&
-			len(snap.unfilteredByKey) > 0 && len(snap.unkeyedUnfiltered) == 0 &&
+			len(snap.unfilteredByKey) > 0 && len(snap.unkeyedUnfiltered) == 0 && len(snap.maskedUnfiltered) == 0 &&
 			len(snap.getRootConfigFilteredOutside(mockDb)) == 0 {
 			if bucket := snap.unfilteredByKey[sentKey(reqBuff)]; len(bucket) > 0 {
 				matchBucketExact := func(m *models.Mock) bool {

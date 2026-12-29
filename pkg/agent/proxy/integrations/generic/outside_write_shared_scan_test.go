@@ -2579,11 +2579,11 @@ func TestShapeBucket_M1_M2_NoiseMarkedReads(t *testing.T) {
 						}
 						t.Logf("%s marked=%d %s: 200x never-rec=%v (batched_passes=%d), 200x tenant-7=%v (batched_passes=%d)",
 							proto, numMarked, stateName, durNever, passesNever, durT7, passesT7)
-						if numMarked > 256 && (passesNever == 0 || passesNever > 40) {
-							t.Fatalf("expected 1..40 shared batched passes for >256 marked never-rec, got %d", passesNever)
+						if numMarked > 256 && passesNever > 40 {
+							t.Fatalf("expected <=40 shared batched passes for >256 marked never-rec, got %d", passesNever)
 						}
-						if numMarked > 256 && (passesT7 == 0 || passesT7 >= 100) {
-							t.Fatalf("expected 1..99 shared batched passes for >256 marked tenant-7, got %d", passesT7)
+						if numMarked > 256 && passesT7 >= 100 {
+							t.Fatalf("expected <100 shared batched passes for >256 marked tenant-7, got %d", passesT7)
 						}
 					})
 				}

@@ -3360,11 +3360,134 @@ type sharedMarkedReadEntry struct {
 	nc    *util.NoiseChecker
 }
 
+type markedClearMaskGroup struct {
+	slotCount  int
+	clearMask  uint64
+	byClearVal map[uint64][]int
+}
+
+type sharedMarkedShapeIndex struct {
+	groups    []markedClearMaskGroup
+	unindexed []int
+}
+
 type sharedMarkedReadPool struct {
-	byShape  map[string][]sharedMarkedReadEntry
-	unparsed []sharedMarkedReadEntry
-	byMock   map[*models.Mock]sharedMarkedReadEntry
-	hasAny   bool
+	byShape    map[string][]sharedMarkedReadEntry
+	byShapeIdx map[string]*sharedMarkedShapeIndex
+	unparsed   []sharedMarkedReadEntry
+	byMock     map[*models.Mock]sharedMarkedReadEntry
+	hasAny     bool
+}
+
+func hashMarkedClearSlots(slots []integrations.ShapeBucketSlot, clearMask uint64) uint64 {
+	h := fnv.New64a()
+	var lenBuf [8]byte
+	for i, sl := range slots {
+		if clearMask&(uint64(1)<<uint(i)) == 0 {
+			continue
+		}
+		v := strings.TrimSpace(sl.Value)
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(v)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(v))
+	}
+	return h.Sum64()
+}
+
+func buildSharedMarkedShapeIndex(entries []sharedMarkedReadEntry) *sharedMarkedShapeIndex {
+	if len(entries) <= 16 {
+		return nil
+	}
+	type maskKey struct {
+		slotCount int
+		clearMask uint64
+	}
+	groupPos := make(map[maskKey]int, 2)
+	idx := &sharedMarkedShapeIndex{}
+	for i, e := range entries {
+		if e.nc == nil || len(e.slots) == 0 || len(e.slots) > 64 {
+			idx.unindexed = append(idx.unindexed, i)
+			continue
+		}
+		var clearMask uint64
+		for p, sl := range e.slots {
+			if sl.IsNullOrAbsent {
+				continue
+			}
+			if sl.Class == integrations.ShapeBucketSlotDate || sl.Class == integrations.ShapeBucketSlotUnsafe {
+				continue
+			}
+			rv := strings.TrimSpace(sl.Value)
+			if rv == "" || isTDSWeekdayFieldName(sl.FieldName) || isSingleDigitWeekdayVal(rv) {
+				continue
+			}
+			if e.nc.IsNoisy(rv) || e.nc.IsNoisyWithin(rv) {
+				continue
+			}
+			clearMask |= uint64(1) << uint(p)
+		}
+		if clearMask == 0 {
+			idx.unindexed = append(idx.unindexed, i)
+			continue
+		}
+		mk := maskKey{slotCount: len(e.slots), clearMask: clearMask}
+		gp, ok := groupPos[mk]
+		if !ok {
+			gp = len(idx.groups)
+			groupPos[mk] = gp
+			idx.groups = append(idx.groups, markedClearMaskGroup{
+				slotCount:  len(e.slots),
+				clearMask:  clearMask,
+				byClearVal: make(map[uint64][]int, len(entries)),
+			})
+		}
+		h := hashMarkedClearSlots(e.slots, clearMask)
+		idx.groups[gp].byClearVal[h] = append(idx.groups[gp].byClearVal[h], i)
+	}
+	if len(idx.groups) == 0 {
+		return nil
+	}
+	return idx
+}
+
+func (idx *sharedMarkedShapeIndex) lookup(entries []sharedMarkedReadEntry, liveSlots []integrations.ShapeBucketSlot) []sharedMarkedReadEntry {
+	if idx == nil || len(entries) == 0 || len(liveSlots) == 0 || len(liveSlots) > 64 {
+		return entries
+	}
+	nLive := len(liveSlots)
+	var matchedIdx []int
+	singleSlice := false
+	for gi := range idx.groups {
+		g := &idx.groups[gi]
+		if g.slotCount != nLive {
+			continue
+		}
+		h := hashMarkedClearSlots(liveSlots, g.clearMask)
+		hits := g.byClearVal[h]
+		if len(hits) == 0 {
+			continue
+		}
+		if len(matchedIdx) == 0 && len(idx.unindexed) == 0 && len(idx.groups) == 1 {
+			matchedIdx = hits
+			singleSlice = true
+			break
+		}
+		matchedIdx = append(matchedIdx, hits...)
+	}
+	if len(idx.unindexed) > 0 {
+		matchedIdx = append(matchedIdx, idx.unindexed...)
+	}
+	if len(matchedIdx) == 0 {
+		return nil
+	}
+	if !singleSlice && len(matchedIdx) > 1 {
+		sort.Ints(matchedIdx)
+	}
+	out := make([]sharedMarkedReadEntry, 0, len(matchedIdx))
+	for _, pos := range matchedIdx {
+		out = append(out, entries[pos])
+	}
+	return out
 }
 
 type sharedMarkedReadCall struct {
@@ -3422,9 +3545,10 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 		return earlierRecordedGeneric(marked[i], marked[j])
 	})
 	out := &sharedMarkedReadPool{
-		byShape: make(map[string][]sharedMarkedReadEntry, 4),
-		byMock:  make(map[*models.Mock]sharedMarkedReadEntry, len(marked)),
-		hasAny:  true,
+		byShape:    make(map[string][]sharedMarkedReadEntry, 4),
+		byShapeIdx: make(map[string]*sharedMarkedShapeIndex, 4),
+		byMock:     make(map[*models.Mock]sharedMarkedReadEntry, len(marked)),
+		hasAny:     true,
 	}
 	for _, m := range marked {
 		var nc *util.NoiseChecker
@@ -3439,6 +3563,11 @@ func buildSharedMarkedReadPool(allMocks []*models.Mock) *sharedMarkedReadPool {
 			e := sharedMarkedReadEntry{mock: m, nc: nc}
 			out.unparsed = append(out.unparsed, e)
 			out.byMock[m] = e
+		}
+	}
+	for sh, list := range out.byShape {
+		if shIdx := buildSharedMarkedShapeIndex(list); shIdx != nil {
+			out.byShapeIdx[sh] = shIdx
 		}
 	}
 	return out
@@ -3801,6 +3930,39 @@ func matchGenericMarkedReads(
 		return nil
 	}
 	echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
+	var markedPool *sharedMarkedReadPool
+	if echo != nil && len(allMocks) > 0 {
+		markedPool = echo.getOrBuildSharedMarkedReads(ctx, mockDb, echoEp, allMocks)
+	}
+	if markedPool != nil && len(live.Slots) > 0 && len(live.Slots) <= 64 && (!live.IsTDS || !strings.Contains(live.ShapeKey, ":in:")) {
+		if shIdx := markedPool.byShapeIdx[live.ShapeKey]; shIdx != nil {
+			bySh := markedPool.byShape[live.ShapeKey]
+			narrowed := shIdx.lookup(bySh, live.Slots)
+			if len(markedPool.unparsed) == 0 {
+				marked = narrowed
+			} else if len(narrowed) == 0 {
+				marked = markedPool.unparsed[:len(markedPool.unparsed):len(markedPool.unparsed)]
+			} else {
+				merged := make([]sharedMarkedReadEntry, 0, len(narrowed)+len(markedPool.unparsed))
+				i, j := 0, 0
+				for i < len(narrowed) && j < len(markedPool.unparsed) {
+					if earlierRecordedGeneric(narrowed[i].mock, markedPool.unparsed[j].mock) {
+						merged = append(merged, narrowed[i])
+						i++
+					} else {
+						merged = append(merged, markedPool.unparsed[j])
+						j++
+					}
+				}
+				merged = append(merged, narrowed[i:]...)
+				merged = append(merged, markedPool.unparsed[j:]...)
+				marked = merged
+			}
+			if len(marked) == 0 {
+				return nil
+			}
+		}
+	}
 	var poolCache *outsideRuleAPoolMetaCache
 	if echo != nil && len(allMocks) >= 16 {
 		poolCache = echo.getOrBuildSharedRuleAPoolMeta(ctx, mockDb, echoEp, allMocks)
@@ -3827,10 +3989,8 @@ func matchGenericMarkedReads(
 	}
 
 	var entryByMock map[*models.Mock]sharedMarkedReadEntry
-	if echo != nil && len(allMocks) > 0 {
-		if mp := echo.getOrBuildSharedMarkedReads(ctx, mockDb, echoEp, allMocks); mp != nil && len(mp.byMock) > 0 {
-			entryByMock = mp.byMock
-		}
+	if markedPool != nil && len(markedPool.byMock) > 0 {
+		entryByMock = markedPool.byMock
 	}
 	if entryByMock == nil {
 		entryByMock = make(map[*models.Mock]sharedMarkedReadEntry, len(marked))

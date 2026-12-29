@@ -597,7 +597,12 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 								}
 								matchedCur := false
 								if genericMockHasRequestMask(m) && len(m.Noise) > 0 {
-									nc := util.NewNoiseChecker(m.Noise)
+									var nc *util.NoiseChecker
+									if echoSt, _, _, _ := getGenericDynamicEcho(mockDb); echoSt != nil {
+										nc = echoSt.getNoiseChecker(m.Noise)
+									} else {
+										nc = util.NewNoiseChecker(m.Noise)
+									}
 									matchedCur = sentReq.isRecorded(m.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(m.Spec.GenericRequests, nc)
 									if matchedCur {
 										if !dynBaseOptsReady {
@@ -724,6 +729,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
 						matched = pickPauseBucket(snap.unkeyedFiltered, 1, false)
 					}
+					if matched == nil && len(snap.maskedFiltered) > 0 && (len(snap.maskedFiltered) <= 64 || !isReadReq()) {
+						matched = pickPauseBucket(snap.maskedFiltered, 1, false)
+					}
 				}
 				if matched != nil {
 					if err := ctx.Err(); err != nil {
@@ -810,6 +818,9 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 						}
 					}
 				}
+				deferMaskedToGapRead := !outsideClockDate && isReadReq() && (mockReplayOutside || !snap.allMocksOwnedByTest(mockDb)) &&
+					!genericShapeBucketRAMTooSmall(mockDb, len(snap.unfiltered)+len(snap.filtered)) &&
+					(len(snap.maskedUnfiltered) > 64 || len(snap.maskedFiltered) > 64)
 				if matched == nil {
 					matched = pickPauseBucket(snap.unfilteredByKey[reqKey], 0, false)
 					if matched == nil && len(snap.filteredByKey[reqKey]) > 0 {
@@ -820,6 +831,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					}
 					if matched == nil && len(snap.unkeyedFiltered) > 0 {
 						matched = pickPauseBucket(snap.unkeyedFiltered, 2, false)
+					}
+					if !deferMaskedToGapRead {
+						if matched == nil && len(snap.maskedUnfiltered) > 0 {
+							matched = pickPauseBucket(snap.maskedUnfiltered, 0, false)
+						}
+						if matched == nil && len(snap.maskedFiltered) > 0 {
+							matched = pickPauseBucket(snap.maskedFiltered, 2, false)
+						}
 					}
 				}
 				if matched == nil && !outsideClockDate && isReadReq() && (mockReplayOutside || !snap.allMocksOwnedByTest(mockDb)) && !genericShapeBucketRAMTooSmall(mockDb, len(snap.unfiltered)+len(snap.filtered)) {
@@ -844,6 +863,14 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 							noteGenericOutsideServe(logger, mockDb, gapChosen.Name)
 						}
 						return true, responseMock, nil
+					}
+					if deferMaskedToGapRead {
+						if len(snap.maskedUnfiltered) > 0 {
+							matched = pickPauseBucket(snap.maskedUnfiltered, 0, false)
+						}
+						if matched == nil && len(snap.maskedFiltered) > 0 {
+							matched = pickPauseBucket(snap.maskedFiltered, 2, false)
+						}
 					}
 				}
 				matchedUsed := matched != nil && (cache.isUsed(matched.Name) || integrations.IsRecordingUsed(mockDb, matched))

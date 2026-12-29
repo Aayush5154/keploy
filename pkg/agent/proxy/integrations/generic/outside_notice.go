@@ -47,6 +47,8 @@ type genericOutsideSnapshot struct {
 	unfilteredByKey   map[uint64][]*models.Mock
 	unkeyedFiltered   []*models.Mock
 	unkeyedUnfiltered []*models.Mock
+	maskedFiltered    []*models.Mock
+	maskedUnfiltered  []*models.Mock
 
 	prefixOnce          sync.Once
 	prefixSpecs         []recordedSpec
@@ -576,22 +578,32 @@ func buildGenericOutsideSnapshot(pool, ahead []*models.Mock, sortBuckets bool, i
 			hasNoise := genericMockHasRequestMask(m)
 			if m.TestModeInfo.IsFiltered {
 				snap.filtered = append(snap.filtered, m)
-				if !hasNoise {
-					if k, ok := recordedKey(m); ok {
-						snap.filteredByKey[k] = append(snap.filteredByKey[k], m)
-						continue
+				if k, ok := recordedKey(m); ok {
+					snap.filteredByKey[k] = append(snap.filteredByKey[k], m)
+					if hasNoise {
+						snap.maskedFiltered = append(snap.maskedFiltered, m)
 					}
+					continue
 				}
-				snap.unkeyedFiltered = append(snap.unkeyedFiltered, m)
+				if hasNoise {
+					snap.maskedFiltered = append(snap.maskedFiltered, m)
+				} else {
+					snap.unkeyedFiltered = append(snap.unkeyedFiltered, m)
+				}
 			} else {
 				snap.unfiltered = append(snap.unfiltered, m)
-				if !hasNoise {
-					if k, ok := recordedKey(m); ok {
-						snap.unfilteredByKey[k] = append(snap.unfilteredByKey[k], m)
-						continue
+				if k, ok := recordedKey(m); ok {
+					snap.unfilteredByKey[k] = append(snap.unfilteredByKey[k], m)
+					if hasNoise {
+						snap.maskedUnfiltered = append(snap.maskedUnfiltered, m)
 					}
+					continue
 				}
-				snap.unkeyedUnfiltered = append(snap.unkeyedUnfiltered, m)
+				if hasNoise {
+					snap.maskedUnfiltered = append(snap.maskedUnfiltered, m)
+				} else {
+					snap.unkeyedUnfiltered = append(snap.unkeyedUnfiltered, m)
+				}
 			}
 		}
 		if sortBuckets {
@@ -605,6 +617,8 @@ func buildGenericOutsideSnapshot(pool, ahead []*models.Mock, sortBuckets bool, i
 			snap.unfiltered = sortOutsideBucket(snap.unfiltered, isUsed)
 			snap.unkeyedFiltered = sortOutsideBucket(snap.unkeyedFiltered, isUsed)
 			snap.unkeyedUnfiltered = sortOutsideBucket(snap.unkeyedUnfiltered, isUsed)
+			snap.maskedFiltered = sortOutsideBucket(snap.maskedFiltered, isUsed)
+			snap.maskedUnfiltered = sortOutsideBucket(snap.maskedUnfiltered, isUsed)
 		}
 	}
 	return snap

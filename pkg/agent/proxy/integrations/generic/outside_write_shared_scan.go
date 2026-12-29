@@ -931,6 +931,16 @@ func runOutsideWriteBatchedFallback(
 	}
 	sentReq := newSentRequest(reqBuff)
 	liveHasDate := reqBytesContainDateCandidate(liveRaw)
+	liveWriteUUIDs := collectGenericRawUUIDs(liveRaw)
+	liveMayHaveExactNonDate := true
+	if len(liveWriteUUIDs) > 0 && baseOpts.IsKnownRecordedValue != nil {
+		for _, u := range liveWriteUUIDs {
+			if !baseOpts.IsKnownRecordedValue(u) {
+				liveMayHaveExactNonDate = false
+				break
+			}
+		}
+	}
 
 	// Waiter-local state (evaluated synchronously inside the wave leader or
 	// directly in runDirect, never mutated concurrently).
@@ -950,6 +960,15 @@ func runOutsideWriteBatchedFallback(
 		}
 		if wFirstShapeMock == nil {
 			wFirstShapeMock = m
+		}
+		// When we already have 2 dynamic fallback fits and are only still
+		// scanning to find this recorded write's own exact-ID recording, skip
+		// candidates whose raw bytes do not contain all live UUIDs (nanoseconds
+		// per mock instead of full JSON/TDS matching).
+		if liveMayHaveExactNonDate && len(liveWriteUUIDs) > 0 && len(out.fits) >= 2 && len(m.Noise) == 0 {
+			if rawCheck, okRC := mockRecordedRawBounded(m); okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
+				return false
+			}
 		}
 		var candNoise *util.NoiseChecker
 		if len(m.Noise) > 0 {
@@ -1041,6 +1060,32 @@ func runOutsideWriteBatchedFallback(
 			wSatisfied = true
 			return true
 		}
+		exactNonDate := !candIsBareReceipt && !genericLiveHasNonDateDynamicDiff(res)
+		if exactNonDate {
+			if len(res.bindings) > 0 {
+				if out.bindingsByMock == nil {
+					out.bindingsByMock = make(map[*models.Mock][]genericDynamicBinding, 4)
+				}
+				out.bindingsByMock[m] = res.bindings
+			}
+			replaced := false
+			if len(out.fits) >= maxBatchedFitsPerWaiter {
+				for idx := range out.fits {
+					if !out.fits[idx].byNoise && genericLiveHasNonDateDynamicDiff(out.fits[idx].res) {
+						out.fits[idx] = outsideWriteScoredCand{m: m, res: res}
+						replaced = true
+						break
+					}
+				}
+			}
+			if !replaced {
+				out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
+			}
+			if !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
+				wSatisfied = true
+			}
+			return true
+		}
 		if len(out.fits) < maxBatchedFitsPerWaiter {
 			if len(res.bindings) > 0 {
 				if out.bindingsByMock == nil {
@@ -1049,10 +1094,13 @@ func runOutsideWriteBatchedFallback(
 				out.bindingsByMock[m] = res.bindings
 			}
 			out.fits = append(out.fits, outsideWriteScoredCand{m: m, res: res})
-			// Only stop collecting fits early when this fit will not be pruned
-			// by the unnamed-plain-number guard and already has optimal date
-			// alignment, so a better later fit is never hidden behind 8 weak ones.
-			if len(out.fits) >= maxBatchedFitsPerWaiter && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
+			// For data-bearing writes whose UUIDs exist in the recorded set,
+			// never stop early at maxBatchedFitsPerWaiter on differing-UUID
+			// fits so the write's own exact recording (0 non-date diffs) is
+			// found even when it sits later in the cohort. When the live UUID
+			// is brand-new (!liveMayHaveExactNonDate), stop at once so 200
+			// concurrent new-UUID writes never walk the full cohort.
+			if (candIsBareReceipt || !liveMayHaveExactNonDate) && len(out.fits) >= maxBatchedFitsPerWaiter && !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) {
 				wSatisfied = true
 			}
 			return true
@@ -1207,4 +1255,75 @@ func runOutsideWriteBatchedFallback(
 		out.allShape = []*models.Mock{wFirstShapeMock}
 	}
 	return out
+}
+
+func collectGenericRawUUIDs(raw []byte) []string {
+	if len(raw) < 36 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	add := func(u string) {
+		low := strings.ToLower(u)
+		if _, ok := seen[low]; ok {
+			return
+		}
+		seen[low] = struct{}{}
+		out = append(out, low)
+	}
+	// ASCII scan
+	for i := 0; i+36 <= len(raw); i++ {
+		if raw[i+8] == '-' && raw[i+13] == '-' && raw[i+18] == '-' && raw[i+23] == '-' {
+			cand := string(raw[i : i+36])
+			if isCanonicalUUID36(cand) {
+				add(cand)
+				i += 35
+			}
+		}
+	}
+	// UTF-16LE scan (MS-TDS parameters)
+	if len(raw) >= 72 {
+		var buf [36]byte
+		for i := 0; i+72 <= len(raw); i++ {
+			if raw[i+16] != '-' || raw[i+17] != 0 || raw[i+26] != '-' || raw[i+27] != 0 ||
+				raw[i+36] != '-' || raw[i+37] != 0 || raw[i+46] != '-' || raw[i+47] != 0 {
+				continue
+			}
+			ok := true
+			for k := 0; k < 36; k++ {
+				if raw[i+2*k+1] != 0 {
+					ok = false
+					break
+				}
+				buf[k] = raw[i+2*k]
+			}
+			if ok {
+				cand := string(buf[:])
+				if isCanonicalUUID36(cand) {
+					add(cand)
+					i += 71
+				}
+			}
+		}
+	}
+	return out
+}
+
+func genericRawContainsAllUUIDs(raw []byte, uuidsLower []string) bool {
+	if len(uuidsLower) == 0 {
+		return true
+	}
+	if len(raw) < 36 {
+		return false
+	}
+	lowerRaw := bytes.ToLower(raw)
+	for _, u := range uuidsLower {
+		if len(u) != 36 {
+			continue
+		}
+		if !bytes.Contains(lowerRaw, []byte(u)) && !utf16ContainsCI(raw, u) {
+			return false
+		}
+	}
+	return true
 }

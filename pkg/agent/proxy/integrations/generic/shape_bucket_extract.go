@@ -382,8 +382,16 @@ func extractTDSShapeBucket(
 		return "", false, nil, false
 	}
 
+	var (
+		expandedRaw   []rawGenericSlot
+		expandedAny   bool
+		jsonParamSigs []string
+	)
 	for i := range rawSlots {
 		if rawSlots[i].isNull {
+			if expandedAny {
+				expandedRaw = append(expandedRaw, rawSlots[i])
+			}
 			continue
 		}
 		tv := strings.TrimSpace(rawSlots[i].val)
@@ -394,6 +402,9 @@ func extractTDSShapeBucket(
 		// For writes, keep the SQL shape and sibling scalar/UUID/date slots in
 		// ShapeBucketIndex and mark the JSON param UNSAFE so the full matcher
 		// judges it (including reordered JSON lists) in O(1) via ClaimNext.
+		// For reads (e.g. OPENJSON(@p1, '$.filters')), flatten the embedded
+		// JSON leaves into indexed slots with their structural signature so
+		// recorded list searches hit O(1) and never-recorded IDs refuse.
 		if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
 			if isWrite {
 				if sig, droppedDyn, okSig := canonicalStaticJSONBlobSig(tv); okSig {
@@ -401,13 +412,46 @@ func extractTDSShapeBucket(
 					if droppedDyn {
 						rawSlots[i].fieldName += "[dyn]"
 					}
+					if expandedAny {
+						expandedRaw = append(expandedRaw, rawSlots[i])
+					}
 					continue
 				}
+				rawSlots[i].fieldName += "[dyn]"
 				rawSlots[i].forceUnsafe = true
+				if expandedAny {
+					expandedRaw = append(expandedRaw, rawSlots[i])
+				}
 				continue
 			}
-			return "", false, nil, false
+			decoded, okDec := decodeJSONUseNumber([]byte(tv))
+			if !okDec {
+				return "", false, nil, false
+			}
+			var jsig strings.Builder
+			var leaves []rawGenericSlot
+			if !appendGenericJSONStructuralSig(&jsig, decoded, 0) ||
+				!appendGenericEmbeddedJSONScalarSlots(rawSlots[i].fieldName, decoded, 0, &leaves) ||
+				len(leaves) == 0 {
+				return "", false, nil, false
+			}
+			if !expandedAny {
+				expandedRaw = make([]rawGenericSlot, 0, len(rawSlots)+len(leaves))
+				expandedRaw = append(expandedRaw, rawSlots[:i]...)
+				expandedAny = true
+			}
+			expandedRaw = append(expandedRaw, leaves...)
+			jsonParamSigs = append(jsonParamSigs, rawSlots[i].fieldName+"="+jsig.String())
+			continue
 		}
+		if expandedAny {
+			expandedRaw = append(expandedRaw, rawSlots[i])
+		}
+	}
+	if expandedAny {
+		rawSlots = expandedRaw
+		shapeParts.WriteString(":json:")
+		shapeParts.WriteString(strings.Join(jsonParamSigs, ";"))
 	}
 
 	slots = classifyRawGenericSlots(rawSlots, true, isWrite, isRecording && !answerHasData)
@@ -738,6 +782,7 @@ func extractGenericTextShapeBucket(
 		valStart = 2
 	}
 
+	isWrite = !isGenericReadRequest(reqBuff)
 	rawSlots := make([]rawGenericSlot, 0, len(fields)-valStart)
 	var keySig strings.Builder
 	for i := valStart; i < len(fields); i++ {
@@ -749,6 +794,35 @@ func extractGenericTextShapeBucket(
 			})
 			keySig.WriteByte(',')
 			keySig.WriteString(k)
+		} else if len(tok) >= 2 && (tok[0] == '{' || tok[0] == '[') {
+			slotPrefix := "arg" + strconv.Itoa(i-valStart)
+			if decoded, okDec := decodeJSONUseNumber([]byte(tok)); okDec {
+				var jsig strings.Builder
+				if appendGenericJSONStructuralSig(&jsig, decoded, 0) {
+					keySig.WriteString(",json:")
+					keySig.WriteString(jsig.String())
+					if !isWrite {
+						var leaves []rawGenericSlot
+						if appendGenericEmbeddedJSONScalarSlots(slotPrefix, decoded, 0, &leaves) && len(leaves) > 0 {
+							rawSlots = append(rawSlots, leaves...)
+							continue
+						}
+					}
+					rawSlots = append(rawSlots, rawGenericSlot{
+						fieldName: slotPrefix,
+						val:       tok,
+					})
+					continue
+				}
+			}
+			// Even an un-flattenable JSON-like token must never share the bare
+			// scalar shape ",#" with a plain ID request (INBOX 23:46 #2).
+			keySig.WriteString(",{")
+			rawSlots = append(rawSlots, rawGenericSlot{
+				fieldName:   slotPrefix,
+				val:         tok,
+				forceUnsafe: true,
+			})
 		} else {
 			rawSlots = append(rawSlots, rawGenericSlot{
 				fieldName: "arg" + strconv.Itoa(i-valStart),
@@ -758,7 +832,6 @@ func extractGenericTextShapeBucket(
 		}
 	}
 
-	isWrite = !isGenericReadRequest(reqBuff)
 	slots = classifyRawGenericSlots(rawSlots, false, isWrite, false)
 
 	var sb strings.Builder
@@ -772,6 +845,302 @@ func extractGenericTextShapeBucket(
 	sb.WriteString(strconv.Itoa(len(slots)))
 	sb.WriteString(keySig.String())
 	return sb.String(), isWrite, slots, true
+}
+
+func appendGenericJSONStructuralSig(b *strings.Builder, v any, depth int) bool {
+	if depth > genericShapeBucketMaxDepth || b.Len() > 512 {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if len(x) > 32 {
+			return false
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		b.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(k)
+			b.WriteByte(':')
+			if !appendGenericJSONStructuralSig(b, x[k], depth+1) {
+				return false
+			}
+		}
+		b.WriteByte('}')
+		return true
+	case []any:
+		if len(x) > 16 {
+			return false
+		}
+		b.WriteByte('[')
+		for i, elem := range x {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			if !appendGenericJSONStructuralSig(b, elem, depth+1) {
+				return false
+			}
+		}
+		b.WriteByte(']')
+		return true
+	case string, json.Number, bool, nil:
+		b.WriteByte('s')
+		return true
+	default:
+		return false
+	}
+}
+
+func appendGenericEmbeddedJSONScalarSlots(prefix string, v any, depth int, out *[]rawGenericSlot) bool {
+	if depth > genericShapeBucketMaxDepth || len(*out) >= 64 {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if len(x) > 32 {
+			return false
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			sub := k
+			if prefix != "" {
+				sub = prefix + "." + k
+			}
+			if !appendGenericEmbeddedJSONScalarSlots(sub, x[k], depth+1, out) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		if len(x) > 16 {
+			return false
+		}
+		for i, elem := range x {
+			sub := prefix + "[" + strconv.Itoa(i) + "]"
+			if !appendGenericEmbeddedJSONScalarSlots(sub, elem, depth+1, out) {
+				return false
+			}
+		}
+		return true
+	case string:
+		*out = append(*out, rawGenericSlot{fieldName: prefix, val: x})
+		return true
+	case json.Number:
+		*out = append(*out, rawGenericSlot{fieldName: prefix, val: x.String()})
+		return true
+	case bool:
+		*out = append(*out, rawGenericSlot{fieldName: prefix, val: strconv.FormatBool(x)})
+		return true
+	case nil:
+		*out = append(*out, rawGenericSlot{fieldName: prefix, isNull: true})
+		return true
+	default:
+		return false
+	}
+}
+
+func genericTextLineFormSig(raw []byte) (sig string, hasJSONTok bool, ok bool) {
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return "", false, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.ContainsAny(trimmed, "\r\n") || trimmed[0] == '{' || trimmed[0] == '[' || trimmed[0] == '*' {
+		return "", false, false
+	}
+	fields := strings.Fields(string(trimmed))
+	if len(fields) < 2 || len(fields) > genericShapeBucketMaxTextTok {
+		return "", false, false
+	}
+	verb := strings.ToLower(fields[0])
+	if !isStaticGenericTextVerb(verb) {
+		return "", false, false
+	}
+	var b strings.Builder
+	b.WriteString(verb)
+	start := 1
+	if len(fields) >= 3 && isStaticGenericTextTargetToken(fields[1]) {
+		b.WriteByte(':')
+		b.WriteString(strings.ToLower(fields[1]))
+		start = 2
+	}
+	for i := start; i < len(fields); i++ {
+		tok := fields[i]
+		if k, _, isKV := splitGenericTextKVToken(tok); isKV {
+			b.WriteByte(',')
+			b.WriteString(k)
+			continue
+		}
+		if len(tok) >= 2 && (tok[0] == '{' || tok[0] == '[') {
+			hasJSONTok = true
+			if decoded, okDec := decodeJSONUseNumber([]byte(tok)); okDec {
+				var jsig strings.Builder
+				if appendGenericJSONStructuralSig(&jsig, decoded, 0) {
+					b.WriteString(",json:")
+					b.WriteString(jsig.String())
+					continue
+				}
+			}
+			b.WriteString(",{")
+			continue
+		}
+		b.WriteString(",#")
+	}
+	return b.String(), hasJSONTok, true
+}
+
+func outsideTextLineFormMismatch(recRaw, liveRaw []byte) bool {
+	recSig, recHasJ, okR := genericTextLineFormSig(recRaw)
+	liveSig, liveHasJ, okL := genericTextLineFormSig(liveRaw)
+	if !recHasJ && !liveHasJ {
+		return false
+	}
+	if !okR || !okL {
+		return true
+	}
+	return recSig != liveSig
+}
+
+// jsonContainerListHasNonDateDiff implements INBOX 00:08 #2 for JSON read
+// parameters: refuses when JSON container structure differs, when ANY leaf
+// INSIDE a JSON array ("[" in path) differs by a non-date value, or when a
+// top-level non-UUID/non-date value differs. A changed top-level UUID
+// (e.g. request_id) BESIDE an unchanged/date-only list does NOT trigger refusal.
+func jsonContainerListHasNonDateDiff(recVal, liveVal string, opts dynamicval.Options) bool {
+	decR, okR := decodeJSONUseNumber([]byte(strings.TrimSpace(recVal)))
+	decL, okL := decodeJSONUseNumber([]byte(strings.TrimSpace(liveVal)))
+	if !okR || !okL {
+		return true
+	}
+	var sigR, sigL strings.Builder
+	if !appendGenericJSONStructuralSig(&sigR, decR, 0) ||
+		!appendGenericJSONStructuralSig(&sigL, decL, 0) ||
+		sigR.String() != sigL.String() {
+		return true
+	}
+	var rSlots, lSlots []rawGenericSlot
+	if !appendGenericEmbeddedJSONScalarSlots("", decR, 0, &rSlots) ||
+		!appendGenericEmbeddedJSONScalarSlots("", decL, 0, &lSlots) ||
+		len(rSlots) != len(lSlots) {
+		return true
+	}
+	for i := range rSlots {
+		if rSlots[i].fieldName != lSlots[i].fieldName || rSlots[i].isNull != lSlots[i].isNull {
+			return true
+		}
+		if rSlots[i].val == lSlots[i].val {
+			continue
+		}
+		v, k, _ := dynamicval.MatchFieldValueVerdict(lSlots[i].fieldName, rSlots[i].val, lSlots[i].val, opts)
+		if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
+			continue
+		}
+		inList := strings.Contains(lSlots[i].fieldName, "[")
+		if inList {
+			return true
+		}
+		// Top-level field outside any list: allow top-level UUID/correlation
+		// request_id changes per INBOX 00:08 #2, refuse other scalar diffs.
+		if !isTDSReadUUIDPair(k, rSlots[i].val, lSlots[i].val) && v != dynamicval.VerdictAppMinted {
+			return true
+		}
+	}
+	return false
+}
+
+// genericWriteListHasNewNonDateID implements INBOX 00:08 #2 for data-bearing
+// list writes: returns true ONLY when a value INSIDE a JSON array ("[") in
+// liveRaw differs from chosen's corresponding JSON array value by a non-date
+// field (never refusing merely because a top-level request_id beside an
+// unchanged list changed).
+func genericWriteListHasNewNonDateID(chosen *models.Mock, liveRaw []byte, opts dynamicval.Options) bool {
+	if chosen == nil || len(liveRaw) == 0 {
+		return false
+	}
+	recRaw, ok := mockRecordedRawBounded(chosen)
+	if !ok || len(recRaw) == 0 {
+		return false
+	}
+	extractJSONBlobs := func(raw []byte) []string {
+		var blobs []string
+		if len(raw) >= 8 && (raw[0] == 0x01 || raw[0] == 0x03) {
+			if info := buildPreparedTDSInfo(raw); info != nil && info.ok && info.pktType == 0x03 && info.rpcOK {
+				for i := info.boundStartIdx; i < len(info.rpc.params); i++ {
+					tv := strings.TrimSpace(info.rpc.params[i].val)
+					if len(tv) >= 2 && ((tv[0] == '{' && tv[len(tv)-1] == '}') || (tv[0] == '[' && tv[len(tv)-1] == ']')) {
+						blobs = append(blobs, tv)
+					}
+				}
+			}
+			return blobs
+		}
+		tr := bytes.TrimSpace(raw)
+		if len(tr) >= 2 && tr[0] == '{' && tr[len(tr)-1] == '}' {
+			return []string{string(tr)}
+		}
+		if idx := bytes.IndexByte(tr, '{'); idx > 0 {
+			tail := bytes.TrimSpace(tr[idx:])
+			if len(tail) >= 2 && tail[len(tail)-1] == '}' {
+				return []string{string(tail)}
+			}
+		}
+		for _, tok := range strings.Fields(string(tr)) {
+			if len(tok) >= 2 && ((tok[0] == '{' && tok[len(tok)-1] == '}') || (tok[0] == '[' && tok[len(tok)-1] == ']')) {
+				blobs = append(blobs, tok)
+			}
+		}
+		return blobs
+	}
+	recBlobs := extractJSONBlobs(recRaw)
+	liveBlobs := extractJSONBlobs(liveRaw)
+	if len(recBlobs) == 0 || len(recBlobs) != len(liveBlobs) {
+		return true
+	}
+	for bi := range recBlobs {
+		decR, okR := decodeJSONUseNumber([]byte(recBlobs[bi]))
+		decL, okL := decodeJSONUseNumber([]byte(liveBlobs[bi]))
+		if !okR || !okL {
+			return true
+		}
+		var sigR, sigL strings.Builder
+		if !appendGenericJSONStructuralSig(&sigR, decR, 0) ||
+			!appendGenericJSONStructuralSig(&sigL, decL, 0) ||
+			sigR.String() != sigL.String() {
+			return true
+		}
+		var rSlots, lSlots []rawGenericSlot
+		if !appendGenericEmbeddedJSONScalarSlots("", decR, 0, &rSlots) ||
+			!appendGenericEmbeddedJSONScalarSlots("", decL, 0, &lSlots) ||
+			len(rSlots) != len(lSlots) {
+			return true
+		}
+		for i := range rSlots {
+			if !strings.Contains(lSlots[i].fieldName, "[") {
+				continue
+			}
+			if rSlots[i].fieldName != lSlots[i].fieldName || rSlots[i].isNull != lSlots[i].isNull {
+				return true
+			}
+			if rSlots[i].val == lSlots[i].val {
+				continue
+			}
+			v, k, _ := dynamicval.MatchFieldValueVerdict(lSlots[i].fieldName, rSlots[i].val, lSlots[i].val, opts)
+			if k == dynamicval.KindTimestamp && v != dynamicval.VerdictDifferent {
+				continue
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func isStaticGenericTextVerb(v string) bool {

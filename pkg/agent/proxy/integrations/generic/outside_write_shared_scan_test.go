@@ -4911,7 +4911,7 @@ func TestAudit11_PlainSearchWeekdayRecordedOnAnotherDay(t *testing.T) {
 		own := make([]*models.Mock, 0, 5)
 		for i := 0; i < 5; i++ {
 			nm := fmt.Sprintf("a11-own-fri-%d", i)
-			req := fmt.Sprintf("READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n")
+			req := "READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n"
 			own = append(own, makePlainLineGenericMock(nm, req, "own-friday-ok\n", recMon.Add(31*time.Second+time.Duration(i)*time.Millisecond), true))
 		}
 		dbOpen := newSharedWriteScanKeptMockDB(own, nil, map[string]bool{}, sched, 1, false)
@@ -4929,7 +4929,7 @@ func TestAudit11_PlainSearchWeekdayRecordedOnAnotherDay(t *testing.T) {
 		gapBG := make(map[string]bool, 300)
 		for i := 0; i < 300; i++ {
 			nm := fmt.Sprintf("a11-gap-fri-%04d", i)
-			req := fmt.Sprintf("READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n")
+			req := "READ sched {\"day_of_week\":\"friday\",\"day\":\"2026-12-28\",\"id\":\"k1\"}\n"
 			gapPool = append(gapPool, makePlainLineGenericMock(nm, req, "gap-friday-ok\n", recMon.Add(21*time.Second+time.Duration(i)*time.Millisecond), false))
 			gapBG[nm] = true
 		}

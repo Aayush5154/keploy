@@ -1676,8 +1676,11 @@ type genericDynamicEchoState struct {
 	tdsPreparedSelectHandles      map[tdsConnHandleKey]bool
 	tdsPreparedSelectExecDigests  map[[32]byte]struct{}
 	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
+	tdsSetUUIDMu                  sync.Mutex
 	tdsSetUUIDOwners              map[string]string
 	tdsSetUUIDScanned             bool
+	tdsSetUUIDGen                 uint64
+	tdsSetUUIDHasGen              bool
 	pollBucketLast                map[genericPollBucketKey]*models.Mock
 	pollBucketDiff                map[genericPollBucketKey]bool
 	inFlightLiveTakes             atomic.Int32
@@ -1695,6 +1698,7 @@ type genericDynamicEchoState struct {
 	outsideWriteNoticed           map[string]struct{}
 	receiptOnlyShapes             map[genericReceiptOnlyShapeKey]bool
 	provenWeekdayShapes           map[genericProvenWeekdayShapeKey]*genericProvenWeekdayProof
+	recordedWeekdayShapes         map[genericRecordedWeekdayShapeKey]*genericRecordedWeekdayVals
 	secondLookSeq                 uint64
 	secondLookAnswered            map[any]uint64
 	outsideDiskMisses             map[[32]byte]struct{}
@@ -2406,6 +2410,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedHandleCols = nil
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
+			s.tdsSetUUIDGen = 0
+			s.tdsSetUUIDHasGen = false
 		}
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
@@ -2421,6 +2427,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
 		s.provenWeekdayShapes = nil
+		s.recordedWeekdayShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		if !hasGen || curGen != s.epoch {
@@ -2473,6 +2480,8 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 			s.tdsPreparedHandleCols = nil
 			s.tdsSetUUIDOwners = nil
 			s.tdsSetUUIDScanned = false
+			s.tdsSetUUIDGen = 0
+			s.tdsSetUUIDHasGen = false
 		}
 		s.pollBucketLast = nil
 		s.pollBucketDiff = nil
@@ -2488,6 +2497,7 @@ func (s *genericDynamicEchoState) dropIfStale(db integrations.MockMemDb, restage
 		s.claimedOutsideWrites = nil
 		s.receiptOnlyShapes = nil
 		s.provenWeekdayShapes = nil
+		s.recordedWeekdayShapes = nil
 		s.servedNonFittingOutsideWrites = nil
 		s.outsideWriteNoticed = nil
 		s.secondLookSeq = 0
@@ -2600,6 +2610,8 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 			st.tdsPreparedHandleCols = nil
 			st.tdsSetUUIDOwners = nil
 			st.tdsSetUUIDScanned = false
+			st.tdsSetUUIDGen = 0
+			st.tdsSetUUIDHasGen = false
 		}
 		st.setNoticed = false
 		st.setUnclearNoticed = false
@@ -2613,6 +2625,7 @@ func getGenericDynamicEcho(db integrations.MockMemDb) (*genericDynamicEchoState,
 		st.claimedOutsideWrites = nil
 		st.receiptOnlyShapes = nil
 		st.provenWeekdayShapes = nil
+		st.recordedWeekdayShapes = nil
 		st.servedNonFittingOutsideWrites = nil
 		st.outsideWriteNoticed = nil
 		st.secondLookSeq = 0
@@ -7687,6 +7700,7 @@ type dynamicMatchSession struct {
 	framedTextDiff            bool
 	budget                    *int
 	embeddedJSONDepth         int
+	inJSONArray               bool
 	noiseChecker              *util.NoiseChecker
 	strictWriteCommand        bool
 	tdsReadCommand            bool
@@ -7840,6 +7854,7 @@ func (s *dynamicMatchSession) clone() *dynamicMatchSession {
 		framedTextDiff:            s.framedTextDiff,
 		budget:                    s.budget,
 		embeddedJSONDepth:         s.embeddedJSONDepth,
+		inJSONArray:               s.inJSONArray,
 		noiseChecker:              s.noiseChecker,
 		strictWriteCommand:        s.strictWriteCommand,
 		tdsReadCommand:            s.tdsReadCommand,
@@ -8703,6 +8718,15 @@ func (s *dynamicMatchSession) noteBareReceiptScalarDiff(fieldName, recVal, liveV
 
 func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal string) genericMatchVerdict {
 	if recVal == liveVal {
+		if !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
+			recFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.recCallDate, time.UTC)) ||
+				(!s.opts.RecordedAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recVal, s.opts.RecordedAt, s.opts.AppZone))
+			liveFitted := (s.hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveVal, s.liveCallDate, time.UTC)) ||
+				(!s.opts.Now.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, liveVal, s.opts.Now, s.opts.AppZone))
+			if recFitted && !liveFitted {
+				return refuseGeneric(reasonDynamicVal, fieldName)
+			}
+		}
 		s.noteEqualLeaf(fieldName, liveVal)
 		return sameVerdict()
 	}
@@ -8743,7 +8767,7 @@ func (s *dynamicMatchSession) matchDynamicValue(fieldName, recVal, liveVal strin
 			return s.markUnclear(fieldName, "echo_conflict")
 		}
 	}
-	if isTDSWeekdayFieldName(fieldName) && recVal != liveVal && (!s.opts.Now.IsZero() || s.hasCallDate) {
+	if !s.inJSONArray && isTDSWeekdayFieldName(fieldName) && (!s.opts.Now.IsZero() || s.hasCallDate) {
 		fits := (s.hasCallDate && tdsWeekdayPairFitsDates(recVal, s.recCallDate, liveVal, s.liveCallDate, time.UTC)) ||
 			tdsWeekdayPairFitsDates(recVal, s.opts.RecordedAt, liveVal, s.opts.Now, s.opts.AppZone)
 		if !fits {
@@ -13872,6 +13896,9 @@ func matchJSONNodes(sess *dynamicMatchSession, fieldName string, recVal, liveVal
 			return sameVerdict()
 		}
 		elemField := singularArrayFieldName(fieldName)
+		prevInArray := sess.inJSONArray
+		sess.inJSONArray = true
+		defer func() { sess.inJSONArray = prevInArray }()
 		if len(rv) == 1 {
 			return matchJSONNodes(sess, elemField, rv[0], lv[0], depth+1)
 		}

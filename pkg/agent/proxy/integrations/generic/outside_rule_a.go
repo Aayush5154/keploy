@@ -2911,6 +2911,9 @@ func outsideRuleAViolatesSameThingGuard(recRaw, liveRaw []byte, opts dynamicval.
 	if isRead && !isGenericReadRequest([][]byte{recRaw}) {
 		return true
 	}
+	if outsideTextLineFormMismatch(recRaw, liveRaw) {
+		return true
+	}
 	liveT, okL := extractOutsideTarget(liveRaw)
 	if !okL {
 		return false
@@ -3031,7 +3034,35 @@ func extractOutsideReadFilterSlots(raw []byte) []outsideReadFilterSlot {
 				}
 			}
 		} else {
-			extractSQLQuotes(s)
+			extractedTextJSON := false
+			if !strings.ContainsAny(s, "\r\n") && (strings.Contains(s, "{") || strings.Contains(s, "[")) {
+				fields := strings.Fields(s)
+				for fi, tok := range fields {
+					if len(tok) >= 2 && (tok[0] == '{' || tok[0] == '[') {
+						if dec, okDec := decodeJSONUseNumber([]byte(tok)); okDec {
+							var leaves []rawGenericSlot
+							if appendGenericEmbeddedJSONScalarSlots("tok"+strconv.Itoa(fi), dec, 0, &leaves) && len(leaves) > 0 {
+								extractedTextJSON = true
+								for _, lv := range leaves {
+									slots = append(slots, outsideReadFilterSlot{
+										key:   "txtjson:" + lv.fieldName,
+										field: lv.fieldName,
+										val:   strings.TrimSpace(lv.val),
+									})
+								}
+							}
+						}
+					} else if extractedTextJSON && isGenericSlotDate(tok) {
+						slots = append(slots, outsideReadFilterSlot{
+							key: "txtdate#" + strconv.Itoa(fi),
+							val: strings.TrimSpace(tok),
+						})
+					}
+				}
+			}
+			if !extractedTextJSON {
+				extractSQLQuotes(s)
+			}
 		}
 	}
 	return slots
@@ -3689,6 +3720,16 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			return true
 		}
 		if recSlots[i].val == liveSlots[i].val {
+			if isTDSWeekdayFieldName(liveSlots[i].field) && (!baseOpts.Now.IsZero() || hasCallDate) {
+				recAt := cand.Spec.ReqTimestampMock
+				recFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recCallDate, time.UTC)) ||
+					(!recAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recAt, baseOpts.AppZone))
+				liveFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, liveCallDate, time.UTC)) ||
+					(!baseOpts.Now.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, baseOpts.Now, baseOpts.AppZone))
+				if recFitted && !liveFitted {
+					return true
+				}
+			}
 			continue
 		}
 		markedNoise := nc != nil && (nc.IsNoisy(recSlots[i].val) || nc.IsNoisyWithin(recSlots[i].val))
@@ -3779,7 +3820,10 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			}
 			shortEntityDiff = !dynamicval.SameClockDistance(recSlots[i].val, liveSlots[i].val, sdOpts)
 		}
-		if v != dynamicval.VerdictDifferent && !shortEntityDiff {
+		jsonContainerDiff := looksLikeJSONContainerStr(recSlots[i].val) &&
+			looksLikeJSONContainerStr(liveSlots[i].val) &&
+			jsonContainerListHasNonDateDiff(recSlots[i].val, liveSlots[i].val, baseOpts)
+		if v != dynamicval.VerdictDifferent && !shortEntityDiff && !jsonContainerDiff {
 			continue
 		}
 		if k == dynamicval.KindTimestamp {
@@ -4442,6 +4486,12 @@ func outsideRuleAViolatesChangedWHOGuard(recRaw, liveRaw []byte, baseOpts dynami
 }
 
 func isTDSWeekdayFieldName(field string) bool {
+	// INBOX 00:08 #1: a weekday inside a JSON list (e.g. "hours[0].weekday" or
+	// "weekdays[0]") is an ordinary plain value, never derived from a date
+	// outside the list element.
+	if strings.Contains(field, "[") {
+		return false
+	}
 	low := strings.ToLower(strings.TrimSpace(field))
 	if idx := strings.LastIndexAny(low, "./:"); idx >= 0 && idx+1 < len(low) {
 		low = low[idx+1:]
@@ -4539,6 +4589,13 @@ func outsidePlainTextWeekdayReadMismatch(cand *models.Mock, recRaw, liveRaw []by
 		rv = strings.Trim(rv, `"'.,;`)
 		lv = strings.Trim(lv, `"'.,;`)
 		if rv == lv {
+			recFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, rv, recCallDate, time.UTC)) ||
+				(!recAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, rv, recAt, baseOpts.AppZone))
+			liveFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, lv, liveCallDate, time.UTC)) ||
+				tdsWeekdayPairFitsDates("", time.Time{}, lv, baseOpts.Now, baseOpts.AppZone)
+			if recFitted && !liveFitted {
+				return true
+			}
 			continue
 		}
 		fits := (hasCallDate && tdsWeekdayPairFitsDates(rv, recCallDate, lv, liveCallDate, time.UTC)) ||

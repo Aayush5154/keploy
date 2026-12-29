@@ -1663,13 +1663,221 @@ func isGenericOrTDSLockShape(liveRaw []byte) bool {
 	return integrations.ClassifyLockShape(target, payload)
 }
 
-// genericLiveWeekdayImpossibleForDate reports whether live carries a rewritten
-// date-derived weekday slot whose value cannot match live's calendar date (or
-// nowAt) under any weekday convention. Per INBOX 23:34, when querySlots[p]
-// equals live.Slots[p] (the recording itself carried that exact weekday string,
-// e.g. "friday" recorded on Monday), it is an ordinary search value and is NOT
-// refused.
-func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, querySlots []integrations.ShapeBucketSlot, nowAt time.Time, zone *time.Location) bool {
+type genericRecordedWeekdayShapeKey struct {
+	shapeKey  string
+	recSetGen uint64
+	viewID    string
+}
+
+type genericRecordedWeekdayVals struct {
+	bySlot     []map[string]struct{}
+	incomplete bool
+	aborted    bool
+	done       chan struct{}
+}
+
+func getOrComputeGenericRecordedWeekdayVals(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	live GenericShapeBucketLive,
+	fallbackLists ...[]*models.Mock,
+) *genericRecordedWeekdayVals {
+	if live.ShapeKey == "" || len(live.Slots) == 0 {
+		return nil
+	}
+	var (
+		echo      *genericDynamicEchoState
+		echoEpoch uint64
+		recGen    uint64
+		cacheKey  genericRecordedWeekdayShapeKey
+	)
+	if db != nil {
+		echo, echoEpoch, _, _ = getGenericDynamicEcho(db)
+		if g, okG := integrations.RecordedSetGenOf(db); okG {
+			recGen = g
+		}
+		if echo != nil {
+			viewID, _ := outsideNonKeptViewIdentity(db)
+			cacheKey = genericRecordedWeekdayShapeKey{shapeKey: live.ShapeKey, recSetGen: recGen, viewID: viewID}
+			for retry := 0; retry < 2; retry++ {
+				echo.mu.Lock()
+				if echo.epoch == echoEpoch && echo.recordedWeekdayShapes != nil {
+					if existing, ok := echo.recordedWeekdayShapes[cacheKey]; ok {
+						echo.mu.Unlock()
+						if ctx != nil {
+							select {
+							case <-existing.done:
+							case <-ctx.Done():
+								return nil
+							}
+						} else {
+							<-existing.done
+						}
+						if existing.aborted && (ctx == nil || ctx.Err() == nil) {
+							continue
+						}
+						return existing
+					}
+				}
+				entry := &genericRecordedWeekdayVals{
+					bySlot: make([]map[string]struct{}, len(live.Slots)),
+					done:   make(chan struct{}),
+				}
+				if echo.epoch == echoEpoch {
+					if echo.recordedWeekdayShapes == nil {
+						echo.recordedWeekdayShapes = make(map[genericRecordedWeekdayShapeKey]*genericRecordedWeekdayVals, 8)
+					}
+					if len(echo.recordedWeekdayShapes) < 256 {
+						echo.recordedWeekdayShapes[cacheKey] = entry
+					}
+				}
+				echo.mu.Unlock()
+				completed := computeGenericRecordedWeekdayValsInto(ctx, db, live, entry, fallbackLists...)
+				if !completed {
+					entry.aborted = true
+					echo.mu.Lock()
+					if echo.epoch == echoEpoch && echo.recordedWeekdayShapes != nil && echo.recordedWeekdayShapes[cacheKey] == entry {
+						delete(echo.recordedWeekdayShapes, cacheKey)
+					}
+					echo.mu.Unlock()
+				}
+				close(entry.done)
+				return entry
+			}
+			return nil
+		}
+	}
+	entry := &genericRecordedWeekdayVals{bySlot: make([]map[string]struct{}, len(live.Slots))}
+	if !computeGenericRecordedWeekdayValsInto(ctx, db, live, entry, fallbackLists...) {
+		return nil
+	}
+	return entry
+}
+
+func computeGenericRecordedWeekdayValsInto(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	live GenericShapeBucketLive,
+	out *genericRecordedWeekdayVals,
+	fallbackLists ...[]*models.Mock,
+) bool {
+	nSlots := len(live.Slots)
+	weekdaySlot := make([]bool, nSlots)
+	anyWD := false
+	for p, sl := range live.Slots {
+		if isTDSWeekdayFieldName(sl.FieldName) {
+			weekdaySlot[p] = true
+			anyWD = true
+		}
+	}
+	if !anyWD {
+		return true
+	}
+	visitMock := func(m *models.Mock) bool {
+		if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
+			return true
+		}
+		if live.IsTDS && isTDSNonQueryProtocolMock(m) {
+			return true
+		}
+		sh, ext, parsed := extractGenericShapeBucketMockWithShape(m)
+		if !parsed || sh != live.ShapeKey {
+			return true
+		}
+		if ext.Undecided || len(ext.Slots) != nSlots {
+			out.incomplete = true
+			return false
+		}
+		recDate, _, hasRecDate := genericSlotsFirstCalendarDate(ext.Slots)
+		recZone := time.UTC
+		if !hasRecDate && !m.Spec.ReqTimestampMock.IsZero() {
+			recDate = m.Spec.ReqTimestampMock
+			hasRecDate = true
+		}
+		for p := 0; p < nSlots; p++ {
+			if !weekdaySlot[p] || ext.Slots[p].IsNullOrAbsent {
+				continue
+			}
+			rv := strings.ToLower(strings.TrimSpace(ext.Slots[p].Value))
+			if rv == "" {
+				continue
+			}
+			// Only record unfitted (plain search) weekday values such as
+			// "friday" recorded on Monday. A weekday that fitted its own
+			// recorded date (e.g. "monday" on Monday) is date-derived and must
+			// refuse stale replay ("monday" on Tuesday, weekstay-).
+			if hasRecDate && tdsWeekdayPairFitsDates("", time.Time{}, rv, recDate, recZone) {
+				continue
+			}
+			if out.bySlot[p] == nil {
+				out.bySlot[p] = make(map[string]struct{}, 4)
+			}
+			if _, ok := out.bySlot[p][rv]; !ok {
+				if len(out.bySlot[p]) >= 64 {
+					out.incomplete = true
+					return false
+				}
+				out.bySlot[p][rv] = struct{}{}
+			}
+		}
+		return true
+	}
+	usedWhole := false
+	aborted := false
+	if db != nil {
+		rootDb := unwrapGenericBaseDB(db)
+		if rootDb == nil {
+			rootDb = db
+		}
+		if _, okWhole := rootDb.(integrations.AllRecordedSetRanger); okWhole {
+			count := 0
+			var loadErr error
+			whole, rerr := integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+				count++
+				if count&255 == 0 && ctx != nil && ctx.Err() != nil {
+					aborted = true
+					return false
+				}
+				m, lerr := load()
+				if lerr != nil {
+					loadErr = lerr
+					return false
+				}
+				if m == nil {
+					return true
+				}
+				return visitMock(m)
+			})
+			if aborted || loadErr != nil || rerr != nil || (ctx != nil && ctx.Err() != nil) {
+				return false
+			}
+			if whole {
+				usedWhole = true
+			}
+		}
+	}
+	if !usedWhole {
+		for _, list := range fallbackLists {
+			for i, m := range list {
+				if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+					return false
+				}
+				if !visitMock(m) {
+					break
+				}
+			}
+		}
+	}
+	return ctx == nil || ctx.Err() == nil
+}
+
+// genericLiveWeekdayImpossibleForDate reports whether live carries a named
+// weekday slot whose value cannot match live's calendar date (or nowAt) under
+// any weekday convention AND was never literally recorded at that slot for
+// live's shape. Per INBOX 23:34, when any recording of the shape carried that
+// exact weekday string (e.g. "friday" recorded on Monday), it is an ordinary
+// search value and is NOT refused here.
+func genericLiveWeekdayImpossibleForDate(ctx context.Context, db integrations.MockMemDb, live GenericShapeBucketLive, nowAt time.Time, zone *time.Location, fallbackLists ...[]*models.Mock) bool {
 	var liveCallDate time.Time
 	hasCallDate := false
 	for _, sl := range live.Slots {
@@ -1691,6 +1899,7 @@ func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, querySlots
 		refTime = nowAt
 		refZone = zone
 	}
+	var badSlots []int
 	for p, sl := range live.Slots {
 		if sl.IsNullOrAbsent {
 			continue
@@ -1702,10 +1911,23 @@ func genericLiveWeekdayImpossibleForDate(live GenericShapeBucketLive, querySlots
 		if !isTDSWeekdayFieldName(sl.FieldName) {
 			continue
 		}
-		if p < len(querySlots) && strings.EqualFold(strings.TrimSpace(querySlots[p].Value), val) {
-			continue
-		}
 		if !tdsWeekdayPairFitsDates("", time.Time{}, val, refTime, refZone) {
+			badSlots = append(badSlots, p)
+		}
+	}
+	if len(badSlots) == 0 {
+		return false
+	}
+	vals := getOrComputeGenericRecordedWeekdayVals(ctx, db, live, fallbackLists...)
+	if vals == nil || vals.incomplete {
+		return false
+	}
+	for _, p := range badSlots {
+		lv := strings.ToLower(strings.TrimSpace(live.Slots[p].Value))
+		if p >= len(vals.bySlot) {
+			return true
+		}
+		if _, found := vals.bySlot[p][lv]; !found {
 			return true
 		}
 	}
@@ -1992,7 +2214,7 @@ func computeGenericProvenWeekdayProofInto(
 		if _, okWhole := rootDb.(integrations.AllRecordedSetRanger); okWhole {
 			count := 0
 			var loadErr error
-			whole, rerr := integrations.RangeAllRecordedSet(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
+			whole, rerr := integrations.RangeAllRecordedSetRequestsOnly(rootDb, func(_ string, load func() (*models.Mock, error)) bool {
 				count++
 				if count&255 == 0 && ctx != nil && ctx.Err() != nil {
 					aborted = true
@@ -2492,6 +2714,32 @@ func genericLiveHasUUIDSlot(slots []integrations.ShapeBucketSlot) bool {
 	return false
 }
 
+func genericNamedWeekdayCandidateMismatches(cand *models.Mock, recSlots, liveSlots []integrations.ShapeBucketSlot, p int) bool {
+	if p < 0 || p >= len(recSlots) || p >= len(liveSlots) {
+		return false
+	}
+	rv := strings.TrimSpace(recSlots[p].Value)
+	lv := strings.TrimSpace(liveSlots[p].Value)
+	if rv == "" || lv == "" {
+		return false
+	}
+	recDate, _, okR := genericSlotsFirstCalendarDate(recSlots)
+	if !okR && cand != nil && !cand.Spec.ReqTimestampMock.IsZero() {
+		recDate = cand.Spec.ReqTimestampMock
+		okR = true
+	}
+	liveDate, _, okL := genericSlotsFirstCalendarDate(liveSlots)
+	if !okR || !okL {
+		return false
+	}
+	recFitted := tdsWeekdayPairFitsDates("", time.Time{}, rv, recDate, time.UTC)
+	liveFitted := tdsWeekdayPairFitsDates("", time.Time{}, lv, liveDate, time.UTC)
+	if strings.EqualFold(rv, lv) {
+		return recFitted && !liveFitted
+	}
+	return !tdsWeekdayPairFitsDates(rv, recDate, lv, liveDate, time.UTC)
+}
+
 func genericLiveHasDateSlot(slots []integrations.ShapeBucketSlot) bool {
 	for _, sl := range slots {
 		if sl.Class == integrations.ShapeBucketSlotDate && !sl.IsNullOrAbsent {
@@ -2519,6 +2767,9 @@ func genericReadCandidateSafeSlotsMatch(idx *integrations.ShapeBucketIndex, cand
 		}
 		if lsl.Class == integrations.ShapeBucketSlotUnsafe {
 			if isTDSWeekdayFieldName(lsl.FieldName) {
+				if genericNamedWeekdayCandidateMismatches(cand, ext.Slots, live.Slots, p) {
+					return false
+				}
 				continue
 			}
 			return false
@@ -2771,7 +3022,7 @@ func tryGenericShapeBucketClaimTDSRead(
 		poolCache = echo.getOrBuildSharedRuleAPoolMeta(ctx, mockDb, echoEp, allMocks)
 	}
 	liveHasDate := genericLiveHasDateSlot(live.Slots)
-	if genericLiveWeekdayImpossibleForDate(live, querySlots, qOpts.Now, qOpts.AppZone) {
+	if genericLiveWeekdayImpossibleForDate(ctx, mockDb, live, qOpts.Now, qOpts.AppZone, allMocks) {
 		return nil, true, false
 	}
 	if liveHasDate && idx != nil {
@@ -2851,7 +3102,7 @@ func tryGenericShapeBucketClaimTDSRead(
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
-		if checkBgMembership && !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
+		if checkBgMembership && (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand)) {
 			sawOtherSkip = true
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
@@ -2936,7 +3187,7 @@ func tryGenericShapeBucketClaimTDSRead(
 				if candEligible != nil && !candEligible(cand) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
-				if checkBgMembership && outsideMockOwnedByTest(mockDb, cand) {
+				if checkBgMembership && (outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand)) {
 					return integrations.ShapeBucketClaimSkipCaller, nil
 				}
 				if checkBgMembership && !integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand) {
@@ -3638,8 +3889,7 @@ func tryGenericShapeBucketGapRead(
 
 	beforeFirst := genericBeforeFirstTest(mockDb)
 	bigExact := false
-	knownRecUUID := hasUUID && liveReadHasKnownRecordedUUID(live.Slots, baseOpts)
-	exactRefusable := !live.IsTDS || !hasUUID || knownRecUUID
+	_, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
 	marked := getOrBuildGenericMarkedReadList(ctx, mockDb, live.ShapeKey, allMocks)
 	markedChecked := false
 	tryMarked := func(tag string) *models.Mock {
@@ -3900,8 +4150,7 @@ func tryGenericShapeBucketOpenRead(
 	}
 	allMocks := bgUnf
 	hasUUID := genericLiveHasUUIDSlot(live.Slots)
-	knownRecUUID := hasUUID && liveReadHasKnownRecordedUUID(live.Slots, baseOpts)
-	exactRefusable := !live.IsTDS || !hasUUID || knownRecUUID
+	knownRecUUID, exactRefusable := genericReadExactRefusable(live, hasUUID, baseOpts)
 	qOptsAll := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
 	qOptsAll.RefuseUnclear = genericRefuseUnclearMode(mockDb, live, liveRaw)
 
@@ -3909,7 +4158,7 @@ func tryGenericShapeBucketOpenRead(
 		if cand == nil || len(cand.Spec.GenericResponses) == 0 || isRefusedMock(refused, cand) {
 			return false
 		}
-		if outsideMockOwnedByTest(mockDb, cand) {
+		if outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand) {
 			return false
 		}
 		return integrations.InBackground(mockDb, cand.Name) || genericOutsideMockBelongsToNoTest(mockDb, cand)
@@ -3957,7 +4206,7 @@ func tryGenericShapeBucketOpenRead(
 				sawOtherSkip = true
 				continue
 			}
-			if outsideMockOwnedByTest(mockDb, cand) || (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand)) {
+			if outsideMockOwnedByTest(mockDb, cand) || genericMockInFuturePause(mockDb, cand) || (!integrations.InBackground(mockDb, cand.Name) && !genericOutsideMockBelongsToNoTest(mockDb, cand)) {
 				sawOtherSkip = true
 				continue
 			}
@@ -4209,6 +4458,61 @@ func tryGenericShapeBucketOpenRead(
 		return true, nil, nil, ""
 	}
 	return false, nil, nil, ""
+}
+
+// genericReadExactRefusable implements INBOX 00:08 #2 for ShapeBucketIndex
+// exact-UUID views (both gap and open-test paths):
+//   - Any unknown UUID INSIDE a JSON list ("[" in FieldName) is refusable.
+//   - On MS-TDS, a brand-new top-level UUID (e.g. request_id, no "[") beside
+//     an unchanged/known/dated list must NOT hard-refuse on idxExact miss; it
+//     falls through to idxWild -> outsideRuleACandidateAllowed /
+//     jsonContainerListHasNonDateDiff so Row 1 keeps MS-TDS's answer while
+//     Rows 2 and 3 (new list ID) refuse.
+func genericReadExactRefusable(live GenericShapeBucketLive, hasUUID bool, baseOpts dynamicval.Options) (knownRecUUID bool, exactRefusable bool) {
+	if !hasUUID {
+		return false, true
+	}
+	if !live.IsTDS {
+		known := liveReadHasKnownRecordedUUID(live.Slots, baseOpts)
+		return known, true
+	}
+	var anyKnown, anyUnknownList, anyUnknownTop bool
+	for _, sl := range live.Slots {
+		if sl.IsNullOrAbsent || sl.Class != integrations.ShapeBucketSlotUUID {
+			continue
+		}
+		v := strings.TrimSpace(sl.Value)
+		if v == "" {
+			continue
+		}
+		known := baseOpts.IsKnownRecordedValue != nil && baseOpts.IsKnownRecordedValue(v)
+		if known {
+			anyKnown = true
+		} else if strings.Contains(sl.FieldName, "[") {
+			anyUnknownList = true
+		} else {
+			anyUnknownTop = true
+		}
+	}
+	if anyUnknownList {
+		return anyKnown, true
+	}
+	if anyUnknownTop {
+		return false, false
+	}
+	return anyKnown, anyKnown
+}
+
+func genericMockInFuturePause(mockDb integrations.MockMemDb, cand *models.Mock) bool {
+	if mockDb == nil || cand == nil || integrations.MockReplaySession(mockDb) {
+		return false
+	}
+	curP, schedP, hasP := integrations.CurrentPauseIndex(unwrapGenericRootDB(mockDb))
+	if !hasP || schedP == nil || curP < 0 {
+		return false
+	}
+	rp, placed := integrations.RecordingPauseIndex(schedP, cand)
+	return placed && rp > curP
 }
 
 func genericOpenTestAnsweredOwnShape(mockDb integrations.MockMemDb, shapeKey string) bool {

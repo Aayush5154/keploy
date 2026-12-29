@@ -1285,6 +1285,17 @@ func matchOutsideChangedWritePool(
 			scoredByMock[m] = sc
 			fits = append(fits, sc)
 		}
+		liveWriteUUIDs := collectGenericRawUUIDs(liveRaw)
+		curPauseLoop, schedLoop, hasSchedLoop := integrations.CurrentPauseIndex(root)
+		optFitCount := 0
+		curPauseOptFits := 0
+		inCurPauseMock := func(m *models.Mock) bool {
+			if !hasSchedLoop || schedLoop == nil || curPauseLoop < 0 || m == nil {
+				return true
+			}
+			pIdx, okP := integrations.RecordingPauseIndex(schedLoop, m)
+			return okP && pIdx == curPauseLoop
+		}
 		for _, g := range st.groups {
 			if limitHit {
 				break
@@ -1298,6 +1309,15 @@ func matchOutsideChangedWritePool(
 			}
 			if liveShapeKey != "" && !sharedAllShape {
 				allShape = append(allShape, g.mocks...)
+			}
+			// Once we already hold 8 optimal fallback fits (and 8 in the
+			// present pause when applicable), skip non-matching-UUID groups
+			// in nanoseconds instead of running full JSON/TDS dynamicval on
+			// hundreds of differing-UUID recordings per caller.
+			if len(liveWriteUUIDs) > 0 && optFitCount >= 8 && (curPauseOptFits >= 8 || !inCurPauseMock(g.rep)) {
+				if rawCheck, okRC := mockRecordedRawBounded(g.rep); okRC && !genericRawContainsAllUUIDs(rawCheck, liveWriteUUIDs) {
+					continue
+				}
 			}
 			if !g.hasDateCand && !liveHasDate {
 				noteGenericCandidateVisitForTest()
@@ -1344,6 +1364,12 @@ func matchOutsideChangedWritePool(
 					fitSet[m] = true
 					scoredByMock[m] = sc
 					fits = append(fits, sc)
+					if !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) && !isUsed(m) {
+						optFitCount++
+						if inCurPauseMock(m) {
+							curPauseOptFits++
+						}
+					}
 				}
 				continue
 			}
@@ -1392,6 +1418,12 @@ func matchOutsideChangedWritePool(
 				fitSet[m] = true
 				scoredByMock[m] = sc
 				fits = append(fits, sc)
+				if !res.usedUnnamedPlainNumber && (!liveHasDate || res.sameDistDateCount > 0) && !isUsed(m) {
+					optFitCount++
+					if inCurPauseMock(m) {
+						curPauseOptFits++
+					}
+				}
 			}
 		}
 	}
@@ -1676,6 +1708,32 @@ func matchOutsideChangedWritePool(
 	}
 	if prunedPlainNumber && len(fits) == 0 {
 		return nil, false, true, false, nil, genericDynamicScopeKey{}, false
+	}
+	// When a data-bearing write has an exact non-date match (every non-date
+	// ID/list item equals the live request and only the clock/date moved),
+	// restrict fits/fitSet to those exact-ID recordings so a recorded write
+	// never gets matched to a different write's receipt in another pause.
+	if !shapeReceiptOnly && len(fits) > 1 {
+		hasExactNonDate := false
+		for _, f := range fits {
+			if !f.byNoise && !genericLiveHasNonDateDynamicDiff(f.res) && !isUsed(f.m) {
+				hasExactNonDate = true
+				break
+			}
+		}
+		if hasExactNonDate {
+			exactFits := make([]outsideWriteScoredCand, 0, len(fits))
+			for _, f := range fits {
+				if !f.byNoise && !genericLiveHasNonDateDynamicDiff(f.res) {
+					exactFits = append(exactFits, f)
+				} else {
+					delete(fitSet, f.m)
+				}
+			}
+			if len(exactFits) > 0 {
+				fits = exactFits
+			}
+		}
 	}
 
 	var shapeCands []*models.Mock
@@ -2155,14 +2213,15 @@ func matchOutsideChangedWritePool(
 		// when (1) there is no date and the answer echoes a foreign recorded
 		// UUID (ASCII or UTF-16LE), OR (2) IDs live inside a digested JSON list
 		// and recordings carry distinct server-minted receipts (e.g. res-N).
-		if !atAppStart && !inOpenTest && dec.AnswersHasData && chosen != nil {
+		if !atAppStart && dec.AnswersHasData && chosen != nil {
 			if scCheck, okSC := scoredByMock[chosen]; okSC && !scCheck.byNoise && scCheck.res.dynCount > 0 {
-				if !reqBytesContainDateCandidate(liveRaw) && genericRespEchoesForeignRecordedUUID(chosen, liveRaw) {
+				if !inOpenTest && !reqBytesContainDateCandidate(liveRaw) && genericRespEchoesForeignRecordedUUID(chosen, liveRaw) {
 					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 				}
 				if genericLiveHasNonDateDynamicDiff(scCheck.res) &&
 					genericLiveRawHasDroppedListDynamic(reqBuff, liveRaw, livePrep) &&
-					genericShapeHasDistinctDataAnswers(shapeCands) {
+					genericShapeHasDistinctDataAnswers(shapeCands) &&
+					genericWriteListHasNewNonDateID(chosen, liveRaw, baseOpts) {
 					return nil, false, true, false, nil, genericDynamicScopeKey{}, false
 				}
 			}
@@ -3142,6 +3201,9 @@ func openTestTDSOutsideReadAllowed(
 	if bytes.Equal(recRaw, liveRaw) {
 		return true, nil
 	}
+	if genericMockInFuturePause(mockDb, cand) {
+		return false, nil
+	}
 	recSlots := extractOutsideReadFilterSlots(recRaw)
 	if len(recSlots) != len(liveSlots) || len(recSlots) == 0 {
 		return false, nil
@@ -3154,6 +3216,17 @@ func openTestTDSOutsideReadAllowed(
 			return false, nil
 		}
 		if recSlots[i].val == liveSlots[i].val {
+			if isTDSWeekdayFieldName(liveSlots[i].field) && !baseOpts.Now.IsZero() {
+				recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
+				recAt := cand.Spec.ReqTimestampMock
+				recFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recCallDate, time.UTC)) ||
+					(!recAt.IsZero() && tdsWeekdayPairFitsDates("", time.Time{}, recSlots[i].val, recAt, baseOpts.AppZone))
+				liveFitted := (hasCallDate && tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, liveCallDate, time.UTC)) ||
+					tdsWeekdayPairFitsDates("", time.Time{}, liveSlots[i].val, baseOpts.Now, baseOpts.AppZone)
+				if recFitted && !liveFitted {
+					return false, nil
+				}
+			}
 			continue
 		}
 		if !strings.HasPrefix(liveSlots[i].key, "tds_") {
@@ -3170,6 +3243,13 @@ func openTestTDSOutsideReadAllowed(
 			(isSingleDigitWeekdayVal(recSlots[i].val) && isSingleDigitWeekdayVal(liveSlots[i].val) &&
 				isUnnamedOrPositionalGenericField(true, liveSlots[i].field) &&
 				genericSlotProvenUnnamedWeekdayForRaw(mockDb, liveRaw, i, len(liveSlots), liveSlots[i].field, liveSlots[i].val, allCands)) {
+			recCallDate, liveCallDate, hasCallDate := extractOutsideReadSlotCalendarDates(recSlots, liveSlots)
+			recAt := cand.Spec.ReqTimestampMock
+			fits := (hasCallDate && tdsWeekdayPairFitsDates(recSlots[i].val, recCallDate, liveSlots[i].val, liveCallDate, time.UTC)) ||
+				(!baseOpts.Now.IsZero() && tdsWeekdayPairFitsDates(recSlots[i].val, recAt, liveSlots[i].val, baseOpts.Now, baseOpts.AppZone))
+			if !fits {
+				return false, nil
+			}
 			diffs = append(diffs, integrations.OutsideWriteDiff{
 				Verdict: dynamicval.VerdictAppMinted,
 				Kind:    dynamicval.KindTimestamp,

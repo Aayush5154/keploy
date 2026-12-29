@@ -580,12 +580,18 @@ func (h *HTTP) hasOtherUnmarkedSameShapeFitInSet(
 	reqKeys := RequestKeysOf(input.method, input.url.Path, target, len(n.url) > 0)
 	routeKey := input.method + "\x00" + normalizeExactPath(input.url.Path) + "\x00" + target
 
+	isMutatingWrite := !isReadOnlyOrLookupHTTPInput(input)
 	checkSlice := func(cands []*models.Mock) bool {
 		for _, m := range cands {
 			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 				continue
 			}
 			if _, skip := excludeNames[m.Name]; skip {
+				continue
+			}
+			if isMutatingWrite && !integrations.OwnedByOpenTest(mockDb, m) &&
+				integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+				integrations.IsRecordingUsed(mockDb, m) {
 				continue
 			}
 			if httpMockFitsWithoutMarksClockOK(ctx, input, live, m, n, now) {

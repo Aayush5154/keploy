@@ -6926,7 +6926,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 		}
 		if bound {
 			s.boundHits++
-			if !dynamicval.IsCredentialFieldName(fieldPath) {
+			if !dynamicval.IsCredentialFieldName(fieldPath) && !s.marks.allowsDiff(fieldPath, recVal, liveVal) {
 				s.addPair(recVal, liveVal)
 			}
 			s.addField(fieldPath, recVal)
@@ -6961,7 +6961,7 @@ func (s *dynamicEvalState) evalValuePair(fieldPath, recVal, liveVal string, opts
 	verdict, kind, reason := dynamicval.MatchFieldValueVerdict(fieldPath, recVal, liveVal, opts)
 	switch verdict {
 	case dynamicval.VerdictAppMinted:
-		if shouldEchoDynamicKind(fieldPath, kind) {
+		if shouldEchoDynamicKind(fieldPath, kind) && !s.marks.allowsDiff(fieldPath, recVal, liveVal) {
 			s.addPair(recVal, liveVal)
 		}
 		if kind == dynamicval.KindTimestamp {
@@ -8661,7 +8661,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 		} else if bound {
 			s.boundHits++
 			s.anyLiveBound = true
-			if !dynamicval.IsCredentialFieldName(fieldPath) {
+			if !dynamicval.IsCredentialFieldName(fieldPath) && !s.marks.allowsDiff(fieldPath, recSeg, liveSeg) {
 				s.addPair(recSeg, liveSeg)
 			}
 			s.addField(fieldPath, recSeg)
@@ -8720,7 +8720,7 @@ func (s *dynamicEvalState) evalDynamicSegment(fieldPath, recSeg, liveSeg string,
 						return false
 					}
 				}
-				if !dynamicval.IsCredentialFieldName(fieldPath) {
+				if !dynamicval.IsCredentialFieldName(fieldPath) && !s.marks.allowsDiff(fieldPath, recSeg, liveSeg) {
 					s.addPair(recSeg, liveSeg)
 				}
 				return true
@@ -9064,7 +9064,7 @@ func (s *dynamicEvalState) evalUnparseableURLAsText(fieldPath, recVal, liveVal s
 	case dynamicval.VerdictDifferent:
 		return s.refuse(refuseDynamicValDifferent, fieldPath)
 	case dynamicval.VerdictAppMinted:
-		if shouldEchoDynamicKind(fieldPath, kind) {
+		if shouldEchoDynamicKind(fieldPath, kind) && !s.marks.allowsDiff(fieldPath, recVal, liveVal) {
 			s.addPair(recVal, liveVal)
 		}
 		if kind == dynamicval.KindTimestamp {
@@ -12037,7 +12037,7 @@ func applyDynamicEchoes(logger *zap.Logger, served *models.Mock, pairs []dynamic
 }
 
 func isEchoWordByte(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_'
 }
 
 func jsonEscapeStringContent(s string) string {

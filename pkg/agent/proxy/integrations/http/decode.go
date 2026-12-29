@@ -1124,12 +1124,18 @@ func (h *HTTP) decodeHTTP(ctx context.Context, reqBuf []byte, clientConn net.Con
 							stolen = h.findConsumedExactMatch(reqCtx, input, liveDest, db, newStrictSieve(input, repeatNoise), repeatNoise, isStolenLookalike)
 						} else if consumed, hasConsumed := integrations.ConsumedInCallView(db); hasConsumed {
 							nowClock := integrations.AppClockNow(db, time.Now())
+							liveDateSig := liveReadDateSignature(input)
 							for _, cm := range consumed {
 								if cm == nil || cm.Kind != models.HTTP || !isStolenLookalike(cm) {
 									continue
 								}
 								if !integrations.OwnedByOpenTest(db, cm) {
 									continue
+								}
+								if servedTracker != nil && liveDateSig != "" {
+									if prevSig, okSig := servedTracker.servedDateSigOf(cm.Name); okSig && prevSig != liveDateSig {
+										continue
+									}
 								}
 								if httpMockFitsWithoutMarksClockOK(reqCtx, input, liveDest, cm, repeatNoise, nowClock) {
 									stolen = cm

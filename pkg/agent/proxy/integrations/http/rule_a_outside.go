@@ -293,6 +293,11 @@ func httpWriteDiffDisallowedCore(
 		}
 		rec := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Expected))
 		live := strings.TrimSpace(unquoteStrictDiffVal(f.diff.Actual))
+		if bareReceipt && strings.Contains(f.diff.Path, "[]") && rec == "" && live == "" &&
+			(f.diff.Kind == "" || f.diff.Kind == models.DiffKindValueChanged) &&
+			httpArrayBodyOnlyClockOrEphemeralDiff(mockDb, input, m, diffs, false) {
+			return false
+		}
 		if bareReceipt && ((f.diff.Kind != "" && f.diff.Kind != models.DiffKindValueChanged) || rec == "" || live == "") {
 			return true
 		}

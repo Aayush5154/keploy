@@ -5997,11 +5997,18 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 							spentIdxs = append(spentIdxs, rIdx)
 							continue
 						}
+						if !integrations.OwnedByOpenTest(mockDb, m) && isReadLookup && !integrations.OwnRepeat(mockDb) {
+							return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, name, nil, true
+						}
 						return httpBucketNarrowed, []*models.Mock{m}, name, nil, true
 					}
 					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, "", nil, true
 				}
-				if !integrations.OwnedByOpenTest(mockDb, m) && m.TestModeInfo.Consume == models.ConsumeReuse {
+				if !integrations.OwnedByOpenTest(mockDb, m) &&
+					(m.TestModeInfo.Consume == models.ConsumeReuse ||
+						m.TestModeInfo.Consume == models.ConsumeCursorSaturate ||
+						m.TestModeInfo.Lifetime == models.LifetimeSession ||
+						!integrations.OwnRepeat(mockDb)) {
 					return httpBucketNarrowedRepeatableRead, []*models.Mock{m}, "", nil, true
 				}
 				return httpBucketNarrowed, []*models.Mock{m}, "", nil, true

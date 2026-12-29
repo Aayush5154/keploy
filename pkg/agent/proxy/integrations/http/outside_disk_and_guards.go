@@ -1910,19 +1910,50 @@ func httpArrayBodyOnlyClockOrEphemeralDiff(
 	recSum, okR := summarizeHTTPArrayBodyCached(recBody)
 	liveSum, okL := summarizeHTTPArrayBodyCached(liveBody)
 	if !okR || !okL || recSum.nonDynHash != liveSum.nonDynHash ||
-		len(recSum.uuids) != len(liveSum.uuids) || len(recSum.dates) != len(liveSum.dates) || len(liveSum.dates) == 0 {
+		len(recSum.uuids) != len(liveSum.uuids) || len(recSum.dates) != len(liveSum.dates) {
 		return false
 	}
+	if clockOnly && len(liveSum.dates) == 0 {
+		return false
+	}
+	bareWrite := !clockOnly && !isReadOnlyHTTPInput(input) &&
+		(isOutsideCallInGap(mockDb) || integrations.OutsideTestView(mockDb)) &&
+		isHTTPDataFreeWrite(input, m)
+	recAt := recordedTimestampOf(m)
+	liveNow := integrations.AppClockNow(mockDb, time.Now())
+	var bareOpts dynamicval.Options
+	bareOptsReady := false
 	for k, lv := range liveSum.uuids {
-		if rv, ok := recSum.uuids[k]; !ok || rv != lv {
+		rv, ok := recSum.uuids[k]
+		if !ok {
+			return false
+		}
+		if rv == lv {
+			continue
+		}
+		if !bareWrite {
+			return false
+		}
+		if !bareOptsReady {
+			bareOpts = integrations.DynamicValOptions(mockDb, recAt)
+			if bareOpts.Now.IsZero() {
+				bareOpts.Now = liveNow
+			}
+			bareOptsReady = true
+		}
+		fieldOpts := bareOpts
+		fieldName := httpWriteAdmitFieldName(input, "body."+k)
+		fieldOpts.FieldName = fieldName
+		if isOutsideCallInGap(mockDb) && !httpIsLockRenewalWrite(input, m) && isUUID36(rv) && isUUID36(lv) {
+			fieldOpts.IsKnownRecordedValue = nil
+		}
+		if !dynamicval.AdmitBareReceiptWriteDiffWithOptions(fieldName, rv, lv, fieldOpts) {
 			return false
 		}
 	}
 	if clockOnly && !isReadOnlyOrLookupHTTPInput(input) {
 		return false
 	}
-	recAt := recordedTimestampOf(m)
-	liveNow := integrations.AppClockNow(mockDb, time.Now())
 	anyDateDiff := false
 	for k, lv := range liveSum.dates {
 		rv, ok := recSum.dates[k]
@@ -1937,7 +1968,10 @@ func httpArrayBodyOnlyClockOrEphemeralDiff(
 			return false
 		}
 	}
-	return anyDateDiff
+	if clockOnly {
+		return anyDateDiff
+	}
+	return true
 }
 
 // isOutsideCallInGap reports whether mockDb is currently outside every test

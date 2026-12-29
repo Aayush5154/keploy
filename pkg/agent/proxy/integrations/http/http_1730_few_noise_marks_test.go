@@ -503,7 +503,7 @@ func TestHTTP_1748_OpenTest_SixMarkedInOtherTest_NeverAnswer(t *testing.T) {
 							return
 						}
 						got := strings.TrimSpace(body)
-						if tc2OwnResps[got] || got == "own-"+uid {
+						if tc2OwnResps[got] {
 							ownServed.Add(1)
 						} else if tc5MarkedResps[got] {
 							tc5Leak.Add(1)
@@ -602,7 +602,7 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 			}
 		}
 		for i := 0; i < outsideN; i++ {
-			uid := fmt.Sprintf("30050000-0000-4000-8000-00000001%04x", i+1)
+			uid := fmt.Sprintf("7528bb37-3ef5-4f94-ab17-1560a7c4%04x", i+1)
 			marked := i >= 10 && i < 15
 			nm := fmt.Sprintf("p1-rec-%04d", i+1)
 			poolNames = append(poolNames, nm)
@@ -654,7 +654,7 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 			db, _, ownRespSet := buildEnv(t, mode, true)
 			markedRespSet := make(map[string]bool, 5)
 			for i := 10; i < 15; i++ {
-				uid := fmt.Sprintf("30050000-0000-4000-8000-00000001%04x", i+1)
+				uid := fmt.Sprintf("7528bb37-3ef5-4f94-ab17-1560a7c4%04x", i+1)
 				markedRespSet["own-"+uid] = true
 			}
 			var ownServed, markedServed, refused, wrong atomic.Int32
@@ -662,7 +662,7 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 			var wg sync.WaitGroup
 			t0 := time.Now()
 			for i := 0; i < callers; i++ {
-				uid := fmt.Sprintf("89009200-0000-4000-8000-00000000%04x", i+1)
+				uid := fmt.Sprintf("fe94b605-86be-49b3-a8e2-9c9d32e9%04x", i+1)
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -673,7 +673,7 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 						return
 					}
 					got := strings.TrimSpace(body)
-					if ownRespSet[got] || got == "own-"+uid {
+					if ownRespSet[got] {
 						ownServed.Add(1)
 					} else if markedRespSet[got] {
 						markedServed.Add(1)

@@ -90,15 +90,12 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 						}
 						extraBind := ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))
 						canParamKey := !legacyRecorded(ep) && !readsQueryAttributes(q) && !extraBind
-						if mysqlMockHasRequestMaskOrNoise(m) || !canParamKey {
+						if !canParamKey {
 							keys = appendKey(keys, executeParamSkipKey(stmtFold))
-						}
-						if canParamKey {
-							if pk, ok := executeParamKey(stmtFold, ep.Parameters); ok {
-								keys = appendKey(keys, pk)
-							} else {
-								keys = appendKey(keys, executeParamSkipKey(stmtFold))
-							}
+						} else if pk, ok := executeParamKey(stmtFold, ep.Parameters); ok {
+							keys = appendKey(keys, pk)
+						} else {
+							keys = appendKey(keys, executeParamSkipKey(stmtFold))
 						}
 					}
 				}

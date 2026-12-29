@@ -3167,39 +3167,57 @@ func mysqlSetExactRecordedMatchForDB(mockDb integrations.MockMemDb, req mysql.Re
 		paramExecKeys, _, execParamKeyed = mysqlColdCacheExactExecKeys(req, decodeCtx)
 	}
 	if len(reqKeys) > 0 || execParamKeyed {
+		lookupExecEntry := func(entry *mysqlExecExactStmtEntry) (bool, bool) {
+			var eAny, eNoTest bool
+			if checkDB {
+				if dOK {
+					if _, hit := entry.dbKeys[dbKey]; hit {
+						eAny = true
+					}
+					if _, hit := entry.noTestDBKeys[dbKey]; hit {
+						eNoTest = true
+					}
+				}
+				if !eAny {
+					if _, hit := entry.unknownDBKeys[noDBKey]; hit {
+						eAny = true
+					}
+				}
+				if !eNoTest {
+					if _, hit := entry.noTestUnknownDBKeys[noDBKey]; hit {
+						eNoTest = true
+					}
+				}
+				return eAny, eNoTest
+			}
+			_, eAny = entry.keys[noDBKey]
+			_, eNoTest = entry.noTestKeys[noDBKey]
+			return eAny, eNoTest
+		}
 		if req.Header.Type == comStmtExecute && !execParamKeyed {
 			if entry, hitOK := lookupOrBuildMySQLExecExactStmtEntry(mockDb, reqKeys[0], reqKeys); hitOK && entry != nil {
-				if checkDB {
-					if dOK {
-						if _, hit := entry.dbKeys[dbKey]; hit {
-							anyMatch = true
-						}
-						if _, hit := entry.noTestDBKeys[dbKey]; hit {
-							noTestMatch = true
-						}
-					}
-					if !anyMatch {
-						if _, hit := entry.unknownDBKeys[noDBKey]; hit {
-							anyMatch = true
-						}
-					}
-					if !noTestMatch {
-						if _, hit := entry.noTestUnknownDBKeys[noDBKey]; hit {
-							noTestMatch = true
-						}
-					}
-					return anyMatch, noTestMatch
+				return lookupExecEntry(entry)
+			}
+		} else if execParamKeyed && len(paramExecKeys) > 0 {
+			// Check the exact parameter-hash bucket per call (O(1)), and coalesce
+			// any skip/unnamed fallback buckets into ONE shared single-flight pass
+			// per statement so 200 concurrent callers with distinct live params
+			// never scan a large skip/unnamed bucket 200 times in parallel.
+			if keyedAny, keyedNoTest, hitOK := lookupOrScanMySQLSetExactKeyed(mockDb, paramExecKeys[:1], checkDB, dOK, dbKey, noDBKey); hitOK {
+				if (keyedAny && keyedNoTest) || len(paramExecKeys) == 1 {
+					return keyedAny, keyedNoTest
 				}
-				_, anyMatch = entry.keys[noDBKey]
-				_, noTestMatch = entry.noTestKeys[noDBKey]
-				return anyMatch, noTestMatch
+				skipStmtKey := "skip:" + paramExecKeys[1]
+				if len(reqKeys) > 0 {
+					skipStmtKey = "skip:" + reqKeys[0]
+				}
+				if entry, skipOK := lookupOrBuildMySQLExecExactStmtEntry(mockDb, skipStmtKey, paramExecKeys[1:]); skipOK && entry != nil {
+					eAny, eNoTest := lookupExecEntry(entry)
+					return keyedAny || eAny, keyedNoTest || eNoTest
+				}
 			}
 		} else {
-			lookupKeys := reqKeys
-			if execParamKeyed {
-				lookupKeys = paramExecKeys
-			}
-			if keyedAny, keyedNoTest, hitOK := lookupOrScanMySQLSetExactKeyed(mockDb, lookupKeys, checkDB, dOK, dbKey, noDBKey); hitOK {
+			if keyedAny, keyedNoTest, hitOK := lookupOrScanMySQLSetExactKeyed(mockDb, reqKeys, checkDB, dOK, dbKey, noDBKey); hitOK {
 				return keyedAny, keyedNoTest
 			}
 		}

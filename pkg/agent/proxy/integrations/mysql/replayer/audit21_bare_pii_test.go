@@ -155,7 +155,7 @@ func setupAudit21Env(
 		poolNames = append(poolNames, m.Name)
 	}
 
-	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), budgetBytes)
 	if err != nil {
 		t.Fatalf("NewDiskMocksWithBudget: %v", err)
 	}
@@ -736,6 +736,7 @@ func TestMySQL_Audit21_BareKeployPIIStamp_QuickPathsStayOn(t *testing.T) {
 //   - never-recorded customer is REFUSED in all three modes,
 //   - quick path stays ON (builds == 1, KeyHits > 0, 0 BodyKey fallbacks, 0 slow-path walks).
 func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
+	withoutViewVerify(t)
 	ctx := context.Background()
 	logger := zap.NewNop()
 	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
@@ -784,18 +785,24 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				m.Spec.Metadata[mocknoise.PIIMetadataKey] = audit21BarePIIStamp
 				if isRead {
 					m.Spec.Metadata[mocknoise.PIIFieldsMetadataKey] = "email: mysql.email"
+					m.Spec.Metadata[mocknoise.PIINoiseMetadataKey] = "1"
 					m.Noise = []string{"^redacted@example\\.invalid$"}
 				}
 			case modeSecretNoiseNonRequest:
 				// Default secret redactor (INBOX 05:08 #5 / 05:12 #1): anchored
 				// Noise pattern only (no keployPII / keployRedaction), where the
-				// redacted secret is not in the compared SQL request.
-				m.Noise = []string{"^Bearer REDACTED_SECRET_TOKEN_0001$"}
+				// redacted secret is in the answer and not in the SQL request.
+				if isRead {
+					m.Noise = []string{"^Bearer REDACTED_SECRET_TOKEN_0001$"}
+				}
 			}
 		}
 		emailVal := cleanEmail
-		if sm == modeAnswerOnlyMask {
+		switch sm {
+		case modeAnswerOnlyMask:
 			emailVal = maskedRespEmail
+		case modeSecretNoiseNonRequest:
+			emailVal = "Bearer REDACTED_SECRET_TOKEN_0001"
 		}
 
 		// 300 plain ShapeBucket reads (3 repeating customers x 100)
@@ -944,11 +951,24 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		wantPrefix string // non-empty for recorded reads to verify no cross-customer row
 	}
 
-	makeCalls := func(seed int64, count int) []callSpec {
+	makeCalls := func(seed int64, count int, concurrent bool) []callSpec {
 		rng := rand.New(rand.NewSource(seed))
 		calls := make([]callSpec, 0, count)
+		emittedReadOnce := false
+		emittedWriteOnce := false
 		for step := 0; step < count; step++ {
-			switch rng.Intn(9) {
+			kind := rng.Intn(9)
+			// In a concurrent 200-caller open-test burst, shapes recorded ONCE
+			// are single-use: multiple concurrent callers racing for the same
+			// single mock would produce schedule-dependent winners. Emit each
+			// once per concurrent burst so parity across modes is deterministic.
+			if concurrent && kind == 4 && emittedReadOnce {
+				kind = 0
+			}
+			if concurrent && kind == 8 && step%2 != 0 && emittedWriteOnce {
+				kind = 0
+			}
+			switch kind {
 			case 0: // Plain read: recorded customer
 				ci := rng.Intn(nCust)
 				recIdx := ci + nCust*(rng.Intn(10))
@@ -1003,6 +1023,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 					isUnrec: true,
 				})
 			case 4: // Shape recorded ONCE (read with moved date)
+				emittedReadOnce = true
 				calls = append(calls, callSpec{
 					desc: fmt.Sprintf("step%d_read_once", step),
 					sql:  sqlReadOnce,
@@ -1055,6 +1076,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 						},
 					})
 				} else {
+					emittedWriteOnce = true
 					calls = append(calls, callSpec{
 						desc: fmt.Sprintf("step%d_write_once", step),
 						sql:  sqlWriteOnce,
@@ -1072,6 +1094,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 	type callResult struct {
 		ok      bool
 		recName string
+		miss    string
 	}
 	type runStats struct {
 		slowDelta int64
@@ -1090,7 +1113,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		out := make([]callResult, len(calls))
 		for i, cs := range calls {
 			req, dc := audit21ExecLive(cs.sql, cs.params)
-			resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+			resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
 			if err != nil {
 				t.Fatalf("mode=%s open=%v %s err: %v", modeNames[sm], openTest, cs.desc, err)
 			}
@@ -1106,7 +1129,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				t.Errorf("mode=%s open=%v %s: wrong-customer row %q (want prefix %q)",
 					modeNames[sm], openTest, cs.desc, recName, cs.wantPrefix)
 			}
-			out[i] = callResult{ok: ok, recName: recName}
+			out[i] = callResult{ok: ok, recName: recName, miss: miss}
 		}
 		spent := make(map[string]bool, len(mocks))
 		for _, m := range mocks {
@@ -1138,7 +1161,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				defer wg.Done()
 				<-start
 				req, dc := audit21ExecLive(c.sql, c.params)
-				resp, ok, _, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, logger, req, mm, dc)
 				if err != nil {
 					errs[idx] = err
 					return
@@ -1147,7 +1170,7 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 				if ok && c.isRead {
 					recName = audit21RowCol0(resp)
 				}
-				out[idx] = callResult{ok: ok, recName: recName}
+				out[idx] = callResult{ok: ok, recName: recName, miss: miss}
 			}(i, cs)
 		}
 		close(start)
@@ -1176,8 +1199,8 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 		}
 	}
 
-	seqCalls := makeCalls(20261229, 64)
-	concCalls := makeCalls(20261230, 200)
+	seqCalls := makeCalls(20261229, 64, false)
+	concCalls := makeCalls(20261230, 200, true)
 
 	for _, openTest := range []bool{false, true} {
 		state := "between"
@@ -1207,9 +1230,9 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 			}
 			for _, sm := range []stampMode{modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
 				for i, cs := range seqCalls {
-					if results[sm][i] != results[modeUnstamped][i] {
-						t.Errorf("%s 1c %s parity mismatch (%s vs unstamped): got=%+v want=%+v",
-							state, cs.desc, modeNames[sm], results[sm][i], results[modeUnstamped][i])
+					if results[sm][i].ok != results[modeUnstamped][i].ok || results[sm][i].recName != results[modeUnstamped][i].recName {
+						t.Errorf("%s 1c %s parity mismatch (%s vs unstamped): got={ok:%v rec:%q} want={ok:%v rec:%q}",
+							state, cs.desc, modeNames[sm], results[sm][i].ok, results[sm][i].recName, results[modeUnstamped][i].ok, results[modeUnstamped][i].recName)
 					}
 				}
 				for name, wantSpent := range spents[modeUnstamped] {
@@ -1243,8 +1266,8 @@ func TestMySQL_Q17_StampParity_RandomCalls(t *testing.T) {
 			for _, sm := range []stampMode{modeBareStamp, modeAnswerOnlyMask, modeSecretNoiseNonRequest} {
 				for i, cs := range concCalls {
 					if results[sm][i].ok != results[modeUnstamped][i].ok {
-						t.Errorf("%s 200c %s verdict mismatch (%s vs unstamped): got ok=%v want ok=%v",
-							state, cs.desc, modeNames[sm], results[sm][i].ok, results[modeUnstamped][i].ok)
+						t.Errorf("%s 200c %s verdict mismatch (%s vs unstamped): got ok=%v(miss=%q) want ok=%v(miss=%q)",
+							state, cs.desc, modeNames[sm], results[sm][i].ok, results[sm][i].miss, results[modeUnstamped][i].ok, results[modeUnstamped][i].miss)
 					}
 				}
 			}

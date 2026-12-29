@@ -3174,6 +3174,24 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 												ramCands = sbRes.candidates
 												shapeNarrowed = true
 											}
+											if sbRes.outcome == mysqlShapeBucketSlowPath && len(ramCands) == 0 && usedOwnedOnly && hasPTKeyRanger {
+												if err := ptKeyRanger.RangePerTestMocksWithKey(executeIndex, execFallbackKey, func(mk *models.Mock) bool {
+													if mk == nil || testsOwn(mk) {
+														return true
+													}
+													if hasSG && isExecWrite && sg.MockSpent(mk.Name) {
+														return true
+													}
+													stopped = !yield(mk)
+													return !stopped
+												}); err != nil {
+													walkErr = err
+													return
+												}
+												if stopped {
+													return
+												}
+											}
 											for _, mk := range ramCands {
 												if mk == nil {
 													continue

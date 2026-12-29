@@ -21,6 +21,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -1372,6 +1373,36 @@ func mysqlPlaceRedactsSlot(p redactedPlaces, isQuery bool, slotIdx int) bool {
 	return p.everyParam || (p.params != nil && p.params[slotIdx])
 }
 
+// mysqlMockAllowsPerSlotNoiseIndexing reports whether m carries explicit
+// value-level Mock.Noise patterns (modern writer, no whole-query/statement
+// redaction, no ReqBodyNoise, no blanked/overflow stamp) so individual masked
+// non-UUID slots (e.g. password_hash or JSON email) can be marked Unsafe while
+// unmasked sibling identity slots (customer/id) remain O(1)-indexed.
+func mysqlMockAllowsPerSlotNoiseIndexing(m *models.Mock) bool {
+	if m == nil || len(m.Noise) == 0 || len(m.Spec.ReqBodyNoise) > 0 {
+		return false
+	}
+	if len(m.Spec.Metadata) > 0 {
+		if strings.EqualFold(strings.TrimSpace(m.Spec.Metadata[mocknoise.PIIMetadataKey]), mocknoise.PIIBlankedStamp) {
+			return false
+		}
+		if strings.Contains(m.Spec.Metadata["keployPIIUnmasked"], "number-too-large-dropped") {
+			return false
+		}
+	}
+	for _, n := range m.Noise {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" ||
+			strings.HasPrefix(ln, "body.query.") || strings.HasPrefix(ln, "query.literals.") ||
+			strings.HasPrefix(ln, "body.params.") || strings.HasPrefix(ln, "params.") ||
+			strings.HasPrefix(ln, "body.parameters.") || strings.HasPrefix(ln, "parameters.") {
+			return false
+		}
+	}
+	p := placesOf(m)
+	return !p.whole && !p.statement && !p.everyParam
+}
+
 // extractMySQLShapeBucketRec extracts ShapeBucketExtracted for one recorded
 // MySQL mock (COM_QUERY or COM_STMT_EXECUTE) for integrations.ShapeBucketIndex.
 func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) integrations.ShapeBucketExtracted {
@@ -1382,7 +1413,8 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || m.HasSpilledResponse() {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
-	if !extractMarkedReadSlots && (placesOf(m).redactsAny() || mocknoise.HasMaskedRequestValues(m)) {
+	allowPerSlotNoise := mysqlMockAllowsPerSlotNoiseIndexing(m)
+	if !extractMarkedReadSlots && !allowPerSlotNoise && (placesOf(m).redactsAny() || mocknoise.HasMaskedRequestValues(m)) {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
 	req := m.Spec.MySQLRequests[0]
@@ -1478,8 +1510,13 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 			}
 			rv := rawVals[k]
 			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
-			if !extractMarkedReadSlots && ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
-				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			if !extractMarkedReadSlots && ownMarked {
+				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
+				if isUUIDSlot || !allowPerSlotNoise {
+					if isUUIDSlot || !isWrite || mysqlSlotValueIsListOrCompound(rv) {
+						return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+					}
+				}
 			}
 			marked := ownMarked ||
 				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
@@ -1574,8 +1611,13 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 			}
 			rv := rawVals[k]
 			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, false, k, rv, rv)
-			if !extractMarkedReadSlots && ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
-				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			if !extractMarkedReadSlots && ownMarked {
+				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
+				if isUUIDSlot || !allowPerSlotNoise {
+					if isUUIDSlot || !isWrite || mysqlSlotValueIsListOrCompound(rv) {
+						return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+					}
+				}
 			}
 			marked := ownMarked ||
 				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, false, k))
@@ -1610,8 +1652,13 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 			idxPos := len(ep.Parameters) + k
 			rv := rawVals[idxPos]
 			ownMarked := mysqlMockSlotMarkedNoiseWithVal(m, true, k, rv, rv)
-			if !extractMarkedReadSlots && ownMarked && (!isWrite || mysqlSlotValueIsListOrCompound(rv) || looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)) {
-				return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+			if !extractMarkedReadSlots && ownMarked {
+				isUUIDSlot := looksLikeMySQLUUID36(strings.TrimSpace(rv)) || looksLikeMySQLRawBinary16(rv)
+				if isUUIDSlot || !allowPerSlotNoise {
+					if isUUIDSlot || !isWrite || mysqlSlotValueIsListOrCompound(rv) {
+						return integrations.ShapeBucketExtracted{AnswerHasData: answerHasData, LoginHash: loginHash, Flags: flags, Undecided: true}
+					}
+				}
 			}
 			marked := ownMarked ||
 				(!integrations.IsLockNameField(colName) && !looksLikeMySQLUUID36(strings.TrimSpace(rv)) && !looksLikeMySQLRawBinary16(rv) && mysqlShapeNoiseCoversSlot(scope.shapeNoise, true, k))
@@ -4602,14 +4649,65 @@ type mysqlWindowBatchRecKey struct {
 	scope mysqlWindowBatchRecScopeKey
 }
 
-var mysqlWindowBatchRecCache = struct {
-	mu sync.Mutex
-	m  map[mysqlWindowBatchRecKey]integrations.ShapeBucketExtracted
-}{
-	m: make(map[mysqlWindowBatchRecKey]integrations.ShapeBucketExtracted, 8),
+type mysqlWindowBatchRecEntry struct {
+	ex            integrations.ShapeBucketExtracted
+	isMarked      bool
+	redPlaces     redactedPlaces
+	slotMarked    []bool
+	nc            *util.NoiseChecker
+	maskedMatcher *mocknoise.MaskedValueMatcher
+	jsonIDPairs   [][][2]string
 }
 
-func mysqlExtractShapeBucketRecBatched(m *models.Mock, scope mysqlShapeBucketScope) integrations.ShapeBucketExtracted {
+var mysqlWindowBatchRecCache = struct {
+	mu sync.Mutex
+	m  map[mysqlWindowBatchRecKey]mysqlWindowBatchRecEntry
+}{
+	m: make(map[mysqlWindowBatchRecKey]mysqlWindowBatchRecEntry, 8),
+}
+
+func mysqlBuildWindowBatchRecEntry(m *models.Mock, scope mysqlShapeBucketScope, isQueryReq bool) mysqlWindowBatchRecEntry {
+	ex := extractMySQLShapeBucketRecOpts(m, scope, true)
+	isMarked := mysqlMockHasRequestMaskOrNoise(m)
+	entry := mysqlWindowBatchRecEntry{
+		ex:       ex,
+		isMarked: isMarked,
+	}
+	if len(ex.Slots) > 0 {
+		for p, rs := range ex.Slots {
+			trimmed := strings.TrimSpace(rs.Value)
+			if trimmed == "" || !mysqlSlotValueIsListOrCompound(trimmed) {
+				continue
+			}
+			pairs, multiArr := mysqlExtractCanonicalJSONIdentityUUIDs(trimmed)
+			if !multiArr && len(pairs) > 0 && len(pairs) <= 2 {
+				if entry.jsonIDPairs == nil {
+					entry.jsonIDPairs = make([][][2]string, len(ex.Slots))
+				}
+				entry.jsonIDPairs[p] = pairs
+			}
+		}
+	}
+	if isMarked && m != nil {
+		entry.redPlaces = placesOf(m)
+		if len(ex.Slots) > 0 {
+			nc := util.NewNoiseChecker(m.Noise)
+			entry.nc = nc
+			entry.slotMarked = make([]bool, len(ex.Slots))
+			for p, rs := range ex.Slots {
+				if mysqlPlaceRedactsSlot(entry.redPlaces, isQueryReq, p) ||
+					(nc != nil && rs.Value != "" && (nc.IsNoisy(rs.Value) || nc.IsNoisyWithin(rs.Value))) ||
+					(len(m.Spec.ReqBodyNoise) > 0 && mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, rs.Value)) {
+					entry.slotMarked[p] = true
+				}
+			}
+		}
+		entry.maskedMatcher = mocknoise.NewMaskedValueMatcher(m)
+	}
+	return entry
+}
+
+func mysqlExtractShapeBucketRecBatchedEntry(m *models.Mock, scope mysqlShapeBucketScope, isQueryReq bool) mysqlWindowBatchRecEntry {
 	k := mysqlWindowBatchRecKey{
 		m: m,
 		scope: mysqlWindowBatchRecScopeKey{
@@ -4619,12 +4717,12 @@ func mysqlExtractShapeBucketRecBatched(m *models.Mock, scope mysqlShapeBucketSco
 		},
 	}
 	mysqlWindowBatchRecCache.mu.Lock()
-	if ex, ok := mysqlWindowBatchRecCache.m[k]; ok {
+	if entry, ok := mysqlWindowBatchRecCache.m[k]; ok {
 		mysqlWindowBatchRecCache.mu.Unlock()
-		return ex
+		return entry
 	}
 	mysqlWindowBatchRecCache.mu.Unlock()
-	return extractMySQLShapeBucketRecOpts(m, scope, m != nil && mysqlMockHasRequestMaskOrNoise(m))
+	return mysqlBuildWindowBatchRecEntry(m, scope, isQueryReq)
 }
 
 func mysqlScalarWindowExactLiveKey(
@@ -4864,9 +4962,9 @@ func mysqlRunScalarWindowBatchedFallback(
 				return visit(m)
 			}
 			rk := mysqlWindowBatchRecKey{m: m, scope: scopeKey}
-			ex := extractMySQLShapeBucketRecOpts(m, scope, true)
+			entry := mysqlBuildWindowBatchRecEntry(m, scope, isQueryReq)
 			mysqlWindowBatchRecCache.mu.Lock()
-			mysqlWindowBatchRecCache.m[rk] = ex
+			mysqlWindowBatchRecCache.m[rk] = entry
 			mysqlWindowBatchRecCache.mu.Unlock()
 			defer func() {
 				mysqlWindowBatchRecCache.mu.Lock()
@@ -4875,6 +4973,23 @@ func mysqlRunScalarWindowBatchedFallback(
 			}()
 			return visit(m)
 		})
+	}
+	allUndecidedShape := idx != nil && idx.NumSlots == 0
+	var liveJSONIDPairs [][][2]string
+	if !isWrite {
+		for p := 0; p < baseSlotCount; p++ {
+			trimmed := strings.TrimSpace(liveSlots[p].Value)
+			if trimmed == "" || !mysqlSlotValueIsListOrCompound(trimmed) {
+				continue
+			}
+			pairs, multiArr := mysqlExtractCanonicalJSONIdentityUUIDs(trimmed)
+			if !multiArr && len(pairs) > 0 && len(pairs) <= 2 {
+				if liveJSONIDPairs == nil {
+					liveJSONIDPairs = make([][][2]string, baseSlotCount)
+				}
+				liveJSONIDPairs[p] = pairs
+			}
+		}
 	}
 	matchedCount := 0
 	exactMatched := 0
@@ -4898,14 +5013,12 @@ func mysqlRunScalarWindowBatchedFallback(
 		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 			return false
 		}
-		isMarked := mysqlMockHasRequestMaskOrNoise(m)
+		entry := mysqlExtractShapeBucketRecBatchedEntry(m, scope, isQueryReq)
+		isMarked := entry.isMarked
 		if isMarked && mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
 			return false
 		}
-		recEx := mysqlExtractShapeBucketRecBatched(m, scope)
-		if isMarked && recEx.Undecided {
-			recEx = extractMySQLShapeBucketRecOpts(m, scope, true)
-		}
+		recEx := entry.ex
 		if recEx.Undecided || len(recEx.Slots) < baseSlotCount {
 			if matchedCount >= capCandidates {
 				capHit = true
@@ -4914,25 +5027,36 @@ func mysqlRunScalarWindowBatchedFallback(
 			matchedCount++
 			return true
 		}
-		var redPlaces redactedPlaces
-		redPlacesReady := false
 		allExact := true
 		for p := 0; p < baseSlotCount; p++ {
 			ls := liveSlots[p]
 			rs := recEx.Slots[p]
-			if isMarked {
-				if mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, rs.Value) {
-					allExact = false
-					continue
+			if !isWrite && p < len(liveJSONIDPairs) && len(liveJSONIDPairs[p]) > 0 &&
+				p < len(entry.jsonIDPairs) && len(entry.jsonIDPairs[p]) > 0 {
+				jsonMismatch := false
+				for _, rkv := range entry.jsonIDPairs[p] {
+					for _, lkv := range liveJSONIDPairs[p] {
+						if rkv[0] != lkv[0] || strings.EqualFold(rkv[1], lkv[1]) {
+							continue
+						}
+						if isMarked && ((entry.nc != nil && (entry.nc.IsNoisy(rkv[1]) || entry.nc.IsNoisyWithin(rkv[1]))) ||
+							(entry.maskedMatcher != nil && entry.maskedMatcher.Match(rkv[0], rkv[1], lkv[1]).Matched)) {
+							continue
+						}
+						jsonMismatch = true
+						break
+					}
+					if jsonMismatch {
+						break
+					}
 				}
-				if !redPlacesReady {
-					redPlaces = placesOf(m)
-					redPlacesReady = true
+				if jsonMismatch {
+					return false
 				}
-				if mysqlPlaceRedactsSlot(redPlaces, isQueryReq, p) {
-					allExact = false
-					continue
-				}
+			}
+			if isMarked && p < len(entry.slotMarked) && entry.slotMarked[p] {
+				allExact = false
+				continue
 			}
 			if ls.IsNullOrAbsent != rs.IsNullOrAbsent {
 				return false
@@ -4946,7 +5070,7 @@ func mysqlRunScalarWindowBatchedFallback(
 				continue
 			}
 			allExact = false
-			if isMarked && mocknoise.MatchMaskedValue(m, ls.FieldName, rv, lv).Matched {
+			if isMarked && entry.maskedMatcher != nil && entry.maskedMatcher.Match(ls.FieldName, rv, lv).Matched {
 				continue
 			}
 			if mysqlSlotValueIsListOrCompound(rv) || mysqlSlotValueIsListOrCompound(lv) {
@@ -4999,6 +5123,14 @@ func mysqlRunScalarWindowBatchedFallback(
 			if v == dynamicval.VerdictDifferent {
 				return false
 			}
+		}
+		if !allUndecidedShape {
+			if matchedCount >= capCandidates {
+				capHit = true
+				return false
+			}
+			matchedCount++
+			return true
 		}
 		if isWrite && m.Name != "" &&
 			(isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) ||
@@ -5162,11 +5294,34 @@ func appendMySQLCompoundJSONUUIDSlots(
 		if isAutoLearnRedactedPlaceholder(trimmed) || !mysqlSlotValueIsListOrCompound(trimmed) {
 			continue
 		}
-		if k < len(markedNoise) && markedNoise[k] {
+		slotMasked := k < len(markedNoise) && markedNoise[k]
+		if slotMasked && (m == nil || !mysqlMockAllowsPerSlotNoiseIndexing(m)) {
 			slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
 			continue
 		}
 		pairs, multiArr := mysqlExtractCanonicalJSONIdentityUUIDs(trimmed)
+		if slotMasked {
+			if multiArr || len(pairs) == 0 || len(pairs) > 2 {
+				slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
+				continue
+			}
+			nc := util.NewNoiseChecker(m.Noise)
+			if nc == nil {
+				slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
+				continue
+			}
+			anyPairNoisy := false
+			for _, kv := range pairs {
+				if nc.IsNoisy(kv[1]) || nc.IsNoisyWithin(kv[1]) {
+					anyPairNoisy = true
+					break
+				}
+			}
+			if anyPairNoisy {
+				slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
+				continue
+			}
+		}
 		if multiArr || len(pairs) > 2 {
 			slots = append(slots, unsafeVirtual, unsafeVirtual, unsafeVirtual)
 			continue

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 )
 
@@ -388,9 +389,45 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 		b.seenNames[m.Name] = struct{}{}
 	}
 	b.recCount++
-	if b.hasMarked || mysqlMockHasRequestMaskOrNoise(m) {
-		b.hasMarked = true
+	if b.hasMarked {
 		return
+	}
+	if mysqlMockHasRequestMaskOrNoise(m) {
+		if !mysqlMockAllowsPerSlotNoiseIndexing(m) {
+			b.hasMarked = true
+			return
+		}
+		// Modern explicit-Noise recording: mark any masked slot (or masked JSON
+		// field) unclear so it is never refused, while keeping unmasked sibling
+		// UUID columns (e.g. customer id beside a masked password_hash) guarded.
+		pRed := placesOf(m)
+		isQueryReq := len(m.Spec.MySQLRequests) > 0 && m.Spec.MySQLRequests[0].Header != nil && m.Spec.MySQLRequests[0].Header.Type == comQuery
+		baseN := mysqlWriteBaseSlotCount(slots)
+		for p := 0; p < baseN; p++ {
+			if mysqlPlaceRedactsSlot(pRed, isQueryReq, p) || mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, slots[p].Value, slots[p].Value) {
+				b.ensureSlotLen(p + 1)
+				b.slotUnclear[p] = true
+				tr := strings.TrimSpace(slots[p].Value)
+				if !isAutoLearnRedactedPlaceholder(tr) && mysqlSlotValueIsListOrCompound(tr) {
+					nc := util.NewNoiseChecker(m.Noise)
+					for _, lf := range collectMySQLJSONUUIDLeaves(p, tr) {
+						if nc == nil || nc.IsNoisyWithin(tr) {
+							if lf.inList {
+								if b.jsonListUnclear == nil {
+									b.jsonListUnclear = make(map[string]bool, 4)
+								}
+								b.jsonListUnclear[lf.path] = true
+							} else {
+								if b.jsonUnclear == nil {
+									b.jsonUnclear = make(map[string]bool, 4)
+								}
+								b.jsonUnclear[lf.path] = true
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 	// Deduplicate identical whole requests so exact duplicate retries beside a
 	// majority of unique calls do not falsely flag a per-call ID column as

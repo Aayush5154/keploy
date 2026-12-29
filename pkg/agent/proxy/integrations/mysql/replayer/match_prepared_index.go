@@ -425,7 +425,7 @@ func executeParamKeys(m *models.Mock) []string {
 	if m == nil || m.Kind != models.MySQL {
 		return nil
 	}
-	hasNoise := mysqlMockHasRequestMaskOrNoise(m)
+	hasNoise := len(m.Noise) > 0 && mysqlMockHasRequestMaskOrNoise(m)
 	var keys []string
 	for i := range m.Spec.MySQLRequests {
 		r := &m.Spec.MySQLRequests[i]

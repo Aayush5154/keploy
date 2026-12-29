@@ -664,6 +664,20 @@ func (a *Agent) WakeProxyIdleWaits(delta time.Duration) int {
 	return w.WakeIdleWaitsForJump(delta)
 }
 
+// WaitProxyInFlightForJump waits until no accepted replay connection has an
+// active handshake or unanswered request while waking idle waits whose
+// remaining delay falls within jumpDelta on entry and again before returning.
+func (a *Agent) WaitProxyInFlightForJump(ctx context.Context, maxWait, jumpDelta time.Duration) (int, bool, bool) {
+	if jw, ok := a.Proxy.(coreAgent.ProxyInFlightJumpWaiter); ok {
+		n, timedOut := jw.WaitProxyInFlightForJump(ctx, maxWait, jumpDelta)
+		return n, timedOut, true
+	}
+	if jumpDelta > 0 {
+		a.WakeProxyIdleWaits(jumpDelta)
+	}
+	return a.WaitProxyInFlight(ctx, maxWait)
+}
+
 type scopeMeta struct {
 	dir     string
 	suite   bool

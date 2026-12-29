@@ -125,6 +125,158 @@ type ExactPoolWindow struct {
 	bgExplicitMu     sync.Mutex
 	bgExplicitSrc    *map[string]struct{}
 	bgExplicitByKind map[models.Kind]map[uint32]string
+
+	// chunkMu is a leaf mutex guarding transient shared in-flight chunk decodes
+	// (never held across disk I/O, visit callbacks, w.mu, or m.treesMu).
+	chunkMu      sync.Mutex
+	chunkFlights map[uint64][]*sharedChunkFlight
+}
+
+type sharedChunkFlight struct {
+	hash, setGen, pubGen, loadGen uint64
+	kind                          models.Kind
+	idxs                          []uint32
+	done                          chan struct{}
+	res                           []IndexedMock
+	err                           error
+	refs                          int
+}
+
+func hashSharedChunkKey(setGen, pubGen, loadGen uint64, kind models.Kind, idxs []uint32) uint64 {
+	h := uint64(14695981039346656037)
+	mix := func(v uint64) { h = (h ^ v) * 1099511628211 }
+	mix(setGen)
+	mix(pubGen)
+	mix(loadGen)
+	for i := 0; i < len(kind); i++ {
+		mix(uint64(kind[i]))
+	}
+	mix(uint64(len(idxs)))
+	for _, g := range idxs {
+		mix(uint64(g))
+	}
+	return h
+}
+
+// loadSharedChunk shares ONE disk decode among concurrent callers requesting
+// the same (setGen, pubGen, loadGen, kind, idxs) chunk. Templates in the
+// returned slice are read-only; callers clone ShallowCopy shells before
+// stamping/visiting and call release immediately after visit returns so the
+// last active caller drops the chunk with zero post-wave retention (no cache).
+func (w *ExactPoolWindow) loadSharedChunk(ctx context.Context, setGen, pubGen uint64, kind models.Kind, idxs []uint32) ([]IndexedMock, func(), error) {
+	if len(idxs) == 0 {
+		return nil, func() {}, nil
+	}
+	loadGen := w.store.loadGen.Load()
+	h := hashSharedChunkKey(setGen, pubGen, loadGen, kind, idxs)
+	w.chunkMu.Lock()
+	for _, f := range w.chunkFlights[h] {
+		if f.setGen == setGen && f.pubGen == pubGen && f.loadGen == loadGen && f.kind == kind && slices.Equal(f.idxs, idxs) {
+			f.refs++
+			w.chunkMu.Unlock()
+			if ctx != nil {
+				select {
+				case <-f.done:
+				case <-ctx.Done():
+					w.releaseSharedChunk(f)
+					return nil, nil, ctx.Err()
+				}
+			} else {
+				<-f.done
+			}
+			if f.err != nil {
+				err := f.err
+				w.releaseSharedChunk(f)
+				return nil, nil, err
+			}
+			return f.res, func() { w.releaseSharedChunk(f) }, nil
+		}
+	}
+	f := &sharedChunkFlight{
+		hash: h, setGen: setGen, pubGen: pubGen, loadGen: loadGen,
+		kind: kind, idxs: slices.Clone(idxs), done: make(chan struct{}), refs: 1,
+	}
+	if w.chunkFlights == nil {
+		w.chunkFlights = make(map[uint64][]*sharedChunkFlight)
+	}
+	w.chunkFlights[h] = append(w.chunkFlights[h], f)
+	w.chunkMu.Unlock()
+
+	f.res, f.err = w.store.LoadGlobalIdxsWithIdx(f.idxs)
+	if f.err != nil {
+		w.chunkMu.Lock()
+		w.removeSharedChunkLocked(f)
+		w.chunkMu.Unlock()
+	}
+	close(f.done)
+	if f.err != nil {
+		err := f.err
+		w.releaseSharedChunk(f)
+		return nil, nil, err
+	}
+	return f.res, func() { w.releaseSharedChunk(f) }, nil
+}
+
+func (w *ExactPoolWindow) releaseSharedChunk(f *sharedChunkFlight) {
+	w.chunkMu.Lock()
+	f.refs--
+	if f.refs <= 0 {
+		w.removeSharedChunkLocked(f)
+		f.res, f.idxs = nil, nil
+	}
+	w.chunkMu.Unlock()
+}
+
+func (w *ExactPoolWindow) flushSharedBackgroundBatch(ctx context.Context, kind models.Kind, batch []uint32, visit func([]models.BackgroundRecording) bool) bool {
+	if len(batch) == 0 {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	slices.Sort(batch)
+	decoded, release, err := w.loadSharedChunk(ctx, 0, w.publishGen.Load(), kind, batch)
+	if err != nil || len(decoded) == 0 {
+		if release != nil {
+			release()
+		}
+		return ctx == nil || ctx.Err() == nil
+	}
+	defer release()
+	chunk := make([]models.BackgroundRecording, 0, len(decoded))
+	for _, im := range decoded {
+		if im.Mock == nil || im.Mock.Kind != kind {
+			continue
+		}
+		cp := im.Mock.ShallowCopy()
+		chunk = append(chunk, models.BackgroundRecording{
+			Mock: cp,
+			From: w.prevReqTimeBefore(im.GlobalIdx, cp.Spec.ReqTimestampMock),
+		})
+	}
+	if len(chunk) == 0 {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	return visit(chunk)
+}
+
+func (w *ExactPoolWindow) removeSharedChunkLocked(f *sharedChunkFlight) {
+	bucket := w.chunkFlights[f.hash]
+	for i, cur := range bucket {
+		if cur == f {
+			last := len(bucket) - 1
+			bucket[i], bucket[last] = bucket[last], nil
+			if last == 0 {
+				delete(w.chunkFlights, f.hash)
+			} else {
+				w.chunkFlights[f.hash] = bucket[:last]
+			}
+			return
+		}
+	}
 }
 
 // ExactPoolWindowKeyKind reports whether kind uses WindowKeyExtractor
@@ -1541,12 +1693,13 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		}
 		batch = append(batch, g)
 		if len(batch) >= chunkSize {
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+			decoded, release, err := w.loadSharedChunk(nil, setGen, pubGen, kind, batch)
 			batch = batch[:0]
 			if err != nil {
 				return nil, 0, 0, false, err
 			}
 			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				release()
 				return nil, 0, 0, false, nil
 			}
 			chunk := make([]*models.Mock, 0, len(decoded))
@@ -1560,20 +1713,24 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 				if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
 					continue
 				}
-				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-				chunk = append(chunk, im.Mock)
+				cp := im.Mock.ShallowCopy()
+				stampPoolWindowMock(cp, im.GlobalIdx, setGen)
+				chunk = append(chunk, cp)
 			}
-			if len(chunk) > 0 && !visit(chunk) {
+			cont := len(chunk) == 0 || visit(chunk)
+			release()
+			if !cont {
 				return deferred, setGen, pubGen, true, nil
 			}
 		}
 	}
 	if len(batch) > 0 {
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		decoded, release, err := w.loadSharedChunk(nil, setGen, pubGen, kind, batch)
 		if err != nil {
 			return nil, 0, 0, false, err
 		}
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+			release()
 			return nil, 0, 0, false, nil
 		}
 		chunk := make([]*models.Mock, 0, len(decoded))
@@ -1587,10 +1744,13 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			if !v.isReusableWorkerMock(im.Mock) && v.isLaterPauseAtAppStart(im.Mock) {
 				continue
 			}
-			stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-			chunk = append(chunk, im.Mock)
+			cp := im.Mock.ShallowCopy()
+			stampPoolWindowMock(cp, im.GlobalIdx, setGen)
+			chunk = append(chunk, cp)
 		}
-		if len(chunk) > 0 && !visit(chunk) {
+		cont := len(chunk) == 0 || visit(chunk)
+		release()
+		if !cont {
 			return deferred, setGen, pubGen, true, nil
 		}
 	}
@@ -1635,13 +1795,18 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 			}
 		}
 		w.mu.Unlock()
-		var diskByIdx map[uint32]*models.Mock
+		var (
+			diskByIdx map[uint32]*models.Mock
+			release   func()
+		)
 		if len(diskBatch) > 0 {
-			decoded, err := w.store.LoadGlobalIdxsWithIdx(diskBatch)
+			decoded, rel, err := w.loadSharedChunk(nil, setGen, pubGen, kind, diskBatch)
 			if err != nil {
 				return false, err
 			}
+			release = rel
 			if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
+				release()
 				return false, nil
 			}
 			diskByIdx = make(map[uint32]*models.Mock, len(decoded))
@@ -1649,8 +1814,9 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 				if im.Mock == nil || im.Mock.Kind != kind {
 					continue
 				}
-				stampPoolWindowMock(im.Mock, im.GlobalIdx, setGen)
-				diskByIdx[uint32(im.GlobalIdx)] = im.Mock
+				cp := im.Mock.ShallowCopy()
+				stampPoolWindowMock(cp, im.GlobalIdx, setGen)
+				diskByIdx[uint32(im.GlobalIdx)] = cp
 			}
 		}
 		chunk := make([]*models.Mock, 0, len(sliceIdxs))
@@ -1672,7 +1838,11 @@ func (w *ExactPoolWindow) streamOffHeapCohortIdxs(
 			}
 			chunk = append(chunk, mk)
 		}
-		if len(chunk) > 0 && !visit(chunk) {
+		cont := len(chunk) == 0 || visit(chunk)
+		if release != nil {
+			release()
+		}
+		if !cont {
 			return true, nil
 		}
 	}
@@ -2018,6 +2188,9 @@ func (w *ExactPoolWindow) resetAdmittedStateLocked() {
 	w.equalGiantResGen++
 	w.releaseEqualGiantResLocked()
 	w.equalGiantBytes = 0
+	w.chunkMu.Lock()
+	clear(w.chunkFlights)
+	w.chunkMu.Unlock()
 	w.equalGiantEntries = nil
 	clear(w.pinnedKinds)
 }
@@ -2181,36 +2354,9 @@ func (w *ExactPoolWindow) StreamBackgroundRecordingsByKeys(ctx context.Context, 
 	}
 	batch := make([]uint32, 0, chunkSize)
 	flush := func() bool {
-		if len(batch) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
-			batch = nil
-			return false
-		}
-		slices.Sort(batch)
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		b := batch
 		batch = nil
-		if err != nil || len(decoded) == 0 {
-			return true
-		}
-		chunk := make([]models.BackgroundRecording, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
-				continue
-			}
-			chunk = append(chunk, models.BackgroundRecording{
-				Mock: im.Mock,
-				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
-			})
-		}
-		if len(chunk) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return false
-		}
-		return visit(chunk)
+		return w.flushSharedBackgroundBatch(ctx, kind, b, visit)
 	}
 	if len(keys) == 0 {
 		for g := 0; g < w.totalCount; g++ {
@@ -2354,36 +2500,9 @@ func (w *ExactPoolWindow) streamBackgroundRecordingsByKeysWithExplicit(
 	}
 	batch := make([]uint32, 0, min(chunkSize, len(allowedByIdx)))
 	flush := func() bool {
-		if len(batch) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
-			batch = nil
-			return false
-		}
-		slices.Sort(batch)
-		decoded, err := w.store.LoadGlobalIdxsWithIdx(batch)
+		b := batch
 		batch = nil
-		if err != nil || len(decoded) == 0 {
-			return true
-		}
-		chunk := make([]models.BackgroundRecording, 0, len(decoded))
-		for _, im := range decoded {
-			if im.Mock == nil || im.Mock.Kind != kind {
-				continue
-			}
-			chunk = append(chunk, models.BackgroundRecording{
-				Mock: im.Mock,
-				From: w.prevReqTimeBefore(im.GlobalIdx, im.Mock.Spec.ReqTimestampMock),
-			})
-		}
-		if len(chunk) == 0 {
-			return true
-		}
-		if ctx != nil && ctx.Err() != nil {
-			return false
-		}
-		return visit(chunk)
+		return w.flushSharedBackgroundBatch(ctx, kind, b, visit)
 	}
 	if len(keys) == 0 {
 		matched := make([]uint32, 0, len(allowedByIdx))
@@ -2580,6 +2699,9 @@ func (w *ExactPoolWindow) EvictOverBudget(m *MockManager) {
 			}
 			w.equalGiantKey = ""
 			w.equalGiantBytes = 0
+			w.chunkMu.Lock()
+			clear(w.chunkFlights)
+			w.chunkMu.Unlock()
 			w.equalGiantEntries = nil
 		}
 		m.treesMu.Lock()

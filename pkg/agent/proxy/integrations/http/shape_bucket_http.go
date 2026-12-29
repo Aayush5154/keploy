@@ -7232,8 +7232,10 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		// !routeIdx.specialOverflow).
 		listUUIDRefuse := anyLiveListUUIDNew && (isWrite || !outsideTest) &&
 			!routeIdx.hasListNoiseMarkFor(liveSum.listUUIDs, userBodyNoise)
+		outerUUIDRefuse := isWrite && (outsideTest || isReadLookup) &&
+			!routeIdx.hasListNoiseMarkFor(liveSum.uuids, userBodyNoise)
 		if anyLiveUUIDNew && (!isWrite || !routeIdx.hasAnyBareWrite) &&
-			(routeIdx.allRecordedDatesDiffer(liveSum.dates) || (isWrite && outsideTest) || listUUIDRefuse) {
+			(routeIdx.allRecordedDatesDiffer(liveSum.dates) || outerUUIDRefuse || listUUIDRefuse) {
 			if out, narrowed, preRes, ok := tryUnusedFallbackOwn(); ok {
 				return out, narrowed, preRes
 			}
@@ -7343,15 +7345,18 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 			}
 			uuidDiff := false
-			checkUUIDs := liveSum.uuids
-			recUUIDs := recSum.uuids
-			if isReadLookup {
-				checkUUIDs = liveSum.listUUIDs
-				recUUIDs = recSum.listUUIDs
+			checkOuterUUIDs := len(liveSum.uuids) > 0 && (!isReadLookup || !routeIdx.hasListNoiseMarkFor(liveSum.uuids, userBodyNoise))
+			if checkOuterUUIDs {
+				for k, lv := range liveSum.uuids {
+					if rv, ok := recSum.uuids[k]; !ok || rv != lv {
+						uuidDiff = true
+						break
+					}
+				}
 			}
-			if len(checkUUIDs) > 0 {
-				for k, lv := range checkUUIDs {
-					if rv, ok := recUUIDs[k]; !ok || rv != lv {
+			if !uuidDiff && isReadLookup && len(liveSum.listUUIDs) > 0 && !routeIdx.hasListNoiseMarkFor(liveSum.listUUIDs, userBodyNoise) {
+				for k, lv := range liveSum.listUUIDs {
+					if rv, ok := recSum.listUUIDs[k]; !ok || rv != lv {
 						uuidDiff = true
 						break
 					}
@@ -7359,7 +7364,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			}
 			dataFree := isMutatingWrite && isHTTPDataFreeWrite(input, m)
 			if !dataFree && uuidDiff &&
-				(dateDiff || isMutatingWrite || (isReadLookup && len(liveSum.listUUIDs) > 0 && (isWrite || !outsideTest))) &&
+				(dateDiff || isMutatingWrite || (isReadLookup && (len(liveSum.listUUIDs) > 0 || checkOuterUUIDs) && (isWrite || !outsideTest))) &&
 				!integrations.OwnedByOpenTest(mockDb, m) {
 				return false
 			}

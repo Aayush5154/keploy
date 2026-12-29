@@ -617,3 +617,84 @@ func TestScopedMockDbKeep_BootViewNotClearedBySiblingTestEnd(t *testing.T) {
 		t.Fatalf("after suite End, leaked %d *scopedKeep entries in MockManager.restaged, want 0", leaked)
 	}
 }
+
+func TestScopedMockDbKeep_BootViewSurvivesOwnTestEnd(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "")
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	fp := &scopedKeepFakeProc{
+		parent:  map[uint32]uint32{200: 1, 201: 200},
+		birth:   map[uint32]time.Time{200: t0, 201: t0.Add(time.Millisecond)},
+		program: map[uint32]string{200: "products.test", 201: "svc1"},
+	}
+	prev := starts.Default
+	starts.Default = starts.New(fp, 0)
+	t.Cleanup(func() { starts.Default = prev })
+	starts.Default.SetTable("/suite", map[string]models.SetTable{
+		"e2e/products": {Tests: map[string][]models.Owned{"test-A": {{Name: "mA"}}}},
+	})
+	starts.Default.Begin(200, "e2e/products", "/suite/e2e/products", true, t0.Add(2*time.Millisecond))
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	p := &Proxy{}
+	view201 := p.WorkerViewForTest(201, mm)
+
+	var bootBuilds atomic.Int64
+	bootVal1, ok := integrations.Keep(view201, scopedKeepTestSlot{}, func() any {
+		bootBuilds.Add(1)
+		return &scopedKeepTestPayload{tag: "w200-boot"}
+	})
+	if !ok || bootVal1 == nil || bootBuilds.Load() != 1 {
+		t.Fatalf("boot Keep before own test: ok=%v val=%v builds=%d, want (true, non-nil, 1)", ok, bootVal1, bootBuilds.Load())
+	}
+	var bootReleased atomic.Int64
+	integrations.WhenRestaged(view201, scopedKeepTestSlot{}, func() {
+		bootReleased.Add(1)
+	})
+
+	// Worker 200 opens its own test: gets a test-scoped holder distinct from boot.
+	starts.Default.Begin(200, "test-A", "/suite/e2e/products", false, t0.Add(20*time.Millisecond))
+	testVal, ok := integrations.Keep(view201, scopedKeepTestSlot{}, func() any {
+		return &scopedKeepTestPayload{tag: "w200-test-A"}
+	})
+	if !ok || testVal == nil || testVal == bootVal1 {
+		t.Fatalf("own test Keep: ok=%v sameAsBoot=%v, want (true, false)", ok, testVal == bootVal1)
+	}
+	var testReleased atomic.Int64
+	integrations.WhenRestaged(view201, scopedKeepTestSlot{}, func() {
+		testReleased.Add(1)
+	})
+
+	// Ending worker 200's own test releases only test-A's holder, never w.keep.
+	starts.Default.End(200, "test-A", false, t0.Add(30*time.Millisecond))
+	if testReleased.Load() != 1 {
+		t.Fatalf("own test End released test callback %d times, want 1", testReleased.Load())
+	}
+	if bootReleased.Load() != 0 {
+		t.Fatalf("own test End cleared worker 200 boot WhenRestaged %d times, want 0", bootReleased.Load())
+	}
+	bootVal2, ok := integrations.Keep(view201, scopedKeepTestSlot{}, func() any {
+		bootBuilds.Add(1)
+		return &scopedKeepTestPayload{tag: "w200-boot-unexpected-rebuild"}
+	})
+	if !ok || bootVal2 != bootVal1 || bootBuilds.Load() != 1 {
+		t.Fatalf("boot Keep after own test End: ok=%v same=%v builds=%d, want (true, true, 1)", ok, bootVal2 == bootVal1, bootBuilds.Load())
+	}
+
+	// Ending the suite closes w.keep and leaves zero leaked restaged watches.
+	starts.Default.End(200, "e2e/products", true, t0.Add(40*time.Millisecond))
+	if bootReleased.Load() != 1 {
+		t.Fatalf("suite End released boot WhenRestaged %d times, want 1", bootReleased.Load())
+	}
+	mm.restagedMu.Lock()
+	leaked := 0
+	for k := range mm.restaged {
+		if _, isScoped := k.(*scopedKeep); isScoped {
+			leaked++
+		}
+	}
+	mm.restagedMu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("after suite End, leaked %d *scopedKeep entries in MockManager.restaged, want 0", leaked)
+	}
+}

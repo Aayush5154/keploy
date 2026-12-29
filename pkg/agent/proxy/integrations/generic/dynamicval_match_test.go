@@ -10935,3 +10935,78 @@ func TestGenericStrict_TopicPrefixMixedFramesAndMaxBoltChunk(t *testing.T) {
 		}
 	})
 }
+
+type twoWorkerEchoFakeProc struct {
+	parent  map[uint32]uint32
+	birth   map[uint32]time.Time
+	program map[uint32]string
+}
+
+func (f *twoWorkerEchoFakeProc) Parent(pid uint32) (uint32, bool) { p, ok := f.parent[pid]; return p, ok }
+func (f *twoWorkerEchoFakeProc) Birth(pid uint32) (time.Time, bool) {
+	b, ok := f.birth[pid]
+	return b, ok
+}
+func (f *twoWorkerEchoFakeProc) Program(pid uint32) string { return f.program[pid] }
+
+func TestGenericDynamicVal_TwoWorkerAppAndTestSameAnswerDuringSingleOpenTest(t *testing.T) {
+	t.Setenv("KEPLOY_PROVEN", "0")
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	recAt := t0.Add(-time.Hour)
+
+	const (
+		recU  = "22222222-2222-4222-8222-222222222222"
+		liveU = "99999999-9999-4999-8999-999999999999"
+	)
+
+	m1 := mkGenericTextMock("s1", fmt.Sprintf(`{"op":"step1","id":"%s"}`, recU), "s1-ok", models.LifetimePerTest, true, recAt)
+	m2 := mkGenericTextMock("s2", fmt.Sprintf(`{"op":"step2","id":"%s"}`, recU), "s2-ok", models.LifetimePerTest, true, recAt.Add(time.Second))
+	all := []*models.Mock{m1, m2}
+
+	fp := &twoWorkerEchoFakeProc{
+		parent:  map[uint32]uint32{200: 1, 201: 200, 300: 1, 301: 300},
+		birth:   map[uint32]time.Time{200: t0, 201: t0.Add(time.Millisecond), 300: t0, 301: t0.Add(time.Millisecond)},
+		program: map[uint32]string{200: "app.suite", 201: "app-svc", 300: "tests.suite", 301: "test-bin"},
+	}
+	prev := starts.Default
+	starts.Default = starts.New(fp, 0)
+	t.Cleanup(func() { starts.Default = prev })
+	starts.Default.SetTable("/suite", map[string]models.SetTable{
+		"e2e/svc": {Tests: map[string][]models.Owned{"test-1": {{Name: "s1"}, {Name: "s2"}}}},
+	})
+	starts.Default.Begin(200, "e2e/svc", "/suite/e2e/svc", true, t0.Add(2*time.Millisecond))
+	starts.Default.Begin(300, "e2e/svc", "/suite/e2e/svc", true, t0.Add(3*time.Millisecond))
+	starts.Default.Begin(300, "test-1", "/suite/e2e/svc", false, t0.Add(10*time.Millisecond))
+	defer starts.Default.End(300, "test-1", false, t0.Add(time.Minute))
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		for _, m := range all {
+			cp := m.DeepCopy()
+			if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+				break
+			}
+		}
+		return nil
+	})
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, t0.Add(time.Hour))
+	mm.SetExactMatching(true)
+
+	p := &proxy.Proxy{}
+	viewTest := p.WorkerViewForTest(301, mm)
+	viewApp := p.WorkerViewForTest(201, mm)
+	if viewTest == mm || viewApp == mm {
+		t.Fatalf("expected live *scopedMockDb views, got bare MockManager")
+	}
+
+	ok, resp, err := generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step1","id":"%s"}`, liveU))}, viewTest)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "s1-ok" {
+		t.Fatalf("step 1 on test worker 301: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+	ok, resp, err = generic.FuzzyMatchForTest(ctx, zap.NewNop(), [][]byte{[]byte(fmt.Sprintf(`{"op":"step2","id":"%s"}`, liveU))}, viewApp)
+	if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "s2-ok" {
+		t.Fatalf("step 2 on app worker 201: ok=%v resp=%v err=%v", ok, resp, err)
+	}
+}

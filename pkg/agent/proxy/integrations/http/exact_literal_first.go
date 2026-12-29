@@ -4,6 +4,8 @@ import (
 	"context"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/matcher"
@@ -398,6 +400,10 @@ evaluateMatched:
 
 	servedTracker := servedInReplayFor(mockDb)
 	tr := h.oneLoginCITrackerFor(mockDb)
+	isReadLookup := isRead || isReadOnlyOrLookupHTTPInput(input) || isReadOnlyOrLookupHTTPMock(eligible[0])
+	if isReadLookup && len(eligible) > 1 {
+		eligible = preferHTTPPresentPauseExactReads(mockDb, eligible, false)
+	}
 	isReadOnly := isRead || isReadOnlyHTTPMock(eligible[0])
 
 	var picked *models.Mock
@@ -415,7 +421,7 @@ evaluateMatched:
 			break
 		}
 		if picked == nil {
-			if outside && outsideWritePoolHasPlainReceiptAnswer(eligible) {
+			if isReadLookup || (outside && outsideWritePoolHasPlainReceiptAnswer(eligible)) {
 				picked = eligible[len(eligible)-1]
 			} else {
 				return nil, false, nil
@@ -441,4 +447,303 @@ evaluateMatched:
 		servedTracker.recordServedOwnExact(picked.Name)
 	}
 	return loaded, false, nil
+}
+
+// httpMockFitsWithoutMarksClockOK reports whether m matches input on the same
+// shape WITHOUT using any noise marks (every field equal, with date/timestamp
+// differences allowed by the clock rule, and transport/noise headers ignored).
+func httpMockFitsWithoutMarksClockOK(ctx context.Context, input *req, live destination, m *models.Mock, n strictNoise, now time.Time) bool {
+	if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil || hasVariables(m) {
+		return false
+	}
+	if string(m.Spec.HTTPReq.Method) != input.method {
+		return false
+	}
+	if !sameDestination(live, recordedDestination(m)) {
+		return false
+	}
+	unmasked := unmaskedStrictNoise(n)
+	diffs := strictDiff(ctx, input, live, m, unmasked)
+	if len(diffs) == 0 {
+		return true
+	}
+	recAt := recordedTimestampOf(m)
+	for _, d := range diffs {
+		p := d.diff.Path
+		if strings.HasPrefix(p, "header.") {
+			continue
+		}
+		recVal := unquoteStrictDiffVal(d.diff.Expected)
+		liveVal := unquoteStrictDiffVal(d.diff.Actual)
+		if isDateOrTimestampLikePair(recVal, liveVal) {
+			if !now.IsZero() && !recAt.IsZero() {
+				if sameClockDistanceAcrossZonesHTTP(recVal, recAt, liveVal, now) {
+					continue
+				}
+				return false
+			}
+			if httpBucketValueLooksLikeDate(recVal) && httpBucketValueLooksLikeDate(liveVal) {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+type httpSmallSetUnmarkedSlot struct{ scopeRev uint64 }
+
+type httpSmallSetUnmarkedEntry struct {
+	loading  bool
+	done     chan struct{}
+	overflow bool
+	unmarked []*models.Mock
+}
+
+type httpSmallSetUnmarkedCache struct {
+	mu      sync.Mutex
+	epoch   uint64
+	hooked  bool
+	entries map[string]*httpSmallSetUnmarkedEntry
+}
+
+func (c *httpSmallSetUnmarkedCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.epoch = 0
+	c.hooked = false
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+func httpSmallSetUnmarkedCacheFor(db integrations.MockMemDb) *httpSmallSetUnmarkedCache {
+	if db == nil {
+		return nil
+	}
+	cacheDb := unwrapHTTPCacheKeyDb(db)
+	if cacheDb == nil {
+		cacheDb = db
+	}
+	slot := httpSmallSetUnmarkedSlot{scopeRev: httpScopedKeepRev(db)}
+	raw, kept := integrations.Keep(cacheDb, slot, func() any {
+		return &httpSmallSetUnmarkedCache{}
+	})
+	if !kept {
+		return nil
+	}
+	c, _ := raw.(*httpSmallSetUnmarkedCache)
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	needHook := !c.hooked
+	if needHook {
+		c.hooked = true
+	}
+	c.mu.Unlock()
+	if needHook {
+		integrations.WhenRestaged(cacheDb, slot, func() {
+			c.clear()
+		})
+	}
+	return c
+}
+
+// hasOtherUnmarkedSameShapeFitInSet reports whether ANOTHER unmarked recording
+// of the same route/shape (any pause, inside any test, or on disk) fits input
+// WITHOUT needing any noise mark (every field equal, dates by the clock rule).
+// Builds a per-(epoch, routeKey) cache ONCE via singleflight + WhenRestaged
+// (capped at 256 mocks; larger cohorts return false in O(1) without decoding)
+// so 200 concurrent callers never walk or decode disk mocks per call.
+func (h *HTTP) hasOtherUnmarkedSameShapeFitInSet(
+	ctx context.Context,
+	input *req,
+	live destination,
+	mockDb integrations.MockMemDb,
+	n strictNoise,
+	excludeNames map[string]struct{},
+) bool {
+	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
+		return false
+	}
+	rootDb := unwrapHTTPRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	now := integrations.AppClockNow(mockDb, time.Now())
+	target := ""
+	if input.header != nil {
+		target = strings.Join(input.header.Values(amzTargetHeader), ",")
+	}
+	reqKeys := RequestKeysOf(input.method, input.url.Path, target, len(n.url) > 0)
+	routeKey := input.method + "\x00" + normalizeExactPath(input.url.Path) + "\x00" + target
+
+	checkSlice := func(cands []*models.Mock) bool {
+		for _, m := range cands {
+			if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+				continue
+			}
+			if _, skip := excludeNames[m.Name]; skip {
+				continue
+			}
+			if httpMockFitsWithoutMarksClockOK(ctx, input, live, m, n, now) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Fast keyed path via cached singleflight per (epoch, routeKey) when the
+	// route cohort is small (<=256 mocks); large (>256) routes are already
+	// decided in O(1) by ShapeBucketIndex / httpArrayRouteIndex before strict.go.
+	smallSet := httpExactPathCohortSmallOrZero(rootDb, input.method, input.url.Path)
+	if !smallSet && !integrations.WindowKindActive(rootDb, models.HTTP) {
+		st, stErr := rootDb.GetStartupMocks()
+		ss, ssErr := rootDb.GetSessionScopedMocks()
+		if stErr == nil && ssErr == nil && len(st)+len(ss) <= httpShapeBucketBigShapeThreshold {
+			smallSet = true
+		}
+	}
+	if !smallSet {
+		return false
+	}
+
+	buildOnce := func() ([]*models.Mock, bool) {
+		var unmarked []*models.Mock
+		scanned := 0
+		overflow := false
+		collect := func(_ string, load func() (*models.Mock, error)) bool {
+			if ctx.Err() != nil {
+				overflow = true
+				return false
+			}
+			scanned++
+			if scanned > httpShapeBucketBigShapeThreshold {
+				overflow = true
+				return false
+			}
+			m, lErr := load()
+			if lErr != nil || m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
+				return true
+			}
+			if string(m.Spec.HTTPReq.Method) != input.method {
+				return true
+			}
+			if hasAnyNoiseMarks(m, strictNoise{}) {
+				return true
+			}
+			unmarked = append(unmarked, m)
+			return true
+		}
+		usedIdx, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.HTTP, reqKeys, collect)
+		if rErr != nil {
+			return nil, true
+		}
+		if !usedIdx {
+			unmarked = unmarked[:0]
+			scanned = 0
+			overflow = false
+			_, rErr = integrations.RangeAllRecordedSet(rootDb, collect)
+			if rErr != nil {
+				return nil, true
+			}
+		}
+		return unmarked, overflow
+	}
+
+	epoch, hasEpoch := integrations.StagingEpochOf(mockDb)
+	cache := httpSmallSetUnmarkedCacheFor(mockDb)
+	if cache == nil || !hasEpoch || epoch == 0 || !integrations.KeptGeneration(epoch) {
+		cands, overflow := buildOnce()
+		if overflow {
+			return false
+		}
+		return checkSlice(cands)
+	}
+
+	for {
+		cache.mu.Lock()
+		if cache.entries == nil || cache.epoch != epoch {
+			cache.entries = make(map[string]*httpSmallSetUnmarkedEntry, 8)
+			cache.epoch = epoch
+		}
+		e, exists := cache.entries[routeKey]
+		if exists {
+			if !e.loading {
+				cands, ov := e.unmarked, e.overflow
+				cache.mu.Unlock()
+				if ov {
+					return false
+				}
+				return checkSlice(cands)
+			}
+			done := e.done
+			cache.mu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return false
+			}
+		}
+		e = &httpSmallSetUnmarkedEntry{loading: true, done: make(chan struct{})}
+		cache.entries[routeKey] = e
+		cache.mu.Unlock()
+
+		cands, ov := buildOnce()
+		cache.mu.Lock()
+		if ctx.Err() != nil {
+			if cache.entries[routeKey] == e {
+				delete(cache.entries, routeKey)
+			}
+			e.loading = false
+			close(e.done)
+			cache.mu.Unlock()
+			return false
+		}
+		e.unmarked = cands
+		e.overflow = ov
+		e.loading = false
+		close(e.done)
+		cache.mu.Unlock()
+		if ov {
+			return false
+		}
+		return checkSlice(cands)
+	}
+}
+
+// mockMatchesUserMarkedHeadersLiterally reports whether every user-marked
+// header in n.header / n.headerPats matches m literally (case-insensitive key,
+// exact value equality). Non-ranking / auto-flaky headers are ignored.
+func mockMatchesUserMarkedHeadersLiterally(input *req, m *models.Mock, n strictNoise) bool {
+	if input == nil || m == nil || m.Spec.HTTPReq == nil {
+		return true
+	}
+	liveH := buildLiveHeaderLower(input.header)
+	recH := make(map[string]string, len(m.Spec.HTTPReq.Header))
+	for k, v := range m.Spec.HTTPReq.Header {
+		recH[strings.ToLower(k)] = v
+	}
+	checkKey := func(lk string) bool {
+		if defaultAutoFlakyHeaders[lk] || isNonRankingHeader(lk) {
+			return true
+		}
+		lv, lok := liveH[lk]
+		rv, rok := recH[lk]
+		return lok == rok && lv == rv
+	}
+	for k, on := range n.header {
+		if on && !checkKey(k) {
+			return false
+		}
+	}
+	for k := range n.headerPats {
+		if !checkKey(k) {
+			return false
+		}
+	}
+	return true
 }

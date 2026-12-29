@@ -357,7 +357,7 @@ func (h *HTTP) strictServeKnown(ctx context.Context, input *req, pool, comparedP
 					}
 					if !hasOwnExact {
 						for _, fm := range fits {
-							if own(fm) && !fm.TestModeInfo.Concurrent {
+							if own(fm) && !fm.TestModeInfo.Concurrent && !httpMockNeedsNonDateLearnedBodyMark(fm, input.body, n.userBodyNoiseRaw) {
 								ownMarkedFits = append(ownMarkedFits, fm)
 							}
 						}
@@ -911,6 +911,82 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		}
 		return nil, nil, false, nil
 	}
+	// Exact-before-marked ordering and recorded-elsewhere guard:
+	//  1. Unmasked exact fits across ALL visible pauses ALWAYS beat marked fits
+	//     in the present pause (even when n.noiseStrict is set or marked rows
+	//     appear alongside exact rows).
+	//  2. When ONLY marked non-exact fits remain, step aside if another
+	//     recording of the same shape (any pause, inside a test, or on disk)
+	//     fits this call without needing a mark (dates by the clock rule).
+	//  3. Within the winning tier (exact, or marked when zero exact fits exist),
+	//     prefer the present pause first, then recorded order.
+	if !isDryMatch(ctx) && len(fits) > 0 && (own == nil || !own(fits[0])) {
+		if !uniformPlain {
+			hasMarked := false
+			for _, fm := range fits {
+				if hasAnyNoiseMarks(fm, n) {
+					hasMarked = true
+					break
+				}
+			}
+			if hasMarked {
+				unmaskedN := unmaskedStrictNoise(n)
+				unmaskedN.noiseStrict = false
+				checkHdrLiteral := hasUserMarkedHeaderNoise(n)
+				exactFits := make([]*models.Mock, 0, len(fits))
+				for _, fm := range fits {
+					if !hasAnyNoiseMarks(fm, n) ||
+						(strictFitsMock(ctx, input, live, fm, unmaskedN) && (!checkHdrLiteral || mockMatchesUserMarkedHeadersLiterally(input, fm, n))) {
+						exactFits = append(exactFits, fm)
+					}
+				}
+				if len(exactFits) > 0 {
+					fits = exactFits
+				} else if !integrations.MockReplaySession(mockDb) && !isBucketNarrowed(ctx) {
+					excl := make(map[string]struct{}, len(fits))
+					for _, fm := range fits {
+						if fm != nil && fm.Name != "" {
+							excl[fm.Name] = struct{}{}
+						}
+					}
+					if h.hasOtherUnmarkedSameShapeFitInSet(ctx, input, live, mockDb, n, excl) {
+						if rollbackHeader != nil {
+							rollbackHeader()
+						}
+						return nil, nil, false, nil
+					}
+				}
+			}
+		}
+		if len(fits) > 0 {
+			isReadLookup := isReadOnlyOrLookupHTTPInput(input)
+			if isReadLookup || fits[0].TestModeInfo.Consume == models.ConsumeCursorSaturate {
+				cur := fits
+				if len(fits) > 1 {
+					cur = preferHTTPPresentPauseExactReads(mockDb, fits, !isReadLookup)
+				}
+				if isReadLookup && len(cur) == len(fits) {
+					if curP, schedP, hasP := integrations.CurrentPauseIndex(mockDb); hasP && schedP != nil && curP > 0 {
+						hasCur := false
+						for _, fm := range fits {
+							if rp, placed := integrations.RecordingPauseIndex(schedP, fm); !placed || rp == curP {
+								hasCur = true
+								break
+							}
+						}
+						if !hasCur {
+							if lastSpent := findLastSpentPresentPauseExactRead(ctx, mockDb, input, live, n); lastSpent != nil {
+								cur = []*models.Mock{lastSpent}
+								statefulMocks = false
+								ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+							}
+						}
+					}
+				}
+				fits = cur
+			}
+		}
+	}
 	// Own-test repeat BEFORE startup band, cross-host, or another known login:
 	// when every remaining unused fit belongs to another host, another known
 	// login (NOT an approved in-test/sequential renewal), or the non-owned
@@ -1184,10 +1260,23 @@ func (h *HTTP) strictServeFitsMode(ctx context.Context, input *req, live destina
 		}
 	}
 	if answered != nil {
-		if rollbackHeader != nil {
-			rollbackHeader()
+		if !provenswitch.On() && answered.lastMock != nil &&
+			isReadOnlyOrLookupHTTPInput(input) &&
+			(own == nil || !own(answered.lastMock)) &&
+			integrations.IsOutsideEveryTestRecording(mockDb, answered.lastMock) &&
+			!integrations.OwnRepeat(mockDb) &&
+			!integrations.RefusesAnswer(mockDb, answered.lastMock) &&
+			(answered.lastMock.TestModeInfo.Consume == models.ConsumeCursorSaturate || answered.lastMock.TestModeInfo.Lifetime == models.LifetimeSession) {
+			picked = answered.lastMock
+			commit = nil
+			answered = nil
+			ctx = context.WithValue(ctx, bucketRepeatableReadKey{}, true)
+		} else {
+			if rollbackHeader != nil {
+				rollbackHeader()
+			}
+			return nil, answered, false, nil
 		}
-		return nil, answered, false, nil
 	}
 	if ledgerKey, isCrossUnseen := h.oneLoginCICrossServeKey(ctx, input, live, picked, own, mockDb, n); isCrossUnseen {
 		if tr := h.oneLoginCITrackerFor(mockDb); tr != nil {
@@ -1394,7 +1483,12 @@ func (h *HTTP) strictTryRepeat(
 			(prevEntry.rec.TestModeInfo.Consume == models.ConsumeReuse || prevEntry.rec.TestModeInfo.Consume == models.ConsumeCursorSaturate) &&
 			models.ClassifyOutsideCall(prevEntry.rec) != models.OutsideCallWrite &&
 			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
-		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup {
+		isReusableBareClockWrite := prevEntry.rec != nil && prevEntry.answered != nil &&
+			!isReadOnlyHTTPInput(input) &&
+			(httpInputIsLockRenewal(input) || requestHasClockDateOrTime(input)) &&
+			isHTTPDataFreeWrite(input, prevEntry.rec) &&
+			!models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)
+		if ((input.method == "GET" || input.method == "HEAD") && !models.IsMessageDelivery(prevEntry.rec) && !models.IsMessageDelivery(prevEntry.answered)) || isReusableStartup || isReusableBareClockWrite {
 			hydrated, err := withResponse(prevEntry.answered)
 			if err != nil {
 				return true, nil, nil, false, err

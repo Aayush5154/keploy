@@ -20,7 +20,7 @@ const (
 	maxHTTPWriteColCached = 256
 )
 
-type httpSetWriteColsSlot struct{}
+type httpSetWriteColsSlot struct{ scopeRev uint64 }
 
 type httpWriteColKey struct {
 	method    string
@@ -48,6 +48,7 @@ type httpSetWriteColsBuildCall struct {
 
 type httpSetWriteColsState struct {
 	mu            sync.Mutex
+	slotKey       httpSetWriteColsSlot
 	built         bool
 	builtKey      uint64
 	truncated     bool
@@ -62,6 +63,14 @@ type httpSetWriteColsState struct {
 func unwrapHTTPRootMockDb(db integrations.MockMemDb) integrations.MockMemDb {
 	cur := db
 	for i := 0; i < 8 && cur != nil; i++ {
+		if b, ok := cur.(interface {
+			BaseMockDb() integrations.MockMemDb
+		}); ok {
+			if next := b.BaseMockDb(); next != nil {
+				cur = next
+				continue
+			}
+		}
 		u, ok := cur.(interface {
 			RootMockMemDb() integrations.MockMemDb
 		})
@@ -69,12 +78,68 @@ func unwrapHTTPRootMockDb(db integrations.MockMemDb) integrations.MockMemDb {
 			break
 		}
 		next := u.RootMockMemDb()
-		if next == nil || next == cur {
+		if next == nil {
 			break
 		}
 		cur = next
 	}
 	return cur
+}
+
+// unwrapHTTPCacheKeyDb unwraps per-call round views (such as *heldScope) that
+// share the underlying store's OutsidePoolRevision, while stopping at any
+// per-connection / per-worker view (such as *scopedMockDb) whose
+// OutsidePoolRevision differs from its base so independent connections never
+// collide on cache slots or cursors.
+func unwrapHTTPCacheKeyDb(db integrations.MockMemDb) integrations.MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		var next integrations.MockMemDb
+		if b, ok := cur.(interface {
+			BaseMockDb() integrations.MockMemDb
+		}); ok {
+			next = b.BaseMockDb()
+		} else if u, ok := cur.(interface {
+			RootMockMemDb() integrations.MockMemDb
+		}); ok {
+			next = u.RootMockMemDb()
+		}
+		if next == nil {
+			break
+		}
+		// Always unwrap per-call round holders (*heldScope implements
+		// UnheldTeller and does not hold Keep state itself) so caches remain
+		// attached to the underlying *MockManager or *scopedMockDb.
+		if _, isRoundHolder := cur.(integrations.UnheldTeller); !isRoundHolder {
+			curRev, curOK := integrations.OutsidePoolRevision(cur, models.HTTP)
+			nextRev, nextOK := integrations.OutsidePoolRevision(next, models.HTTP)
+			if curOK && nextOK && curRev != nextRev {
+				break
+			}
+		}
+		cur = next
+	}
+	return cur
+}
+
+// httpScopedKeepRev returns a non-zero scope revision when db (after
+// unwrapping per-call round views) is a per-worker scoped view whose
+// OutsidePoolRevision differs from the root store. Because *scopedMockDb
+// forwards Keep to the underlying *MockManager, keying Keep slots by
+// scopeRev prevents independent WorkerViews from sharing per-store caches
+// or claim maps while keeping a single zero-overhead slot on unscoped runs.
+func httpScopedKeepRev(db integrations.MockMemDb) uint64 {
+	cacheDb := unwrapHTTPCacheKeyDb(db)
+	rootDb := unwrapHTTPRootMockDb(db)
+	if cacheDb == nil || rootDb == nil {
+		return 0
+	}
+	cRev, cOK := integrations.OutsidePoolRevision(cacheDb, models.HTTP)
+	rRev, rOK := integrations.OutsidePoolRevision(rootDb, models.HTTP)
+	if cOK && rOK && cRev != rRev {
+		return cRev
+	}
+	return 0
 }
 
 func httpKnownSetKey(db integrations.MockMemDb) (uint64, bool) {
@@ -114,7 +179,7 @@ func (s *httpSetWriteColsState) armWhenRestaged(db integrations.MockMemDb) {
 	target := unwrapHTTPRootMockDb(db)
 	var inArm atomic.Bool
 	inArm.Store(true)
-	integrations.WhenRestaged(target, httpSetWriteColsSlot{}, func() {
+	integrations.WhenRestaged(target, s.slotKey, func() {
 		if !s.invalidateIfStale(target) && !inArm.Load() {
 			s.armWhenRestaged(target)
 		}
@@ -370,8 +435,9 @@ func (m *httpWriteColMatcher) getStateAndCol(key httpWriteColKey) (*httpSetWrite
 	}
 	var st *httpSetWriteColsState
 	if keepBase != nil {
-		if v, kept := integrations.Keep(keepBase, httpSetWriteColsSlot{}, func() any {
-			return &httpSetWriteColsState{}
+		slot := httpSetWriteColsSlot{scopeRev: httpScopedKeepRev(m.mockDb)}
+		if v, kept := integrations.Keep(keepBase, slot, func() any {
+			return &httpSetWriteColsState{slotKey: slot}
 		}); kept {
 			st, _ = v.(*httpSetWriteColsState)
 		}

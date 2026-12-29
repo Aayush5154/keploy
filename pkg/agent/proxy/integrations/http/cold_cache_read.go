@@ -530,7 +530,7 @@ func coldCacheHasKnownOtherLogin(rec map[string]string, live http.Header) bool {
 	return false
 }
 
-type exactSetIndexSlot struct{}
+type exactSetIndexSlot struct{ scopeRev uint64 }
 
 const maxExactDiskPathCache = 1024
 
@@ -556,6 +556,7 @@ type exactSetSnapshot struct {
 type exactSetHolder struct {
 	mu            sync.Mutex
 	buildMu       sync.Mutex
+	slotKey       exactSetIndexSlot
 	snap          *exactSetSnapshot
 	noiseSnaps    map[string]*exactSetSnapshot
 	snapGen       uint64
@@ -613,7 +614,7 @@ func (e *exactSetHolder) invalidateIfStale(base integrations.MockMemDb, onRestag
 func (e *exactSetHolder) armWhenRestaged(base integrations.MockMemDb) {
 	for {
 		var state atomic.Int32 // 0=inArm, 1=doneArm, 2=firedInArm
-		integrations.WhenRestaged(base, exactSetIndexSlot{}, func() {
+		integrations.WhenRestaged(base, e.slotKey, func() {
 			if !e.invalidateIfStale(base, true) {
 				if state.CompareAndSwap(0, 2) {
 					return
@@ -713,8 +714,9 @@ func (h *HTTP) getOrBuildExactSetSnapshotForNoise(mockDb integrations.MockMemDb,
 	if !hasRecGen || recGen == 0 || !integrations.KeptGeneration(recGen) {
 		return nil, nil, false
 	}
-	rawHolder, kept := integrations.Keep(base, exactSetIndexSlot{}, func() any {
-		return &exactSetHolder{}
+	slot := exactSetIndexSlot{scopeRev: httpScopedKeepRev(mockDb)}
+	rawHolder, kept := integrations.Keep(base, slot, func() any {
+		return &exactSetHolder{slotKey: slot}
 	})
 	if !kept {
 		return nil, nil, false
@@ -1014,6 +1016,9 @@ func (h *HTTP) hasEligibleExactCallElsewhereInSet(ctx context.Context, input *re
 
 func (h *HTTP) hasExactCallElsewhereInSetFiltered(ctx context.Context, input *req, live destination, mockDb integrations.MockMemDb, n strictNoise, skipUnstartedAfter *models.Mock) bool {
 	if input == nil || input.url == nil || mockDb == nil || ctx.Err() != nil {
+		return false
+	}
+	if isBucketNarrowed(ctx) {
 		return false
 	}
 	matchesExact := func(m *models.Mock) bool {

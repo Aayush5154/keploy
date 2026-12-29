@@ -3337,3 +3337,532 @@ func pickMySQLOutsideFilterRead(
 	}
 	return best
 }
+
+// ---------------------------------------------------------------------------
+// Case e (newid-): READ with all-distinct app-made request IDs and identical
+// recorded answers across the entire shape -> serve one, consume nothing, in
+// ALL states (app start, between tests, open test).
+// ---------------------------------------------------------------------------
+
+type mysqlReadEqualAnswerCacheSlot struct{}
+
+type mysqlReadEqualAnswerEntry struct {
+	valid         bool
+	numSlots      int
+	firstVal      []string
+	allEqual      []bool
+	allDistinct   []bool
+	allAppMadeID  []bool
+	sampleByLogin map[uint64]*models.Mock
+}
+
+type mysqlReadEqualAnswerFlight struct {
+	done  chan struct{}
+	entry *mysqlReadEqualAnswerEntry
+}
+
+type mysqlReadEqualAnswerCache struct {
+	mu       sync.RWMutex
+	entries  map[string]*mysqlReadEqualAnswerEntry
+	inFlight map[string]*mysqlReadEqualAnswerFlight
+}
+
+func (c *mysqlReadEqualAnswerCache) getOrBuild(
+	ctx context.Context,
+	key string,
+	build func() (*mysqlReadEqualAnswerEntry, bool),
+) *mysqlReadEqualAnswerEntry {
+	c.mu.RLock()
+	if e, ok := c.entries[key]; ok {
+		c.mu.RUnlock()
+		return e
+	}
+	c.mu.RUnlock()
+
+	c.mu.Lock()
+	if e, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return e
+	}
+	if f, ok := c.inFlight[key]; ok {
+		c.mu.Unlock()
+		if ctx != nil {
+			select {
+			case <-f.done:
+				return f.entry
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		<-f.done
+		return f.entry
+	}
+	if c.inFlight == nil {
+		c.inFlight = make(map[string]*mysqlReadEqualAnswerFlight, 4)
+	}
+	f := &mysqlReadEqualAnswerFlight{done: make(chan struct{})}
+	c.inFlight[key] = f
+	c.mu.Unlock()
+
+	var (
+		e         *mysqlReadEqualAnswerEntry
+		cacheable bool
+	)
+	defer func() {
+		f.entry = e
+		c.mu.Lock()
+		if e != nil && cacheable {
+			if c.entries == nil {
+				c.entries = make(map[string]*mysqlReadEqualAnswerEntry, 8)
+			}
+			c.entries[key] = e
+		}
+		if c.inFlight[key] == f {
+			delete(c.inFlight, key)
+		}
+		c.mu.Unlock()
+		close(f.done)
+	}()
+
+	e, cacheable = build()
+	return e
+}
+
+func (c *mysqlReadEqualAnswerCache) clear() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+func mysqlIsCaseEAppMadeIDValue(val string) bool {
+	s := strings.TrimSpace(val)
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	if looksLikeMySQLUUID36(s) || looksLikeMySQLRawBinary16(val) {
+		return true
+	}
+	if strings.ContainsAny(s, " \t\r\n{}[]\",;=()") {
+		return false
+	}
+	return dynamicval.IsWrappedOrBareStructuredID(s)
+}
+
+func mysqlCanonicalResponseKey(m *models.Mock) (string, bool) {
+	if m == nil || len(m.Spec.MySQLResponses) == 0 || m.HasSpilledResponse() {
+		return "", false
+	}
+	if len(m.Spec.MySQLResponses) == 1 {
+		return packetKey(&m.Spec.MySQLResponses[0].PacketBundle)
+	}
+	var b strings.Builder
+	for i := range m.Spec.MySQLResponses {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		k, ok := packetKey(&m.Spec.MySQLResponses[i].PacketBundle)
+		if !ok {
+			return "", false
+		}
+		b.WriteString(k)
+	}
+	return b.String(), true
+}
+
+func extractMySQLCaseEReadLiveVals(req mysql.Request, liveSQL string, liveParams int) (reqType string, normShape string, vals []string, ok bool) {
+	if req.Header == nil || liveSQL == "" {
+		return "", "", nil, false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		id := sqlStatementIdentity(liveSQL)
+		if id == "" || !sqlIsReadOnly(id) {
+			return "", "", nil, false
+		}
+		ls := extractQueryShape(id)
+		if ls == nil || !ls.ok || len(ls.literals) == 0 {
+			return "", "", nil, false
+		}
+		out := make([]string, len(ls.literals))
+		for i, lit := range ls.literals {
+			if strings.EqualFold(strings.TrimSpace(lit), "NULL") {
+				return "", "", nil, false
+			}
+			out[i] = unquoteSQLLiteral(lit)
+		}
+		return comQuery, "Q\x00" + ls.template + "\x00" + ls.comments, out, true
+	case comStmtExecute:
+		if !sqlIsReadOnly(liveSQL) {
+			return "", "", nil, false
+		}
+		ep, okCast := req.Message.(*mysql.StmtExecutePacket)
+		if !okCast || ep == nil {
+			return "", "", nil, false
+		}
+		lps := executeOwnParameters(ep, liveParams)
+		if len(lps) == 0 {
+			return "", "", nil, false
+		}
+		norm := fastSQLStatementIdentity(liveSQL)
+		if norm == "" {
+			return "", "", nil, false
+		}
+		out := make([]string, len(lps))
+		for i, p := range lps {
+			if p.Value == nil {
+				return "", "", nil, false
+			}
+			sv, sOK := rawMySQLParamScalarText(p.Value)
+			if !sOK {
+				return "", "", nil, false
+			}
+			out[i] = sv
+		}
+		return comStmtExecute, "E\x00" + foldKey(norm), out, true
+	default:
+		return "", "", nil, false
+	}
+}
+
+func extractMySQLCaseEReadMockVals(m *models.Mock, reqType, wantShape string, wantSlots int) ([]string, bool) {
+	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
+		return nil, false
+	}
+	r0 := &m.Spec.MySQLRequests[0]
+	if r0.Header == nil || r0.Header.Type != reqType {
+		return nil, false
+	}
+	switch reqType {
+	case comQuery:
+		recSQL := queryMockSQL(m)
+		if recSQL == "" {
+			return nil, false
+		}
+		id := sqlStatementIdentity(recSQL)
+		if id == "" || !sqlIsReadOnly(id) {
+			return nil, false
+		}
+		rs := extractQueryShape(id)
+		if rs == nil || !rs.ok || "Q\x00"+rs.template+"\x00"+rs.comments != wantShape || len(rs.literals) != wantSlots {
+			return nil, false
+		}
+		out := make([]string, wantSlots)
+		for i, lit := range rs.literals {
+			if strings.EqualFold(strings.TrimSpace(lit), "NULL") {
+				return nil, false
+			}
+			out[i] = unquoteSQLLiteral(lit)
+		}
+		return out, true
+	case comStmtExecute:
+		ep, okCast := r0.Message.(*mysql.StmtExecutePacket)
+		if !okCast || ep == nil || len(ep.Parameters) < wantSlots {
+			return nil, false
+		}
+		recSQL := r0.StoredQuery()
+		if recSQL == "" {
+			return nil, false
+		}
+		norm := fastSQLStatementIdentity(recSQL)
+		if norm == "" || "E\x00"+foldKey(norm) != wantShape || !sqlIsReadOnly(norm) {
+			return nil, false
+		}
+		if len(ep.Parameters) != wantSlots {
+			return nil, false
+		}
+		out := make([]string, wantSlots)
+		for i := 0; i < wantSlots; i++ {
+			if ep.Parameters[i].Value == nil {
+				return nil, false
+			}
+			sv, sOK := rawMySQLParamScalarText(ep.Parameters[i].Value)
+			if !sOK {
+				return nil, false
+			}
+			out[i] = sv
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func buildMySQLReadEqualAnswerEntry(
+	ctx context.Context,
+	rootDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	decodeCtx *wire.DecodeContext,
+	reqType string,
+	normShape string,
+	numSlots int,
+	fallbackCands []*models.Mock,
+) (*mysqlReadEqualAnswerEntry, bool) {
+	const (
+		maxRecs     = 65536
+		maxDistinct = 4096
+	)
+	var (
+		recCount      int
+		incomplete    bool
+		answersDiffer bool
+		firstRespKey  string
+		firstVal      = make([]string, numSlots)
+		allEqual      = make([]bool, numSlots)
+		allDistinct   = make([]bool, numSlots)
+		allAppMadeID  = make([]bool, numSlots)
+		seen          = make([]map[string]struct{}, numSlots)
+		sampleByLogin = make(map[uint64]*models.Mock, 2)
+		seenMockNames = make(map[string]struct{}, 32)
+	)
+	for i := 0; i < numSlots; i++ {
+		allEqual[i] = true
+		allDistinct[i] = true
+		allAppMadeID[i] = true
+		seen[i] = make(map[string]struct{}, 16)
+	}
+
+	observe := func(m *models.Mock) bool {
+		if ctx != nil && ctx.Err() != nil {
+			incomplete = true
+			return false
+		}
+		if m == nil || m.Kind != models.MySQL {
+			return true
+		}
+		if m.Name != "" {
+			if _, dup := seenMockNames[m.Name]; dup {
+				return true
+			}
+			seenMockNames[m.Name] = struct{}{}
+		}
+		vals, matched := extractMySQLCaseEReadMockVals(m, reqType, normShape, numSlots)
+		if !matched {
+			// Skip unrelated mocks sharing a coarse index key; fail closed if
+			// same-statement shape could not be decoded cleanly.
+			if len(m.Spec.MySQLRequests) > 0 && m.Spec.MySQLRequests[0].Header != nil && m.Spec.MySQLRequests[0].Header.Type == reqType {
+				if reqType == comStmtExecute {
+					if q := m.Spec.MySQLRequests[0].StoredQuery(); q != "" && "E\x00"+foldKey(fastSQLStatementIdentity(q)) == normShape {
+						incomplete = true
+						return false
+					}
+				}
+			}
+			return true
+		}
+		recCount++
+		if recCount > maxRecs {
+			incomplete = true
+			return false
+		}
+		if mysqlMockHasRequestMaskOrNoise(m) || len(m.Spec.ReqBodyNoise) > 0 || models.MockHasPIIMaskedValues(m) {
+			incomplete = true
+			return false
+		}
+		respKey, rkOK := mysqlCanonicalResponseKey(m)
+		if !rkOK {
+			incomplete = true
+			return false
+		}
+		if recCount == 1 {
+			firstRespKey = respKey
+		} else if respKey != firstRespKey {
+			answersDiffer = true
+			return false
+		}
+		recDB, recUser := mysqlRecordedDBAndUser(m)
+		lh := mysqlShapeBucketLoginHash(recDB, recUser)
+		if _, exists := sampleByLogin[lh]; !exists {
+			sampleByLogin[lh] = m
+		}
+		for p := 0; p < numSlots; p++ {
+			v := vals[p]
+			if recCount == 1 {
+				firstVal[p] = v
+			} else if v != firstVal[p] {
+				allEqual[p] = false
+			}
+			if allDistinct[p] {
+				if _, dup := seen[p][v]; dup {
+					allDistinct[p] = false
+					seen[p] = nil
+				} else if len(seen[p]) >= maxDistinct {
+					incomplete = true
+					return false
+				} else {
+					seen[p][v] = struct{}{}
+				}
+			}
+			if allAppMadeID[p] && !mysqlIsCaseEAppMadeIDValue(v) {
+				allAppMadeID[p] = false
+			}
+		}
+		return true
+	}
+
+	cacheable := false
+	usedIndexed := false
+	if rootDb != nil {
+		shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
+		if len(shapeKeys) > 0 {
+			uIdx, rErr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, shapeKeys, func(_ string, load func() (*models.Mock, error)) bool {
+				m, lErr := load()
+				if lErr != nil {
+					incomplete = true
+					return false
+				}
+				return observe(m)
+			})
+			if rErr != nil {
+				incomplete = true
+			}
+			if uIdx {
+				usedIndexed = true
+				cacheable = true
+			}
+		}
+	}
+	if !usedIndexed {
+		for _, m := range fallbackCands {
+			if !observe(m) {
+				break
+			}
+		}
+	}
+
+	entry := &mysqlReadEqualAnswerEntry{}
+	if incomplete || answersDiffer || recCount < 2 {
+		return entry, cacheable
+	}
+	hasDistinctID := false
+	for p := 0; p < numSlots; p++ {
+		if allDistinct[p] && allAppMadeID[p] {
+			hasDistinctID = true
+		} else if !allEqual[p] {
+			return entry, cacheable
+		}
+	}
+	if !hasDistinctID {
+		return entry, cacheable
+	}
+	entry.valid = true
+	entry.numSlots = numSlots
+	entry.firstVal = firstVal
+	entry.allEqual = allEqual
+	entry.allDistinct = allDistinct
+	entry.allAppMadeID = allAppMadeID
+	entry.sampleByLogin = sampleByLogin
+	return entry, cacheable
+}
+
+// pickMySQLAllDistinctEqualAnswerRead handles read queries whose differing
+// slot(s) hold all-distinct app-made structured IDs (UUID/ULID/ObjectID/KSUID/
+// wrapped UUID) across >=2 recordings with byte-identical recorded answers: a
+// live read carrying a fresh, unknown app-made ID at that place is answered
+// with a sample recorded response without consuming any mock, in all states
+// (app start, between tests, and inside an open test).
+//
+// Fails closed on incomplete/truncated sets, masked recordings, differing
+// answers, repeating recorded values, plain words/numbers, inbound-known or
+// previously-answered live IDs, or database/user login mismatches.
+func pickMySQLAllDistinctEqualAnswerRead(
+	ctx context.Context,
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	liveParams int,
+	decodeCtx *wire.DecodeContext,
+	fallbackCands []*models.Mock,
+) *models.Mock {
+	if mockDb == nil || !integrations.ExactMatching(mockDb) || integrations.MockReplaySession(mockDb) {
+		return nil
+	}
+	reqType, normShape, liveVals, ok := extractMySQLCaseEReadLiveVals(req, liveSQL, liveParams)
+	if !ok || len(liveVals) == 0 {
+		return nil
+	}
+	hasLiveAppID := false
+	for _, lv := range liveVals {
+		if mysqlIsCaseEAppMadeIDValue(lv) {
+			hasLiveAppID = true
+			break
+		}
+	}
+	if !hasLiveAppID {
+		return nil
+	}
+
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	var cache *mysqlReadEqualAnswerCache
+	if v, okKeep := integrations.Keep(rootDb, mysqlReadEqualAnswerCacheSlot{}, func() any {
+		c := &mysqlReadEqualAnswerCache{}
+		integrations.WhenRestaged(rootDb, mysqlReadEqualAnswerCacheSlot{}, c.clear)
+		return c
+	}); okKeep {
+		cache, _ = v.(*mysqlReadEqualAnswerCache)
+	}
+
+	var entry *mysqlReadEqualAnswerEntry
+	if cache != nil {
+		entry = cache.getOrBuild(ctx, normShape, func() (*mysqlReadEqualAnswerEntry, bool) {
+			return buildMySQLReadEqualAnswerEntry(ctx, rootDb, req, liveSQL, decodeCtx, reqType, normShape, len(liveVals), fallbackCands)
+		})
+	} else {
+		entry, _ = buildMySQLReadEqualAnswerEntry(ctx, rootDb, req, liveSQL, decodeCtx, reqType, normShape, len(liveVals), fallbackCands)
+	}
+	if entry == nil || !entry.valid || entry.numSlots != len(liveVals) {
+		return nil
+	}
+
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
+	loginHash := mysqlShapeBucketLoginHash(liveDB, liveUser)
+	sample := entry.sampleByLogin[loginHash]
+	if sample == nil && liveUser != "" {
+		sample = entry.sampleByLogin[mysqlShapeBucketLoginHash(liveDB, "")]
+	}
+	if sample == nil || len(sample.Spec.MySQLResponses) == 0 {
+		return nil
+	}
+
+	inbound, unread := integrations.InboundOriginOf(rootDb)
+	if unread {
+		return nil
+	}
+	if inbound == nil && rootDb != mockDb {
+		inbound, unread = integrations.InboundOriginOf(mockDb)
+		if unread {
+			return nil
+		}
+	}
+	baseOpts := newMySQLDynamicValBaseOpts(nil, rootDb)
+	if baseOpts.IndexIncomplete {
+		return nil
+	}
+
+	diffIDSlots := 0
+	for p, lv := range liveVals {
+		if entry.allEqual[p] && lv == entry.firstVal[p] {
+			continue
+		}
+		if !entry.allDistinct[p] || !entry.allAppMadeID[p] || !mysqlIsCaseEAppMadeIDValue(lv) {
+			return nil
+		}
+		if inbound != nil && (inbound.Contains(lv) || inbound.FromOutside(lv)) {
+			return nil
+		}
+		if baseOpts.IsKnownValue != nil && baseOpts.IsKnownValue(lv) {
+			return nil
+		}
+		if baseOpts.WasAnsweredBefore != nil && !sample.Spec.ReqTimestampMock.IsZero() && baseOpts.WasAnsweredBefore(lv, sample.Spec.ReqTimestampMock) {
+			return nil
+		}
+		diffIDSlots++
+	}
+	if diffIDSlots == 0 {
+		return nil
+	}
+	return sample
+}

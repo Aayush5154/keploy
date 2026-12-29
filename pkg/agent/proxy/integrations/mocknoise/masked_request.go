@@ -136,7 +136,7 @@ func hasDroppedRequestUnmasked(raw string) bool {
 			continue
 		}
 		// Response-only drops do not affect request matching.
-		if strings.HasPrefix(p, "response-") || strings.HasPrefix(p, "grpc-response-") {
+		if p == "response-body-unmasked-dropped" || p == "response-header-unmasked-dropped" || p == "grpc-response-body-unmasked-dropped" {
 			continue
 		}
 		if p == "body-ref-offloaded" || strings.HasSuffix(p, "-dropped") || strings.HasSuffix(p, "-unread") {
@@ -1229,20 +1229,21 @@ func jsonBase64FieldMatches(doc, key string, m requestNoiseMatcher) bool {
 			return false
 		}
 		afterColon := rest[colon+1:]
-		trimmed := strings.TrimSpace(afterColon)
-		if len(trimmed) < 2 || trimmed[0] != '"' {
+		openQuote := strings.IndexByte(afterColon, '"')
+		if openQuote < 0 || strings.TrimSpace(afterColon[:openQuote]) != "" {
 			off = pos
 			continue
 		}
-		end := strings.IndexByte(trimmed[1:], '"')
+		valStart := openQuote + 1
+		end := strings.IndexByte(afterColon[valStart:], '"')
 		if end < 0 {
 			return false
 		}
-		b64 := trimmed[1 : 1+end]
+		b64 := afterColon[valStart : valStart+end]
 		if raw, ok := decodeBase64Payload(b64); ok && m.matchesBytes(raw) {
 			return true
 		}
-		off = pos + colon + 1 + end + 2
+		off = pos + colon + 1 + valStart + end + 1
 	}
 	return false
 }

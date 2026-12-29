@@ -228,9 +228,6 @@ func (r *Registry) End(pid uint32, name string, suite bool, at time.Time) {
 			}
 			w.frames = w.frames[:i]
 			if i == 1 {
-				if w.frames[0] != nil && w.frames[0].keep != nil {
-					ended = append(ended, w.frames[0].keep)
-				}
 				w.frames[0] = &frame{place: "after:" + name, opened: at, counts: map[string]int{}}
 			}
 			r.seq.Add(1)
@@ -429,7 +426,11 @@ func (r *Registry) chain(pid uint32) ([]uint32, *worker) {
 // those of the test whose recordings it is served — including currentFrame's
 // fallback, under which a worker between its own tests is attributed to the
 // one test open elsewhere, and a call of no worker to the one test open. It
-// does not tell app starts within one test apart.
+// does not tell app starts within one test apart. Scope and ScopeKeep differ
+// on purpose: Scope names the attributed test/worker for cursors, whereas
+// ScopeKeep keeps a registered worker without its own open test on that
+// worker's own boot holder (w.keep) so neither a sibling's nor its own test's
+// End clears boot state.
 func (r *Registry) Scope(pid uint32) string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -446,35 +447,47 @@ func (r *Registry) Scope(pid uint32) string {
 // ScopeKeep returns the per-scope ParserKeep holder for pid when View narrows
 // pid to a worker/test scope (narrowed=true, refused=false), creating it via
 // mk on first access so all connections and concurrent callers in the same
-// scope share one holder while distinct scopes never share. It is closed and
-// released automatically when the scope ends (End or Reset). When View shows
-// the whole store, narrowed is false; when View refuses (Unattributed), both
-// narrowed and refused are true.
+// scope share one holder while distinct scopes never share. ScopeKeep differs
+// from Scope on purpose: a caller in a registered worker's process tree binds
+// only to that worker's own open test frame (len(w.frames) > 1 -> f.keep) or
+// to that worker's worker-level boot/suite holder (w.keep), never to a sibling
+// worker's open test via currentFrame->openTest and never to frames[0].keep.
+// Test holders (f.keep) close when their own test ends; boot holders (w.keep)
+// stay live across the worker's own and sibling tests until Begin(suite=true),
+// End(suite=true), or Reset. External un-descended callers (findWorker == nil)
+// follow openTest: 0 open -> whole store (narrowed=false), 1 open -> that
+// test's f.keep, >1 open -> refused (Unattributed).
 func (r *Registry) ScopeKeep(pid uint32, mk func() interface{ Close() }) (kept interface{ Close() }, narrowed bool, refused bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.sets == nil {
 		return nil, false, false
 	}
-	a, err := r.attribute(pid)
-	if err != nil {
-		return nil, true, true
+	w := r.findWorker(pid)
+	var f *frame
+	if w != nil {
+		if len(w.frames) > 1 {
+			f = w.frames[len(w.frames)-1]
+		}
+	} else {
+		ow, of, n := r.openTest()
+		if n > 1 {
+			return nil, true, true
+		}
+		w, f = ow, of
 	}
-	if a.w == nil {
+	if w == nil {
 		return nil, false, false
 	}
-	set := r.setOf(a.w.dir)
+	set := r.setOf(w.dir)
 	if _, ok := r.sets[set]; !ok {
 		return nil, false, false
 	}
 	var slot *interface{ Close() }
-	switch {
-	case a.f != nil:
-		slot = &a.f.keep
-	case len(a.w.frames) > 0 && a.w.frames[0] != nil:
-		slot = &a.w.frames[0].keep
-	default:
-		slot = &a.w.keep
+	if f != nil {
+		slot = &f.keep
+	} else {
+		slot = &w.keep
 	}
 	if *slot == nil && mk != nil {
 		*slot = mk()

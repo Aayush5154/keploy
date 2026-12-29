@@ -2340,7 +2340,28 @@ func (h *HTTP) matchCascade(ctx context.Context, how *servedAs, input *req, mock
 		// mocks so open tests consume their own rows once and fall cleanly onto
 		// matching repeatable outside mocks).
 		if !preBucketRepeatableRead {
-			combined = integrations.WithoutSpent(mockDb, combined)
+			kept := integrations.WithoutSpent(mockDb, combined)
+			if len(kept) < len(combined) {
+				keptSet := make(map[*models.Mock]struct{}, len(kept))
+				for _, m := range kept {
+					keptSet[m] = struct{}{}
+				}
+				for _, m := range combined {
+					if m == nil {
+						continue
+					}
+					if _, ok := keptSet[m]; ok {
+						continue
+					}
+					if !integrations.OwnedByOpenTest(mockDb, m) &&
+						integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+						(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
+						(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise)) {
+						kept = append(kept, m)
+					}
+				}
+			}
+			combined = kept
 		} else {
 			filtered := make([]*models.Mock, 0, len(combined))
 			for _, m := range combined {
@@ -9676,12 +9697,12 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		!integrations.OwnRepeat(origDb) &&
 		!integrations.RefusesAnswer(origDb, matchedMock) &&
 		integrations.IsOutsideEveryTestRecording(origDb, matchedMock) &&
-		isReadOnlyOrLookupHTTPMock(matchedMock) &&
+		(isReadOnlyOrLookupHTTPMock(matchedMock) || isHTTPDataFreeResp(matchedMock)) &&
 		(len(matchedMock.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(matchedMock.Noise))
 
 	if isSessionOrConnection {
 		hasNewNoise := hasNewNoiseTop
-		if ((isBucketRepeatableRead(ctx) && (!hasNewNoise || isReadOnlyOrLookupHTTPMock(matchedMock))) || isMarkedRepeatableRead || (!hasNewNoise && isReadOnlyOrLookupHTTPMock(matchedMock) && matchedMock.TestModeInfo.Consume == models.ConsumeCursorSaturate && integrations.IsRecordingUsed(origDb, matchedMock) && !integrations.OwnRepeat(origDb) && !integrations.RefusesAnswer(origDb, matchedMock))) && (isReadOnlyOrLookupHTTPMock(matchedMock) || matchedMock.TestModeInfo.Consume == models.ConsumeReuse || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
+		if ((isBucketRepeatableRead(ctx) && (!hasNewNoise || isReadOnlyOrLookupHTTPMock(matchedMock) || isHTTPDataFreeResp(matchedMock))) || isMarkedRepeatableRead || (!hasNewNoise && isReadOnlyOrLookupHTTPMock(matchedMock) && matchedMock.TestModeInfo.Consume == models.ConsumeCursorSaturate && integrations.IsRecordingUsed(origDb, matchedMock) && !integrations.OwnRepeat(origDb) && !integrations.RefusesAnswer(origDb, matchedMock))) && (isReadOnlyOrLookupHTTPMock(matchedMock) || isHTTPDataFreeResp(matchedMock) || matchedMock.TestModeInfo.Consume == models.ConsumeReuse || matchedMock.TestModeInfo.Lifetime == models.LifetimeSession) && !integrations.OwnedByOpenTest(origDb, matchedMock) {
 			used := *matchedMock
 			attach(&used.Spec)
 			if integrations.IsRecordingUsed(origDb, matchedMock) || mockDb.MarkMockAsUsed(used) {
@@ -9804,7 +9825,7 @@ func (h *HTTP) consumeWith(ctx context.Context, matchedMock *models.Mock, mockDb
 		}
 	}
 	if isBucketRepeatableRead(ctx) &&
-		isReadOnlyOrLookupHTTPMock(matchedMock) &&
+		(isReadOnlyOrLookupHTTPMock(matchedMock) || isHTTPDataFreeResp(matchedMock)) &&
 		!integrations.OwnRepeat(origDb) &&
 		!integrations.RefusesAnswer(origDb, matchedMock) {
 		if integrations.IsRecordingUsed(origDb, matchedMock) || mockDb.MarkMockAsUsed(deleteMock) {

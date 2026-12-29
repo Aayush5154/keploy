@@ -1941,8 +1941,23 @@ func (h *HTTP) shouldEnforceHTTPOutsidePauseInStrict(
 	if !isNarrowOutsideHTTPWrite(input) {
 		// Also enforce for ALL outside-of-test calls (login/token renewal,
 		// GET/POST heartbeats hbhead/hbbody) under KEPLOY_PROVEN=1 so strict
-		// never jumps recorded order or steals a later pause.
-		return isOutside
+		// never jumps recorded order or steals a later pause, and for open-test
+		// read/lookup calls when strict dynamicval found no direct fits but a
+		// noise-marked outside recording exists in pool.
+		if isOutside {
+			return true
+		}
+		if len(fits) == 0 && isReadOnlyOrLookupHTTPInput(input) {
+			if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
+				for _, pm := range pool {
+					if pm != nil && (own == nil || !own(pm)) && !integrations.OwnedByOpenTest(mockDb, pm) &&
+						(len(pm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(pm.Noise)) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
 	if isOutside {
 		return true
@@ -2144,9 +2159,16 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		}
 	}
 	if !isNarrowOutsideHTTPWrite(input) && len(fits) == 0 {
-		allowOutsideReadOrDataFree := (isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb))) ||
+		hasMarkedRouteCand := false
+		for _, rc := range routeCands {
+			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(rc.Noise)) {
+				hasMarkedRouteCand = true
+				break
+			}
+		}
+		allowOutsideReadOrDataFree := (isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb) || hasMarkedRouteCand)) ||
 			isHTTPShapeDataFreeFromAnswers(input, routeCands)
-		if allowOutsideReadOrDataFree && isReadOnlyHTTPInput(input) {
+		if allowOutsideReadOrDataFree && isReadOnlyHTTPInput(input) && !hasMarkedRouteCand {
 			for _, rc := range routeCands {
 				if mockMayHaveMaskedURL(rc) || (provenswitch.On() && mockHasRedactedURLSlot(rc)) {
 					allowOutsideReadOrDataFree = false
@@ -2183,6 +2205,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		diffs     []integrations.OutsideWriteDiff
 		diffCount int
 		clean     bool
+		allMarked bool
 	}
 	var elig []strictElig
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
@@ -2212,11 +2235,21 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 			}
 		}
+		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+		if isAllMarked {
+			for _, wd := range wDiffs {
+				if !wd.MarkedOrMasked {
+					isAllMarked = false
+					break
+				}
+			}
+		}
 		elig = append(elig, strictElig{
 			mock:      m,
 			diffs:     wDiffs,
 			diffCount: dCount,
 			clean:     !outsideWriteDiffsHaveUnclear(wDiffs),
+			allMarked: isAllMarked,
 		})
 	}
 	eligMocks := make([]*models.Mock, len(elig))
@@ -2360,6 +2393,14 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
+	markedOutsideSet := make(map[*models.Mock]bool)
+	var markedOutsideElig []*models.Mock
+	for _, e := range elig {
+		if e.allMarked && e.mock != nil && !blockedByExactOwner[e.mock] && !integrations.OwnedByOpenTest(mockDb, e.mock) {
+			markedOutsideSet[e.mock] = true
+			markedOutsideElig = append(markedOutsideElig, e.mock)
+		}
+	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
 		if attempt > 0 {
 			// Lost claim: recompute owner filter and servable diff tier with
@@ -2373,7 +2414,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		} else {
 			dec = integrations.DecideOutsideChangedCall(mockDb, req, wholeShape)
 		}
-		allMarkedLookupRead := isReadOnlyOrLookupHTTPInput(input) && len(combinedDiffs) > 0
+		allMarkedLookupRead := (isReadOnlyOrLookupHTTPInput(input) || (len(shapeCands) > 0 && isHTTPDataFreeWrite(input, shapeCands[0]))) && len(combinedDiffs) > 0
 		if allMarkedLookupRead {
 			for _, d := range combinedDiffs {
 				if !d.MarkedOrMasked {
@@ -2382,9 +2423,11 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 			}
 		}
+		hasMarkedOutsideRepeatable := len(markedOutsideElig) > 0 && (isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, markedOutsideElig[0]))
 		switch dec.Action {
 		case integrations.OutsidePauseServe:
-			if allMarkedLookupRead && !integrations.OwnedByOpenTest(mockDb, dec.Mock) {
+			if !integrations.OwnedByOpenTest(mockDb, dec.Mock) &&
+				((allMarkedLookupRead) || (markedOutsideSet[dec.Mock] && (isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, dec.Mock)))) {
 				return integrations.OutsidePauseServe, dec.Mock, true
 			}
 			if claims != nil && !claims.tryReserve(dec.Mock.Name) {
@@ -2397,11 +2440,27 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			}
 			return integrations.OutsidePauseServe, dec.Mock, true
 		case integrations.OutsidePauseRefuse:
-			if allMarkedLookupRead {
-				if !inOpenTest {
+			if allMarkedLookupRead || hasMarkedOutsideRepeatable {
+				hasUnusedOwn := false
+				if inOpenTest {
+					for _, sm := range wholeShape {
+						if sm != nil && integrations.OwnedByOpenTest(mockDb, sm) && !req.IsUsed(sm) {
+							hasUnusedOwn = true
+							break
+						}
+					}
+				}
+				if !inOpenTest || !hasUnusedOwn {
+					candPool := shapeCands
+					if hasMarkedOutsideRepeatable {
+						candPool = markedOutsideElig
+					}
 					var bestEarlier *models.Mock
-					for _, sm := range sortMocksRecordedOrder(shapeCands) {
-						if sm == nil || !req.Fits(sm) || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
+					for _, sm := range sortMocksRecordedOrder(candPool) {
+						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
+							continue
+						}
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
 							continue
 						}
 						if !hasSched {
@@ -2421,18 +2480,9 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 					if bestEarlier != nil {
 						return integrations.OutsidePauseServe, bestEarlier, true
 					}
-				} else if !hasOwnRouteCand && hasSched {
-					for _, sm := range sortMocksRecordedOrder(shapeCands) {
-						if sm == nil || !req.Fits(sm) || integrations.RefusesAnswer(mockDb, sm) {
-							continue
-						}
-						if rp, placed := integrations.RecordingPauseIndex(sched, sm); placed && rp == 0 {
-							return integrations.OutsidePauseServe, sm, true
-						}
-					}
 				}
 			}
-			if (isReadOnlyHTTPInput(input) || !isNarrowOutsideHTTPWrite(input)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+			if !allMarkedLookupRead && !hasMarkedOutsideRepeatable && (isReadOnlyHTTPInput(input) || !isNarrowOutsideHTTPWrite(input)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
 				if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, sortMocksRecordedOrder(shapeCands), servedTracker, oneLoginTr, claims, false); fb != nil {
 					return integrations.OutsidePauseServe, fb, true
 				}
@@ -2447,6 +2497,48 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return integrations.OutsidePauseRefuse, nil, true
 		case integrations.OutsidePauseFallbackReleased:
+			if allMarkedLookupRead || hasMarkedOutsideRepeatable {
+				hasUnusedOwn := false
+				if inOpenTest {
+					for _, sm := range wholeShape {
+						if sm != nil && integrations.OwnedByOpenTest(mockDb, sm) && !req.IsUsed(sm) {
+							hasUnusedOwn = true
+							break
+						}
+					}
+				}
+				if !inOpenTest || !hasUnusedOwn {
+					candPool := shapeCands
+					if hasMarkedOutsideRepeatable {
+						candPool = markedOutsideElig
+					}
+					var bestEarlier *models.Mock
+					for _, sm := range sortMocksRecordedOrder(candPool) {
+						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
+							continue
+						}
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+							continue
+						}
+						if !hasSched {
+							return integrations.OutsidePauseServe, sm, true
+						}
+						if rp, placed := integrations.RecordingPauseIndex(sched, sm); placed {
+							if rp == curPause {
+								return integrations.OutsidePauseServe, sm, true
+							}
+							if (rp == 0 || rp < curPause) && bestEarlier == nil {
+								bestEarlier = sm
+							}
+						} else if bestEarlier == nil {
+							bestEarlier = sm
+						}
+					}
+					if bestEarlier != nil {
+						return integrations.OutsidePauseServe, bestEarlier, true
+					}
+				}
+			}
 			if len(shapeCands) == 1 {
 				m := shapeCands[0]
 				if isReadOnlyHTTPInput(input) && (inGap || integrations.OutsideTestView(mockDb)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {

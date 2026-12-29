@@ -652,7 +652,12 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 		}
 		t.Run(mode+"/open_new_uuid_concurrent_5own", func(t *testing.T) {
 			db, _, ownRespSet := buildEnv(t, mode, true)
-			var ownServed, refused, wrong atomic.Int32
+			markedRespSet := make(map[string]bool, 5)
+			for i := 10; i < 15; i++ {
+				uid := fmt.Sprintf("30050000-0000-4000-8000-00000001%04x", i+1)
+				markedRespSet["own-"+uid] = true
+			}
+			var ownServed, markedServed, refused, wrong atomic.Int32
 			start := make(chan struct{})
 			var wg sync.WaitGroup
 			t0 := time.Now()
@@ -670,6 +675,8 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 					got := strings.TrimSpace(body)
 					if ownRespSet[got] || got == "own-"+uid {
 						ownServed.Add(1)
+					} else if markedRespSet[got] {
+						markedServed.Add(1)
 					} else {
 						wrong.Add(1)
 					}
@@ -678,12 +685,12 @@ func TestHTTP_1730_FewNoiseMarks_PlannableAndList20_1And200Callers(t *testing.T)
 			close(start)
 			wg.Wait()
 			elapsed := time.Since(t0)
-			t.Logf("[%s open new %dc] wall=%v streamCalls=%d streamMocks=%d own=%d ref=%d wrong=%d",
+			t.Logf("[%s open new %dc] wall=%v streamCalls=%d streamMocks=%d own=%d marked=%d ref=%d wrong=%d",
 				mode, callers, elapsed, db.streamCalls.Load(), db.streamMocks.Load(),
-				ownServed.Load(), refused.Load(), wrong.Load())
-			if ownServed.Load() != 5 || refused.Load() != int32(callers-5) || wrong.Load() != 0 {
-				t.Errorf("[%s open new %dc] want own=5 ref=%d wrong=0, got own=%d ref=%d wrong=%d",
-					mode, callers, callers-5, ownServed.Load(), refused.Load(), wrong.Load())
+				ownServed.Load(), markedServed.Load(), refused.Load(), wrong.Load())
+			if ownServed.Load() != 5 || markedServed.Load() != int32(callers-5) || refused.Load() != 0 || wrong.Load() != 0 {
+				t.Errorf("[%s open new %dc] want own=5 marked=%d ref=0 wrong=0, got own=%d marked=%d ref=%d wrong=%d",
+					mode, callers, callers-5, ownServed.Load(), markedServed.Load(), refused.Load(), wrong.Load())
 			}
 			// Under -race we check answers, data races, and streamCalls == 0
 			// rather than wall time; the normal build keeps the exact 2s bound.

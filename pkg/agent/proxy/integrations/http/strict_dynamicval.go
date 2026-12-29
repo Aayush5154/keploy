@@ -2276,10 +2276,14 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if isExcluded != nil && isExcluded(cm) {
 					continue
 				}
-				if !isBucketRepeatableRead(ctx) && dynIx != nil && dynIx.isConsumed(cm) {
+				isMarkedRepCM := !integrations.OwnedByOpenTest(mockDb, cm) &&
+					integrations.IsOutsideEveryTestRecording(mockDb, cm) &&
+					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, cm)) &&
+					(len(cm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(cm.Noise))
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepCM && dynIx != nil && dynIx.isConsumed(cm) {
 					continue
 				}
-				if !isBucketRepeatableRead(ctx) && (mockSpent(cm.Name) || spent(cm)) {
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepCM && (mockSpent(cm.Name) || spent(cm)) {
 					continue
 				}
 				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, cm.Name) {
@@ -2802,10 +2806,14 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if isExcluded != nil && isExcluded(m) {
 					return false
 				}
-				if dynIx != nil && dynIx.isConsumed(m) {
+				isMarkedRepM := !integrations.OwnedByOpenTest(mockDb, m) &&
+					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
+					(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepM && dynIx != nil && dynIx.isConsumed(m) {
 					return false
 				}
-				if !isBucketRepeatableRead(ctx) && (mockSpent(m.Name) || spent(m)) {
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepM && (mockSpent(m.Name) || spent(m)) {
 					return false
 				}
 				if integrations.S12Background(mockDb) && integrations.InBackground(mockDb, m.Name) {
@@ -3110,10 +3118,14 @@ func (h *HTTP) strictDynamicValServeModeCore(
 				if isExcluded != nil && isExcluded(m) {
 					continue
 				}
-				if !isBucketRepeatableRead(ctx) && dynIx != nil && dynIx.isConsumed(m) {
+				isMarkedRepM2 := !integrations.OwnedByOpenTest(mockDb, m) &&
+					integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+					(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) &&
+					(len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepM2 && dynIx != nil && dynIx.isConsumed(m) {
 					continue
 				}
-				if !isBucketRepeatableRead(ctx) && (mockSpent(m.Name) || spent(m)) {
+				if !isBucketRepeatableRead(ctx) && !isMarkedRepM2 && (mockSpent(m.Name) || spent(m)) {
 					continue
 				}
 				if skipMaskedPath != "" {
@@ -3961,6 +3973,33 @@ func (h *HTTP) strictDynamicValServeModeCore(
 		}
 	}
 
+	if len(fits) > 1 {
+		// When all open-test own rows are exhausted and a fitting noise-marked
+		// outside recording is present for a read/lookup or bare-receipt write,
+		// prefer the marked outside recording over unmarked outside lookalikes
+		// so unmarked rows are never leaked (applies to both unclear and clean
+		// dynamic candidates).
+		hasOwnFit := false
+		var markedOutsideFits []*models.Mock
+		for _, m := range fits {
+			if m == nil {
+				continue
+			}
+			if own != nil && own(m) {
+				hasOwnFit = true
+				break
+			}
+			if (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise)) &&
+				integrations.IsOutsideEveryTestRecording(mockDb, m) &&
+				(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) {
+				markedOutsideFits = append(markedOutsideFits, m)
+			}
+		}
+		if !hasOwnFit && len(markedOutsideFits) > 0 && len(markedOutsideFits) < len(fits) {
+			fits = markedOutsideFits
+		}
+	}
+
 	if giantDefer != nil && len(fits) > 0 {
 		// Decide top-tier (exact non-clock identity + exact-login when live has
 		// login + known-zone rank 0 when live has clock date/time) ONLY on the
@@ -4112,7 +4151,13 @@ func (h *HTTP) strictDynamicValServeModeCore(
 			return ok && c.anyUnclear == isUnclear
 		}
 
-		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks, n.url, member)
+		isMarkedOutsideRepeatable := chosenRef != nil &&
+			(own == nil || !own(chosenRef)) &&
+			!integrations.OwnedByOpenTest(mockDb, chosenRef) &&
+			integrations.IsOutsideEveryTestRecording(mockDb, chosenRef) &&
+			(isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, chosenRef)) &&
+			(len(chosenRef.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(chosenRef.Noise))
+		picked, commit, answered = h.strictCursorPickURL(fits, own, mockDb, statefulMocks && !isMarkedOutsideRepeatable, n.url, member)
 	}
 	if answered != nil {
 		if rollbackHeader != nil {

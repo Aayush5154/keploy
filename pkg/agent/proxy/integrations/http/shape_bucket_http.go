@@ -2178,9 +2178,9 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return httpBucketNarrowed, exactOwn, ""
 	}
 	wClaims := httpBucketWriteClaimsFor(mockDb)
-	claimFallbackOwnOrRefuse := func() (httpShapeBucketOutcome, []*models.Mock, string) {
+	claimUnusedFallbackOwn := func() (httpShapeBucketOutcome, []*models.Mock, string, bool) {
 		if len(fallbackOwn) == 0 {
-			return httpBucketRefuse, nil, ""
+			return httpBucketFallback, nil, "", false
 		}
 		if wClaims != nil {
 			for _, pm := range fallbackOwn {
@@ -2188,12 +2188,18 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 					continue
 				}
 				if wClaims.tryReserve(pm.Name) {
-					return httpBucketNarrowed, []*models.Mock{pm}, pm.Name
+					return httpBucketNarrowed, []*models.Mock{pm}, pm.Name, true
 				}
 			}
-			return httpBucketRefuse, nil, ""
+			return httpBucketFallback, nil, "", false
 		}
-		return httpBucketNarrowed, fallbackOwn, ""
+		return httpBucketNarrowed, fallbackOwn, "", true
+	}
+	claimFallbackOwnOrRefuse := func() (httpShapeBucketOutcome, []*models.Mock, string) {
+		if out, cands, preRes, ok := claimUnusedFallbackOwn(); ok {
+			return out, cands, preRes
+		}
+		return httpBucketRefuse, nil, ""
 	}
 	refuseOrFallback := claimFallbackOwnOrRefuse
 
@@ -2426,7 +2432,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if m == nil || integrations.RefusesAnswer(mockDb, m) {
 			return
 		}
-		if spec.isWrite && !idx.AllEchoID && m.TestModeInfo.Consume != models.ConsumeCursorSaturate && isWriteSpent(m.Name) {
+		if spec.isWrite && !idx.AllEchoID && !isReadLookup && !isHTTPDataFreeWrite(input, m) && m.TestModeInfo.Consume != models.ConsumeCursorSaturate && isWriteSpent(m.Name) {
 			return
 		}
 		if m.Name != "" {
@@ -2448,8 +2454,14 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		undecidedCands = append(undecidedCands, m)
 	}
 	var runWindowEndedBatchedFallback func(ownedByRecordedUUID bool) (httpShapeBucketOutcome, []*models.Mock, string)
-	undecidedOutcome := func() httpShapeBucketOutcome {
-		if !spec.isWrite || idx.AllEchoID {
+	markedWriteIsRepeatable := func(cands []*models.Mock) bool {
+		if !spec.isWrite || isReadLookup || idx.AllEchoID {
+			return true
+		}
+		return len(cands) > 0 && isHTTPDataFreeWrite(input, cands[0])
+	}
+	undecidedOutcome := func(cands []*models.Mock) httpShapeBucketOutcome {
+		if markedWriteIsRepeatable(cands) {
 			return httpBucketNarrowedRepeatableRead
 		}
 		return httpBucketNarrowed
@@ -2508,22 +2520,31 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
 			if len(undecidedCands) > 0 && !undecidedOverflow {
 				if owners := markedOwnsLiveIdentity(undecidedCands); len(owners) > 0 {
-					return undecidedOutcome(), owners, ""
+					return undecidedOutcome(owners), owners, ""
 				}
 			}
 			if undecidedOverflow && runWindowEndedBatchedFallback != nil {
 				return runWindowEndedBatchedFallback(ownedByRecordedUUID)
 			}
-			return claimFallbackOwnOrRefuse()
+			if out, cands, preRes, ok := claimUnusedFallbackOwn(); ok {
+				return out, cands, preRes
+			}
+			if len(undecidedCands) > 0 && !undecidedOverflow && markedWriteIsRepeatable(undecidedCands) {
+				if len(undecidedCands) > 1 {
+					return httpBucketNarrowedRepeatableRead, preferHTTPPresentPauseExactReads(mockDb, undecidedCands, false), ""
+				}
+				return httpBucketNarrowedRepeatableRead, undecidedCands, ""
+			}
+			return httpBucketRefuse, nil, ""
 		}
 		if len(undecidedCands) > 0 && !undecidedOverflow {
 			if len(undecidedCands) > 1 {
 				if owners := markedOwnsLiveIdentity(undecidedCands); len(owners) > 0 {
-					return undecidedOutcome(), preferHTTPPresentPauseExactReads(mockDb, owners, false), ""
+					return undecidedOutcome(owners), preferHTTPPresentPauseExactReads(mockDb, owners, false), ""
 				}
-				return undecidedOutcome(), preferHTTPPresentPauseExactReads(mockDb, undecidedCands, false), ""
+				return undecidedOutcome(undecidedCands), preferHTTPPresentPauseExactReads(mockDb, undecidedCands, false), ""
 			}
-			return undecidedOutcome(), undecidedCands, ""
+			return undecidedOutcome(undecidedCands), undecidedCands, ""
 		}
 		if undecidedOverflow && runWindowEndedBatchedFallback != nil {
 			// >256 marked recordings: run ONE shared batched pass rather than
@@ -3275,11 +3296,17 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			if len(undecidedCands) > 0 {
 				if !ownedByRecordedUUID && !outsideTest && len(fallbackOwn) > 0 {
 					if owners := markedOwnsLiveIdentity(undecidedCands); len(owners) > 0 {
-						return undecidedOutcome(), owners, ""
+						return undecidedOutcome(owners), owners, ""
 					}
-					return claimFallbackOwnOrRefuse()
+					if out, cands, preRes, ok := claimUnusedFallbackOwn(); ok {
+						return out, cands, preRes
+					}
+					if markedWriteIsRepeatable(undecidedCands) {
+						return httpBucketNarrowedRepeatableRead, undecidedCands, ""
+					}
+					return httpBucketRefuse, nil, ""
 				}
-				return undecidedOutcome(), undecidedCands, ""
+				return undecidedOutcome(undecidedCands), undecidedCands, ""
 			}
 		}
 		if !beforeFirst || isLockRenewal {
@@ -3458,6 +3485,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return httpBucketFallback, nil, "", cRes.Outcome
 	}
 
+	var hydrateUndecidedFromCache func()
 	// Unified MaxLooks:64 claim window for both small (<=256) and big (>256)
 	// cohorts: always runs ClaimNextOrderedDetailed before any refusal so
 	// matched giant weekday reads and matched giant data/echo-ID writes are
@@ -3513,6 +3541,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		if ownedByRecordedUUID && claimTerminalRefusal(outcome) && (!beforeFirst || isLockRenewal) {
 			return httpBucketRefuse, nil, ""
 		}
+		hydrateUndecidedFromCache()
 		if sawUndecided {
 			return resolveUndecidedOrFallback(ownedByRecordedUUID)
 		}
@@ -3523,7 +3552,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return httpBucketFallback, nil, ""
 	}
 
-	hydrateUndecidedFromCache := func() {
+	hydrateUndecidedFromCache = func() {
 		if sawUndecided || !hasStageEpoch || undCache == nil {
 			return
 		}
@@ -3617,7 +3646,14 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		// before falling back to fallbackOwn so an open test's own row never
 		// steals an ID recorded elsewhere in a marked recording.
 		if spec.isWrite && len(fallbackOwn) > 0 && !res.OwnedByRecordedUUID {
-			return claimFallbackOwnOrRefuse()
+			if out, cands, preRes, ok := claimUnusedFallbackOwn(); ok {
+				return out, cands, preRes
+			}
+			hydrateUndecidedFromCache()
+			if sawUndecided {
+				return resolveUndecidedOrFallback(false)
+			}
+			return httpBucketRefuse, nil, ""
 		}
 		return claimWindowAndDecide(res.BucketSig, spec.liveSlots, res.OwnedByRecordedUUID)
 	}
@@ -6273,9 +6309,9 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		if strictFitsMock(ctx, &specIn, liveDest, m, specNoise) {
 			return true
 		}
-		// When an open test owns recordings on this exact POST shape, do
-		// not let moved-day outside marked rows bypass the open test's own
-		// recordings or trigger per-caller outside-pause scans.
+		// When an open test still has unspent own recordings on this shape,
+		// defer moved-day outside marked rows until own rows are exhausted
+		// (data-bearing writes remain gated on own rows).
 		if allowOwnFallbackSkip && !outsideTest && len(fallbackOwn) > 0 && isWrite && len(liveSum.dates) > 0 {
 			return false
 		}
@@ -6667,13 +6703,14 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			// answer new IDs on the next day.
 			if len(m.Spec.ReqBodyNoise) > 0 && len(m.Spec.Correlations) == 0 &&
 				!hasVariables(m) && !httpMockHasPIIMasks(m) && !httpNoiseAffectsRequest(m.Noise) {
-				if !markedArrFits(m, true) {
+				allowSkip := !openOwnExhausted || (isWrite && !isReadLookup && !isHTTPDataFreeWrite(input, m))
+				if !markedArrFits(m, allowSkip) {
 					continue
 				}
 			}
 			if isWrite {
 				isReusableSpec := httpArrayMockIsReusable(mockDb, m) ||
-					(isReadOnlyOrLookupHTTPInput(input) && len(m.Spec.ReqBodyNoise) > 0 && !integrations.OwnedByOpenTest(mockDb, m))
+					((isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, m)) && len(m.Spec.ReqBodyNoise) > 0 && !integrations.OwnedByOpenTest(mockDb, m))
 				if !isReusableSpec &&
 					((wClaims != nil && wClaims.isReserved(m.Name)) || (outClaims != nil && outClaims.isReserved(m.Name)) ||
 						integrations.IsRecordingUsed(mockDb, m)) {
@@ -6827,14 +6864,29 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 				}
 			}
 			if len(specialMocks) > 0 {
-				if !isWrite || !routeIdx.hasAnyBareWrite {
-					// Marked read / lookup POST (including today's date, 200
-					// concurrent callers, gap or open) is served to all without
-					// consuming a single-use outside slot, while open-test own
-					// rows prepended ahead are still consumed once each.
-					return httpBucketNarrowedRepeatableRead, prependFallbackOwn(specialMocks), ""
+				if !outsideTest && len(fallbackOwn) > 0 && !openOwnExhausted && wClaims != nil {
+					for _, pm := range fallbackOwn {
+						if pm == nil || pm.Name == "" || integrations.IsRecordingUsed(mockDb, pm) {
+							continue
+						}
+						if wClaims.tryReserve(pm.Name) {
+							return httpBucketNarrowed, []*models.Mock{pm}, pm.Name
+						}
+					}
+					openOwnExhausted = true
 				}
-				return httpBucketNarrowed, prependFallbackOwn(specialMocks), ""
+				cands := specialMocks
+				if !openOwnExhausted {
+					cands = prependFallbackOwn(specialMocks)
+				}
+				if !isWrite || isReadLookup || !routeIdx.hasAnyBareWrite || isHTTPDataFreeWrite(input, specialMocks[0]) {
+					// Marked read / lookup POST / bare-receipt write (including
+					// today's date, 200 concurrent callers, gap or open after
+					// own rows are spent) is served to all without consuming a
+					// single-use outside slot.
+					return httpBucketNarrowedRepeatableRead, cands, ""
+				}
+				return httpBucketNarrowed, cands, ""
 			}
 		} else if spentSpec != nil {
 			return httpBucketNarrowedRepeatableRead, prependFallbackOwn([]*models.Mock{spentSpec}), ""

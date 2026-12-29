@@ -406,6 +406,14 @@ func allowHTTPChangedDiffInPhase(
 	if !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) && integrations.RefuseLaterPauseConcurrentChangedWrite(mockDb, m) {
 		return false
 	}
+	if isHTTPBeforeFirstTest(mockDb) && !isReadOnlyOrLookupHTTPInput(input) && !isReadOnlyHTTPMock(m) &&
+		!isHTTPDataFreeWrite(input, m) &&
+		!allDiffsMarkedAsNoise(diffs, candMarks) &&
+		!(cand.allTimeDiffs || cand.exactTZTimeDiffs) &&
+		len(m.Spec.Correlations) == 0 &&
+		responseEchoesNonClockRecordedDiffValue(mockDb, m, diffs) {
+		return false
+	}
 	if !integrations.OutsideTestView(mockDb) && !integrations.IsOutsideEveryTestRecording(mockDb, m) {
 		if isOwn || (!integrations.ExactServing(mockDb) && m.TestModeInfo.IsFiltered) {
 			return true

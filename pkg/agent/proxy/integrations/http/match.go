@@ -8310,7 +8310,7 @@ func (h *HTTP) schemaMatchTolerateAbsentHeadersWithBody(ctx context.Context, inp
 		}
 		if !h.queryParamsMatchWithNoise(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, false) {
 			matchedViaURLQuery := false
-			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+			if len(mock.Noise) > 0 && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
 					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
 						joined := make(map[string]string, len(recURLQuery))
@@ -8938,7 +8938,7 @@ func (h *HTTP) SchemaMatch(ctx context.Context, input *req, unfilteredMocks []*m
 		// the parsed URL query parameters.
 		if !h.queryParamsMatchWithNoiseOpts(ctx, mock.Spec.HTTPReq.URLParams, reqQuery, urlNoise, mock.Noise, mock.Spec.ReqBodyNoise, autoDynamic, allowOutsideDatedQuery, pathDynOpts, allowSoleAPIKey) {
 			matchedViaURLQuery := false
-			if (len(mock.Spec.HTTPReq.URLParams) == 0 || len(mock.Noise) > 0) && hasURLRedaction() && len(reqQuery) > 0 {
+			if len(mock.Noise) > 0 && hasURLRedaction() && len(reqQuery) > 0 {
 				if recU, pErr := parseRecordedURL(mock.Spec.HTTPReq.URL); pErr == nil && recU.RawQuery != "" {
 					if recURLQuery := recU.Query(); len(recURLQuery) > 0 {
 						joined := make(map[string]string, len(recURLQuery))
@@ -9199,15 +9199,18 @@ func (h *HTTP) exactBodyMatchCtx(ctx context.Context, body []byte, schemaMatched
 // Keeping unnoisedLit separate lets Pass 2 never steal a literal-URL mock
 // whose Mock.Noise is empty, without altering Pass 2 when no noised mock matches.
 func (h *HTTP) exactBodyChunkForRedactionCtx(ctx context.Context, input *req, urlRes []*regexp.Regexp, schemaMatched []*models.Mock, held func(*models.Mock) bool) (pass1, pass2, unnoisedLit []*models.Mock) {
-	reqBodyStr := string(input.body)
 	for _, m := range schemaMatched {
-		if m != nil && m.Spec.HTTPReq != nil && m.Spec.HTTPReq.EffectiveBody() == reqBodyStr {
-			pass1 = append(pass1, m)
+		if m != nil && m.Spec.HTTPReq != nil {
+			mb := m.Spec.HTTPReq.EffectiveBody()
+			if len(mb) == len(input.body) && mb == string(input.body) {
+				pass1 = append(pass1, m)
+			}
 		}
 	}
 	if len(pass1) > 0 {
 		return pass1, nil, nil
 	}
+	reqBodyStr := string(input.body)
 	if envrewrite.Active(ctx) {
 		isJSON := pkg.IsJSON(input.body)
 		var envHits []*models.Mock

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -86,7 +87,11 @@ func isHTTPLockRenewalCall(input *req) bool {
 	if input == nil || input.url == nil || isReadOnlyHTTPInput(input) {
 		return false
 	}
-	if integrations.ClassifyLockShape(input.url.Path, string(input.body)) {
+	bodyHint := ""
+	if len(input.body) > 0 {
+		bodyHint = unsafe.String(unsafe.SliceData(input.body), len(input.body))
+	}
+	if integrations.ClassifyLockShape(input.url.Path, bodyHint) {
 		return true
 	}
 	return input.url.RawQuery != "" && integrations.ClassifyLockShape(input.url.Path, input.url.RawQuery)

@@ -813,7 +813,7 @@ func (a *httpWindowMetaAccumulator) Add(m *models.Mock) {
 	if !m.Spec.ReqTimestampMock.IsZero() {
 		reqTSNano = m.Spec.ReqTimestampMock.UnixNano()
 	}
-	reqBodyBytes := []byte(m.Spec.HTTPReq.Body)
+	reqBodyBytes := recordedBody(m.Spec.HTTPReq)
 	respEchoes := false
 	var respHash uint64
 	if trackBody {

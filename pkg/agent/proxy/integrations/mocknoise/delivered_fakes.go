@@ -1,7 +1,9 @@
 package mocknoise
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf16"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
@@ -198,6 +201,18 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 	if len(m.Spec.GenericResponses) > 0 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.GenericResponses)))
 		_, _ = h.Write(buf[:])
+		if len(m.Spec.GenericResponses[0].Message) > 0 {
+			msg0 := m.Spec.GenericResponses[0].Message[0]
+			_, _ = h.Write([]byte(msg0.Type))
+			_, _ = h.Write([]byte{0})
+			binary.LittleEndian.PutUint64(buf[:], uint64(len(msg0.Data)))
+			_, _ = h.Write(buf[:])
+			head := len(msg0.Data)
+			if head > 64 {
+				head = 64
+			}
+			_, _ = h.Write([]byte(msg0.Data[:head]))
+		}
 	}
 	var full [32]byte
 	h.Sum(full[:0])
@@ -225,7 +240,7 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 	hasInspectableResp := mockHasInspectableResponse(m)
 	var filtered []string
 	if hasInspectableResp {
-		respTexts := collectMockResponseTexts(m)
+		respTexts, hadBrokenBase64 := collectMockResponseTexts(m)
 		if len(respTexts) > 0 {
 			var tokenSet map[string]struct{}
 			if len(rawLits) > 8 {
@@ -245,7 +260,7 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 					filtered = append(filtered, lit)
 				}
 			}
-		} else {
+		} else if !hadBrokenBase64 {
 			// Protocol response type not directly string-collected (e.g.
 			// PostgresV3 structured messages): fall back to mockResponseMatchesNoise,
 			// capped at maxDeliveredFakesCount.
@@ -257,6 +272,9 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 					filtered = append(filtered, lit)
 				}
 			}
+		}
+		if len(filtered) == 0 && hadBrokenBase64 {
+			return DeliveredFakeEntry{}, false
 		}
 	} else {
 		authTexts := collectUncomparedRequestAuthTexts(m)
@@ -282,9 +300,9 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 // collectMockResponseTexts extracts response text slices in a single linear
 // pass over m's response payload so extracting 1,000 fake literals never
 // rescans the mock struct 1,000 times.
-func collectMockResponseTexts(m *models.Mock) []string {
+func collectMockResponseTexts(m *models.Mock) ([]string, bool) {
 	if m == nil {
-		return nil
+		return nil, false
 	}
 	s := &m.Spec
 	var out []string
@@ -361,12 +379,72 @@ func collectMockResponseTexts(m *models.Mock) []string {
 			}
 		}
 	}
+	hadBrokenBase64 := false
 	for i := range s.GenericResponses {
 		for j := range s.GenericResponses[i].Message {
-			addStr(s.GenericResponses[i].Message[j].Data)
+			msg := s.GenericResponses[i].Message[j]
+			if strings.EqualFold(msg.Type, "base64") || strings.EqualFold(msg.Type, "binary") {
+				dec, ok := decodeBase64GenericPayload(msg.Data)
+				if !ok {
+					// Corrupt base64 payload: never fall back to raw text so
+					// broken base64 is treated as unknown, never as equal.
+					hadBrokenBase64 = true
+					continue
+				}
+				addStr(string(dec))
+				if bytes.IndexByte(dec, 0) >= 0 {
+					// Decode UTF-16LE views at both even and odd byte offsets
+					// so SQL Server TDS responses match regardless of framing.
+					if u0 := decodeUTF16LEText(dec); u0 != "" {
+						addStr(u0)
+					}
+					if len(dec) > 1 {
+						if u1 := decodeUTF16LEText(dec[1:]); u1 != "" {
+							addStr(u1)
+						}
+					}
+				}
+				continue
+			}
+			// Non-binary/non-base64 messages stay plain text (never decoded
+			// even if the text happens to look like base64).
+			addStr(msg.Data)
 		}
 	}
-	return out
+	return out, hadBrokenBase64
+}
+
+func decodeBase64GenericPayload(data string) ([]byte, bool) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return nil, false
+	}
+	if dec, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(dec) > 0 {
+		return dec, true
+	}
+	if dec, err := base64.RawStdEncoding.DecodeString(trimmed); err == nil && len(dec) > 0 {
+		return dec, true
+	}
+	return nil, false
+}
+
+func decodeUTF16LEText(raw []byte) string {
+	n := len(raw) / 2
+	if n == 0 {
+		return ""
+	}
+	u16 := make([]uint16, 0, n)
+	for i := 0; i+1 < len(raw); i += 2 {
+		v := binary.LittleEndian.Uint16(raw[i : i+2])
+		if v == 0 {
+			continue
+		}
+		u16 = append(u16, v)
+	}
+	if len(u16) == 0 {
+		return ""
+	}
+	return string(utf16.Decode(u16))
 }
 
 // buildResponseTokenSet extracts quoted JSON/text values and whitespace/delimiter

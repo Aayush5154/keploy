@@ -1237,7 +1237,7 @@ func decideMySQLOutsidePauseMock(
 			if wMeta := lookupMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, vTag); wMeta != nil {
 				if wMeta.hasAnyGuard() {
 					if liveSlots, _, okLive := extractMySQLShapeBucketLive(req, liveSQL, liveStatementParams, decodeCtx, true, scope); okLive &&
-						mysqlWriteUUIDRepeatRefusesSlots(wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
+						mysqlWriteUUIDRepeatRefusesWithWholeLoosen(ctx, mockDb, req, liveSQL, decodeCtx, sbShapeKey, scope, wMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{}) {
 						return nil, refusedOutcome
 					}
 				}

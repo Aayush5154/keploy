@@ -1087,3 +1087,59 @@ func TestAdmitBareReceiptWriteDiff_TimestampOffsetAndLockTime(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitLockTableAndColumn_QuoteStripAndZeroAlloc(t *testing.T) {
+	cases := []struct {
+		in        string
+		wantTable string
+		wantCol   string
+	}{
+		{in: "", wantTable: "", wantCol: ""},
+		{in: `""`, wantTable: "", wantCol: ""},
+		{in: "orders.customer_id", wantTable: "", wantCol: "customer_id"},
+		{in: "shedlock.locked_at", wantTable: "shedlock", wantCol: "locked_at"},
+		{in: "public.shedlock.locked_at", wantTable: "shedlock", wantCol: "locked_at"},
+		{in: `"shedlock"."locked_by"`, wantTable: "shedlock", wantCol: "locked_by"},
+		{in: "`shedlock`.`locked_at`", wantTable: "shedlock", wantCol: "locked_at"},
+		{in: `'shedlock'.'lock_until'`, wantTable: "shedlock", wantCol: "lock_until"},
+		{in: "locks/job1.locked_at", wantTable: "locks", wantCol: "locked_at"},
+		{in: "shedlock:job1.locked_at[0]", wantTable: "shedlock", wantCol: "locked_at"},
+	}
+	for _, tc := range cases {
+		gotTable, gotCol := splitLockTableAndColumn(tc.in)
+		if gotTable != tc.wantTable || gotCol != tc.wantCol {
+			t.Fatalf("splitLockTableAndColumn(%q) = (%q, %q), want (%q, %q)", tc.in, gotTable, gotCol, tc.wantTable, tc.wantCol)
+		}
+	}
+	if !raceDetectorEnabled {
+		allocs := testing.AllocsPerRun(100, func() {
+			_, _ = splitLockTableAndColumn("orders.customer_id")
+		})
+		if allocs != 0 {
+			t.Fatalf("splitLockTableAndColumn(unquoted) allocs/op = %.1f, want 0", allocs)
+		}
+	}
+}
+
+func BenchmarkSplitLockTableAndColumn(b *testing.B) {
+	benches := []struct {
+		name  string
+		field string
+	}{
+		{name: "unquoted", field: "orders.customer_id"},
+		{name: "lock_table", field: "public.shedlock.locked_at"},
+		{name: "quoted_sql", field: `"shedlock"."locked_by"`},
+	}
+	for _, bc := range benches {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				var tbl, col string
+				for pb.Next() {
+					tbl, col = splitLockTableAndColumn(bc.field)
+				}
+				_, _ = tbl, col
+			})
+		})
+	}
+}

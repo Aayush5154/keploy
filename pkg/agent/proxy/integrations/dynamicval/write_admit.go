@@ -316,6 +316,8 @@ func isBareReceiptWriteSecretField(fieldName string) bool {
 		strings.Contains(leaf, "secret")
 }
 
+var lockIdentifierQuoteStripper = strings.NewReplacer(`"`, "", "`", "", "'", "")
+
 func splitLockTableAndColumn(fieldName string) (lockTable, col string) {
 	raw := strings.ToLower(strings.TrimSpace(fieldName))
 	if raw == "" {
@@ -325,7 +327,7 @@ func splitLockTableAndColumn(fieldName string) (lockTable, col string) {
 		raw = raw[:idx]
 	}
 	// Strip quotes/backticks around SQL identifiers (e.g. "shedlock"."locked_by").
-	raw = strings.NewReplacer(`"`, "", "`", "", "'", "").Replace(raw)
+	raw = lockIdentifierQuoteStripper.Replace(raw)
 	if raw == "" {
 		return "", ""
 	}

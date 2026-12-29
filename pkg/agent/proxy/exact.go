@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/matcher/learn"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/provenswitch"
@@ -276,11 +277,14 @@ type exactView struct {
 	// being staged (StageExactBackground until ServeExactBackground): a miss
 	// it refuses says so (stagingMissNote).
 	staging bool
-	// piiMaskedServed is flipped to true once this test's view has served an
-	// answer carrying PII-masked values (models.MockHasPIIMaskedValues).
-	// Subsequent calls in the same test see integrations.ExactMatching(db) ==
-	// false; the next test gets a fresh exactView.
+	// piiMaskedServed records whether this test's view has served an answer
+	// carrying masked personal-data values (for replay report attribution).
+	// It never disables exact matching.
 	piiMaskedServed atomic.Bool
+	// deliveredFakes holds fake personal-data values delivered to this test's
+	// view by masked answers (lazily allocated only when a masked answer is
+	// served inside an open test).
+	deliveredFakes atomic.Pointer[mocknoise.DeliveredFakes]
 	// startupCutoffFn is MockManager.StartupCutoff (lock-free), guarding
 	// boot-epoch ranking in backgroundOrder so only pre-first-test startup
 	// mocks rank by descending boot epoch while post-cutoff session mocks
@@ -725,29 +729,32 @@ func (v *exactView) hear(mk *models.Mock) {
 // for a replay session (view nil), off again at the next one.
 type exactState struct {
 	view atomic.Pointer[exactView]
-	// piiMaskedServed tracks per-test PII-masked answer relaxation
-	// when exact matching is armed via SetExactMatching without an exactView.
-	// Cleared on SetExactMatching, SetScopeMocksWithReplaced, ResetForReplaySession,
-	// and view installs.
+	// piiMaskedServed tracks whether a masked answer was served when exact
+	// matching is armed without an exactView. It never disables exact matching.
 	piiMaskedServed atomic.Bool
+	// deliveredFakes holds fake personal-data values delivered to the open test
+	// when exact matching is armed without an exactView.
+	deliveredFakes atomic.Pointer[mocknoise.DeliveredFakes]
 	// piiMaskedFiltered, piiMaskedUnfiltered, piiMaskedStartup,
-	// piiMaskedReadThrough, and piiMaskedCarry hold per-tier sets of staged mock
-	// names carrying PII-masked personal-data values (nil when a tier has none,
-	// so plain sets pay zero allocations). Updated atomically inside
-	// publishFiltered, publishUnfiltered, publishStartupLocked, read-through
-	// publish, and carry-over filing, and cleared on ResetForReplaySession.
-	piiMaskedFiltered    atomic.Pointer[map[string]struct{}]
-	piiMaskedUnfiltered  atomic.Pointer[map[string]struct{}]
-	piiMaskedStartup     atomic.Pointer[map[string]struct{}]
-	piiMaskedReadThrough atomic.Pointer[map[string]struct{}]
-	piiMaskedCarry       atomic.Pointer[map[string]struct{}]
-	// workerPIIRelaxed tracks per-worker-scope PII-masked relaxation for
+	// piiMaskedReadThrough, and piiMaskedCarry hold per-tier maps of lightweight
+	// extracted fake literals (never *models.Mock pointers, so consumed bodies
+	// remain GC-eligible) for staged mocks carrying masked personal-data values
+	// (nil when a tier has none, so plain sets pay zero allocations). Updated
+	// atomically inside publishFiltered, publishUnfiltered, publishStartupLocked,
+	// read-through publish, and carry-over filing, and cleared on
+	// ResetForReplaySession.
+	piiMaskedFiltered    atomic.Pointer[map[string]mocknoise.DeliveredFakeEntry]
+	piiMaskedUnfiltered  atomic.Pointer[map[string]mocknoise.DeliveredFakeEntry]
+	piiMaskedStartup     atomic.Pointer[map[string]mocknoise.DeliveredFakeEntry]
+	piiMaskedReadThrough atomic.Pointer[map[string]mocknoise.DeliveredFakeEntry]
+	piiMaskedCarry       atomic.Pointer[map[string]mocknoise.DeliveredFakeEntry]
+	// workerPIIRelaxed tracks per-worker-scope delivered fake values for
 	// parallel-worker scopedMockDb (keyed by immutable worker scope string)
-	// so one worker's masked answer never relaxes a concurrent worker's test.
+	// so one worker's masked answer never contaminates a concurrent worker.
 	// Bounded to maxWorkerPIIRelaxedEntries (FIFO eviction) so long
 	// starts.Default runs cannot grow the map without bound.
 	workerPIIRelaxedMu    sync.RWMutex
-	workerPIIRelaxed      map[string]struct{}
+	workerPIIRelaxed      map[string]*mocknoise.DeliveredFakes
 	workerPIIRelaxedRing  []string
 	workerPIIRelaxedHead  int
 	workerPIIRelaxedCount atomic.Int32
@@ -3632,6 +3639,7 @@ func (m *MockManager) exactView() *exactView { return m.exact.view.Load() }
 // without installing an exact view, and returns the previous flag state.
 func (m *MockManager) SetExactMatching(on bool) bool {
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	m.clearAllWorkerPIIRelaxed()
 	prev := m.exact.matching.Swap(on)
 	if prev != on {
@@ -3659,25 +3667,36 @@ func (m *MockManager) IsScopedSuite() bool {
 
 var _ integrations.ScopedSuiteReader = (*MockManager)(nil)
 
-// ExactMatchingSuppressed reports whether exact request matching has been
-// relaxed for the current test because it has already been served an answer
-// carrying PII-masked values.
+// ExactMatchingSuppressed always reports false: serving a masked dependency
+// answer never disables exact request matching.
 func (m *MockManager) ExactMatchingSuppressed() bool {
-	if v := m.exactView(); v != nil {
-		return v.piiMaskedServed.Load()
-	}
-	return m.exact.piiMaskedServed.Load()
+	return false
 }
 
 // ExactMatchingArmed reports whether the manager enforces exact request
-// matching (either via an installed exact view or via SetExactMatching) and
-// has not relaxed it for the current test after a PII-masked answer.
+// matching (either via an installed exact view or via SetExactMatching).
+// Serving a masked dependency answer never disables exact matching.
 func (m *MockManager) ExactMatchingArmed() bool {
-	if m.ExactMatchingSuppressed() {
-		return false
-	}
 	return m.exactView() != nil || m.exact.matching.Load()
 }
+
+// DeliveredPIIMaskedFakes implements integrations.DeliveredFakesReader,
+// returning the bounded set of fake personal-data values delivered to the
+// currently open test (or nil when none were delivered).
+func (m *MockManager) DeliveredPIIMaskedFakes() *mocknoise.DeliveredFakes {
+	if m == nil {
+		return nil
+	}
+	if v := m.exactView(); v != nil {
+		if v.test == "" {
+			return nil
+		}
+		return v.deliveredFakes.Load()
+	}
+	return m.exact.deliveredFakes.Load()
+}
+
+var _ integrations.DeliveredFakesReader = (*MockManager)(nil)
 
 // ExactServing reports whether an exact view is currently installed on this
 // manager (ServeExactPool/ServeExactTest). A parser that keeps an index across
@@ -3815,62 +3834,121 @@ func (m *MockManager) isPIIMaskedName(mk *models.Mock) bool {
 
 const maxWorkerPIIRelaxedEntries = 4096
 
-func (m *MockManager) noteWorkerPIIRelaxed(scope string) {
+func (m *MockManager) recordDeliveredFakesOnView(v *exactView, mocks ...*models.Mock) {
+	if v == nil || v.test == "" {
+		return
+	}
+	var df *mocknoise.DeliveredFakes
+	for _, mk := range mocks {
+		entry, ok := m.resolvePIIMaskedEntry(v, mk)
+		if !ok {
+			continue
+		}
+		if df == nil {
+			df = v.deliveredFakes.Load()
+			if df == nil {
+				cand := mocknoise.NewDeliveredFakes()
+				if v.deliveredFakes.CompareAndSwap(nil, cand) {
+					df = cand
+				} else {
+					df = v.deliveredFakes.Load()
+				}
+			}
+		}
+		df.AddEntry(entry)
+	}
+}
+
+func (m *MockManager) recordDeliveredFakesOnManager(mocks ...*models.Mock) {
+	if m == nil {
+		return
+	}
+	var df *mocknoise.DeliveredFakes
+	for _, mk := range mocks {
+		entry, ok := m.resolvePIIMaskedEntry(nil, mk)
+		if !ok {
+			continue
+		}
+		if df == nil {
+			df = m.exact.deliveredFakes.Load()
+			if df == nil {
+				cand := mocknoise.NewDeliveredFakes()
+				if m.exact.deliveredFakes.CompareAndSwap(nil, cand) {
+					df = cand
+				} else {
+					df = m.exact.deliveredFakes.Load()
+				}
+			}
+		}
+		df.AddEntry(entry)
+	}
+}
+
+func (m *MockManager) recordWorkerDeliveredFakes(scope string, mocks ...*models.Mock) {
 	if m == nil || scope == "" || !m.exact.matching.Load() {
 		return
 	}
-	m.exact.workerPIIRelaxedMu.Lock()
-	defer m.exact.workerPIIRelaxedMu.Unlock()
-	if m.exact.workerPIIRelaxed == nil {
-		m.exact.workerPIIRelaxed = make(map[string]struct{})
+	var entries []mocknoise.DeliveredFakeEntry
+	for _, mk := range mocks {
+		if ent, ok := m.resolvePIIMaskedEntry(nil, mk); ok {
+			entries = append(entries, ent)
+		}
 	}
-	if _, exists := m.exact.workerPIIRelaxed[scope]; exists {
+	if len(entries) == 0 {
 		return
 	}
-	if len(m.exact.workerPIIRelaxedRing) >= maxWorkerPIIRelaxedEntries*2 {
-		dst := 0
-		for _, s := range m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead:] {
-			if _, live := m.exact.workerPIIRelaxed[s]; live {
-				m.exact.workerPIIRelaxedRing[dst] = s
-				dst++
+	m.exact.workerPIIRelaxedMu.Lock()
+	if m.exact.workerPIIRelaxed == nil {
+		m.exact.workerPIIRelaxed = make(map[string]*mocknoise.DeliveredFakes)
+	}
+	df, exists := m.exact.workerPIIRelaxed[scope]
+	if !exists {
+		if len(m.exact.workerPIIRelaxedRing) >= maxWorkerPIIRelaxedEntries*2 {
+			dst := 0
+			for _, s := range m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead:] {
+				if _, live := m.exact.workerPIIRelaxed[s]; live {
+					m.exact.workerPIIRelaxedRing[dst] = s
+					dst++
+				}
 			}
+			clear(m.exact.workerPIIRelaxedRing[dst:])
+			m.exact.workerPIIRelaxedRing = m.exact.workerPIIRelaxedRing[:dst]
+			m.exact.workerPIIRelaxedHead = 0
 		}
-		clear(m.exact.workerPIIRelaxedRing[dst:])
-		m.exact.workerPIIRelaxedRing = m.exact.workerPIIRelaxedRing[:dst]
-		m.exact.workerPIIRelaxedHead = 0
-	}
-	for m.exact.workerPIIRelaxedHead < len(m.exact.workerPIIRelaxedRing) {
-		oldest := m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead]
-		if _, live := m.exact.workerPIIRelaxed[oldest]; live && len(m.exact.workerPIIRelaxed) < maxWorkerPIIRelaxedEntries {
-			break
+		for m.exact.workerPIIRelaxedHead < len(m.exact.workerPIIRelaxedRing) {
+			oldest := m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead]
+			if _, live := m.exact.workerPIIRelaxed[oldest]; live && len(m.exact.workerPIIRelaxed) < maxWorkerPIIRelaxedEntries {
+				break
+			}
+			m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead] = ""
+			m.exact.workerPIIRelaxedHead++
+			delete(m.exact.workerPIIRelaxed, oldest)
 		}
-		m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead] = ""
-		m.exact.workerPIIRelaxedHead++
-		delete(m.exact.workerPIIRelaxed, oldest)
+		if m.exact.workerPIIRelaxedHead > 0 && m.exact.workerPIIRelaxedHead*2 >= len(m.exact.workerPIIRelaxedRing) {
+			remaining := copy(m.exact.workerPIIRelaxedRing, m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead:])
+			clear(m.exact.workerPIIRelaxedRing[remaining:])
+			m.exact.workerPIIRelaxedRing = m.exact.workerPIIRelaxedRing[:remaining]
+			m.exact.workerPIIRelaxedHead = 0
+		}
+		df = mocknoise.NewDeliveredFakes()
+		m.exact.workerPIIRelaxed[scope] = df
+		m.exact.workerPIIRelaxedRing = append(m.exact.workerPIIRelaxedRing, scope)
+		m.exact.workerPIIRelaxedCount.Store(int32(len(m.exact.workerPIIRelaxed)))
 	}
-	if m.exact.workerPIIRelaxedHead > 0 && m.exact.workerPIIRelaxedHead*2 >= len(m.exact.workerPIIRelaxedRing) {
-		remaining := copy(m.exact.workerPIIRelaxedRing, m.exact.workerPIIRelaxedRing[m.exact.workerPIIRelaxedHead:])
-		clear(m.exact.workerPIIRelaxedRing[remaining:])
-		m.exact.workerPIIRelaxedRing = m.exact.workerPIIRelaxedRing[:remaining]
-		m.exact.workerPIIRelaxedHead = 0
+	m.exact.workerPIIRelaxedMu.Unlock()
+	for _, ent := range entries {
+		df.AddEntry(ent)
 	}
-	m.exact.workerPIIRelaxed[scope] = struct{}{}
-	m.exact.workerPIIRelaxedRing = append(m.exact.workerPIIRelaxedRing, scope)
-	m.exact.workerPIIRelaxedCount.Store(int32(len(m.exact.workerPIIRelaxed)))
 }
 
-func (m *MockManager) hasWorkerPIIRelaxed() bool {
-	return m != nil && m.exact.workerPIIRelaxedCount.Load() > 0
-}
-
-func (m *MockManager) isWorkerPIIRelaxed(scope string) bool {
+func (m *MockManager) workerDeliveredFakesFor(scope string) *mocknoise.DeliveredFakes {
 	if m == nil || scope == "" || m.exact.workerPIIRelaxedCount.Load() == 0 {
-		return false
+		return nil
 	}
 	m.exact.workerPIIRelaxedMu.RLock()
-	_, ok := m.exact.workerPIIRelaxed[scope]
+	df := m.exact.workerPIIRelaxed[scope]
 	m.exact.workerPIIRelaxedMu.RUnlock()
-	return ok
+	return df
 }
 
 func (m *MockManager) clearWorkerPIIRelaxed(scope string) {
@@ -3959,49 +4037,86 @@ func (m *MockManager) isOutsideTestForPIIRelax() bool {
 	return m.isOutsideTestUnscoped(false)
 }
 
-// isPIIMaskedAnswer reports whether the served mock mk (or its staged copy in
+// resolvePIIMaskedEntry returns the extracted lightweight DeliveredFakeEntry
+// for mk (or its staged entry in v or m's published tiers, in case a parser
+// passes a metadata-stripped Mock by name), plus whether mk is a PII-masked
+// answer. O(1) lock-free, retaining zero *models.Mock pointers.
+func (m *MockManager) resolvePIIMaskedEntry(v *exactView, mk *models.Mock) (mocknoise.DeliveredFakeEntry, bool) {
+	if models.MockHasPIIMaskedValues(mk) {
+		entry, ok := mocknoise.ExtractAnswerFakeLiterals(mk)
+		if ok && len(entry.Literals) > 0 {
+			return entry, true
+		}
+		if mk.Name != "" {
+			if staged, found := m.lookupStagedPIIMaskedEntry(v, mk.Name); found {
+				if len(staged.Literals) > 0 || staged.Legacy {
+					return staged, true
+				}
+			}
+		}
+		return entry, ok
+	}
+	if mk == nil || mk.Name == "" {
+		return mocknoise.DeliveredFakeEntry{}, false
+	}
+	return m.lookupStagedPIIMaskedEntry(v, mk.Name)
+}
+
+func (m *MockManager) lookupStagedPIIMaskedEntry(v *exactView, name string) (mocknoise.DeliveredFakeEntry, bool) {
+	if name == "" {
+		return mocknoise.DeliveredFakeEntry{}, false
+	}
+	if v != nil {
+		if i, ok := v.index[name]; ok && models.MockHasPIIMaskedValues(v.owned[i]) {
+			if entry, okEntry := mocknoise.ExtractAnswerFakeLiterals(v.owned[i]); okEntry {
+				return entry, true
+			}
+			return mocknoise.DeliveredFakeEntry{}, false
+		}
+	}
+	if m != nil {
+		if entries := m.exact.piiMaskedFiltered.Load(); entries != nil {
+			if found, ok := (*entries)[name]; ok {
+				return found, true
+			}
+		}
+		if entries := m.exact.piiMaskedUnfiltered.Load(); entries != nil {
+			if found, ok := (*entries)[name]; ok {
+				return found, true
+			}
+		}
+		if entries := m.exact.piiMaskedStartup.Load(); entries != nil {
+			if found, ok := (*entries)[name]; ok {
+				return found, true
+			}
+		}
+		if entries := m.exact.piiMaskedReadThrough.Load(); entries != nil {
+			if found, ok := (*entries)[name]; ok {
+				return found, true
+			}
+		}
+		if entries := m.exact.piiMaskedCarry.Load(); entries != nil {
+			if found, ok := (*entries)[name]; ok {
+				return found, true
+			}
+		}
+	}
+	return mocknoise.DeliveredFakeEntry{}, false
+}
+
+// isPIIMaskedAnswer reports whether the served mock mk (or its staged entry in
 // v or m's published tiers, in case a parser passes a metadata-stripped Mock
-// by name) carries PII-masked personal-data values. O(1) lock-free.
+// by name) carries PII-masked personal-data values in its answer. O(1) lock-free.
 func (m *MockManager) isPIIMaskedAnswer(v *exactView, mk *models.Mock) bool {
 	if models.MockHasPIIMaskedValues(mk) {
-		return true
+		_, ok := mocknoise.ExtractAnswerFakeLiterals(mk)
+		return ok
 	}
 	if mk == nil || mk.Name == "" {
 		return false
 	}
-	if v != nil {
-		if i, ok := v.index[mk.Name]; ok {
-			return models.MockHasPIIMaskedValues(v.owned[i])
-		}
-	}
-	if m != nil {
-		if names := m.exact.piiMaskedFiltered.Load(); names != nil {
-			if _, ok := (*names)[mk.Name]; ok {
-				return true
-			}
-		}
-		if names := m.exact.piiMaskedUnfiltered.Load(); names != nil {
-			if _, ok := (*names)[mk.Name]; ok {
-				return true
-			}
-		}
-		if names := m.exact.piiMaskedStartup.Load(); names != nil {
-			if _, ok := (*names)[mk.Name]; ok {
-				return true
-			}
-		}
-		if names := m.exact.piiMaskedReadThrough.Load(); names != nil {
-			if _, ok := (*names)[mk.Name]; ok {
-				return true
-			}
-		}
-		if names := m.exact.piiMaskedCarry.Load(); names != nil {
-			if _, ok := (*names)[mk.Name]; ok {
-				return true
-			}
-		}
-	}
-	return false
+	_, ok := m.lookupStagedPIIMaskedEntry(v, mk.Name)
+	return ok
 }
 
 // MarkCallRound is, under exact serving, the call's round as it is now
@@ -5594,6 +5709,7 @@ func (m *MockManager) serveExactTestWithPreSend(test string, owned, cands []*mod
 		v.carried[a.owned.Name] = true
 		if m.isPIIMaskedAnswer(v, v.owned[i]) || m.isPIIMaskedAnswer(v, a.owned) || m.isPIIMaskedAnswer(v, a.served) {
 			v.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(v, v.owned[i], a.owned, a.served)
 			if carriedPII == nil {
 				carriedPII = map[string]bool{}
 			}
@@ -6956,6 +7072,7 @@ func (m *MockManager) installExactWith(v *exactView, under func(r *roundState)) 
 		m.openTestCursors(v.gen)
 	}
 	m.exact.piiMaskedServed.Store(false)
+	m.exact.deliveredFakes.Store(nil)
 	swapOutside := v.test == "" || v.preSendPool != nil
 	if swapOutside {
 		// Bracket the view swap with a non-cacheable seqlock
@@ -9909,6 +10026,7 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 		if ok {
 			if flipManager {
 				m.exact.piiMaskedServed.Store(true)
+				m.recordDeliveredFakesOnManager(mk)
 			}
 			if mk != nil && mk.Name != "" && m.IsTestWindowActive() {
 				m.noteScopeUsed(mk.Name)
@@ -9928,6 +10046,7 @@ func (m *MockManager) consumeAtOptEpoch(mk *models.Mock, evicts bool, door outsi
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)
+		m.recordDeliveredFakesOnManager(mk)
 	}
 	if observe != nil {
 		observe()
@@ -10057,6 +10176,7 @@ func (m *MockManager) exactConsumeAtOpt(mk *models.Mock, evicts bool, door outsi
 				} else {
 					if passRelaxed {
 						target.piiMaskedServed.Store(true)
+						m.recordDeliveredFakesOnView(target, mk)
 					}
 					if door == restoreDoorUpdate && m.StagingGeneration() != genBefore {
 						advanceGapOrder = true
@@ -10160,6 +10280,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		}
 		if relaxed {
 			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, mk)
 		}
 		return exactServed, nil, nil
 	}
@@ -10283,6 +10404,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			ownedRelax := forcePII || models.MockHasPIIMaskedValues(owned) || models.MockHasPIIMaskedValues(mk)
 			if ownedRelax {
 				v.piiMaskedServed.Store(true)
+				m.recordDeliveredFakesOnView(v, owned, mk)
 			}
 			ownedTest := piiRelaxedTestIf(ownedRelax, v.test)
 			return exactServed, nil, func() {
@@ -10346,6 +10468,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 		if relaxed {
 			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, mk)
 		}
 		rtTest := piiRelaxedTestName(relaxed, target)
 		return exactServed, nil, func() { m.recordReadThroughHit(mk, false, relaxed, rtTest) }
@@ -10397,6 +10520,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 					relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 					if relaxed {
 						target.piiMaskedServed.Store(true)
+						m.recordDeliveredFakesOnView(target, taken, mk)
 					}
 					carryTest := piiRelaxedTestName(relaxed, target)
 					return exactServed, nil, func() {
@@ -10460,6 +10584,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 		if relaxed {
 			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, mk)
 		}
 		reusableTest := piiRelaxedTestName(relaxed, target)
 		return exactServed, nil, func() { m.noteExactReusableUsedRelaxed(mk, relaxed, reusableTest) }
@@ -10549,6 +10674,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 			relaxed := forcePII || m.isPIIMaskedAnswer(target, mk)
 			if relaxed {
 				target.piiMaskedServed.Store(true)
+				m.recordDeliveredFakesOnView(target, staged, mk)
 			}
 			readTest := piiRelaxedTestName(relaxed, target)
 			return exactServed, nil, func() {
@@ -10569,6 +10695,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 		relaxed := forcePII || m.isPIIMaskedAnswer(target, mk)
 		if relaxed {
 			target.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(target, staged, mk)
 		}
 		bgTest := piiRelaxedTestName(relaxed, target)
 		return exactServed, nil, func() {
@@ -10660,6 +10787,7 @@ func (m *MockManager) exactConsumeInOpt(v *exactView, mk *models.Mock, evicts bo
 	relaxed := target != nil && (forcePII || m.isPIIMaskedAnswer(target, mk))
 	if relaxed {
 		target.piiMaskedServed.Store(true)
+		m.recordDeliveredFakesOnView(target, mk)
 	}
 	spentTest := piiRelaxedTestName(relaxed, target)
 	return exactServed, nil, func() { m.noteExactSpentRelaxed(mk, relaxed, spentTest) }
@@ -10759,6 +10887,7 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 		if ok {
 			if flipManager {
 				m.exact.piiMaskedServed.Store(true)
+				m.recordDeliveredFakesOnManager(&mock)
 			}
 			if mock.Name != "" && m.IsTestWindowActive() {
 				m.noteScopeUsed(mock.Name)
@@ -10778,6 +10907,7 @@ func (m *MockManager) consumeValueAtOptEpoch(mock models.Mock, evicts bool, door
 	}
 	if flipManager {
 		m.exact.piiMaskedServed.Store(true)
+		m.recordDeliveredFakesOnManager(&mock)
 	}
 	if observe {
 		m.observeServedCopy(mock, g.flight())

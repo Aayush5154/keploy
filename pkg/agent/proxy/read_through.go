@@ -549,6 +549,7 @@ func (m *MockManager) matchReadThroughIn(live *models.Mock, v *exactView, mode u
 			relaxed = true
 			piiTest = v.test
 			v.piiMaskedServed.Store(true)
+			m.recordDeliveredFakesOnView(v, mk)
 		}
 	} else if m.exact.matching.Load() && mode != relaxModeOutside && m.isPIIMaskedAnswer(nil, mk) {
 		switch mode {
@@ -558,6 +559,7 @@ func (m *MockManager) matchReadThroughIn(live *models.Mock, v *exactView, mode u
 			if !m.isOutsideTestForPIIRelax() {
 				relaxed = true
 				m.exact.piiMaskedServed.Store(true)
+				m.recordDeliveredFakesOnManager(mk)
 			}
 		}
 	}

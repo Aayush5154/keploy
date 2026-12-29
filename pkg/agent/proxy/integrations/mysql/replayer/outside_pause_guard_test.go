@@ -2610,9 +2610,9 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 			}
 		}
 
-		// (a2) Inside an open test after a real PII-masked answer relaxes exact
-		// matching (ExactMatchingSuppressed() == true on MockManager), calls
-		// never refuse even after all recordings are spent.
+		// (a2) Inside an open test after a masked answer is served, exact matching
+		// stays armed (never suppressed) so outside spent recordings are NOT
+		// bypassed into cross-owner reuse.
 		piiMock := mkPauseQueryMock("pii-masked-read", "SELECT email FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(29*time.Second), nil)
 		piiMock.TestModeInfo.Lifetime = models.LifetimePerTest
 		piiMock.TestModeInfo.IsFiltered = true
@@ -2637,8 +2637,8 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 		if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), piiReq, mmSup, piiDC); err != nil || !ok {
 			t.Fatalf("serve pii-masked read: ok=%v err=%v miss=%s", ok, err, miss)
 		}
-		if !mmSup.ExactMatchingSuppressed() {
-			t.Fatalf("expected ExactMatchingSuppressed()=true after serving PII-masked mock")
+		if mmSup.ExactMatchingSuppressed() || !mmSup.ExactMatchingArmed() {
+			t.Fatalf("serving masked answer must keep ExactMatchingArmed=true and ExactMatchingSuppressed=false")
 		}
 		for seq := int64(1); seq <= 3; seq++ {
 			req, dc := mkPauseExecLive(strictOffSQL, []mysql.Parameter{
@@ -2646,8 +2646,13 @@ func TestMySQL_OutsidePauseGuard_OwnerFilterTwoIDAndConcurrentRace(t *testing.T)
 				{Type: uint16(mysql.FieldTypeString), Value: liveBase.Add(time.Duration(seq) * time.Second).Format(time.RFC3339)},
 				{Type: uint16(mysql.FieldTypeLongLong), Value: seq},
 			})
-			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mmSup, dc); err != nil || !ok || resp == nil {
-				t.Fatalf("masked-suppressed call %d must never refuse, got ok=%v err=%v miss=%s", seq, ok, err, miss)
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mmSup, dc)
+			if seq == 1 {
+				if err != nil || !ok || resp == nil || okLastIDOf(resp) != 911 {
+					t.Fatalf("first matching uuidA call after masked answer must serve sup-a (911): ok=%v id=%v err=%v miss=%s", ok, okLastIDOf(resp), err, miss)
+				}
+			} else if ok || resp != nil {
+				t.Fatalf("call %d after sup-a spent must NOT steal foreign outside uuidB recording (sup-b), got ok=%v id=%v", seq, ok, okLastIDOf(resp))
 			}
 		}
 

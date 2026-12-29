@@ -367,6 +367,9 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		return opts
 	}
 	opts.ClockZonePin = dynamicValClockZonePin(db)
+	if df := DeliveredPIIMaskedFakes(db); df != nil {
+		opts.IsDeliveredFake = df.MatchLiveDiff
+	}
 
 	if ocp, ok := db.(DynamicValObservedChangingProvider); ok {
 		opts.IsObservedChanging = ocp.DynamicValObservedChanging

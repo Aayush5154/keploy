@@ -5861,6 +5861,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && !queryLiteralWriteRepeatRefused && !outside && sameStatementOnly && !opts.exactOnly && opts.probed == nil &&
+		(noiseEngine == nil || !noiseEngine.StrictEnabled()) {
+		orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx), bound)
+		if fbMock := pickMySQLMaskedOwnFallbackQuery(mockDb, orderedCands, testsOwn, liveStatement, &req); fbMock != nil {
+			matchedResp, matchedMock, queryMatched = &fbMock.Spec.MySQLResponses[0], fbMock, true
+			skipAutoLearnNoise = true
+		}
+	}
 	if req.Header.Type == sCOM_STMT_PREP && !queryMatched && matchedMock == nil && (sameStatementOnly || (strictExact && outside)) && !opts.exactOnly && len(prepDynTableCands) > 0 {
 		writeRepeatRefused := false
 		if opts.probed == nil && opts.checkSpentExactOwn != nil {
@@ -6635,6 +6643,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
 						if soleMock := pickMySQLSoleUnusedOwnCall(ctx, logger, mockDb, gate, orderedCands, testsOwn, isAhead, txAgrees, bound, liveStmtQuery, liveStatementParams, req, decodeCtx, isKnownRecordedWrite(), false); soleMock != nil {
 							matchedResp, matchedMock = recordedResponse(soleMock), soleMock
+							skipAutoLearnNoise = true
+						}
+					}
+					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && !writeRepeatRefused && !outside && len(execDriftCands) > 0 && opts.probed == nil &&
+						(noiseEngine == nil || !noiseEngine.StrictEnabled()) {
+						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
+						if fbMock := pickMySQLMaskedOwnFallbackExec(mockDb, orderedCands, testsOwn, liveStmtQuery, &req); fbMock != nil {
+							matchedResp, matchedMock = recordedResponse(fbMock), fbMock
 							skipAutoLearnNoise = true
 						}
 					}

@@ -2707,6 +2707,38 @@ type genericBaseUnwrapper interface {
 	BaseMockDb() integrations.MockMemDb
 }
 
+// unwrapGenericCacheView unwraps ONLY per-call held/round wrappers (such as
+// *heldScope implementing integrations.RoundScope, or lightweight base
+// wrappers without their own OutsidePoolRevision) and STOPS at any view that
+// owns its own OutsidePoolRevision (such as *scopedMockDb), per INBOX 21:42
+// (Audit 9), so two per-connection / per-worker views never share one cursor
+// or index.
+func unwrapGenericCacheView(db integrations.MockMemDb) integrations.MockMemDb {
+	cur := db
+	for i := 0; i < 8 && cur != nil; i++ {
+		_, isHeld := cur.(integrations.RoundScope)
+		if !isHeld {
+			if _, hasOwnRev := cur.(integrations.OutsidePoolRevisionReader); hasOwnRev {
+				break
+			}
+		}
+		if u, ok := cur.(genericRootUnwrapper); ok {
+			if next := u.RootMockMemDb(); next != nil && !genericDBSame(next, cur) {
+				cur = next
+				continue
+			}
+		}
+		if u, ok := cur.(genericBaseUnwrapper); ok {
+			if next := u.BaseMockDb(); next != nil && !genericDBSame(next, cur) {
+				cur = next
+				continue
+			}
+		}
+		break
+	}
+	return cur
+}
+
 // unwrapGenericBaseDB unwraps both RootMockMemDb() and BaseMockDb() wrappers
 // (such as heldScope and scopedMockDb) down to the root MockManager.
 func unwrapGenericBaseDB(db integrations.MockMemDb) integrations.MockMemDb {
@@ -3050,6 +3082,9 @@ func openTestTDSOutsideReadAllowed(
 	}
 	var nc *util.NoiseChecker
 	if len(cand.Noise) > 0 {
+		if genericMarkedRowBlockedByRecordedElsewhere(context.Background(), mockDb, cand, nil, liveRaw, baseOpts) {
+			return false, nil
+		}
 		nc = util.NewNoiseChecker(cand.Noise)
 		if sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
 			return true, []integrations.OutsideWriteDiff{{
@@ -3107,7 +3142,7 @@ func openTestTDSOutsideReadAllowed(
 		if !strings.HasPrefix(liveSlots[i].key, "tds_") {
 			return false, nil
 		}
-		if nc != nil && nc.IsNoisy(recSlots[i].val) {
+		if nc != nil && (nc.IsNoisy(recSlots[i].val) || nc.IsNoisyWithin(recSlots[i].val)) {
 			diffs = append(diffs, integrations.OutsideWriteDiff{
 				Verdict:        dynamicval.VerdictAppMinted,
 				MarkedOrMasked: true,
@@ -3125,6 +3160,9 @@ func openTestTDSOutsideReadAllowed(
 			continue
 		}
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
+			if nc != nil {
+				return false, nil
+			}
 			if baseOpts.IsKnownRecordedValue != nil && baseOpts.IsKnownRecordedValue(liveSlots[i].val) {
 				return false, nil
 			}
@@ -3146,6 +3184,11 @@ func openTestTDSOutsideReadAllowed(
 					ListOrderOnly: true,
 				})
 				continue
+			}
+			// INBOX 21:57 #2: a mark on another field (e.g. date) frees ONLY
+			// its own field; an unmarked differing UUID must be refused.
+			if nc != nil {
+				return false, nil
 			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
 				return false, nil

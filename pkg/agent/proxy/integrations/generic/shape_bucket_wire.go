@@ -364,6 +364,104 @@ func getOrBuildGenericShapeBucketIndexMode(
 	return idx, true
 }
 
+// getOrBuildGenericAllUnmarkedShapeBucketIndex builds or reuses a whole-set
+// unmarked ShapeBucketIndex across ALL pauses AND inside tests (including
+// recordings on disk via RangeAllRecordedSet / RangeRecordedSet), hiding ONLY
+// noise-marked recordings and different shapes. Used by INBOX 21:39 so a
+// marked row steps aside O(1) when another unmarked recording of the same
+// shape fits the live call (every non-date field equal, dates by clock rule).
+func getOrBuildGenericAllUnmarkedShapeBucketIndex(
+	ctx context.Context,
+	db integrations.MockMemDb,
+	live GenericShapeBucketLive,
+) (*integrations.ShapeBucketIndex, bool) {
+	if db == nil || live.ShapeKey == "" || genericShapeBucketEntryDisabled(db) {
+		return nil, false
+	}
+	rootDb := unwrapGenericBaseDB(db)
+	if rootDb == nil {
+		rootDb = db
+	}
+	if recGen, okRec := integrations.RecordedSetGenOf(rootDb); !okRec || recGen == 0 || !integrations.KeptGeneration(recGen) {
+		return nil, false
+	}
+	_, hasAllSet := rootDb.(integrations.AllRecordedSetRanger)
+	_, hasRecSet := rootDb.(integrations.RecordedSetRanger)
+	if !hasAllSet && !hasRecSet {
+		return nil, false
+	}
+	var (
+		memoMock   *models.Mock
+		memoShape  string
+		memoExt    integrations.ShapeBucketExtracted
+		memoParsed bool
+	)
+	evalMemo := func(m *models.Mock) (string, integrations.ShapeBucketExtracted, bool) {
+		if m != memoMock {
+			memoMock = m
+			memoShape, memoExt, memoParsed = extractGenericShapeBucketMockWithShape(m)
+		}
+		return memoShape, memoExt, memoParsed
+	}
+	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, rootDb, integrations.ShapeBucketConfig{
+		Kind:    models.GENERIC,
+		SubKind: genericShapeBucketSubKind,
+		IsWrite: live.IsWrite,
+		Shape:   live.ShapeKey,
+		ViewTag: "whole:all_unmarked_2139",
+		Stream: func(sctx context.Context, visit func(*models.Mock) bool) error {
+			count := 0
+			var loadErr error
+			cb := func(_ string, load func() (*models.Mock, error)) bool {
+				count++
+				if count&255 == 0 && sctx != nil && sctx.Err() != nil {
+					return false
+				}
+				m, lerr := load()
+				if lerr != nil {
+					loadErr = lerr
+					return false
+				}
+				if m == nil || m.Kind != models.GENERIC {
+					return true
+				}
+				return visit(m)
+			}
+			var rerr error
+			if hasAllSet {
+				_, rerr = integrations.RangeAllRecordedSet(rootDb, cb)
+			} else {
+				_, rerr = integrations.RangeRecordedSet(rootDb, models.GENERIC, cb)
+			}
+			if loadErr != nil {
+				return loadErr
+			}
+			return rerr
+		},
+		IsHidden: func(m *models.Mock) bool {
+			if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 {
+				return true
+			}
+			if len(m.Noise) > 0 || mocknoise.HasProvenMasks(m) {
+				return true
+			}
+			if live.IsTDS && isTDSNonQueryProtocolMock(m) {
+				return true
+			}
+			sh, _, parsed := evalMemo(m)
+			return parsed && sh != live.ShapeKey
+		},
+		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
+			_, ext, _ := evalMemo(m)
+			return ext
+		},
+	})
+	if err != nil || idx == nil || !idx.Complete || idx.Truncated {
+		return nil, false
+	}
+	return idx, true
+}
+
 // isTDSNonQueryProtocolMock reports whether m's recorded request is a TDS
 // protocol-phase / non-query packet (PRELOGIN 0x12, LOGIN7 0x10, SSPI 0x11,
 // ATTENTION 0x06, TM 0x0e, etc.) that cannot match a TDS SQL Batch (0x01) or
@@ -3029,6 +3127,60 @@ func markedEntryFastRejectsLive(entry sharedMarkedReadEntry, live GenericShapeBu
 	return false
 }
 
+// genericMarkedRowUnmarkedSlotsAllowed enforces INBOX 21:57 #2:
+// a noise mark frees ONLY its own field. Every unmarked slot on a marked
+// recording must still be equal, or a date/weekday fitting the clock rule
+// (never an unmarked differing UUID, number, or entity ID).
+func genericMarkedRowUnmarkedSlotsAllowed(
+	cand *models.Mock,
+	nc *util.NoiseChecker,
+	recSlots, liveSlots []integrations.ShapeBucketSlot,
+	baseOpts dynamicval.Options,
+) bool {
+	if cand == nil || len(cand.Noise) == 0 || nc == nil {
+		return true
+	}
+	if len(recSlots) == 0 || len(recSlots) != len(liveSlots) {
+		return true
+	}
+	recAt := cand.Spec.ReqTimestampMock
+	nowAt := baseOpts.Now
+	for i, lsl := range liveSlots {
+		rsl := recSlots[i]
+		if lsl.IsNullOrAbsent && rsl.IsNullOrAbsent {
+			continue
+		}
+		rv := strings.TrimSpace(rsl.Value)
+		lv := strings.TrimSpace(lsl.Value)
+		if rv == lv {
+			continue
+		}
+		if nc.IsNoisy(rv) || nc.IsNoisyWithin(rv) {
+			continue
+		}
+		if rsl.Class == integrations.ShapeBucketSlotDate && lsl.Class == integrations.ShapeBucketSlotDate {
+			sdOpts := baseOpts
+			sdOpts.FieldName = lsl.FieldName
+			if !recAt.IsZero() {
+				sdOpts.RecordedAt = recAt
+			}
+			v, k, _ := dynamicval.MatchFieldValueVerdict(lsl.FieldName, rv, lv, sdOpts)
+			if (v == dynamicval.VerdictAppMinted && k == dynamicval.KindTimestamp) || dynamicval.SameClockDistance(rv, lv, sdOpts) {
+				continue
+			}
+			return false
+		}
+		if isTDSWeekdayFieldName(lsl.FieldName) || (isSingleDigitWeekdayVal(rv) && isSingleDigitWeekdayVal(lv)) {
+			if tdsWeekdayPairFitsDates(rv, recAt, lv, nowAt, baseOpts.AppZone) {
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	return true
+}
+
 func matchOneGenericMarkedRead(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3089,6 +3241,9 @@ func matchOneGenericMarkedRead(
 	}
 	if nc != nil && sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
 		return true
+	}
+	if nc != nil && !genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
+		return false
 	}
 	if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, poolCache, candOpts, true) {
 		return false

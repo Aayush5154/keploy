@@ -2291,12 +2291,12 @@ type genericRootUnwrapper interface {
 }
 
 func unwrapGenericRootDB(db integrations.MockMemDb) integrations.MockMemDb {
-	return unwrapGenericBaseDB(db)
+	return unwrapGenericCacheView(db)
 }
 
 func genericKeepDB(db integrations.MockMemDb) integrations.MockMemDb {
-	if base := unwrapGenericBaseDB(db); base != nil {
-		return base
+	if view := unwrapGenericCacheView(db); view != nil {
+		return view
 	}
 	return db
 }
@@ -2348,6 +2348,11 @@ func genericDynamicScopeKeyOf(db integrations.MockMemDb) (genericDynamicScopeKey
 		}
 	}
 	scope := integrations.DynamicScopeKeyOf(db)
+	if scope == "" {
+		if rev, hasRev := integrations.OutsidePoolRevision(db, models.GENERIC); hasRev && rev != 0 && !integrations.KeptGeneration(rev) {
+			scope = "view:" + strconv.FormatUint(rev, 10)
+		}
+	}
 	return genericDynamicScopeKey{scope: scope, stagingEpoch: stagingEp}, true
 }
 

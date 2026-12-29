@@ -252,9 +252,6 @@ func findGenericRecordedSetExactOutside(
 		if refused != nil && isRefusedMock(refused, m) {
 			return true
 		}
-		if m.Spec.Metadata[models.MetadataLifetimeKey] == models.MetadataLifetimePerTest {
-			return true
-		}
 		if outsideMockOwnedByTest(mockDb, m) || !genericOutsideMockBelongsToNoTest(mockDb, m) {
 			return true
 		}
@@ -366,10 +363,12 @@ func findGenericRecordedSetExactOutside(
 	return nil, false
 }
 
-// genericMarkedRowBlockedByRecordedElsewhere implements INBOX 21:29 #1:
-// a noise-marked recording NEVER answers a non-byte-equal live request whose
-// ID or exact request stands elsewhere in the recording (any pause including
-// later pauses on disk, or inside another test).
+// genericMarkedRowBlockedByRecordedElsewhere implements INBOX 21:39:
+// a noise-marked recording steps aside ONLY when ANOTHER unmarked recording of
+// the same shape fits this live call without needing a mark (every non-date
+// field equal, dates by the clock rule; any pause, also inside a test, also on
+// disk). No ID-shape regex or minimum length: short IDs (42/43) count like
+// UUIDs, and values from answers or other fields never cause false refusals.
 func genericMarkedRowBlockedByRecordedElsewhere(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -392,8 +391,8 @@ func genericMarkedRowBlockedByRecordedElsewhere(
 	if okRec && genericExactOutsideBytesMatch(recRaw, liveRaw) {
 		return false
 	}
-	// 1. O(1) whole-set disk/RAM exact-request lookup across ALL pauses and
-	// ALL tests (RangeAllRecordedSetByKeys, falling back to RangeRecordedSetByKeys).
+	// 1. O(1) whole-set exact-request lookup across ALL pauses and ALL tests
+	// (including on disk via RangeAllRecordedSetByKeys / RangeRecordedSetByKeys).
 	if keys := genericExactOutsideLookupKeys(liveRaw); len(keys) > 0 {
 		foundElsewhere := false
 		visit := func(name string, load func() (*models.Mock, error)) bool {
@@ -435,20 +434,128 @@ func genericMarkedRowBlockedByRecordedElsewhere(
 			return true
 		}
 	}
-	// 2. Whole-set known recorded UUID check (covers shifted-date calls whose
-	// UUID was recorded in a later pause or inside another test).
-	if baseOpts.IsKnownRecordedValue != nil {
-		uuids := ruleAUUIDRe.FindAllString(string(liveRaw), 8)
-		for _, u := range uuids {
-			if okRec && bytes.Contains(recRaw, []byte(u)) {
-				continue
-			}
-			if baseOpts.IsKnownRecordedValue(u) {
+	// 2. O(1) whole-set unmarked ShapeBucketIndex check (same shape, every
+	// non-date slot equal, date slots by clock rule; any pause, also inside a
+	// test, also on disk). Built once per (RecordedSetGen, ShapeKey).
+	if len(reqBuff) == 0 {
+		reqBuff = [][]byte{liveRaw}
+	}
+	live, okLive := ExtractGenericShapeBucketLive(reqBuff, liveRaw, nil, genericLiveLoginHash(mockDb))
+	if !okLive || live.ShapeKey == "" {
+		return false
+	}
+	idxAll, okIdx := getOrBuildGenericAllUnmarkedShapeBucketIndex(ctx, mockDb, live)
+	if okIdx && idxAll != nil {
+		if idxAll.NumRecs == 0 {
+			return false
+		}
+		if idxAll.NumRecs >= 2 {
+			qOpts := makeGenericShapeBucketQueryOpts(ctx, mockDb, baseOpts, live.LoginHash, false)
+			qOpts.RefuseUnknownUUID = true
+			qOpts.RefuseUnclear = integrations.ShapeBucketRefuseUnclearAlways
+			res := idxAll.Query(live.Slots, qOpts)
+			if !res.UseSlowPath {
+				if res.NeverRecorded || (len(res.Candidates) == 0 && !res.GiantBucket) {
+					return false
+				}
+				// Verify date slots are within the clock-shift bound (+-402d) so a
+				// wildly out-of-window date does not falsely trigger step-aside.
+				for p, sl := range live.Slots {
+					if idxAll.PosIsDate(p) {
+						if pd := integrations.ParseShapeBucketDate(sl.Value, 0); pd.Kind == 1 || pd.Kind == 2 {
+							if hits, complete := idxAll.ProbeDateDayRangeComplete(p, pd.DayEpoch-402, pd.DayEpoch+402); complete && len(hits) == 0 {
+								return false
+							}
+						}
+					}
+				}
 				return true
 			}
 		}
 	}
-	return false
+	// 3. Single-recording / small-set fallback (when idxAll.NumRecs == 1, where
+	// ShapeBucketIndex.Query returns UseSlowPath): scan at most 256 recordings
+	// from the recorded set and check exact non-date slots + clock-rule dates.
+	if okIdx && idxAll != nil && idxAll.NumRecs > 256 {
+		return false
+	}
+	rootDb := unwrapGenericBaseDB(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	nowClock := baseOpts.Now
+	if nowClock.IsZero() {
+		nowClock = integrations.AppClockNow(mockDb, time.Now())
+	}
+	matchedSmall := false
+	scanned := 0
+	visitSmall := func(_ string, load func() (*models.Mock, error)) bool {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		scanned++
+		if scanned > 256 {
+			return false
+		}
+		m, err := load()
+		if err != nil || m == nil || m.Kind != models.GENERIC || m.Name == cand.Name {
+			return true
+		}
+		if len(m.Noise) > 0 || len(m.Spec.GenericRequests) == 0 {
+			return true
+		}
+		sh, ext, parsed := extractGenericShapeBucketMockWithShape(m)
+		if !parsed || sh != live.ShapeKey || len(ext.Slots) != len(live.Slots) {
+			return true
+		}
+		if genericSlotsFitUnmarkedWithClock(m, ext.Slots, live.Slots, nowClock, baseOpts) {
+			matchedSmall = true
+			return false
+		}
+		return true
+	}
+	if _, hasAll := rootDb.(integrations.AllRecordedSetRanger); hasAll {
+		_, _ = integrations.RangeAllRecordedSet(rootDb, visitSmall)
+	} else if _, hasRec := rootDb.(integrations.RecordedSetRanger); hasRec {
+		_, _ = integrations.RangeRecordedSet(rootDb, models.GENERIC, visitSmall)
+	}
+	return matchedSmall
+}
+
+func genericSlotsFitUnmarkedWithClock(
+	rec *models.Mock,
+	recSlots []integrations.ShapeBucketSlot,
+	liveSlots []integrations.ShapeBucketSlot,
+	nowClock time.Time,
+	baseOpts dynamicval.Options,
+) bool {
+	if len(recSlots) != len(liveSlots) {
+		return false
+	}
+	for i := range liveSlots {
+		rs, ls := recSlots[i], liveSlots[i]
+		if rs.IsNullOrAbsent != ls.IsNullOrAbsent {
+			return false
+		}
+		if rs.IsNullOrAbsent {
+			continue
+		}
+		if rs.Value == ls.Value {
+			continue
+		}
+		if rs.Class == integrations.ShapeBucketSlotDate || ls.Class == integrations.ShapeBucketSlotDate {
+			opts := baseOpts
+			opts.RecordedAt = rec.Spec.ReqTimestampMock
+			opts.Now = nowClock
+			opts = normalizeGenericClockOpts(opts)
+			if dynamicval.SameClockDistance(rs.Value, ls.Value, opts) {
+				continue
+			}
+			return false
+		}
+		return false
+	}
+	return true
 }
 
 // outsideRuleASecondLook implements the outside-every-test fallback: when
@@ -3584,7 +3691,7 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		if recSlots[i].val == liveSlots[i].val {
 			continue
 		}
-		markedNoise := nc != nil && nc.IsNoisy(recSlots[i].val)
+		markedNoise := nc != nil && (nc.IsNoisy(recSlots[i].val) || nc.IsNoisyWithin(recSlots[i].val))
 		if markedNoise {
 			continue
 		}
@@ -3625,7 +3732,12 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		}
 		// Skip unnamed pure numbers (e.g. epoch parameters, offsets) unless
 		// bound to a short TDS column/slot (never 18-digit .NET ticks).
+		// On a marked row (INBOX 21:57 #2), a mark frees ONLY its own field:
+		// unmarked numbers must still be equal.
 		if isPlainNumericWord(recSlots[i].val) && isPlainNumericWord(liveSlots[i].val) {
+			if nc != nil {
+				return true
+			}
 			if !isTDSSlot || (len(recSlots[i].val) >= 16 && len(liveSlots[i].val) >= 16) {
 				continue
 			}
@@ -3639,6 +3751,9 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 			if tdsInEqual[liveSlots[i].key] {
 				continue
 			}
+			if nc != nil {
+				return true
+			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {
 				return true
 			}
@@ -3649,7 +3764,12 @@ func outsideRuleAViolatesReadFilterOnlyOneGuardWithMode(mockDb integrations.Mock
 		// regardless of date/time spelling; VerdictDifferent and short TDS
 		// entity codes (unless SameClockDistance proves a moving calendar
 		// period such as Q4 -> Q1) fall through to the base's single-recorded-
-		// value and known-recorded-value checks below.
+		// value and known-recorded-value checks below. On a marked row
+		// (INBOX 21:57 #2), unmarked non-date fields (e.g. UUIDs) must still
+		// be equal.
+		if nc != nil && k != dynamicval.KindTimestamp {
+			return true
+		}
 		shortEntityDiff := false
 		if v == dynamicval.VerdictUnclear && isTDSSlot && isOutsideShortEntityID(recSlots[i].val) && isOutsideShortEntityID(liveSlots[i].val) {
 			sdOpts := baseOpts

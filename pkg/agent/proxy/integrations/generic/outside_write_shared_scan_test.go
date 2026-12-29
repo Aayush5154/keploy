@@ -44,6 +44,7 @@ type sharedWriteScanKeptMockDB struct {
 	now          time.Time
 	recordedSet  []*models.Mock
 	recByKey     map[string][]*models.Mock
+	knownRecVals map[string]bool
 }
 
 func (db *sharedWriteScanKeptMockDB) setRecordedSet(all []*models.Mock) {
@@ -51,12 +52,25 @@ func (db *sharedWriteScanKeptMockDB) setRecordedSet(all []*models.Mock) {
 	defer db.mu.Unlock()
 	db.recordedSet = all
 	db.recByKey = make(map[string][]*models.Mock, len(all)*2)
+	db.knownRecVals = make(map[string]bool, len(all))
 	for _, m := range all {
 		if m == nil {
 			continue
 		}
 		for _, k := range genericRecordedRequestKeys(m) {
 			db.recByKey[k] = append(db.recByKey[k], m)
+		}
+		if raw, ok := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024); ok {
+			for _, u := range ruleAUUIDRe.FindAllString(string(raw), 8) {
+				db.knownRecVals[strings.ToLower(u)] = true
+			}
+			if info := buildPreparedTDSInfo(raw); info != nil && info.rpcOK {
+				for _, p := range info.rpc.params {
+					if dynamicval.IsUUID(p.val) {
+						db.knownRecVals[strings.ToLower(p.val)] = true
+					}
+				}
+			}
 		}
 	}
 }
@@ -78,6 +92,10 @@ func (db *sharedWriteScanKeptMockDB) RangeRecordedSet(kind models.Kind, visit fu
 		}
 	}
 	return true, nil
+}
+
+func (db *sharedWriteScanKeptMockDB) RangeAllRecordedSet(visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+	return db.RangeRecordedSet(models.GENERIC, visit)
 }
 
 func (db *sharedWriteScanKeptMockDB) RangeRecordedSetByKeys(_ integrations.MockMemDb, kind models.Kind, keys []string, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
@@ -152,8 +170,12 @@ func newSharedWriteScanKeptMockDB(
 	}
 }
 
-func (db *sharedWriteScanKeptMockDB) DynamicValKnownValue(string) bool    { return false }
-func (db *sharedWriteScanKeptMockDB) DynamicValRecordedValue(string) bool { return false }
+func (db *sharedWriteScanKeptMockDB) DynamicValKnownValue(string) bool { return false }
+func (db *sharedWriteScanKeptMockDB) DynamicValRecordedValue(v string) bool {
+	db.mu.RLock()
+	defer db.mu.RUnlock()
+	return db.knownRecVals[strings.ToLower(strings.TrimSpace(v))]
+}
 
 func (db *sharedWriteScanKeptMockDB) OwnedByTest(m *models.Mock) (bool, bool) {
 	if m == nil || db.sched == nil {
@@ -3229,16 +3251,22 @@ func TestExactOtherPauseBeatsMarkedPresentPause(t *testing.T) {
 }
 
 // TestMarkedRowNeverStealsLaterPauseOrOtherTestID covers INBOX 21:29 #1 +
-// 21:31 #3: with > 256 rows of the shape and one noise-marked recording in
-// pause 3, (1) an ID recorded in later pause 4 (evicted to RecordedSet) MUST
-// get pause 4's exact answer (never the marked pause-3 row), (2) an ID
-// recorded only inside another test (test 5) MUST be refused (never answered
-// by the marked pause-3 row), and (3) counter-row: a brand-NEW ID STILL gets
-// the marked pause-3 row, in BOTH gap and open states.
+// 21:31 #3 + 21:35 #3 + 21:39: with > 256 rows of the shape AND a day in the
+// body, verifies ALL four INBOX 21:39 #3 rows in BOTH gap and open states:
+//
+//	(a) short id 42 marked in pause 3, 43 recorded in pause 4 (yesterday),
+//	    live 43 with TODAY's date: marked row steps aside (43 gets pause 4 or
+//	    refuses if only inside another test);
+//	(b) id 77 equal, marked host worker-1, live worker-2 where worker-2 was
+//	    recorded with id 78: marked row ANSWERS in both gap and open;
+//	(c) UUID in pause 4 (evicted) gets pause 4 exact answer; UUID only inside
+//	    test 5 is refused (never stolen by marked pause-3 row);
+//	(d) brand-new ID recorded nowhere: marked row ANSWERS as today.
 func TestMarkedRowNeverStealsLaterPauseOrOtherTestID(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour) // DAY=2026-12-28, NOWDAY=2026-12-29
 	windows := make([]models.TestWindow, 6)
 	for i := 0; i < 6; i++ {
 		st := recTS.Add(time.Duration(i*20+10) * time.Second)
@@ -3259,60 +3287,202 @@ func TestMarkedRowNeverStealsLaterPauseOrOtherTestID(t *testing.T) {
 		if outside {
 			state = "gap"
 		}
-		t.Run(state, func(t *testing.T) {
+		t.Run("uuid_day_gt256_"+state, func(t *testing.T) {
 			resident := make([]*models.Mock, 0, 282)
 			allRec := make([]*models.Mock, 0, 285)
 			bgNames := make(map[string]bool, 285)
-			// 280 (> 256) unmarked recordings of the same shape in pauses 1..3.
+			// 280 (> 256) unmarked recordings of the same shape WITH day in body.
 			for i := 0; i < 280; i++ {
 				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
 				nm := fmt.Sprintf("fill-p%d-%03d", (i%3)+1, i)
 				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
-				m := makePlainLineGenericMock(nm, fmt.Sprintf("READ own %s\n", uid), fmt.Sprintf("own-fill-%03d\n", i), ts, false)
+				m := makePlainLineGenericMock(nm, fmt.Sprintf("READ own %s 2026-12-28\n", uid), fmt.Sprintf("own-fill-%03d\n", i), ts, false)
 				resident = append(resident, m)
 				allRec = append(allRec, m)
 				bgNames[nm] = true
 			}
-			mMarkedP3 := makePlainLineGenericMock("marked-p3", fmt.Sprintf("READ own %s\n", markedUID), "own-marked-p3\n", recTS.Add(62*time.Second), false)
+			mMarkedP3 := makePlainLineGenericMock("marked-p3", fmt.Sprintf("READ own %s 2026-12-28\n", markedUID), "own-marked-p3\n", recTS.Add(62*time.Second), false)
 			mMarkedP3.Noise = []string{fmt.Sprintf("^%s$", markedUID)}
-			mLaterP4 := makePlainLineGenericMock("exact-p4", fmt.Sprintf("READ own %s\n", laterPauseUID), "own-exact-p4\n", recTS.Add(82*time.Second), false)
-			mOtherT5 := makePlainLineGenericMock("other-test5", fmt.Sprintf("READ own %s\n", otherTestUID), "own-secret-test5\n", recTS.Add(95*time.Second), true)
+			mLaterP4 := makePlainLineGenericMock("exact-p4", fmt.Sprintf("READ own %s 2026-12-28\n", laterPauseUID), "own-exact-p4\n", recTS.Add(82*time.Second), false)
+			mOtherT5 := makePlainLineGenericMock("other-test5", fmt.Sprintf("READ own %s 2026-12-28\n", otherTestUID), "own-secret-test5\n", recTS.Add(95*time.Second), true)
 
-			// Pauses 1..3 (including marked-p3) are resident; pause 4 and test 5 live in RecordedSet (evicted).
 			resident = append(resident, mMarkedP3)
 			allRec = append(allRec, mMarkedP3, mLaterP4, mOtherT5)
 			bgNames[mMarkedP3.Name] = true
 			bgNames[mLaterP4.Name] = true
 			db := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(allRec)
+
+			// (c1) Later-pause UUID (pause 4, exact recorded date) gets pause-4 exact answer.
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-28\n", laterPauseUID))}, db)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "own-exact-p4\n" {
+				t.Fatalf("%s later pause 4: ok=%v err=%v resp=%v, want own-exact-p4", state, ok, err, resp)
+			}
+			// (c2) Other-test UUID (test 5, both recorded date AND today's date) MUST be refused.
+			for _, day := range []string{"2026-12-28", "2026-12-29"} {
+				if okOther, respOther, _ := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s %s\n", otherTestUID, day))}, db); okOther {
+					t.Fatalf("%s other-test UUID (day=%s) was wrongly served %v (must refuse)", state, day, respOther)
+				}
+			}
+			// (d) Brand-NEW UUID recorded nowhere: marked row ANSWERS.
+			okNew, respNew, errNew := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-28\n", brandNewUID))}, db)
+			if errNew != nil || !okNew || len(respNew) == 0 || respNew[0].Message[0].Data != "own-marked-p3\n" {
+				t.Fatalf("%s counter-row new UUID: ok=%v err=%v resp=%v, want own-marked-p3", state, okNew, errNew, respNew)
+			}
+		})
+
+		// (a) Short ID 42 marked in pause 3, 43 recorded in pause 4 (yesterday)
+		// and 44 recorded only inside test 5, asked with TODAY's date (2026-12-29):
+		// marked row MUST step aside for 43 and 44 (never giving 42's answer!).
+		t.Run("short_id_42_43_today_"+state, func(t *testing.T) {
+			resident := make([]*models.Mock, 0, 270)
+			allRec := make([]*models.Mock, 0, 275)
+			bgNames := make(map[string]bool, 275)
+			for i := 0; i < 265; i++ {
+				nm := fmt.Sprintf("short-fill-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				m := makePlainLineGenericMock(nm, fmt.Sprintf("READ own %d 2026-12-28\n", 1000+i), fmt.Sprintf("own-%d\n", 1000+i), ts, false)
+				resident = append(resident, m)
+				allRec = append(allRec, m)
+				bgNames[nm] = true
+			}
+			m42 := makePlainLineGenericMock("short-42-marked", "READ own 42 2026-12-28\n", "own-42-marked\n", recTS.Add(62*time.Second), false)
+			m42.Noise = []string{"^42$"}
+			m43 := makePlainLineGenericMock("short-43-p4", "READ own 43 2026-12-28\n", "own-43-p4\n", recTS.Add(82*time.Second), false)
+			m44 := makePlainLineGenericMock("short-44-test5", "READ own 44 2026-12-28\n", "own-44-test5\n", recTS.Add(95*time.Second), true)
+			resident = append(resident, m42)
+			allRec = append(allRec, m42, m43, m44)
+			bgNames[m42.Name] = true
+			bgNames[m43.Name] = true
+
+			db := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(allRec)
+
+			// Live 43 with TODAY's date: marked row 42 MUST step aside (never own-42-marked).
+			if ok43, resp43, _ := fuzzyMatch(ctx, logger, [][]byte{[]byte("READ own 43 2026-12-29\n")}, db); ok43 && len(resp43) > 0 {
+				if got := resp43[0].Message[0].Data; got == "own-42-marked\n" {
+					t.Fatalf("%s short id 43 with today's date got marked row %q!", state, got)
+				}
+			}
+			// Live 44 (recorded only inside test 5) with TODAY's date: MUST be refused.
+			if ok44, resp44, _ := fuzzyMatch(ctx, logger, [][]byte{[]byte("READ own 44 2026-12-29\n")}, db); ok44 {
+				t.Fatalf("%s short id 44 (inside test 5) with today's date was wrongly served %v", state, resp44)
+			}
+		})
+
+		// (b) ID 77 equal, marked host worker-1, live worker-2 where worker-2
+		// was recorded with ID 78: marked row MUST ANSWER in both gap and open.
+		t.Run("marked_host_worker2_id77_answers_"+state, func(t *testing.T) {
+			m77 := makePlainLineGenericMock("host-77-marked", "READ own 77 host=worker-1 2026-12-28\n", "own-77\n", recTS.Add(62*time.Second), false)
+			m77.Noise = []string{"^worker-1$"}
+			m78 := makePlainLineGenericMock("host-78-other", "READ own 78 host=worker-2 2026-12-28\n", "own-78\n", recTS.Add(82*time.Second), false)
+			resident := []*models.Mock{m77}
+			allRec := []*models.Mock{m77, m78}
+			bgNames := map[string]bool{m77.Name: true, m78.Name: true}
+
+			db := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
 			db.now = recTS
 			db.setRecordedSet(allRec)
 
-			// 1. Later-pause ID (pause 4) MUST get exact pause-4 answer, NEVER marked-p3.
-			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s\n", laterPauseUID))}, db)
-			if err != nil || !ok || len(resp) == 0 {
-				t.Fatalf("%s later pause 4: matched=%v err=%v, want own-exact-p4", state, ok, err)
+			ok77, resp77, err77 := fuzzyMatch(ctx, logger, [][]byte{[]byte("READ own 77 host=worker-2 2026-12-28\n")}, db)
+			if err77 != nil || !ok77 || len(resp77) == 0 || resp77[0].Message[0].Data != "own-77\n" {
+				t.Fatalf("%s id=77 host=worker-2: ok=%v err=%v resp=%v, want own-77 (marked row MUST answer)", state, ok77, err77, resp77)
 			}
-			if got := resp[0].Message[0].Data; got != "own-exact-p4\n" {
-				t.Fatalf("%s later pause 4: got %q, want %q", state, got, "own-exact-p4\n")
-			}
+		})
 
-			// 2. Other-test ID (test 5) MUST be refused, NEVER answered by marked-p3.
-			okOther, respOther, _ := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s\n", otherTestUID))}, db)
-			if okOther {
-				got := ""
-				if len(respOther) > 0 && len(respOther[0].Message) > 0 {
-					got = respOther[0].Message[0].Data
+		// SQL Server MS-TDS (INBOX 21:41 + 21:39): same 4 rows on TDS RPC
+		// queries with > 256 rows of the shape and a day parameter.
+		t.Run("mssql_tds_2139_2141_"+state, func(t *testing.T) {
+			sqlQ := "SELECT val FROM own_tbl WHERE id = @p1 AND day = @p2"
+			paramQ := "@p1 nvarchar(64),@p2 nvarchar(32)"
+			sqlHost := "SELECT val FROM own_tbl WHERE id = @p1 AND host = @p2 AND day = @p3"
+			paramHost := "@p1 nvarchar(64),@p2 nvarchar(64),@p3 nvarchar(32)"
+			decodeResp := func(p []models.Payload) string {
+				if len(p) == 0 || len(p[0].Message) == 0 {
+					return ""
 				}
-				t.Fatalf("%s other-test ID was wrongly served %q (must refuse, never steal via marked-p3)", state, got)
+				msg := p[0].Message[0]
+				if msg.Type == binaryPayload {
+					b, _ := base64.StdEncoding.DecodeString(msg.Data)
+					return string(b)
+				}
+				return msg.Data
 			}
+			resident := make([]*models.Mock, 0, 270)
+			allRec := make([]*models.Mock, 0, 276)
+			bgNames := make(map[string]bool, 276)
+			for i := 0; i < 265; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("tds-fill-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				req := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{uid, "2026-12-28"})
+				m := makeBinaryGenericMock(nm, req, []byte(fmt.Sprintf("own-%03d\n", i)), ts)
+				resident = append(resident, m)
+				allRec = append(allRec, m)
+				bgNames[nm] = true
+			}
+			// Marked short ID 42 in pause 3; unmarked 43 in pause 4; unmarked 44 inside test 5;
+			// unmarked UUID in pause 4; unmarked UUID inside test 5.
+			req42 := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{"42", "2026-12-28"})
+			m42 := makeBinaryGenericMock("tds-42-marked", req42, []byte("own-tds-42-marked\n"), recTS.Add(62*time.Second))
+			m42.Noise = []string{"^42$"}
+			req43 := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{"43", "2026-12-28"})
+			m43 := makeBinaryGenericMock("tds-43-p4", req43, []byte("own-tds-43-p4\n"), recTS.Add(82*time.Second))
+			req44 := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{"44", "2026-12-28"})
+			m44 := makeBinaryGenericMock("tds-44-t5", req44, []byte("own-tds-44-t5\n"), recTS.Add(95*time.Second))
+			m44.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+			reqP4U := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{laterPauseUID, "2026-12-28"})
+			mP4U := makeBinaryGenericMock("tds-u-p4", reqP4U, []byte("own-tds-u-p4\n"), recTS.Add(83*time.Second))
+			reqT5U := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{otherTestUID, "2026-12-28"})
+			mT5U := makeBinaryGenericMock("tds-u-t5", reqT5U, []byte("own-tds-u-t5\n"), recTS.Add(96*time.Second))
+			mT5U.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
 
-			// 3. Counter-row (INBOX 21:31 #3): a brand-NEW ID STILL gets the marked row.
-			okNew, respNew, errNew := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s\n", brandNewUID))}, db)
-			if errNew != nil || !okNew || len(respNew) == 0 {
-				t.Fatalf("%s counter-row new ID: matched=%v err=%v, want own-marked-p3", state, okNew, errNew)
+			resident = append(resident, m42)
+			allRec = append(allRec, m42, m43, m44, mP4U, mT5U)
+			bgNames[m42.Name] = true
+			bgNames[m43.Name] = true
+			bgNames[mP4U.Name] = true
+
+			db := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(allRec)
+
+			// (a) Short ID 43 with TODAY's date: marked 42 MUST step aside.
+			live43Today := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{"43", "2026-12-29"})
+			if ok43, resp43, _ := fuzzyMatch(ctx, logger, [][]byte{live43Today}, db); ok43 {
+				if got := decodeResp(resp43); got == "own-tds-42-marked\n" {
+					t.Fatalf("mssql %s short id 43 today got marked row %q!", state, got)
+				}
 			}
-			if got := respNew[0].Message[0].Data; got != "own-marked-p3\n" {
-				t.Fatalf("%s counter-row new ID: got %q, want %q", state, got, "own-marked-p3\n")
+			// (a2) Short ID 44 (only inside test 5) with TODAY's date: MUST be refused.
+			live44Today := buildTDSSpExecuteSQLListWriteRPC(sqlQ, paramQ, []string{"44", "2026-12-29"})
+			if ok44, resp44, _ := fuzzyMatch(ctx, logger, [][]byte{live44Today}, db); ok44 {
+				t.Fatalf("mssql %s short id 44 (test 5) today wrongly served %q", state, decodeResp(resp44))
+			}
+			// (c1) Later pause 4 UUID (exact date): gets pause 4 exact answer.
+			okP4, respP4, errP4 := fuzzyMatch(ctx, logger, [][]byte{reqP4U}, db)
+			if errP4 != nil || !okP4 || decodeResp(respP4) != "own-tds-u-p4\n" {
+				t.Fatalf("mssql %s later pause 4 UUID: ok=%v err=%v got=%q", state, okP4, errP4, decodeResp(respP4))
+			}
+			// (c2) Other test 5 UUID (recorded date & today): MUST be refused.
+			if okT5, respT5, _ := fuzzyMatch(ctx, logger, [][]byte{reqT5U}, db); okT5 {
+				t.Fatalf("mssql %s other-test UUID wrongly served %q", state, decodeResp(respT5))
+			}
+			// (b) ID 77 equal, marked host worker-1, live worker-2 (recorded with 78): marked row ANSWERS.
+			req77 := buildTDSSpExecuteSQLListWriteRPC(sqlHost, paramHost, []string{"77", "worker-1", "2026-12-28"})
+			m77 := makeBinaryGenericMock("tds-77-host", req77, []byte("own-tds-77\n"), recTS.Add(63*time.Second))
+			m77.Noise = []string{"^worker-1$"}
+			req78 := buildTDSSpExecuteSQLListWriteRPC(sqlHost, paramHost, []string{"78", "worker-2", "2026-12-28"})
+			m78 := makeBinaryGenericMock("tds-78-host", req78, []byte("own-tds-78\n"), recTS.Add(84*time.Second))
+			dbH := newSharedWriteScanKeptMockDB(nil, []*models.Mock{m77}, map[string]bool{m77.Name: true, m78.Name: true}, sched, 3, outside)
+			dbH.now = recTS
+			dbH.setRecordedSet([]*models.Mock{m77, m78})
+			live77W2 := buildTDSSpExecuteSQLListWriteRPC(sqlHost, paramHost, []string{"77", "worker-2", "2026-12-28"})
+			ok77, resp77, err77 := fuzzyMatch(ctx, logger, [][]byte{live77W2}, dbH)
+			if err77 != nil || !ok77 || decodeResp(resp77) != "own-tds-77\n" {
+				t.Fatalf("mssql %s id=77 host=worker-2: ok=%v err=%v got=%q, want own-tds-77", state, ok77, err77, decodeResp(resp77))
 			}
 		})
 	}
@@ -3468,10 +3638,28 @@ type audit8BaseOnlyScopeWrapper struct {
 
 func (w *audit8BaseOnlyScopeWrapper) BaseMockDb() integrations.MockMemDb { return w.base }
 
-// TestAudit8_TwoHeldScopesShareBaseCache covers INBOX 21:17 #2: two distinct
-// per-call wrappers implementing BaseMockDb() on one base store MUST unwrap
-// to the same base and share getGenericDynamicEcho, outsideServed, and
-// CurrentPauseIndex (never building per-call empty caches).
+type audit9ScopedViewWrapper struct {
+	integrations.MockMemDb
+	base integrations.MockMemDb
+	rev  uint64
+}
+
+func (w *audit9ScopedViewWrapper) BaseMockDb() integrations.MockMemDb     { return w.base }
+func (w *audit9ScopedViewWrapper) RootMockMemDb() integrations.MockMemDb  { return w.base }
+func (w *audit9ScopedViewWrapper) OutsidePoolRevision(models.Kind) uint64 { return w.rev }
+
+type audit9HeldScopeWrapper struct {
+	integrations.MockMemDb
+	inner integrations.MockMemDb
+}
+
+func (w *audit9HeldScopeWrapper) RootMockMemDb() integrations.MockMemDb { return w.inner }
+func (w *audit9HeldScopeWrapper) Moved() string                         { return "" }
+
+// TestAudit8_TwoHeldScopesShareBaseCache covers INBOX 21:17 #2 (Audit 8) AND
+// INBOX 21:42 #1 (Audit 9): two distinct per-call held wrappers on one base
+// share caches, while unwrapGenericCacheView STOPS at a per-connection/worker
+// view owning its own OutsidePoolRevision (scopedMockDb).
 func TestAudit8_TwoHeldScopesShareBaseCache(t *testing.T) {
 	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	sched := models.NewWindowSchedule([]models.TestWindow{
@@ -3499,5 +3687,345 @@ func TestAudit8_TwoHeldScopesShareBaseCache(t *testing.T) {
 	p2, _, ok2 := integrations.CurrentPauseIndex(unwrapGenericRootDB(scope2))
 	if !ok1 || !ok2 || p1 != 1 || p2 != 1 {
 		t.Fatalf("CurrentPauseIndex across wrappers = (%d,%v) vs (%d,%v), want (1,true)", p1, ok1, p2, ok2)
+	}
+	// Audit 9 (INBOX 21:42): unwrap ONLY *heldScope (RoundScope) and STOP at a
+	// view owning its own OutsidePoolRevision (scopedMockDb).
+	scoped1 := &audit9ScopedViewWrapper{MockMemDb: base, base: base, rev: 1001}
+	heldOverScoped := &audit9HeldScopeWrapper{MockMemDb: scoped1, inner: scoped1}
+	if got := unwrapGenericCacheView(scoped1); got != scoped1 {
+		t.Fatalf("Audit 9: unwrapGenericCacheView stripped scoped view: got %T, want scoped1", got)
+	}
+	if got := unwrapGenericCacheView(heldOverScoped); got != scoped1 {
+		t.Fatalf("Audit 9: unwrapGenericCacheView over heldScope(scoped1) = %T, want scoped1", got)
+	}
+}
+
+// TestMarkedDateBesideStrictID_NewIDRefused_GenericAndMSSQL covers INBOX
+// 21:57 #2 + 22:03 #1 + 21:35 #3: a mark on the DATE beside an unmarked ID
+// frees ONLY the date (never hijacking new IDs with the marked row's answer).
+// With > 256 rows of the shape and a day in the body:
+//   - Generic (3.13.23 refuses new UUIDs): brand-new UUIDs MUST be refused
+//     (same as without a mark), while the recorded ID with a moved date still
+//     answers.
+//   - SQL Server MS-TDS (INBOX 22:03 #1: 3.13.23 answers new UUIDs 5/5 with or
+//     without a mark, NO new refusal): brand-new UUIDs MUST NOT be hijacked by
+//     the date-marked row (own-7528bb37) and instead get the exact same
+//     unmarked answer as without a mark.
+func TestMarkedDateBesideStrictID_NewIDRefused_GenericAndMSSQL(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := recTS.Add(24 * time.Hour)
+	windows := make([]models.TestWindow, 4)
+	for i := 0; i < 4; i++ {
+		st := recTS.Add(time.Duration(i*20+10) * time.Second)
+		windows[i] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", i+1),
+			Start:    st,
+			End:      st.Add(10 * time.Second),
+		}
+	}
+	sched := models.NewWindowSchedule(windows)
+	markedRowUID := "7528bb37-1111-4111-a111-000000000003"
+	newUIDs := []string{
+		"99990001-1111-4111-a111-000000000001",
+		"99990002-1111-4111-a111-000000000002",
+		"99990003-1111-4111-a111-000000000003",
+		"99990004-1111-4111-a111-000000000004",
+		"99990005-1111-4111-a111-000000000005",
+	}
+
+	for _, outside := range []bool{true, false} {
+		state := "open"
+		if outside {
+			state = "gap"
+		}
+		t.Run("generic_"+state, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, 281)
+			bgNames := make(map[string]bool, 281)
+			for i := 0; i < 280; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("gen-beside-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				m := makePlainLineGenericMock(nm, fmt.Sprintf("READ own %s 2026-12-28\n", uid), fmt.Sprintf("own-fill-%03d\n", i), ts, false)
+				pool = append(pool, m)
+				bgNames[nm] = true
+			}
+			mMarked := makePlainLineGenericMock("gen-marked-date", fmt.Sprintf("READ own %s 2026-12-28\n", markedRowUID), "own-7528bb37\n", recTS.Add(62*time.Second), false)
+			mMarked.Noise = []string{"^2026-12-28$"}
+			pool = append(pool, mMarked)
+			bgNames[mMarked.Name] = true
+			db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(pool)
+
+			// 5 brand-new UUIDs beside marked date MUST all be refused.
+			for _, uid := range newUIDs {
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-29\n", uid))}, db)
+				if err != nil {
+					t.Fatalf("generic %s new uid %s: err=%v", state, uid, err)
+				}
+				if ok {
+					t.Fatalf("generic %s new uid %s: MUST refuse (date mark must not free unmarked ID), got %v", state, uid, resp)
+				}
+			}
+			// Recorded ID with moved date (covered by date mark) MUST still answer.
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-29\n", markedRowUID))}, db)
+			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "own-7528bb37\n" {
+				t.Fatalf("generic %s recorded uid with marked date: ok=%v err=%v resp=%v, want own-7528bb37", state, ok, err, resp)
+			}
+		})
+
+		t.Run("mssql_tds_"+state, func(t *testing.T) {
+			sqlSel := "SELECT val FROM items WHERE id = @p1 AND day = @p2"
+			paramDecl := "@p1 nvarchar(64),@p2 nvarchar(16)"
+			pool := make([]*models.Mock, 0, 281)
+			bgNames := make(map[string]bool, 281)
+			for i := 0; i < 280; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("tds-beside-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{uid, "2026-12-28"})
+				m := makeBinaryGenericMock(nm, req, []byte(fmt.Sprintf("own-fill-%03d\n", i)), ts)
+				pool = append(pool, m)
+				bgNames[nm] = true
+			}
+			mMarked := makeBinaryGenericMock(
+				"tds-marked-date",
+				buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{markedRowUID, "2026-12-28"}),
+				[]byte("own-7528bb37\n"),
+				recTS.Add(62*time.Second),
+			)
+			mMarked.Noise = []string{"^2026-12-28$"}
+			pool = append(pool, mMarked)
+			bgNames[mMarked.Name] = true
+			db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(pool)
+
+			// INBOX 22:03 #1: SQL Server 3.13.23 answers new UUIDs 5/5 with or
+			// without a mark (NO new refusal); the date mark must simply change
+			// nothing and NEVER hijack new UUIDs with own-7528bb37.
+			for _, uid := range newUIDs {
+				liveReq := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{uid, "2026-12-29"})
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveReq}, db)
+				if err != nil {
+					t.Fatalf("mssql %s new uid %s: err=%v", state, uid, err)
+				}
+				if !ok || len(resp) == 0 {
+					t.Fatalf("mssql %s new uid %s: INBOX 22:03 #1 forbids new refusal on SQL Server new UUID, got ok=%v", state, uid, ok)
+				}
+				raw, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+				if string(raw) == "own-7528bb37\n" {
+					t.Fatalf("mssql %s new uid %s: date mark hijacked unmarked @p1 UUID with %q", state, uid, string(raw))
+				}
+			}
+			// Recorded ID with moved date MUST still answer.
+			liveSame := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{markedRowUID, "2026-12-29"})
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveSame}, db)
+			if err != nil || !ok || len(resp) == 0 {
+				t.Fatalf("mssql %s recorded uid with marked date: ok=%v err=%v", state, ok, err)
+			}
+			raw, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+			if string(raw) != "own-7528bb37\n" {
+				t.Fatalf("mssql %s recorded uid with marked date: got %q, want own-7528bb37", state, string(raw))
+			}
+		})
+	}
+}
+
+type perTestUnpooledExactDB struct {
+	*sharedWriteScanKeptMockDB
+	poolNames map[string]bool
+}
+
+func (db *perTestUnpooledExactDB) InPool(m *models.Mock) (bool, bool) {
+	if m == nil {
+		return false, true
+	}
+	return db.poolNames[m.Name], true
+}
+
+func (db *perTestUnpooledExactDB) InRecordedTestWindow(ts time.Time) (bool, bool) {
+	if db.sched == nil || ts.IsZero() {
+		return false, false
+	}
+	_, _, owned := db.sched.OwnerOf(ts, models.MockWindowEdgeSkew)
+	return owned, true
+}
+
+// TestExactRecordedCallsAllPauses_PerTestAndUnpooled_GenericAndMSSQL covers
+// INBOX 21:55 + 21:56 + 21:35 #3 (the two exact lines named by lanefix from
+// live --debug runs):
+//  1. 3.13.23 stamps metadata.lifetime=perTest on every non-handshake exchange
+//     even strictly between tests (outside_rule_a.go:255);
+//  2. 3.13.23's 500ms pre-test mappings.yaml puts app-own pause 4..9 mocks
+//     outside poolNames (InPool==false) even though their timestamps lie
+//     strictly outside every recorded test window (match.go:4321).
+//
+// With > 256 rows of the shape + day in body, verifies ALL 9 pauses (reads AND
+// writes, including MSSQL RESETCONNECTION 0x09 vs fresh-conn 0x01) answer
+// 100% accurately in BOTH Generic and SQL Server, in BOTH gap and open states,
+// while a recording strictly INSIDE another test window stays refused.
+func TestExactRecordedCallsAllPauses_PerTestAndUnpooled_GenericAndMSSQL(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	windows := make([]models.TestWindow, 9)
+	for i := 0; i < 9; i++ {
+		st := recTS.Add(time.Duration(i*20+10) * time.Second)
+		windows[i] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", i+1),
+			Start:    st,
+			End:      st.Add(10 * time.Second),
+		}
+	}
+	sched := models.NewWindowSchedule(windows)
+
+	for _, outside := range []bool{true, false} {
+		state := "open"
+		if outside {
+			state = "gap"
+		}
+		t.Run("generic_perTest_unpooled_"+state, func(t *testing.T) {
+			resident := make([]*models.Mock, 0, 290)
+			allRec := make([]*models.Mock, 0, 310)
+			bgNames := make(map[string]bool, 310)
+			poolNames := make(map[string]bool, 310)
+			for i := 0; i < 270; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("fill-r-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				m := makePlainLineGenericMock(nm, fmt.Sprintf("READ own %s 2026-12-28\n", uid), fmt.Sprintf("own-fill-%03d\n", i), ts, false)
+				m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				resident = append(resident, m)
+				allRec = append(allRec, m)
+				bgNames[nm] = true
+				poolNames[nm] = true
+			}
+			for p := 1; p <= 9; p++ {
+				rUID := fmt.Sprintf("15000000-0000-4000-a000-%012d", p)
+				wUID := fmt.Sprintf("16000000-0000-4000-a000-%012d", p)
+				tsR := recTS.Add(time.Duration(p*20)*time.Second + 150*time.Millisecond)
+				tsW := recTS.Add(time.Duration(p*20)*time.Second + 160*time.Millisecond)
+				mr := makePlainLineGenericMock(fmt.Sprintf("app-r-p%d", p), fmt.Sprintf("READ own %s 2026-12-28\n", rUID), fmt.Sprintf("own-p%d\n", p), tsR, false)
+				mw := makePlainLineGenericMock(fmt.Sprintf("app-w-p%d", p), fmt.Sprintf("WRITE log %s 2026-12-28\n", wUID), fmt.Sprintf("wrote-p%d\n", p), tsW, false)
+				// Simulate 3.13.23: metadata.lifetime=perTest on EVERY exchange,
+				// AND pauses 4..9 evicted from resident RAM + absent from poolNames.
+				mr.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				mw.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				allRec = append(allRec, mr, mw)
+				if p <= 3 {
+					resident = append(resident, mr, mw)
+					bgNames[mr.Name] = true
+					bgNames[mw.Name] = true
+					poolNames[mr.Name] = true
+					poolNames[mw.Name] = true
+				}
+			}
+			// Inside-test-5 recording MUST remain refused (never leaked by pause 4..9 fix).
+			otherUID := "99999999-0000-4000-a000-000000000005"
+			mInside := makePlainLineGenericMock("inside-test-5", fmt.Sprintf("READ own %s 2026-12-28\n", otherUID), "secret-t5\n", recTS.Add(95*time.Second), true)
+			allRec = append(allRec, mInside)
+
+			base := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
+			base.now = recTS
+			base.setRecordedSet(allRec)
+			db := &perTestUnpooledExactDB{sharedWriteScanKeptMockDB: base, poolNames: poolNames}
+
+			for p := 1; p <= 9; p++ {
+				rUID := fmt.Sprintf("15000000-0000-4000-a000-%012d", p)
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-28\n", rUID))}, db)
+				if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != fmt.Sprintf("own-p%d\n", p) {
+					t.Fatalf("generic %s read pause %d: ok=%v err=%v resp=%v, want own-p%d", state, p, ok, err, resp, p)
+				}
+				wUID := fmt.Sprintf("16000000-0000-4000-a000-%012d", p)
+				ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("WRITE log %s 2026-12-28\n", wUID))}, db)
+				if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != fmt.Sprintf("wrote-p%d\n", p) {
+					t.Fatalf("generic %s write pause %d: ok=%v err=%v resp=%v, want wrote-p%d", state, p, ok, err, resp, p)
+				}
+			}
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-28\n", otherUID))}, db)
+			if err != nil || ok {
+				t.Fatalf("generic %s inside-test-5 read MUST refuse, got ok=%v err=%v resp=%v", state, ok, err, resp)
+			}
+		})
+
+		t.Run("mssql_tds_perTest_unpooled_"+state, func(t *testing.T) {
+			sqlSel := "SELECT val FROM items WHERE id = @p1 AND day = @p2"
+			sqlIns := "INSERT INTO items (id, day) VALUES (@p1, @p2)"
+			paramDecl := "@p1 nvarchar(64),@p2 nvarchar(16)"
+			resident := make([]*models.Mock, 0, 290)
+			allRec := make([]*models.Mock, 0, 310)
+			bgNames := make(map[string]bool, 310)
+			poolNames := make(map[string]bool, 310)
+			for i := 0; i < 270; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("tds-fill-r-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{uid, "2026-12-28"})
+				req[1] |= 0x08 // pooled conn RESETCONNECTION=0x09
+				m := makeBinaryGenericMock(nm, req, []byte(fmt.Sprintf("own-fill-%03d\n", i)), ts)
+				m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				resident = append(resident, m)
+				allRec = append(allRec, m)
+				bgNames[nm] = true
+				poolNames[nm] = true
+			}
+			for p := 1; p <= 9; p++ {
+				rUID := fmt.Sprintf("15000000-0000-4000-a000-%012d", p)
+				wUID := fmt.Sprintf("16000000-0000-4000-a000-%012d", p)
+				tsR := recTS.Add(time.Duration(p*20)*time.Second + 150*time.Millisecond)
+				tsW := recTS.Add(time.Duration(p*20)*time.Second + 160*time.Millisecond)
+				rReq := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{rUID, "2026-12-28"})
+				rReq[1] |= 0x08
+				wReq := buildTDSSpExecuteSQLListWriteRPC(sqlIns, paramDecl, []string{wUID, "2026-12-28"})
+				wReq[1] |= 0x08
+				mr := makeBinaryGenericMock(fmt.Sprintf("tds-app-r-p%d", p), rReq, []byte(fmt.Sprintf("own-p%d\n", p)), tsR)
+				mw := makeBinaryGenericMock(fmt.Sprintf("tds-app-w-p%d", p), wReq, []byte(fmt.Sprintf("wrote-p%d\n", p)), tsW)
+				mr.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				mw.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+				allRec = append(allRec, mr, mw)
+				if p <= 3 {
+					resident = append(resident, mr, mw)
+					bgNames[mr.Name] = true
+					bgNames[mw.Name] = true
+					poolNames[mr.Name] = true
+					poolNames[mw.Name] = true
+				}
+			}
+			base := newSharedWriteScanKeptMockDB(nil, resident, bgNames, sched, 3, outside)
+			base.now = recTS
+			base.setRecordedSet(allRec)
+			db := &perTestUnpooledExactDB{sharedWriteScanKeptMockDB: base, poolNames: poolNames}
+
+			for p := 1; p <= 9; p++ {
+				rUID := fmt.Sprintf("15000000-0000-4000-a000-%012d", p)
+				wUID := fmt.Sprintf("16000000-0000-4000-a000-%012d", p)
+				rLive := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{rUID, "2026-12-28"})
+				wLive := buildTDSSpExecuteSQLListWriteRPC(sqlIns, paramDecl, []string{wUID, "2026-12-28"})
+				// Pauses 1..4 on reused conn (0x09), pauses 5..9 on fresh conn (0x01).
+				if p <= 4 {
+					rLive[1] |= 0x08
+					wLive[1] |= 0x08
+				}
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{rLive}, db)
+				if err != nil || !ok || len(resp) == 0 {
+					t.Fatalf("mssql %s read pause %d: ok=%v err=%v", state, p, ok, err)
+				}
+				rawR, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+				if string(rawR) != fmt.Sprintf("own-p%d\n", p) {
+					t.Fatalf("mssql %s read pause %d: got %q, want own-p%d", state, p, string(rawR), p)
+				}
+				ok, resp, err = fuzzyMatch(ctx, logger, [][]byte{wLive}, db)
+				if err != nil || !ok || len(resp) == 0 {
+					t.Fatalf("mssql %s write pause %d: ok=%v err=%v", state, p, ok, err)
+				}
+				rawW, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+				if string(rawW) != fmt.Sprintf("wrote-p%d\n", p) {
+					t.Fatalf("mssql %s write pause %d: got %q, want wrote-p%d", state, p, string(rawW), p)
+				}
+			}
+		})
 	}
 }

@@ -4319,12 +4319,12 @@ func genericOutsideMockBelongsToNoTest(mockDb integrations.MockMemDb, m *models.
 	provenWorker := integrations.IsWorkerScopeMock(mockDb, m.Name) || integrations.IsWorkerScopeMock(root, m.Name)
 	provenByPool := false
 	if pool, known := integrations.InPool(mockDb, m); known {
-		if !pool && !provenWorker {
+		if !pool && !provenWorker && (!provenOutsideWindow || genericBeforeFirstTest(mockDb)) {
 			return false
 		}
 		provenByPool = pool
 	} else if pool, known := integrations.InPool(root, m); known {
-		if !pool && !provenWorker {
+		if !pool && !provenWorker && (!provenOutsideWindow || genericBeforeFirstTest(mockDb)) {
 			return false
 		}
 		provenByPool = pool

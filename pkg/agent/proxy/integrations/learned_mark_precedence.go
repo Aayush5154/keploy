@@ -197,6 +197,13 @@ func (l *LearnedMarkRule5Lookup) RefusesField(candidate *models.Mock, field, rec
 	) {
 		return false
 	}
+	// Rule 6: on a learned-marked compound field (customer + request ID in one
+	// field), strip structured ID pieces and compare the rest. Rest equal counts
+	// as equal without a mark; rest different is never excused by the mark.
+	// Rest empty (only an ID) falls through as before.
+	if applies, restEqual := learnedMarkRestCompare([]string{liveVal}, []string{recVal}); applies {
+		return !restEqual
+	}
 	entries := l.extract(candidate)
 	sk, known := maskedFallbackShapeKeyOf(candidate, entries)
 	if !known {
@@ -350,6 +357,16 @@ func ClassifyLearnedMarkMatchDetailed(
 			continue
 		}
 		if !fieldHasLearnedMark(learnedMarks, field) {
+			return LearnedMarkNoMatch, nil
+		}
+		// Rule 6: for a field with a learned mark, strip structured ID pieces
+		// and compare the rest. Rest equal counts as equal without a mark
+		// (Rules 1 and 2); rest different is not excused by the mark; rest
+		// empty (only an ID) behaves as before.
+		if applies, restEqual := learnedMarkRestCompare(liveVals, recVals); applies {
+			if restEqual {
+				continue
+			}
 			return LearnedMarkNoMatch, nil
 		}
 		if refuseLearnedField != nil {
@@ -830,4 +847,40 @@ func stringSlicesMatchBag(a, b []string) bool {
 		}
 	}
 	return len(counts) == 0
+}
+
+// learnedMarkRestCompare implements Rule 6 for a learned-marked field:
+// it strips structured request-ID tokens (UUID, ULID, ObjectID, KSUID,
+// 16..32-char hex ID) via dynamicval.StripStructuredIDs. When at least one
+// value on either side carries both a structured ID and non-empty remaining
+// text ("rest"), applies is true and equal reports whether the multisets of
+// remaining rests match. When no value has a non-empty rest (no ID present, or
+// only bare IDs with empty rest), applies is false so callers keep existing
+// Rules 1 to 5 behaviour unchanged.
+func learnedMarkRestCompare(liveVals, recVals []string) (applies bool, equal bool) {
+	if len(liveVals) == 0 || len(recVals) == 0 {
+		return false, false
+	}
+	hasCompound := false
+	normalize := func(vs []string) []string {
+		out := make([]string, len(vs))
+		for i, v := range vs {
+			rest, hadID := dynamicval.StripStructuredIDs(v)
+			if hadID {
+				if rest != "" {
+					hasCompound = true
+				}
+				out[i] = rest
+			} else {
+				out[i] = strings.TrimSpace(v)
+			}
+		}
+		return out
+	}
+	liveRests := normalize(liveVals)
+	recRests := normalize(recVals)
+	if !hasCompound {
+		return false, false
+	}
+	return true, stringSlicesMatchBag(liveRests, recRests)
 }

@@ -501,9 +501,14 @@ func isStructuredWrapperDelim(c byte) bool {
 // hasPrefixedOrSuffixedUUID detects a 36-char dashed UUID or 24/26/27/32-char
 // structured ID attached via '_' or '-' (e.g. "wrote-<uuid>", "item_<ulid>").
 func hasPrefixedOrSuffixedUUID(seg string) bool {
+	_, ok := stripPrefixedOrSuffixedStructuredID(seg)
+	return ok
+}
+
+func stripPrefixedOrSuffixedStructuredID(seg string) (string, bool) {
 	n := len(seg)
 	if n < 17 {
-		return false
+		return seg, false
 	}
 	for i := 0; i < n; i++ {
 		if seg[i] != '_' && seg[i] != '-' {
@@ -511,14 +516,120 @@ func hasPrefixedOrSuffixedUUID(seg string) bool {
 		}
 		tail := seg[i+1:]
 		if len(tail) >= 16 && isBareStructuredDynamicID(tail) {
-			return true
+			return seg[:i], true
 		}
 		head := seg[:i]
 		if len(head) >= 16 && isBareStructuredDynamicID(head) {
-			return true
+			return seg[i+1:], true
 		}
 	}
-	return false
+	return seg, false
+}
+
+// StripStructuredIDs removes pieces whose format proves a structured dynamic
+// request ID (UUID, dashless UUID, ULID, KSUID, ObjectID, or 16..32-char hex
+// ID, reusing the shared isBareStructuredDynamicID classifier) and returns the
+// remaining text (rest) plus whether at least one structured ID was stripped.
+// When value contains no structured ID, returns (value, false). When removing
+// structured IDs leaves only delimiters/whitespace, returns ("", true).
+func StripStructuredIDs(value string) (rest string, hadID bool) {
+	s := strings.TrimSpace(value)
+	if len(s) < 16 || len(s) > MaxJWTLen {
+		return value, false
+	}
+	if isBareStructuredDynamicID(s) {
+		return "", true
+	}
+
+	type tok struct {
+		text       string
+		isDelim    bool
+		wasRemoved bool
+	}
+	var toks []tok
+	i := 0
+	for i < len(s) {
+		if isStructuredWrapperDelim(s[i]) {
+			start := i
+			for i < len(s) && isStructuredWrapperDelim(s[i]) {
+				i++
+			}
+			toks = append(toks, tok{text: s[start:i], isDelim: true})
+			continue
+		}
+		start := i
+		for i < len(s) && !isStructuredWrapperDelim(s[i]) {
+			i++
+		}
+		seg := s[start:i]
+		if len(seg) >= 16 && isBareStructuredDynamicID(seg) {
+			hadID = true
+			toks = append(toks, tok{wasRemoved: true})
+			continue
+		}
+		if len(seg) >= 17 {
+			if stripped, ok := stripPrefixedOrSuffixedStructuredID(seg); ok {
+				hadID = true
+				if stripped == "" {
+					toks = append(toks, tok{wasRemoved: true})
+				} else {
+					toks = append(toks, tok{text: stripped})
+				}
+				continue
+			}
+		}
+		toks = append(toks, tok{text: seg})
+	}
+	if !hadID {
+		return value, false
+	}
+
+	// Find first and last surviving non-delimiter token.
+	firstKeep, lastKeep := -1, -1
+	for idx, tk := range toks {
+		if !tk.isDelim && !tk.wasRemoved && tk.text != "" {
+			if firstKeep < 0 {
+				firstKeep = idx
+			}
+			lastKeep = idx
+		}
+	}
+	if firstKeep < 0 {
+		return "", true
+	}
+
+	// Preserve non-stripped outer delimiters (if no ID was removed before/after),
+	// drop delimiters adjacent to edge-removed IDs, and keep internal delimiters
+	// between surviving segments so "cart:<uuid>:cust-a" stays distinct from
+	// "cart:cust-a:<uuid>" and "cart:<uuid>:cust-b".
+	startIdx := 0
+	for idx := 0; idx < firstKeep; idx++ {
+		if toks[idx].wasRemoved {
+			startIdx = firstKeep
+			break
+		}
+	}
+	endIdx := len(toks) - 1
+	for idx := len(toks) - 1; idx > lastKeep; idx-- {
+		if toks[idx].wasRemoved {
+			endIdx = lastKeep
+			break
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	for idx := startIdx; idx <= endIdx; idx++ {
+		if toks[idx].wasRemoved {
+			continue
+		}
+		b.WriteString(toks[idx].text)
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return "", true
+	}
+	return out, true
 }
 
 func canonicalSafeNumericText(s string) (string, bool) {

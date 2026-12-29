@@ -173,6 +173,15 @@ func selectOwnMaskedShapeFallback(
 		}
 	}
 
+	var compoundEntries []ClearIDEntry
+	if len(liveNonFake) > 0 {
+		for _, e := range liveNonFake {
+			if _, ok := compoundRestOf(e.Value); ok {
+				compoundEntries = append(compoundEntries, e)
+			}
+		}
+	}
+
 	// Strict order invariant: if the open test still has an eligible unused
 	// own recording whose readable values all equal the call's non-fake
 	// readable values, serve it right away before asking "recorded nowhere"
@@ -185,6 +194,22 @@ func selectOwnMaskedShapeFallback(
 			recEntries := extractClearIDs(cand)
 			if literalOK, _ := clearIDEntriesMatchAll(recEntries, liveNonFake, nil); literalOK {
 				return cand, true
+			}
+		}
+		// Rule 6 compound rest match: if any live non-fake field mixes a
+		// static identity with a structured request ID (e.g. "cust-a <uuid>"),
+		// prefer an eligible unused own recording whose literal values and
+		// compound rests all match liveNonFake before checking Case D or
+		// falling through to unrelated own recordings.
+		if len(compoundEntries) > 0 {
+			for _, cand := range ownUnusedInOrder {
+				if !isEligibleOwnUnusedMaskedCand(db, cand) {
+					continue
+				}
+				recEntries := extractClearIDs(cand)
+				if clearIDEntriesMatchAllWithCompoundRest(recEntries, liveNonFake) {
+					return cand, true
+				}
 			}
 		}
 	}
@@ -219,10 +244,22 @@ func selectOwnMaskedShapeFallback(
 		if !isEligibleOwnUnusedMaskedCand(db, cand) {
 			continue
 		}
+		var recEntries []ClearIDEntry
+		if extractClearIDs != nil && (len(compoundEntries) > 0 || len(required) > 0) {
+			recEntries = extractClearIDs(cand)
+		}
+		// Rule 6: never hand a candidate whose compound identity rest
+		// disagrees with a live compound field (e.g. live "cust-a <uuid>"
+		// must never receive B's "cust-b <uuid>" recording even when
+		// len(required) == 0).
+		if len(compoundEntries) > 0 && extractClearIDs != nil {
+			if !clearIDEntriesMatchAllCompoundRests(recEntries, compoundEntries) {
+				continue
+			}
+		}
 		if len(required) == 0 || extractClearIDs == nil {
 			return cand, true
 		}
-		recEntries := extractClearIDs(cand)
 		literalOK, judgeOK := clearIDEntriesMatchAll(recEntries, required, judge)
 		if literalOK {
 			return cand, true
@@ -771,8 +808,16 @@ func observeEntriesIntoTrackersWithOwner(
 			tr = &maskedFieldRepeatTracker{}
 			fieldTrackers[e.Field] = tr
 		}
-		isAppMade := dynamicval.IsAppMadePerStartValue(e.Field, e.Value)
-		tr.observeWithOwner(hashMaskedFieldValue(e.Value), isAppMade, ownerTest)
+		// Rule 6: when a field mixes static identity text with a structured
+		// request ID (e.g. "cust-a <uuid>" or "cart:cust-a:<uuid>"), count the
+		// remaining REST rather than the whole string. Rest empty (only an ID)
+		// keeps counting the raw value as before.
+		statVal := e.Value
+		if rest, hadID := dynamicval.StripStructuredIDs(e.Value); hadID && rest != "" {
+			statVal = rest
+		}
+		isAppMade := dynamicval.IsAppMadePerStartValue(e.Field, statVal)
+		tr.observeWithOwner(hashMaskedFieldValue(statVal), isAppMade, ownerTest)
 	}
 }
 
@@ -796,6 +841,7 @@ func hasRefusedUnrecordedClearValue(
 	var validOwn []*models.Mock
 	var ownSampleVals map[string]string
 	var ownSampleMock map[string]*models.Mock
+	var ownRestByField map[string]map[string]struct{}
 	for _, m := range ownUnusedInOrder {
 		if m == nil {
 			continue
@@ -842,6 +888,23 @@ func hasRefusedUnrecordedClearValue(
 					ownSampleVals[re.Field] = re.Value
 					ownSampleMock[re.Field] = m
 				}
+				if rRest, rHadID := dynamicval.StripStructuredIDs(re.Value); rHadID && rRest != "" {
+					if ownRestByField == nil {
+						ownRestByField = make(map[string]map[string]struct{}, 4)
+					}
+					if ownRestByField[re.Field] == nil {
+						ownRestByField[re.Field] = make(map[string]struct{}, 4)
+					}
+					ownRestByField[re.Field][rRest] = struct{}{}
+				} else {
+					if ownRestByField == nil {
+						ownRestByField = make(map[string]map[string]struct{}, 4)
+					}
+					if ownRestByField[re.Field] == nil {
+						ownRestByField[re.Field] = make(map[string]struct{}, 4)
+					}
+					ownRestByField[re.Field][strings.TrimSpace(re.Value)] = struct{}{}
+				}
 			}
 		}
 	}
@@ -851,6 +914,13 @@ func hasRefusedUnrecordedClearValue(
 			continue
 		}
 		ensureOwnSamples()
+		if lRest, lHadID := dynamicval.StripStructuredIDs(e.Value); lHadID && lRest != "" {
+			if rests := ownRestByField[e.Field]; rests != nil {
+				if _, ok := rests[lRest]; ok {
+					continue
+				}
+			}
+		}
 		if recVal, hasRec := ownSampleVals[e.Field]; hasRec {
 			if isMaskedClockOrMeasuredDiff(e.Field, recVal, e.Value, mockRecordedTime(ownSampleMock[e.Field]), nowClock, mockReplay, clockPin) {
 				continue
@@ -1894,6 +1964,61 @@ func clearIDEntriesMatchOne(
 		}
 	}
 	return false, judgeOK
+}
+
+func compoundRestOf(v string) (string, bool) {
+	rest, hadID := dynamicval.StripStructuredIDs(v)
+	if !hadID || rest == "" {
+		return "", false
+	}
+	return rest, true
+}
+
+func clearIDEntriesMatchCompoundRest(have []ClearIDEntry, field, wantRest string) bool {
+	if len(have) == 0 {
+		return false
+	}
+	for _, h := range have {
+		if h.Field != field {
+			continue
+		}
+		if hRest, ok := compoundRestOf(h.Value); ok {
+			if hRest == wantRest {
+				return true
+			}
+		} else if strings.TrimSpace(h.Value) == wantRest {
+			return true
+		}
+	}
+	return false
+}
+
+func clearIDEntriesMatchAllCompoundRests(have []ClearIDEntry, compoundEntries []ClearIDEntry) bool {
+	for _, want := range compoundEntries {
+		wantRest, ok := compoundRestOf(want.Value)
+		if !ok {
+			continue
+		}
+		if !clearIDEntriesMatchCompoundRest(have, want.Field, wantRest) {
+			return false
+		}
+	}
+	return true
+}
+
+func clearIDEntriesMatchAllWithCompoundRest(have []ClearIDEntry, liveNonFake []ClearIDEntry) bool {
+	for _, want := range liveNonFake {
+		if wantRest, ok := compoundRestOf(want.Value); ok {
+			if !clearIDEntriesMatchCompoundRest(have, want.Field, wantRest) {
+				return false
+			}
+			continue
+		}
+		if lit, _ := clearIDEntriesMatchOne(have, want, nil); !lit {
+			return false
+		}
+	}
+	return true
 }
 
 // SelectOwnMaskedShapeFallback is the convenience wrapper over

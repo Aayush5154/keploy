@@ -385,3 +385,367 @@ func TestSelectByLearnedMarkPrecedenceWithRule5_AllCases(t *testing.T) {
 		}
 	})
 }
+
+func TestLearnedMark_Rule6_CompoundCustomerAndRequestID(t *testing.T) {
+	// Tests 3 and 7 (A, A, B with customer + request ID in ONE learned-marked
+	// field, e.g. "cust-a <uuid>" vs "cust-b <uuid>", plus Redis key
+	// "cart:cust-a:<uuid>", ULID, and 16..32-char hex ID) across all 3 orders
+	// (B first / middle / last), both unmasked and masked.
+	type compoundFormat struct {
+		name      string
+		field     string
+		a1Val     string
+		a2Val     string
+		bVal      string
+		liveA1    string
+		liveA2    string
+		liveA3    string
+		liveB     string
+		liveC     string
+		liveCOnly string // plain rest without ID, proving Rule 5 counted the REST
+	}
+	formats := []compoundFormat{
+		{
+			name:      "grpc_text_uuid_tests_3_and_7",
+			field:     "body.2",
+			a1Val:     "cust-a 23cd92ee-0a16-4961-a529-84516083ddca",
+			a2Val:     "cust-a af8a808a-68ad-4f48-866b-d8d0435602c3",
+			bVal:      "cust-b 859580e2-b985-4ce1-86da-c838bb2e1133",
+			liveA1:    "cust-a c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84",
+			liveA2:    "cust-a 7d4e2a91-8c3b-4f16-a2e5-91b7c4d08f32",
+			liveA3:    "cust-a 3a8b5c1e-6f94-4d27-b81a-5e2c9f74a306",
+			liveB:     "cust-b f2c69e48-1b7a-43d5-8c04-6a9e2b71d53f",
+			liveC:     "cust-c 5e1d8a74-9c2f-4b63-91e8-4f7a3c29b6d0",
+			liveCOnly: "cust-c",
+		},
+		{
+			name:      "redis_key_colon_uuid",
+			field:     "body.key",
+			a1Val:     "cart:cust-a:23cd92ee-0a16-4961-a529-84516083ddca",
+			a2Val:     "cart:cust-a:af8a808a-68ad-4f48-866b-d8d0435602c3",
+			bVal:      "cart:cust-b:859580e2-b985-4ce1-86da-c838bb2e1133",
+			liveA1:    "cart:cust-a:c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84",
+			liveA2:    "cart:cust-a:7d4e2a91-8c3b-4f16-a2e5-91b7c4d08f32",
+			liveA3:    "cart:cust-a:3a8b5c1e-6f94-4d27-b81a-5e2c9f74a306",
+			liveB:     "cart:cust-b:f2c69e48-1b7a-43d5-8c04-6a9e2b71d53f",
+			liveC:     "cart:cust-c:5e1d8a74-9c2f-4b63-91e8-4f7a3c29b6d0",
+			liveCOnly: "cart:cust-c",
+		},
+		{
+			name:      "sql_text_ulid",
+			field:     "body.note",
+			a1Val:     "cust-a|01ARZ3NDEKTSV4RRFFQ69G5FAV",
+			a2Val:     "cust-a|01ARZ3NDEKTSV4RRFFQ69G5FAW",
+			bVal:      "cust-b|01ARZ3NDEKTSV4RRFFQ69G5FAX",
+			liveA1:    "cust-a|01BX5ZZKBKACTAV9WEVGEMMVRY",
+			liveA2:    "cust-a|01BX5ZZKBKACTAV9WEVGEMMVRZ",
+			liveA3:    "cust-a|01BX5ZZKBKACTAV9WEVGEMMVS0",
+			liveB:     "cust-b|01BX5ZZKBKACTAV9WEVGEMMVS1",
+			liveC:     "cust-c|01BX5ZZKBKACTAV9WEVGEMMVS2",
+			liveCOnly: "cust-c",
+		},
+		{
+			name:      "queue_msg_long_hex",
+			field:     "body.payload",
+			a1Val:     "cust-a:deadbeef0123456789abcdef12345678",
+			a2Val:     "cust-a:cafebabe89abcdef0123456787654321",
+			bVal:      "cust-b:9f8e7d6c5b4a4210a1b2c3d4e5f60718",
+			liveA1:    "cust-a:1a2b3c4d5e6f408192a3b4c5d6e7f809",
+			liveA2:    "cust-a:2b3c4d5e6f704192a3b4c5d6e7f8091a",
+			liveA3:    "cust-a:3c4d5e6f708142a3b4c5d6e7f8091a2b",
+			liveB:     "cust-b:4d5e6f70819243b4c5d6e7f8091a2b3c",
+			liveC:     "cust-c:5e6f708192a344c5d6e7f8091a2b3c4d",
+			liveCOnly: "cust-c",
+		},
+	}
+
+	orders := []struct {
+		name string
+		seq  []string
+	}{
+		{name: "B_first", seq: []string{"B", "A1", "A2"}},
+		{name: "B_middle", seq: []string{"A1", "B", "A2"}},
+		{name: "B_last", seq: []string{"A1", "A2", "B"}},
+	}
+
+	for _, fc := range formats {
+		for _, ord := range orders {
+			for _, masked := range []bool{false, true} {
+				maskName := "unmasked"
+				if masked {
+					maskName = "masked"
+				}
+				t.Run(fc.name+"/"+ord.name+"/"+maskName, func(t *testing.T) {
+					var fakes *mocknoise.DeliveredFakes
+					liveLast4 := "5650"
+					if masked {
+						fakes = mocknoise.NewDeliveredFakes()
+						fakes.AddLiteral("+919965838148")
+						liveLast4 = "8148"
+					}
+					mk := func(name, val string) *models.Mock {
+						noise := map[string][]string{fc.field: nil}
+						if masked {
+							noise["body.1"] = nil
+						}
+						return &models.Mock{
+							Name: name,
+							Kind: models.GRPC_EXPORT,
+							Spec: models.MockSpec{
+								GRPCReq: &models.GrpcReq{
+									Headers: models.GrpcHeaders{
+										PseudoHeaders: map[string]string{":path": "/shop.Shop/Sms"},
+									},
+								},
+								Metadata:     map[string]string{"last4": "5650", "msg": val},
+								ReqBodyNoise: noise,
+							},
+						}
+					}
+					extract := func(m *models.Mock) []ClearIDEntry {
+						return []ClearIDEntry{
+							{Field: "body.1", Value: m.Spec.Metadata["last4"]},
+							{Field: fc.field, Value: m.Spec.Metadata["msg"]},
+						}
+					}
+					var all []*models.Mock
+					for _, id := range ord.seq {
+						switch id {
+						case "A1":
+							all = append(all, mk("A1", fc.a1Val))
+						case "A2":
+							all = append(all, mk("A2", fc.a2Val))
+						case "B":
+							all = append(all, mk("B", fc.bVal))
+						}
+					}
+					store := &recordedSetTestStore{setGen: 42, rangeWhole: true, allMocks: all}
+					unused := append([]*models.Mock(nil), all...)
+					removeUnused := func(picked *models.Mock) {
+						next := make([]*models.Mock, 0, len(unused)-1)
+						for _, m := range unused {
+							if m != picked {
+								next = append(next, m)
+							}
+						}
+						unused = next
+					}
+					liveOf := func(val string) []ClearIDEntry {
+						return []ClearIDEntry{
+							{Field: "body.1", Value: liveLast4},
+							{Field: fc.field, Value: val},
+						}
+					}
+
+					// Call 0 (never-recorded C): MUST refuse and consume nothing.
+					if got, ok := SelectByLearnedMarkPrecedenceWithRule5(store, liveOf(fc.liveC), unused, all, fakes, extract, nil, nil, nil); ok || got != nil {
+						t.Fatalf("Rule 6: live C (%q) must be refused, got (%v, %v)", fc.liveC, got, ok)
+					}
+
+					// Call 1 (A): MUST get A1 or A2 (never B, even when B is first!).
+					g1, ok1 := SelectByLearnedMarkPrecedenceWithRule5(store, liveOf(fc.liveA1), unused, all, fakes, extract, nil, nil, nil)
+					if !ok1 || g1 == nil || (g1.Name != "A1" && g1.Name != "A2") {
+						t.Fatalf("Rule 6 call 1 (A): got (%v, %v), want A1 or A2", g1, ok1)
+					}
+					removeUnused(g1)
+
+					// Call 2 (A): MUST get the other A (never B!).
+					g2, ok2 := SelectByLearnedMarkPrecedenceWithRule5(store, liveOf(fc.liveA2), unused, all, fakes, extract, nil, nil, nil)
+					if !ok2 || g2 == nil || (g2.Name != "A1" && g2.Name != "A2") || g2.Name == g1.Name {
+						t.Fatalf("Rule 6 call 2 (A): got (%v, %v), want other A (got1=%s)", g2, ok2, g1.Name)
+					}
+					removeUnused(g2)
+
+					// Call 3 (extra A after both As spent): MUST refuse (never steal B!).
+					if g3, ok3 := SelectByLearnedMarkPrecedenceWithRule5(store, liveOf(fc.liveA3), unused, all, fakes, extract, nil, nil, nil); ok3 || g3 != nil {
+						t.Fatalf("Rule 6 call 3 (extra A): stole %v, want refusal", g3)
+					}
+
+					// Call 4 (B): MUST get B!
+					gb, okb := SelectByLearnedMarkPrecedenceWithRule5(store, liveOf(fc.liveB), unused, all, fakes, extract, nil, nil, nil)
+					if !okb || gb == nil || gb.Name != "B" {
+						t.Fatalf("Rule 6 call 4 (B): got (%v, %v), want B", gb, okb)
+					}
+
+					// Rule 5 statistic counts the REST: even plain liveCOnly (no ID)
+					// against a set containing only ID-bearing values must refuse.
+					rule5 := NewLearnedMarkRule5Lookup(store, models.GRPC_EXPORT, all, extract, fakes, nil)
+					if !rule5.RefusesField(gb, fc.field, fc.bVal, fc.liveCOnly) {
+						t.Fatalf("Rule 6+5: RefusesField(%q -> %q) = false, want true (REST repeats across A1/A2)", fc.bVal, fc.liveCOnly)
+					}
+					if rule5.RefusesField(g1, fc.field, fc.a1Val, fc.liveA1) {
+						t.Fatalf("Rule 6+5: RefusesField(%q -> %q) = true, want false (REST equal)", fc.a1Val, fc.liveA1)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("rest_empty_only_id_unchanged_and_no_mark_unchanged", func(t *testing.T) {
+		mMarked := &models.Mock{
+			Name: "only-id-marked",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				Metadata:     map[string]string{"req_id": "23cd92ee-0a16-4961-a529-84516083ddca"},
+				ReqBodyNoise: map[string][]string{"body.req_id": nil},
+			},
+		}
+		mUnmarked := &models.Mock{
+			Name: "compound-no-mark",
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{"msg": "cust-a 23cd92ee-0a16-4961-a529-84516083ddca"},
+			},
+		}
+		// Rest empty (only UUID) on marked field -> LearnedMarkOnlyByMark (as today).
+		kOnlyID := ClassifyLearnedMarkMatch(
+			[]ClearIDEntry{{Field: "body.req_id", Value: "c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84"}},
+			[]ClearIDEntry{{Field: "body.req_id", Value: mMarked.Spec.Metadata["req_id"]}},
+			mMarked.Spec.ReqBodyNoise, nil, nil,
+		)
+		if kOnlyID != LearnedMarkOnlyByMark {
+			t.Fatalf("rest empty (only UUID) got %v, want LearnedMarkOnlyByMark", kOnlyID)
+		}
+		// No mark on compound field -> nothing changes (LearnedMarkNoMatch).
+		kNoMark := ClassifyLearnedMarkMatch(
+			[]ClearIDEntry{{Field: "body.msg", Value: "cust-a c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84"}},
+			[]ClearIDEntry{{Field: "body.msg", Value: mUnmarked.Spec.Metadata["msg"]}},
+			nil, nil, nil,
+		)
+		if kNoMark != LearnedMarkNoMatch {
+			t.Fatalf("no mark on compound field got %v, want LearnedMarkNoMatch", kNoMark)
+		}
+		// Rest equal on marked compound field -> LearnedMarkUnmarkedMatch (Rule 6 #1).
+		kRestEq := ClassifyLearnedMarkMatch(
+			[]ClearIDEntry{{Field: "body.msg", Value: "cust-a c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84"}},
+			[]ClearIDEntry{{Field: "body.msg", Value: mUnmarked.Spec.Metadata["msg"]}},
+			map[string][]string{"body.msg": nil}, nil, nil,
+		)
+		if kRestEq != LearnedMarkUnmarkedMatch {
+			t.Fatalf("rest equal on marked compound field got %v, want LearnedMarkUnmarkedMatch", kRestEq)
+		}
+		// Rest different on marked compound field -> LearnedMarkNoMatch (Rule 6 #1).
+		kRestDiff := ClassifyLearnedMarkMatch(
+			[]ClearIDEntry{{Field: "body.msg", Value: "cust-a c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84"}},
+			[]ClearIDEntry{{Field: "body.msg", Value: "cust-b 859580e2-b985-4ce1-86da-c838bb2e1133"}},
+			map[string][]string{"body.msg": nil}, nil, nil,
+		)
+		if kRestDiff != LearnedMarkNoMatch {
+			t.Fatalf("rest different on marked compound field got %v, want LearnedMarkNoMatch", kRestDiff)
+		}
+	})
+}
+
+func TestSelectOwnMaskedShapeFallback_Rule6_BFirstMaskedCompoundNoSwap(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("+919104414487")
+
+	mkGRPC := func(name, last4, msg string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.GRPC_EXPORT,
+			Spec: models.MockSpec{
+				GRPCReq: &models.GrpcReq{
+					Headers: models.GrpcHeaders{
+						PseudoHeaders: map[string]string{":path": "/shop.Shop/Sms"},
+					},
+				},
+				Metadata: map[string]string{
+					"last4": last4,
+					"msg":   msg,
+				},
+				ReqBodyNoise: map[string][]string{"body.1": nil, "body.2": nil},
+			},
+		}
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		return []ClearIDEntry{
+			{Field: "body.1", Value: m.Spec.Metadata["last4"]},
+			{Field: "body.2", Value: m.Spec.Metadata["msg"]},
+		}
+	}
+
+	orders := []struct {
+		name string
+		seq  []string
+	}{
+		{name: "B_first", seq: []string{"B", "A1", "A2"}},
+		{name: "B_middle", seq: []string{"A1", "B", "A2"}},
+		{name: "B_last", seq: []string{"A1", "A2", "B"}},
+	}
+
+	var gen uint64 = 1200
+	for _, ord := range orders {
+		t.Run(ord.name, func(t *testing.T) {
+			gen++
+			mA1 := mkGRPC("a1", "5650", "cust-a 23cd92ee-0a16-4961-a529-84516083ddca")
+			mA2 := mkGRPC("a2", "5650", "cust-a af8a808a-68ad-4f48-866b-d8d0435602c3")
+			mB := mkGRPC("b1", "5650", "cust-b 859580e2-b985-4ce1-86da-c838bb2e1133")
+			byTag := map[string]*models.Mock{"A1": mA1, "A2": mA2, "B": mB}
+			owner := map[string]string{"a1": "A", "a2": "A", "b1": "B"}
+
+			open := make([]*models.Mock, 0, 3)
+			for _, tag := range ord.seq {
+				open = append(open, byTag[tag])
+			}
+			db := &recordedSetTestStore{
+				fakes:      df,
+				setGen:     gen,
+				allMocks:   open,
+				owned:      open,
+				ownMock:    map[string]bool{"a1": true, "a2": true, "b1": true},
+				rangeWhole: true,
+			}
+			// Lookup only sees recorded exact strings (not live fresh UUIDs).
+			recordedExact := map[string]bool{
+				mA1.Spec.Metadata["msg"]: true,
+				mA2.Spec.Metadata["msg"]: true,
+				mB.Spec.Metadata["msg"]:  true,
+			}
+			lookup := func(field, val string) bool {
+				return field == "body.2" && recordedExact[val]
+			}
+			used := map[string]bool{}
+			unused := func() []*models.Mock {
+				var out []*models.Mock
+				for _, m := range open {
+					if !used[m.Name] {
+						out = append(out, m)
+					}
+				}
+				return out
+			}
+			live := func(msg string) []ClearIDEntry {
+				return []ClearIDEntry{
+					{Field: "body.1", Value: "4487"}, // derived from delivered fake phone
+					{Field: "body.2", Value: msg},
+				}
+			}
+
+			// First two A calls must get A1 and A2, NEVER B even in B_first order.
+			for i, u := range []string{
+				"cust-a c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84",
+				"cust-a 7d4e2a91-8c3b-4f16-a2e5-91b7c4d08f32",
+			} {
+				got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live(u), unused(), lookup, extract)
+				if !ok || got == nil || owner[got.Name] != "A" {
+					t.Fatalf("call A#%d (%s): got (%v, %v), want A", i+1, ord.name, got, ok)
+				}
+				used[got.Name] = true
+			}
+			// Extra third A must be refused (never steals B).
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live("cust-a 3a8b5c1e-6f94-4d27-b81a-5e2c9f74a306"), unused(), lookup, extract); ok || got != nil {
+				t.Fatalf("extra third A (%s): expected refusal, got (%v, %v)", ord.name, got, ok)
+			}
+			// Never-recorded C must be refused (never steals B).
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live("cust-c 5e1d8a74-9c2f-4b63-91e8-4f7a3c29b6d0"), unused(), lookup, extract); ok || got != nil {
+				t.Fatalf("never-recorded C (%s): expected refusal, got (%v, %v)", ord.name, got, ok)
+			}
+			// B still gets its own B recording.
+			gotB, okB := SelectOwnMaskedShapeFallbackWithLookup(db, live("cust-b f2c69e48-1b7a-43d5-8c04-6a9e2b71d53f"), unused(), lookup, extract)
+			if !okB || gotB == nil || owner[gotB.Name] != "B" {
+				t.Fatalf("call B (%s): got (%v, %v), want B", ord.name, gotB, okB)
+			}
+		})
+	}
+}

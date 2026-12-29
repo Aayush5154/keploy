@@ -478,3 +478,126 @@ func TestHTTPMockMatchesShape_NoStaticRouteWordDiff(t *testing.T) {
 		}
 	})
 }
+
+func TestHTTPMaskedOwnFallback_OversizedRecordingLeavesOnlyItself(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("Fake.Oversized@Example.com")
+
+	var bigSB strings.Builder
+	bigSB.WriteByte('[')
+	for i := 0; i < maxHTTPMaskedJSONArrayItems+1; i++ {
+		if i > 0 {
+			bigSB.WriteByte(',')
+		}
+		fmt.Fprintf(&bigSB, `{"id":"big-%04d","email":"Fake.Oversized@Example.com"}`, i)
+	}
+	bigSB.WriteByte(']')
+	bigBody := bigSB.String()
+	smallRecBody := `[{"id":"small-1","email":"Fake.Oversized@Example.com"}]`
+	smallLiveBody := `[{"id":"small-1","email":"real-user@example.com"}]`
+	foreignLiveBody := `[{"id":"big-0000","email":"real-user@example.com"}]`
+
+	mkMock := func(name, body string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://api.local/v1/items",
+					Header: map[string]string{"Host": "api.local", "Content-Type": "application/json"},
+					Body:   body,
+				},
+				HTTPResp: &models.HTTPResp{StatusCode: 200, Body: `{"mock":"` + name + `"}`},
+			},
+		}
+	}
+
+	u, err := url.Parse("http://api.local/v1/items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := destination{host: "api.local"}
+	liveSmall := &req{
+		method: "POST",
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(smallLiveBody),
+	}
+	liveBig := &req{
+		method: "POST",
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(bigBody),
+	}
+	liveForeign := &req{
+		method: "POST",
+		url:    u,
+		header: nethttp.Header{"Host": {"api.local"}, "Content-Type": {"application/json"}},
+		body:   []byte(foreignLiveBody),
+	}
+
+	for _, useSetIdx := range []bool{true, false} {
+		mode := "pool"
+		if useSetIdx {
+			mode = "set_index"
+		}
+		t.Run(mode, func(t *testing.T) {
+			recBig := mkMock("rec-big", bigBody)
+			recSmall := mkMock("rec-small", smallRecBody)
+			all := []*models.Mock{recBig, recSmall}
+			st := &parityRecordedSetStore{
+				fakes:     df,
+				setGen:    1,
+				allMocks:  all,
+				mapped:    map[string]bool{},
+				useSetIdx: useSetIdx,
+			}
+			liveShape := httpShapeSignatureOfInput(liveSmall, dest)
+			lookup := getOrBuildHTTPMaskedClearValLookup(context.Background(), st, all, dest, liveShape, df)
+
+			// Filter ownUnused using the same per-recording check as strictMaskedOwnFallbackServe.
+			var ownUnused []*models.Mock
+			for _, m := range all {
+				if !httpMockMatchesShape(st, m, dest, liveShape, df) {
+					continue
+				}
+				if _, okVals := extractHTTPClearValuesFromMockChecked(m); !okVals {
+					continue
+				}
+				ownUnused = append(ownUnused, m)
+			}
+			if len(ownUnused) != 1 || ownUnused[0].Name != "rec-small" {
+				t.Fatalf("expected only normal neighbor rec-small in ownUnused (oversized rec-big excluded), got %d", len(ownUnused))
+			}
+
+			// Normal neighbor still matches cleanly.
+			smallIDs, okSmall := extractHTTPClearValuesFromInputChecked(liveSmall)
+			if !okSmall {
+				t.Fatal("small live call must be within limit")
+			}
+			picked, okPick := integrations.SelectOwnMaskedShapeFallbackWithLookup(
+				st, smallIDs, ownUnused, lookup, extractHTTPClearValuesFromMock,
+			)
+			if !okPick || picked == nil || picked.Name != "rec-small" {
+				t.Fatalf("normal neighbor must still match when one oversized recording shares the shape: got ok=%v picked=%v", okPick, picked)
+			}
+
+			// Oversized live call refuses the fallback.
+			if _, okBig := extractHTTPClearValuesFromInputChecked(liveBig); okBig {
+				t.Fatal("oversized live call must refuse fallback")
+			}
+
+			// Clear ID from oversized recording's indexed prefix still cannot steal rec-small.
+			foreignIDs, okForeign := extractHTTPClearValuesFromInputChecked(liveForeign)
+			if !okForeign {
+				t.Fatal("foreign live call must be within limit")
+			}
+			if p2, ok2 := integrations.SelectOwnMaskedShapeFallbackWithLookup(
+				st, foreignIDs, ownUnused, lookup, extractHTTPClearValuesFromMock,
+			); ok2 && p2 != nil {
+				t.Fatalf("foreign clear ID from oversized recording must not steal rec-small, got %s", p2.Name)
+			}
+		})
+	}
+}

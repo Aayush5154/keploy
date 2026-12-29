@@ -211,11 +211,7 @@ func getOrBuildHTTPMaskedClearValLookup(
 					}
 					msig := httpShapeSignatureOfMock(m)
 					mKey := msig.indexKey()
-					vals, valsOK := extractHTTPClearValuesFromMockChecked(m)
-					if !valsOK {
-						cleanBuild = false
-						return
-					}
+					vals, _ := extractHTTPClearValuesFromMockChecked(m)
 					for _, e := range vals {
 						if e.Field == "" || e.Value == "" {
 							continue
@@ -342,11 +338,7 @@ func getOrBuildHTTPMaskedClearValLookup(
 			if !httpMockMatchesShape(mockDb, m, live, liveShape, fakes) {
 				return
 			}
-			vals, valsOK := extractHTTPClearValuesFromMockChecked(m)
-			if !valsOK {
-				failClosed = true
-				return
-			}
+			vals, _ := extractHTTPClearValuesFromMockChecked(m)
 			for _, e := range vals {
 				if e.Field != "" && e.Value != "" {
 					poolSet[e] = struct{}{}
@@ -435,6 +427,9 @@ func (h *HTTP) strictMaskedOwnFallbackServe(
 			continue
 		}
 		if !httpMockMatchesShape(mockDb, m, live, liveShape, fakes) {
+			continue
+		}
+		if _, okVals := extractHTTPClearValuesFromMockChecked(m); !okVals {
 			continue
 		}
 		ownUnused = append(ownUnused, m)
@@ -919,16 +914,20 @@ func collectJSONClearValuesChecked(out []integrations.ClearIDEntry, prefix strin
 			}
 		}
 	case []any:
-		if len(x) > maxHTTPMaskedJSONArrayItems {
-			return out, false
+		truncated := len(x) > maxHTTPMaskedJSONArrayItems
+		limit := len(x)
+		if truncated {
+			limit = maxHTTPMaskedJSONArrayItems
 		}
-		for i := 0; i < len(x); i++ {
+		allOK := !truncated
+		for i := 0; i < limit; i++ {
 			var ok bool
 			out, ok = collectJSONClearValuesChecked(out, prefix+"[]", x[i], depth+1)
 			if !ok {
-				return out, false
+				allOK = false
 			}
 		}
+		return out, allOK
 	case string:
 		if x != "" {
 			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: x})

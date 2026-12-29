@@ -1008,11 +1008,11 @@ func TestGeneric_StampParity_UUIDCustomer_Modes1To4AndLegacyNoNoise(t *testing.T
 	}
 }
 
-// TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash verifies that a mask
+// TestGenericAndTDS_PerSlotMasking_EmailReadAndHashWrite verifies that a mask
 // on one field (email or password_hash) excuses only that slot while keeping
 // unmasked sibling IDs (customer_id / ref_id) indexed and strictly enforced in
 // both gap and open states across 1 caller and 200 concurrent callers.
-func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
+func TestGenericAndTDS_PerSlotMasking_EmailReadAndHashWrite(t *testing.T) {
 	ctx := context.Background()
 	logger := zap.NewNop()
 	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
@@ -1077,7 +1077,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 		))
 	}
 
-	// (1) one3kmail-: masked email + unmasked customer_id (Generic & TDS, gap & open, 1c & 200c).
+	// (1) masked email + unmasked customer_id (Generic & TDS, gap & open, 1c & 200c).
 	for _, isTDS := range []bool{false, true} {
 		proto := "generic"
 		if isTDS {
@@ -1093,7 +1093,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 				if concurrent {
 					conc = "200c"
 				}
-				t.Run("one3kmail_"+proto+"_"+state+"_"+conc, func(t *testing.T) {
+				t.Run("masked_email_read_"+proto+"_"+state+"_"+conc, func(t *testing.T) {
 					const nRec = 300
 					p1Time := recTS.Add(21 * time.Second)
 					bg := make([]*models.Mock, 0, nRec)
@@ -1195,7 +1195,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 		}
 	}
 
-	// (2) onewhash-: masked password_hash + single unmasked ref_id (Generic & TDS, gap & open).
+	// (2) masked password_hash + single unmasked ref_id (Generic & TDS, gap & open).
 	for _, isTDS := range []bool{false, true} {
 		proto := "generic"
 		if isTDS {
@@ -1206,7 +1206,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 			if openTest {
 				state = "open"
 			}
-			t.Run("onewhash_"+proto+"_"+state, func(t *testing.T) {
+			t.Run("masked_hash_fixed_ref_write_"+proto+"_"+state, func(t *testing.T) {
 				const nRec = 300
 				p1Time := recTS.Add(21 * time.Second)
 				bg := make([]*models.Mock, 0, nRec)
@@ -1214,7 +1214,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 				for i := 0; i < nRec; i++ {
 					pw := fmt.Sprintf("$2a$10$recHashValue%04dabcdef", i)
 					req := buildHashWriteReq(isTDS, "ref-1500001", pw, recDay)
-					nm := fmt.Sprintf("onewh-%d", i)
+					nm := fmt.Sprintf("fixedref-%d", i)
 					m := buildMock(isTDS, nm, req, fmt.Sprintf("wrote-ref-1500001-%d", i), p1Time.Add(time.Duration(i)*time.Millisecond), false)
 					mkMasked(m, "password_hash: generic.secret", pw)
 					bg = append(bg, m)
@@ -1230,26 +1230,26 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 						t.Fatalf("bad ref %d err: %v", i, err)
 					}
 					if ok {
-						t.Fatalf("onewhash %s %s confirmed never-recorded ref_id %d: %q", proto, state, i, decodeStampParityPayload(isTDS, resp))
+						t.Fatalf("fixed_ref_write %s %s confirmed never-recorded ref_id %d: %q", proto, state, i, decodeStampParityPayload(isTDS, resp))
 					}
 				}
 				// Recorded ref_id with a new password_hash MUST be confirmed.
 				okReq := buildHashWriteReq(isTDS, "ref-1500001", "$2a$10$liveHashValid9999", liveDay)
 				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{okReq}, db)
 				if err != nil || !ok || !strings.Contains(string(decodeStampParityPayload(isTDS, resp)), "wrote-ref-1500001") {
-					t.Fatalf("onewhash %s %s recorded ref_id want confirmed, got ok=%v resp=%q err=%v", proto, state, ok, decodeStampParityPayload(isTDS, resp), err)
+					t.Fatalf("fixed_ref_write %s %s recorded ref_id want confirmed, got ok=%v resp=%q err=%v", proto, state, ok, decodeStampParityPayload(isTDS, resp), err)
 				}
 			})
 		}
 	}
 
-	// (3) newwhash-: masked password_hash + distinct app-made UUIDs on bare-receipt write.
+	// (3) masked password_hash + distinct app-made UUIDs on bare-receipt write.
 	for _, openTest := range []bool{false, true} {
 		state := "gap"
 		if openTest {
 			state = "open"
 		}
-		t.Run("newwhash_generic_"+state, func(t *testing.T) {
+		t.Run("masked_hash_new_uuid_write_generic_"+state, func(t *testing.T) {
 			const nRec = 300
 			p1Time := recTS.Add(21 * time.Second)
 			bg := make([]*models.Mock, 0, nRec)
@@ -1257,7 +1257,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 			for i := 0; i < nRec; i++ {
 				pw := fmt.Sprintf("$2a$10$recSignHash%04dabcdef", i)
 				req := buildNewWHashReq(makeV4UUID(0x7001, i), pw, recDay)
-				nm := fmt.Sprintf("newwh-%d", i)
+				nm := fmt.Sprintf("newuuid-%d", i)
 				m := buildMock(false, nm, req, "OK", p1Time.Add(time.Duration(i)*time.Millisecond), false)
 				mkMasked(m, "password_hash: generic.secret", pw)
 				bg = append(bg, m)
@@ -1268,7 +1268,7 @@ func TestGenericAndTDS_PerSlotMasking_One3kMailAndOneWHash(t *testing.T) {
 			liveReq := buildNewWHashReq(makeV4UUID(0x8002, 1), "$2a$10$liveSignHashNew999", liveDay)
 			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{liveReq}, db)
 			if err != nil || !ok || !strings.Contains(string(decodeStampParityPayload(false, resp)), "OK") {
-				t.Fatalf("newwhash generic %s want confirmed OK, got ok=%v resp=%q err=%v", state, ok, decodeStampParityPayload(false, resp), err)
+				t.Fatalf("new_uuid_write generic %s want confirmed OK, got ok=%v resp=%q err=%v", state, ok, decodeStampParityPayload(false, resp), err)
 			}
 		})
 	}

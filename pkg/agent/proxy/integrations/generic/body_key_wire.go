@@ -356,20 +356,14 @@ func extractGenericBodyKeyParts(raw []byte) (genericBodyKeyParts, bool) {
 }
 
 type genericReqMaskMemoKey struct {
-	name      string
-	pii       string
-	piiFields string
-	piiNoise  string
-	redact    string
-	noiseLen  int
-	noise0    string
-	noiseLast string
-	reqLen    int
-	req0Len   int
-	req0Type  string
-	req0Head  byte
-	respLen   int
-	resp0Len  int
+	name        string
+	pii         string
+	piiFields   string
+	piiNoise    string
+	piiUnmasked string
+	redact      string
+	spilledResp bool
+	contentHash [32]byte
 }
 
 const genericReqMaskMemoCap = 65536
@@ -384,32 +378,45 @@ func makeGenericReqMaskMemoKey(m *models.Mock) (genericReqMaskMemoKey, bool) {
 		return genericReqMaskMemoKey{}, false
 	}
 	k := genericReqMaskMemoKey{
-		name:     m.Name,
-		noiseLen: len(m.Noise),
-		reqLen:   len(m.Spec.GenericRequests),
-		respLen:  len(m.Spec.GenericResponses),
+		name:        m.Name,
+		spilledResp: m.HasSpilledResponse(),
 	}
 	if md := m.Spec.Metadata; md != nil {
 		k.pii = md[mocknoise.PIIMetadataKey]
 		k.piiFields = md[mocknoise.PIIFieldsMetadataKey]
 		k.piiNoise = md[mocknoise.PIINoiseMetadataKey]
+		k.piiUnmasked = md["keployPIIUnmasked"]
 		k.redact = md[mocknoise.RedactionMetadataKey]
 	}
-	if k.noiseLen > 0 {
-		k.noise0 = m.Noise[0]
-		k.noiseLast = m.Noise[k.noiseLen-1]
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeChunk := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
 	}
-	if k.reqLen > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
-		msg0 := m.Spec.GenericRequests[0].Message[0]
-		k.req0Len = len(msg0.Data)
-		k.req0Type = msg0.Type
-		if len(msg0.Data) > 0 {
-			k.req0Head = msg0.Data[0]
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(m.Noise)))
+	_, _ = h.Write(lenBuf[:])
+	for _, pat := range m.Noise {
+		writeChunk(pat)
+	}
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(m.Spec.GenericRequests)))
+	_, _ = h.Write(lenBuf[:])
+	for _, p := range m.Spec.GenericRequests {
+		for _, msg := range p.Message {
+			writeChunk(msg.Type)
+			writeChunk(msg.Data)
 		}
 	}
-	if k.respLen > 0 && len(m.Spec.GenericResponses[0].Message) > 0 {
-		k.resp0Len = len(m.Spec.GenericResponses[0].Message[0].Data)
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(m.Spec.GenericResponses)))
+	_, _ = h.Write(lenBuf[:])
+	for _, p := range m.Spec.GenericResponses {
+		for _, msg := range p.Message {
+			writeChunk(msg.Type)
+			writeChunk(msg.Data)
+		}
 	}
+	h.Sum(k.contentHash[:0])
 	return k, true
 }
 

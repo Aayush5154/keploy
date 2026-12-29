@@ -3,6 +3,7 @@ package replayer_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -1324,4 +1326,383 @@ func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.
 			t.Fatalf("colliding (connID, stmtID) across two PREPAREs must fail closed, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 		}
 	})
+}
+
+// TestMySQL_R36_SplitJobBetweenPauseAndTest verifies cc1 R35 B1: when a
+// background job starts in a pause and finishes inside a test (or starts
+// inside a test and finishes in a pause), the pause's local singleton ID has a
+// second occurrence in the whole set (tests included) and must NOT cause a new
+// job UUID in that pause (or with a test open) to be refused. A true one-time
+// customer UUID that occurs only once anywhere in the whole set stays refused.
+func TestMySQL_R36_SplitJobBetweenPauseAndTest(t *testing.T) {
+	ctx := context.Background()
+	const sqlText = "INSERT INTO job_events (job_id, phase) VALUES (?, ?)"
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(35 * time.Second)},
+	}
+
+	type recSpec struct {
+		name, id, phase string
+		at              time.Time
+		ord             int64
+		inPause         bool
+		perTest         bool
+	}
+
+	runCase := func(t *testing.T, recs []recSpec, openT2 bool, wantConfirm bool) {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var p1Mocks []*models.Mock
+		var p1Names []string
+		for _, r := range recs {
+			m := mkBareOKExecWriteMock(r.name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.id},
+				{Type: uint16(mysql.FieldTypeVarString), Value: r.phase},
+			}, r.at, r.ord)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			if r.perTest {
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+			} else {
+				m.TestModeInfo.Lifetime = models.LifetimeSession
+				m.TestModeInfo.IsFiltered = false
+			}
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", r.name, err)
+			}
+			if r.inPause {
+				p1Mocks = append(p1Mocks, m)
+				p1Names = append(p1Names, m.Name)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, p1Mocks, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		if openT2 {
+			mm.ServeExactWorker(p1Names)
+			mm.ServeExactTest("T2", nil)
+		} else {
+			mm.ServeExactPool("gap1", p1Names)
+		}
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9290001)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "started"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if wantConfirm && (!ok || resp == nil) {
+			t.Fatalf("want confirm for new job UUID, got refused (miss=%s)", miss)
+		}
+		if !wantConfirm && (ok || resp != nil) {
+			t.Fatalf("want refuse for true one-time customer UUID, got confirmed")
+		}
+	}
+
+	// Job j2 starts in Pause 1 and finishes inside Test T2 (both between tests and with T2 open).
+	splitPauseToTest := []recSpec{
+		{"p1-j1-s", r11UUID(9210001), "started", t0.Add(20 * time.Second), 1, true, false},
+		{"p1-j1-d", r11UUID(9210001), "done", t0.Add(21 * time.Second), 2, true, false},
+		{"p1-j2-s", r11UUID(9210002), "started", t0.Add(22 * time.Second), 3, true, false},
+		{"t2-j2-d", r11UUID(9210002), "done", t0.Add(31 * time.Second), 4, false, true},
+	}
+	t.Run("started_in_pause_done_in_test_between", func(t *testing.T) {
+		runCase(t, splitPauseToTest, false, true)
+	})
+	t.Run("started_in_pause_done_in_test_open_bgw", func(t *testing.T) {
+		runCase(t, splitPauseToTest, true, true)
+	})
+
+	// Mirror: job j2 starts inside Test T1 and finishes in Pause 1.
+	splitTestToPause := []recSpec{
+		{"t1-j2-s", r11UUID(9220002), "started", t0.Add(12 * time.Second), 1, false, true},
+		{"p1-j1-s", r11UUID(9220001), "started", t0.Add(20 * time.Second), 2, true, false},
+		{"p1-j1-d", r11UUID(9220001), "done", t0.Add(21 * time.Second), 3, true, false},
+		{"p1-j2-d", r11UUID(9220002), "done", t0.Add(22 * time.Second), 4, true, false},
+	}
+	t.Run("started_in_test_done_in_pause_between", func(t *testing.T) {
+		runCase(t, splitTestToPause, false, true)
+	})
+	t.Run("started_in_test_done_in_pause_open_bgw", func(t *testing.T) {
+		runCase(t, splitTestToPause, true, true)
+	})
+
+	// Negative control: true one-time customer c2 occurs only once anywhere
+	// in the whole set -> MUST stay refused even with unrelated test mocks.
+	trueOneTime := []recSpec{
+		{"p1-c1-1", r11UUID(9230001), "started", t0.Add(20 * time.Second), 1, true, false},
+		{"p1-c1-2", r11UUID(9230001), "done", t0.Add(21 * time.Second), 2, true, false},
+		{"p1-c2-once", r11UUID(9230002), "started", t0.Add(22 * time.Second), 3, true, false},
+		{"t2-c9-once", r11UUID(9230009), "started", t0.Add(31 * time.Second), 4, false, true},
+	}
+	t.Run("negative_true_one_time_customer_still_refused", func(t *testing.T) {
+		runCase(t, trueOneTime, false, false)
+	})
+}
+
+// TestMySQL_R36_DamagedPruneLostPrepareMustMiss verifies that when a recording
+// set suffered old-prune damage (#4810: handshake + first PREPARE kept on c1,
+// later PREPAREs deleted, StoredQuery and lifetime stripped), an open test's
+// COM_STMT_EXECUTE MUST miss with "gone from the test set" instead of being
+// silently answered by lostExactOwnMock.
+func TestMySQL_R36_DamagedPruneLostPrepareMustMiss(t *testing.T) {
+	ctx := context.Background()
+	const stmt = "INSERT INTO orders (idem_key, item, qty) VALUES (?, ?, ?)"
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	winStart, winEnd := base.Add(10*time.Second), base.Add(20*time.Second)
+
+	// Handshake + first PREPARE (stmtID=1) on c1 before the damaged EXECUTE (stmtID=2).
+	hs := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    "c1-handshake",
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "config", "connID": "c1", "database": "orders"},
+			ReqTimestampMock: base.Add(1 * time.Second),
+			ResTimestampMock: base.Add(1*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "HandshakeResponse41"},
+					Message: &mysql.HandshakeResponse41Packet{Database: "orders"},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 2}, Type: "OK"},
+					Message: &mysql.OKPacket{Header: 0x00},
+				},
+			}},
+		},
+	}
+	hs.TestModeInfo.Lifetime = models.LifetimeSession
+
+	prep1 := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    "c1-prep-1",
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "connID": "c1", "database": "orders"},
+			ReqTimestampMock: base.Add(2 * time.Second),
+			ResTimestampMock: base.Add(2*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},
+					Message: &mysql.StmtPreparePacket{Command: 0x16, Query: stmt},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "COM_STMT_PREPARE_OK"},
+					Message: &mysql.StmtPrepareOkPacket{StatementID: 1, NumParams: 3},
+				},
+			}},
+		},
+	}
+	prep1.TestModeInfo.Lifetime = models.LifetimeSession
+
+	params := []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeVarString), Value: "a1"},
+		{Type: uint16(mysql.FieldTypeVarString), Value: "widget-a1"},
+		{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2)},
+	}
+	damagedExec := &models.Mock{
+		Version: models.GetVersion(),
+		Kind:    models.MySQL,
+		Name:    "c1-exec-damaged-stmt2",
+		Spec: models.MockSpec{
+			Metadata:         map[string]string{"type": "mocks", "connID": "c1", "database": "orders"},
+			ReqTimestampMock: winStart.Add(1 * time.Second),
+			ResTimestampMock: winStart.Add(1*time.Second + time.Millisecond),
+			MySQLRequests: []mysql.Request{{
+				PacketBundle: mysql.PacketBundle{
+					Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+					Message: &mysql.StmtExecutePacket{
+						StatementID: 2,
+						Parameters:  params,
+					},
+				},
+			}},
+			MySQLResponses: []mysql.Response{{
+				PacketBundle: mysql.PacketBundle{
+					Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "OK"},
+					Message: &mysql.OKPacket{Header: 0x00, AffectedRows: 1, Info: "damaged-ok"},
+				},
+			}},
+		},
+	}
+	damagedExec.TestModeInfo.Lifetime = models.LifetimePerTest
+
+	mm := makeExactTestMySQLManager(
+		t, "damaged-prune-test",
+		[]*models.Mock{damagedExec},
+		[]*models.Mock{hs, prep1},
+		[]*models.Mock{hs, prep1, damagedExec},
+		winStart, winEnd, base.Add(time.Minute),
+	)
+	dc := &wire.DecodeContext{
+		Database: "orders",
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+			1: {StatementID: 1, NumParams: 3},
+		},
+		StmtIDToQuery: map[uint32]string{1: stmt},
+	}
+	req := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_EXECUTE"},
+			Message: &mysql.StmtExecutePacket{
+				StatementID: 1,
+				Parameters:  params,
+			},
+		},
+	}
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if ok || resp != nil {
+		t.Fatalf("damaged pruned set must miss, got served ok=%v resp=%v", ok, resp)
+	}
+	if !strings.Contains(miss, "gone from the test set") {
+		t.Fatalf("damaged pruned set miss = %q, want mention of \"gone from the test set\"", miss)
+	}
+}
+
+// TestMySQL_R36_CollidingUnnamedExecDisqualifiesEqualAnswer verifies cc1 R35
+// Later 1: if a set holds two clean equal-answer legacy unnamed EXECUTEs plus
+// one unnamed EXECUTE whose (connID, stmtID) collided with another PREPARE and
+// carries a differing answer, Case e must fail closed instead of skipping the
+// colliding recording and caching "all equal".
+func TestMySQL_R36_CollidingUnnamedExecDisqualifiesEqualAnswer(t *testing.T) {
+	ctx := context.Background()
+	const sqlText = "SELECT status FROM jobs WHERE req_id = ?"
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(15 * time.Second)},
+	}
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(64 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	mkPrep := func(name, connID, q string, stmtID uint32, at time.Time, ord int64) *models.Mock {
+		m := &models.Mock{
+			Version: models.GetVersion(),
+			Kind:    models.MySQL,
+			Name:    name,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks", "database": "shop", "connID": connID},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				MySQLRequests: []mysql.Request{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 0}, Type: "COM_STMT_PREPARE"},
+						Message: &mysql.StmtPreparePacket{Command: 0x16, Query: q},
+					},
+				}},
+				MySQLResponses: []mysql.Response{{
+					PacketBundle: mysql.PacketBundle{
+						Header:  &mysql.PacketInfo{Header: &mysql.Header{SequenceID: 1}, Type: "COM_STMT_PREPARE_OK"},
+						Message: &mysql.StmtPrepareOkPacket{StatementID: stmtID, NumParams: 1},
+					},
+				}},
+			},
+		}
+		m.TestModeInfo.SortOrder = ord
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+	mkExec := func(name, connID string, stmtID uint32, idVal, rowVal string, at time.Time, ord int64) *models.Mock {
+		m := mkCountedSelectExecMock(name, "", []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: idVal},
+		}, rowVal, at, ord)
+		m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket).StatementID = stmtID
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = connID
+		m.TestModeInfo.Lifetime = models.LifetimeSession
+		return m
+	}
+
+	mocks := []*models.Mock{
+		mkPrep("prep-clean-c1", "c1", sqlText, 1, t0.Add(1*time.Second), 1),
+		mkPrep("prep-coll-c2-a", "c2", sqlText, 7, t0.Add(2*time.Second), 2),
+		mkPrep("prep-coll-c2-b", "c2", "SELECT status FROM other_tbl WHERE id = ?", 7, t0.Add(3*time.Second), 3),
+		mkExec("exec-clean-1", "c1", 1, r11UUID(9310001), "same-row", t0.Add(20*time.Second), 10),
+		mkExec("exec-clean-2", "c1", 1, r11UUID(9310002), "same-row", t0.Add(21*time.Second), 11),
+		mkExec("exec-coll-diff", "c2", 7, r11UUID(9310003), "DIFFERENT-ROW", t0.Add(22*time.Second), 12),
+	}
+	var names []string
+	for _, m := range mocks {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add %s: %v", m.Name, err)
+		}
+		names = append(names, m.Name)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(func() { mm.Close() })
+	mm.SetExactMatching(true)
+	mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+	mm.SeedRecordedWindows(windows)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetAppStartRecordingSource(disk.RangeKeys)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(2*time.Hour))
+	mm.ServeExactTest("T1", nil)
+	mm.ReleaseExactTest("T1", windows[0].End)
+	mm.ServeExactPool("gap1", names)
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+
+	req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(9390001)},
+	})
+	dc.Database = "shop"
+	resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+	if err != nil || ok || resp != nil {
+		t.Fatalf("colliding unnamed EXECUTE with differing answer must fail closed, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+	}
 }

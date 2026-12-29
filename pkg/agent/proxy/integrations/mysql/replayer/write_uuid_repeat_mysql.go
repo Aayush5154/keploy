@@ -40,16 +40,20 @@ type mysqlWriteUUIDRepeatStore struct {
 // UUIDs in repeating plain columns/fields in O(1), while continuing to confirm
 // distinct per-call app-minted UUIDs.
 type mysqlWriteUUIDRepeatMeta struct {
-	recCount        int
-	hasMarked       bool
-	slotRepeats     []bool
-	slotUnclear     []bool
-	slotVals        []map[uint64]struct{}
-	slotValsCapped  []bool
-	jsonKeyRepeats  map[string]bool
-	jsonKeyVals     map[string]map[uint64]struct{}
-	jsonListVals    map[string]map[uint64]struct{}
-	jsonListUnclear map[string]bool
+	recCount          int
+	hasMarked         bool
+	slotRepeats       []bool
+	slotUnclear       []bool
+	slotVals          []map[uint64]struct{}
+	slotValsCapped    []bool
+	slotSingletons    []map[uint64]struct{}
+	slotMulti         []map[uint64]struct{}
+	jsonKeyRepeats    map[string]bool
+	jsonKeyVals       map[string]map[uint64]struct{}
+	jsonKeySingletons map[string]map[uint64]struct{}
+	jsonKeyMulti      map[string]map[uint64]struct{}
+	jsonListVals      map[string]map[uint64]struct{}
+	jsonListUnclear   map[string]bool
 }
 
 func (m *mysqlWriteUUIDRepeatMeta) hasAnyGuard() bool {
@@ -532,6 +536,14 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 }
 
 func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
+	return b.finalize(false)
+}
+
+func (b *mysqlWriteUUIDRepeatBuilder) FinalizeWholeSet() *mysqlWriteUUIDRepeatMeta {
+	return b.finalize(true)
+}
+
+func (b *mysqlWriteUUIDRepeatBuilder) finalize(keepMulti bool) *mysqlWriteUUIDRepeatMeta {
 	// If repeated whole-request recordings dominate over singleton whole
 	// requests (e.g. 300 identical pause writes of one customer UUID alongside
 	// a handful of startup/test writes), promote the raw duplicate hashes in
@@ -607,7 +619,25 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 	// observed value occurs at least twice (single boot ID, two pods, restart).
 	// It is a repeating customer/reference only when at least one value repeats
 	// (>=2) AND at least one value occurs exactly once (==1).
+	var slotSingletons []map[uint64]struct{}
+	var slotMulti []map[uint64]struct{}
+	if keepMulti && len(b.slotCounts) > 0 {
+		slotMulti = make([]map[uint64]struct{}, len(b.slotCounts))
+	}
 	for p, rep := range b.slotRepeats {
+		if keepMulti && !b.slotUnclear[p] && !b.slotValsCapped[p] && p < len(b.slotCounts) {
+			cm := b.slotCounts[p]
+			var multi map[uint64]struct{}
+			for h, cnt := range cm {
+				if cnt >= 2 {
+					if multi == nil {
+						multi = make(map[uint64]struct{}, 4)
+					}
+					multi[h] = struct{}{}
+				}
+			}
+			slotMulti[p] = multi
+		}
 		if !rep || b.slotUnclear[p] {
 			b.slotRepeats[p] = false
 			b.slotVals[p] = nil
@@ -635,14 +665,51 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 			continue
 		}
 		vs := make(map[uint64]struct{}, len(cm))
-		for h := range cm {
+		var singles map[uint64]struct{}
+		for h, cnt := range cm {
 			vs[h] = struct{}{}
+			if cnt == 1 {
+				if singles == nil {
+					singles = make(map[uint64]struct{}, 4)
+				}
+				singles[h] = struct{}{}
+			}
 		}
 		b.slotVals[p] = vs
+		if len(singles) > 0 {
+			if slotSingletons == nil {
+				slotSingletons = make([]map[uint64]struct{}, len(b.slotRepeats))
+			}
+			slotSingletons[p] = singles
+		}
 	}
 
 	var jsonRepeats map[string]bool
 	var jsonVals map[string]map[uint64]struct{}
+	var jsonSingletons map[string]map[uint64]struct{}
+	var jsonMulti map[string]map[uint64]struct{}
+	if keepMulti && len(b.jsonCounts) > 0 {
+		for k, cm := range b.jsonCounts {
+			if b.jsonUnclear[k] {
+				continue
+			}
+			var multi map[uint64]struct{}
+			for h, cnt := range cm {
+				if cnt >= 2 {
+					if multi == nil {
+						multi = make(map[uint64]struct{}, 4)
+					}
+					multi[h] = struct{}{}
+				}
+			}
+			if len(multi) > 0 {
+				if jsonMulti == nil {
+					jsonMulti = make(map[string]map[uint64]struct{}, 4)
+				}
+				jsonMulti[k] = multi
+			}
+		}
+	}
 	if len(b.jsonRepeats) > 0 {
 		jsonRepeats = make(map[string]bool, len(b.jsonRepeats))
 		jsonVals = make(map[string]map[uint64]struct{}, len(b.jsonRepeats))
@@ -663,15 +730,29 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 				continue
 			}
 			vs := make(map[uint64]struct{}, len(cm))
-			for h := range cm {
+			var singles map[uint64]struct{}
+			for h, cnt := range cm {
 				vs[h] = struct{}{}
+				if cnt == 1 {
+					if singles == nil {
+						singles = make(map[uint64]struct{}, 4)
+					}
+					singles[h] = struct{}{}
+				}
 			}
 			jsonRepeats[k] = true
 			jsonVals[k] = vs
+			if len(singles) > 0 {
+				if jsonSingletons == nil {
+					jsonSingletons = make(map[string]map[uint64]struct{}, len(b.jsonRepeats))
+				}
+				jsonSingletons[k] = singles
+			}
 		}
 		if len(jsonRepeats) == 0 {
 			jsonRepeats = nil
 			jsonVals = nil
+			jsonSingletons = nil
 		}
 	}
 
@@ -692,16 +773,20 @@ func (b *mysqlWriteUUIDRepeatBuilder) Finalize() *mysqlWriteUUIDRepeatMeta {
 		jsonListUnclear = b.jsonListUnclear
 	}
 	return &mysqlWriteUUIDRepeatMeta{
-		recCount:        b.recCount,
-		hasMarked:       b.hasMarked,
-		slotRepeats:     b.slotRepeats,
-		slotUnclear:     b.slotUnclear,
-		slotVals:        b.slotVals,
-		slotValsCapped:  b.slotValsCapped,
-		jsonKeyRepeats:  jsonRepeats,
-		jsonKeyVals:     jsonVals,
-		jsonListVals:    jsonListVals,
-		jsonListUnclear: jsonListUnclear,
+		recCount:          b.recCount,
+		hasMarked:         b.hasMarked,
+		slotRepeats:       b.slotRepeats,
+		slotUnclear:       b.slotUnclear,
+		slotVals:          b.slotVals,
+		slotValsCapped:    b.slotValsCapped,
+		slotSingletons:    slotSingletons,
+		slotMulti:         slotMulti,
+		jsonKeyRepeats:    jsonRepeats,
+		jsonKeyVals:       jsonVals,
+		jsonKeySingletons: jsonSingletons,
+		jsonKeyMulti:      jsonMulti,
+		jsonListVals:      jsonListVals,
+		jsonListUnclear:   jsonListUnclear,
 	}
 }
 
@@ -880,12 +965,6 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 			if m == nil || m.Kind != models.MySQL {
 				return true
 			}
-			if m.TestModeInfo.Lifetime == models.LifetimePerTest &&
-				!integrations.InBackground(rootDb, m.Name) &&
-				!integrations.IsWorkerScopeMock(rootDb, m.Name) &&
-				!integrations.IsOutsideEveryTestRecording(rootDb, m) {
-				return true
-			}
 			if mkShape, okShape := mysqlShapeBucketKeyForRec(m, false); !okShape || mkShape != sbShapeKey {
 				return true
 			}
@@ -905,15 +984,17 @@ func getOrBuildMySQLWriteUUIDRepeatMetaAll(
 	if !usedIdx || aborted || wrb.recCount < 1 {
 		return nil
 	}
-	meta := wrb.Finalize()
+	meta := wrb.FinalizeWholeSet()
 	storeMySQLWriteUUIDRepeatMeta(mockDb, sbShapeKey, allTag, meta)
 	return meta
 }
 
 // mysqlWriteUUIDRepeatLocalAndWholeRefuse checks the local candidate repeat
-// guard first and lets the whole-shape summary ONLY loosen false singletons:
-// it refuses if and only if BOTH the local summary and the whole-shape summary
-// refuse. Recordings owned by tests never cause a pause write to refuse.
+// guard first and lets the whole-set scan (tests included) ONLY loosen local
+// false singletons: if every UUID that occurred once in the local pause has a
+// second occurrence anywhere in the whole set (another pause or inside a test),
+// that slot or JSON key does not refuse. Recordings owned by tests never cause
+// a pause write to refuse (because the local check runs first).
 func mysqlWriteUUIDRepeatLocalAndWholeRefuse(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -933,7 +1014,76 @@ func mysqlWriteUUIDRepeatLocalAndWholeRefuse(
 	if wholeMeta == nil {
 		return true
 	}
-	return mysqlWriteUUIDRepeatRefusesSlots(wholeMeta, nil, liveSlots, integrations.ShapeBucketQueryOpts{})
+	allSingletonsMulti := func(singles, multi map[uint64]struct{}) bool {
+		if len(singles) == 0 || len(multi) == 0 {
+			return false
+		}
+		for h := range singles {
+			if _, ok := multi[h]; !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if localMeta.recCount >= 2 {
+		for p, rep := range localMeta.slotRepeats {
+			if !rep || p >= len(liveSlots) || liveSlots[p].IsNullOrAbsent {
+				continue
+			}
+			if liveSlots[p].Class == integrations.ShapeBucketSlotUUID || looksLikeMySQLUUID36(liveSlots[p].Value) {
+				if p < len(localMeta.slotVals) && !localMeta.slotValsCapped[p] && len(localMeta.slotVals[p]) >= 2 {
+					if _, ok := localMeta.slotVals[p][mysqlWriteUUIDHash(liveSlots[p].Value)]; !ok {
+						var singles, multi map[uint64]struct{}
+						if p < len(localMeta.slotSingletons) {
+							singles = localMeta.slotSingletons[p]
+						}
+						if p < len(wholeMeta.slotMulti) {
+							multi = wholeMeta.slotMulti[p]
+						}
+						if !allSingletonsMulti(singles, multi) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(localMeta.jsonListVals) > 0 || (localMeta.recCount >= 2 && len(localMeta.jsonKeyRepeats) > 0) {
+		baseN := mysqlWriteBaseSlotCount(liveSlots)
+		for p := 0; p < baseN && p < len(liveSlots); p++ {
+			if liveSlots[p].IsNullOrAbsent {
+				continue
+			}
+			tr := strings.TrimSpace(liveSlots[p].Value)
+			if isAutoLearnRedactedPlaceholder(tr) || !mysqlSlotValueIsListOrCompound(tr) {
+				continue
+			}
+			for _, lf := range collectMySQLJSONUUIDLeaves(p, tr) {
+				if lf.inList {
+					if localMeta.jsonListUnclear[lf.path] {
+						continue
+					}
+					if vals := localMeta.jsonListVals[lf.path]; len(vals) > 0 {
+						if _, ok := vals[lf.hash]; !ok {
+							return true
+						}
+					}
+					continue
+				}
+				if localMeta.recCount < 2 || !localMeta.jsonKeyRepeats[lf.path] {
+					continue
+				}
+				if vals := localMeta.jsonKeyVals[lf.path]; len(vals) >= 2 {
+					if _, ok := vals[lf.hash]; !ok {
+						if !allSingletonsMulti(localMeta.jsonKeySingletons[lf.path], wholeMeta.jsonKeyMulti[lf.path]) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func mysqlWriteUUIDRepeatRefusesSlots(

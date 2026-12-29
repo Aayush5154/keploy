@@ -2822,7 +2822,7 @@ func mysqlRunShapeBucketQuery(
 					res.BucketSig,
 					liveSlots,
 					firstQOpts,
-					integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: mysqlBigShapeWindowCap},
+					integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 0},
 					nil,
 					tryGiant,
 				)

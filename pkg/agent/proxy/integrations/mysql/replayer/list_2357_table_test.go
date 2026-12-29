@@ -59,7 +59,7 @@ var list2357Table = []list2357Case{
 	{"R06_rec150_swapped_today_open_1c", "read", true, mutOrderSwapped, true, true, 1, wantRec150OrRefuse},
 	{"R07_rec150_nested_today_gap_1c", "read", true, mutNestedList, true, false, 1, wantRec150},
 	{"R08_rec150_nested_today_open_1c", "read", true, mutNestedList, true, true, 1, wantRec150},
-	// Per INBOX 20:55 #2, MySQL serves a later-only recorded read with its own exact row
+	// MySQL serves a later-only recorded read with its own exact row
 	// (never hanging and never returning another row); accept either refuse or #301's own row.
 	{"R09_rec_laterpause_today_open_1c", "read", true, mutLaterPause, true, true, 1, wantRec150OrRefuse},
 
@@ -87,7 +87,7 @@ var list2357Table = []list2357Case{
 	{"W07_rec150_nested_today_open_1c", "write", true, mutNestedList, true, true, 1, wantRec150OrRefuse},
 
 	// --- D. WRITES: never-recorded (one_id_changed / today_date / one_more_item / nested_list) ---
-	// Per INBOX 23:44: refuse OR unused recording of present/just-ended pause, once each, 0 duplicates, <= 5s.
+	// Refuse OR unused recording of present/just-ended pause, once each, 0 duplicates, <= 5s.
 	{"W08_new_oneid_gap_1c", "write", false, mutOneIDChanged, false, false, 1, wantRefuseOrUnusedCurPauseW},
 	{"W09_new_oneid_open_1c", "write", false, mutOneIDChanged, false, true, 1, wantRefuseOrUnusedCurPauseW},
 	{"W10_new_oneid_today_gap_1c", "write", false, mutOneIDChanged, true, false, 1, wantRefuseOrUnusedCurPauseW},
@@ -543,7 +543,7 @@ func TestMySQL_List2357_UnifiedTable(t *testing.T) {
 	t.Logf("LIST2357_SUMMARY: 36/36 GREEN max_200c_wall=%v", max200Wall)
 }
 
-// TestMySQL_0008_WeekdayListAndRequestIDBesideList verifies INBOX 00:08 #1 & #2:
+// TestMySQL_0008_WeekdayListAndRequestIDBesideList verifies:
 //  1. Working-day lists (["mon","tue","wed","thu","fri"] + starts_on:<today>,
 //     opening hours [{"day":"monday",...}] + updated_at:<now>) replayed on a
 //     different weekday (Tuesday 2026-12-29 vs recorded Monday 2026-12-28)
@@ -669,6 +669,19 @@ func TestMySQL_0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 					mm.SetRecordedOfKind(disk.RangeKind)
 					mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
 				} else {
+					recSnapshot := make([]*models.Mock, 0, len(allMocks))
+					for _, m := range allMocks {
+						recSnapshot = append(recSnapshot, m.DeepCopy())
+					}
+					mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+						for _, m := range recSnapshot {
+							cp := m.DeepCopy()
+							if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+								break
+							}
+						}
+						return nil
+					})
 					mm.SetMocksWithWindow(ownMocks, allMocks, models.BaseTime, t0.Add(2*time.Hour))
 				}
 				ks := dynamicval.NewKnownSet()
@@ -717,109 +730,168 @@ func TestMySQL_0008_WeekdayListAndRequestIDBesideList(t *testing.T) {
 		}
 	}
 
-	// Part 2: INBOX 00:08 #2 -- 3 rows (on disk and in memory):
+	// Part 2: 3 list-guard rows (on disk and in memory) plus open-test 200c concurrency:
 	// new request_id + dated list; new ID in list; both new.
 	for _, onDisk := range []bool{false, true} {
 		storeLabel := "memory"
 		if onDisk {
 			storeLabel = "disk"
 		}
-		t.Run("reqid_beside_list/"+storeLabel, func(t *testing.T) {
-			recReqID := r11UUID(8900150)
-			newReqID := r11UUID(8999901)
-			recItemA := r11UUID(8910150)
-			recItemB := r11UUID(8920150)
-			newItemB := r11UUID(8999902)
-
-			var allMocks []*models.Mock
-			var workerNames []string
-			for i := 1; i <= 300; i++ {
-				p0 := fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, r11UUID(8900000+i), r11UUID(8910000+i), r11UUID(8920000+i), recDay)
-				m := mkCountedSelectExecMock(
-					fmt.Sprintf("reqid-%03d", i),
-					sqlReqID,
-					[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: recDay}},
-					fmt.Sprintf("row-%d", i),
-					t0.Add(22*time.Second+time.Duration(i)*time.Millisecond),
-					int64(i),
-				)
-				m.Spec.Metadata["database"] = "shop"
-				m.Spec.Metadata["connID"] = "c1"
-				m.TestModeInfo.Lifetime = models.LifetimePerTest
-				allMocks = append(allMocks, m)
-				workerNames = append(workerNames, m.Name)
+		for _, openState := range []bool{false, true} {
+			stateLabel := "gap"
+			if openState {
+				stateLabel = "open"
 			}
+			t.Run("reqid_beside_list/"+storeLabel+"/"+stateLabel, func(t *testing.T) {
+				recReqID := r11UUID(8900150)
+				newReqID := r11UUID(8999901)
+				recItemA := r11UUID(8910150)
+				recItemB := r11UUID(8920150)
+				newItemB := r11UUID(8999902)
 
-			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
-			t.Cleanup(mm.Close)
-			mm.SetExactMatching(true)
-			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
-			mm.SeedRecordedWindows(windows)
-			if onDisk {
-				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
-				if err != nil {
-					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				var allMocks []*models.Mock
+				var workerNames []string
+				for i := 1; i <= 300; i++ {
+					p0 := fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, r11UUID(8900000+i), r11UUID(8910000+i), r11UUID(8920000+i), recDay)
+					m := mkCountedSelectExecMock(
+						fmt.Sprintf("reqid-%03d", i),
+						sqlReqID,
+						[]mysql.Parameter{{Type: 0xfd, Value: p0}, {Type: 0xfd, Value: recDay}},
+						fmt.Sprintf("row-%d", i),
+						t0.Add(22*time.Second+time.Duration(i)*time.Millisecond),
+						int64(i),
+					)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					allMocks = append(allMocks, m)
+					workerNames = append(workerNames, m.Name)
 				}
-				t.Cleanup(func() { _ = disk.Close() })
-				disk.SetIndexBudget(64 << 20)
-				disk.SetSortByReqTime()
-				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
-				for _, m := range allMocks {
-					if err := disk.Add(m); err != nil {
-						t.Fatalf("disk.Add: %v", err)
+
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				if onDisk {
+					disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+					if err != nil {
+						t.Fatalf("NewDiskMocksWithBudget: %v", err)
 					}
+					t.Cleanup(func() { _ = disk.Close() })
+					disk.SetIndexBudget(64 << 20)
+					disk.SetSortByReqTime()
+					disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+					for _, m := range allMocks {
+						if err := disk.Add(m); err != nil {
+							t.Fatalf("disk.Add: %v", err)
+						}
+					}
+					_ = disk.Flush()
+					disk.Finalize()
+					pw, err := proxy.NewExactPoolWindow(disk, 64<<10, workerNames, false, t0, zap.NewNop())
+					if err != nil {
+						t.Fatalf("NewExactPoolWindow: %v", err)
+					}
+					mm.SetExactPoolWindow(pw)
+					mm.SetRecordedAll(disk.RangeAll)
+					mm.SetRecordingSource(disk.RangeKeys)
+					mm.SetAppStartRecordingSource(disk.RangeKeys)
+					mm.SetRecordedOfKind(disk.RangeKind)
+					mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+				} else {
+					recSnapshot := make([]*models.Mock, 0, len(allMocks))
+					for _, m := range allMocks {
+						recSnapshot = append(recSnapshot, m.DeepCopy())
+					}
+					mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+						for _, m := range recSnapshot {
+							cp := m.DeepCopy()
+							if !visit(cp.Name, func() (*models.Mock, error) { return cp, nil }) {
+								break
+							}
+						}
+						return nil
+					})
+					mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, t0.Add(2*time.Hour))
 				}
-				_ = disk.Flush()
-				disk.Finalize()
-				pw, err := proxy.NewExactPoolWindow(disk, 64<<10, workerNames, false, t0, zap.NewNop())
-				if err != nil {
-					t.Fatalf("NewExactPoolWindow: %v", err)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+				mm.ServeExactTest("T1", nil)
+				mm.ReleaseExactTest("T1", windows[0].End)
+				if openState {
+					mm.ServeExactWorker(workerNames)
+					mm.ServeExactTest("T2", nil)
+				} else {
+					mm.ServeExactPool("gap1", workerNames)
 				}
-				mm.SetExactPoolWindow(pw)
-				mm.SetRecordedAll(disk.RangeAll)
-				mm.SetRecordingSource(disk.RangeKeys)
-				mm.SetAppStartRecordingSource(disk.RangeKeys)
-				mm.SetRecordedOfKind(disk.RangeKind)
-				mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
-			} else {
-				mm.SetMocksWithWindow(nil, allMocks, models.BaseTime, t0.Add(2*time.Hour))
-			}
-			ks := dynamicval.NewKnownSet()
-			ks.Freeze()
-			mm.SetInboundOrigin(ks, false)
-			mm.ServeExactTest("T1", nil)
-			mm.ReleaseExactTest("T1", windows[0].End)
-			mm.ServeExactPool("gap1", workerNames)
 
-			// Row 1: new request_id beside recorded dated list -> must match row-150 (or match normal unindexed behavior, NOT list-guard false refusal).
-			req1, dc1 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
-				{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, newReqID, recItemA, recItemB, liveDay)},
-				{Type: 0xfd, Value: liveDay},
+				// Row 1: new request_id beside recorded dated list -> MUST answer row-150.
+				req1, dc1 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
+					{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, newReqID, recItemA, recItemB, liveDay)},
+					{Type: 0xfd, Value: liveDay},
+				})
+				dc1.Database = "shop"
+				resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+				if err1 != nil || !ok1 || resp1 == nil || firstRowString(resp1) != "row-150" {
+					t.Fatalf("%s/%s row1 (new request_id + dated list): want row-150, got ok=%v row=%q err=%v", storeLabel, stateLabel, ok1, firstRowString(resp1), err1)
+				}
+				// Row 2: same request_id + new ID inside list -> MUST refuse.
+				req2, dc2 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
+					{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, recReqID, recItemA, newItemB, liveDay)},
+					{Type: 0xfd, Value: liveDay},
+				})
+				dc2.Database = "shop"
+				if _, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err2 != nil || ok2 {
+					t.Fatalf("%s/%s row2 (new ID in list): want refused, got ok=%v err=%v", storeLabel, stateLabel, ok2, err2)
+				}
+				// Row 3: both new -> MUST refuse.
+				req3, dc3 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
+					{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, newReqID, recItemA, newItemB, liveDay)},
+					{Type: 0xfd, Value: liveDay},
+				})
+				dc3.Database = "shop"
+				if _, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3); err3 != nil || ok3 {
+					t.Fatalf("%s/%s row3 (both new): want refused, got ok=%v err=%v", storeLabel, stateLabel, ok3, err3)
+				}
+				// Open-test 200 concurrent callers with distinct new request_id beside recorded dated list: <=5s, all row-150.
+				if openState {
+					start200 := time.Now()
+					var wg sync.WaitGroup
+					gate := make(chan struct{})
+					errs := make([]string, 200)
+					for c := 0; c < 200; c++ {
+						c := c
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							r, d := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
+								{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, r11UUID(8980000+c), recItemA, recItemB, liveDay)},
+								{Type: 0xfd, Value: liveDay},
+							})
+							d.Database = "shop"
+							<-gate
+							resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), r, mm, d)
+							if err != nil || !ok || resp == nil || firstRowString(resp) != "row-150" {
+								errs[c] = fmt.Sprintf("c=%d ok=%v row=%q err=%v", c, ok, firstRowString(resp), err)
+							}
+						}()
+					}
+					close(gate)
+					wg.Wait()
+					wall := time.Since(start200)
+					if wall > 5*time.Second {
+						t.Fatalf("%s/%s 200c new request_id + dated list exceeded 5s: wall=%v", storeLabel, stateLabel, wall)
+					}
+					for _, e := range errs {
+						if e != "" {
+							t.Fatalf("%s/%s 200c new request_id + dated list failed: %s", storeLabel, stateLabel, e)
+						}
+					}
+					t.Logf("%s/%s 200c new request_id + dated list: 200/200 row-150 wall=%v", storeLabel, stateLabel, wall)
+				}
 			})
-			dc1.Database = "shop"
-			resp1, ok1, _, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
-			if err1 != nil {
-				t.Fatalf("%s row1 err: %v", storeLabel, err1)
-			}
-			// Row 2: same request_id + new ID inside list -> MUST refuse.
-			req2, dc2 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
-				{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, recReqID, recItemA, newItemB, liveDay)},
-				{Type: 0xfd, Value: liveDay},
-			})
-			dc2.Database = "shop"
-			if _, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err2 != nil || ok2 {
-				t.Fatalf("%s row2 (new ID in list): want refused, got ok=%v err=%v", storeLabel, ok2, err2)
-			}
-			// Row 3: both new -> MUST refuse.
-			req3, dc3 := mkMySQLExecLive(1, sqlReqID, []mysql.Parameter{
-				{Type: 0xfd, Value: fmt.Sprintf(`{"request_id":"%s","ids":["%s","%s"],"day":"%s"}`, newReqID, recItemA, newItemB, liveDay)},
-				{Type: 0xfd, Value: liveDay},
-			})
-			dc3.Database = "shop"
-			if _, ok3, _, err3 := replayer.MatchForTest(ctx, zap.NewNop(), req3, mm, dc3); err3 != nil || ok3 {
-				t.Fatalf("%s row3 (both new): want refused, got ok=%v err=%v", storeLabel, ok3, err3)
-			}
-			t.Logf("%s row1(new request_id + dated list): ok=%v row=%q", storeLabel, ok1, firstRowString(resp1))
-		})
+		}
 	}
 }

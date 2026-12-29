@@ -901,8 +901,13 @@ func mysqlClassifyOutsideSlotDiff(
 	v, _ := evaluateMySQLCompoundOrIdentPairWithMode(ctx, colName, rv, lv, cOpts, false, false, &tr, nil)
 	if v == dynamicval.VerdictAppMinted {
 		knd := tr.outsideGuardKind()
-		if !isWrite && knd != dynamicval.KindTimestamp && !integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
+		if !isWrite && knd != dynamicval.KindTimestamp &&
+			!(knd == dynamicval.KindNone && tr.sawCorrelationAppMinted) &&
+			!integrations.AllowSingleRecordedOutsideValue(mockDb, m) {
 			return integrations.OutsideWriteDiff{}, false
+		}
+		if knd == dynamicval.KindNone && tr.sawCorrelationAppMinted {
+			knd = dynamicval.KindTimestamp
 		}
 		return integrations.OutsideWriteDiff{Verdict: v, Kind: knd}, true
 	}

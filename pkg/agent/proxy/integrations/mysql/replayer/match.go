@@ -2574,9 +2574,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					(req.Header.Type != sCOM_STMT_EXEC || tryExecParam) &&
 					(!hasOwned || len(owned) > 3) {
 					if exactOwn, okExact := ownExactIndex.unspentForLive(mockDb, req, decodeCtx); okExact &&
-						(len(exactOwn) > 0 || (req.Header.Type == sCOM_STMT_EXEC && tryExecParam && len(owned) >= mysqlOwnTestIndexMinMocks && !mysqlReqHasClockDateOrTime(req, liveExec.identity))) {
+						(len(exactOwn) > 0 || len(owned) == 0) {
 						usedOwnedOnly = true
-						pass1UsedExactOwnOnly = true
+						pass1UsedExactOwnOnly = len(exactOwn) > 0
 						sg, hasSG := mockDb.(integrations.StagingGenerations)
 						// When the live call matches the very next unanswered
 						// own recording in recorded order and the store exposes
@@ -4012,8 +4012,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	if exactServing && sameStatementOnly && !opts.fullScan && !opts.wholeWalk && opts.probed == nil && !opts.exactOnly &&
 		(noiseEngine == nil || !noiseEngine.DetectionEnabled()) &&
 		(req.Header.Type == sCOM_QUERY || req.Header.Type == sCOM_STMT_EXEC) {
+		preWarmSQL := liveStatement
+		if req.Header.Type == sCOM_STMT_EXEC {
+			preWarmSQL = liveStmtQuery
+		}
 		if !outside && !hasMySQLOwnTestIndex(mockDb) &&
 			ownExactIndex.totalOwn(mockDb) >= mysqlOwnTestIndexMinMocks &&
+			mysqlReqHasClockDateOrTime(req, preWarmSQL) &&
 			!ownExactIndex.hasUnspentExact(mockDb, req, decodeCtx) {
 			warmMySQLOwnTestIndex(mockDb)
 		}
@@ -5585,7 +5590,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// so an owned Priority 1/2 fallback (paramsOnlyMockWindow or
 			// fallbacks.windowPick) or an exact session match (defExecMock)
 			// already settles the command without re-walking perTestTier.
-			(keyedExecParam && (paramsOnlyMockWindow != nil || fallbacks.windowPick() != nil || (defExecMock != nil && (!pass1UsedExactOwnOnly || !mysqlReqHasClockDateOrTime(req, liveStmtQuery))))) ||
+			(keyedExecParam && (paramsOnlyMockWindow != nil || fallbacks.windowPick() != nil || (defExecMock != nil && !pass1UsedExactOwnOnly))) ||
 			// With no window, the keyed pass has compared every candidate of
 			// the live query and every mock the open test owns (exact
 			// serving: the per-test tier is the open test's unanswered mocks,

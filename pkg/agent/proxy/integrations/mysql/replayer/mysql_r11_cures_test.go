@@ -6171,12 +6171,12 @@ func TestMySQL_R26_MovedDatePollK1_StaysInPresentPause(t *testing.T) {
 	}
 }
 
-// TestMySQL_R26_RV7_B1_OwnDatedBeatsUnownedSession verifies rv7 B1: when an
-// open test owns dated or non-date dynamic recordings (with >=4 or >=32 mocks
-// so ownExactIndex is active) and an unowned session recording shares the same
+// TestMySQL_R26_OwnDatedBeatsUnownedSession verifies that when an open test
+// owns dated or non-date dynamic recordings (with >=4 or >=32 mocks so
+// ownExactIndex is active) and an unowned session recording shares the same
 // statement, the open test's own recording is still evaluated and wins over
 // the unowned session recording (never skipped by pass1UsedExactOwnOnly).
-func TestMySQL_R26_RV7_B1_OwnDatedBeatsUnownedSession(t *testing.T) {
+func TestMySQL_R26_OwnDatedBeatsUnownedSession(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	liveNow := t0.Add(24 * time.Hour)
@@ -6310,11 +6310,11 @@ func TestMySQL_R26_RV7_B1_OwnDatedBeatsUnownedSession(t *testing.T) {
 	})
 }
 
-// TestMySQL_R26_RV7_B2_TwoWorkerViewsExactReadK1Isolated verifies rv7 B2:
-// two sibling WorkerViewForTest views sharing one MockManager must isolate
-// exact-read K+1 state (exactReadLastPresent and exactReadInFlight) so view2
-// gets its own present-pause mock and never serves view1's mock.
-func TestMySQL_R26_RV7_B2_TwoWorkerViewsExactReadK1Isolated(t *testing.T) {
+// TestMySQL_R26_TwoWorkerViewsExactReadK1Isolated verifies that two sibling
+// WorkerViewForTest views sharing one MockManager isolate exact-read K+1 state
+// (exactReadLastPresent and exactReadInFlight) so view2 gets its own
+// present-pause mock and never serves view1's mock.
+func TestMySQL_R26_TwoWorkerViewsExactReadK1Isolated(t *testing.T) {
 	ctx := context.Background()
 	const prepSQL = "SELECT val FROM polls WHERE k = ?"
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)

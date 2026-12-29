@@ -2840,6 +2840,7 @@ type mysqlUnclearTracker struct {
 	sawNonMeasured           bool
 	sawShortUnrecognizedCode bool
 	sawClockAppMinted        bool
+	sawCorrelationAppMinted  bool
 	sawNonClockAppMinted     bool
 	nonClockAppMintedKind    dynamicval.Kind
 	diffLeaves               int
@@ -2851,6 +2852,17 @@ type mysqlUnclearTracker struct {
 	sameMonthDates           int
 	sameWeekDates            int
 	unclearLockField         string
+}
+
+func mysqlLeafFieldIsCorrelation(fieldName string) bool {
+	if fieldName == "" {
+		return false
+	}
+	leaf := fieldName
+	if idx := strings.LastIndexAny(leaf, ".]"); idx >= 0 && idx+1 < len(leaf) {
+		leaf = leaf[idx+1:]
+	}
+	return isMySQLUnsafeJSONUUIDKey(leaf)
 }
 
 func (t *mysqlUnclearTracker) noteAppMinted(kind dynamicval.Kind) {
@@ -3335,6 +3347,10 @@ func evaluateMySQLCompoundOrIdentPairWithModeImpl(ctx context.Context, fieldName
 		} else if kind == dynamicval.KindTimestamp {
 			tracker.noteAppMinted(dynamicval.KindTimestamp)
 			tracker.noteSameClockDate()
+		} else if mysqlLeafFieldIsCorrelation(fieldName) {
+			if tracker != nil {
+				tracker.sawCorrelationAppMinted = true
+			}
 		} else {
 			tracker.noteAppMinted(kind)
 		}

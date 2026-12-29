@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
@@ -29,13 +28,12 @@ import (
 type mysqlLearnedMarkOpenCacheSlot struct{}
 
 type mysqlLearnedMarkOpenShapeIdx struct {
-	mocks               []*models.Mock
-	fieldsByMock        map[*models.Mock]map[string][]string
-	maskedNCByMock      map[*models.Mock]*util.NoiseChecker
-	byFieldVal          map[string]map[string][]*models.Mock
-	rule5               *integrations.LearnedMarkRule5Lookup
-	rule5FieldMayRefuse map[string]bool
-	rule5Prewarmed      bool
+	mocks          []*models.Mock
+	fieldsByMock   map[*models.Mock]map[string][]string
+	maskedNCByMock map[*models.Mock]*util.NoiseChecker
+	byFieldVal     map[string]map[string][]*models.Mock
+	rule5          *integrations.LearnedMarkRule5Lookup
+	rule5Prewarmed bool
 }
 
 type mysqlLearnedMarkOpenCache struct {
@@ -209,11 +207,11 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 			}
 		}
 	}
-	// Pre-warm rule5 and cache per-field whole-shape summary refusal bits
-	// BEFORE publishing idx to concurrent callers so rule5's in-memory summary
-	// map is never lazily mutated across goroutines and non-refusing fields
-	// (all-distinct request IDs, single-value constants) skip per-call work.
-	rule5FieldMayRefuse := make(map[string]bool, len(byFieldVal))
+	// Pre-warm rule5 BEFORE publishing idx to concurrent callers so rule5's
+	// in-memory summary map is initialized once and never lazily mutated across
+	// goroutines. Callers still invoke rule5.RefusesField directly per value
+	// pair so value-dependent rules (Rule 6 structured IDs, Step 1 origin
+	// checks, and exemptions) always match the uncached lookup identically.
 	var sampleMock *models.Mock
 	for _, m := range allOpen {
 		if m != nil && len(fieldsByMock[m]) > 0 {
@@ -225,22 +223,16 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 	if sampleMock != nil {
 		rule5Prewarmed = true
 		for field := range byFieldVal {
-			// Sentinel non-exempt values ("__r5a__", "__r5b__") probe the
-			// shape-level summary shouldRefuse() bit without triggering any
-			// value-class exemption (not <=4-digit, not flag, not clock/fake).
-			if rule5.RefusesField(sampleMock, field, "__r5a__", "__r5b__") {
-				rule5FieldMayRefuse[field] = true
-			}
+			_ = rule5.RefusesField(sampleMock, field, "__r5a__", "__r5b__")
 		}
 	}
 	return &mysqlLearnedMarkOpenShapeIdx{
-		mocks:               allOpen,
-		fieldsByMock:        fieldsByMock,
-		maskedNCByMock:      maskedNCByMock,
-		byFieldVal:          byFieldVal,
-		rule5:               rule5,
-		rule5FieldMayRefuse: rule5FieldMayRefuse,
-		rule5Prewarmed:      rule5Prewarmed,
+		mocks:          allOpen,
+		fieldsByMock:   fieldsByMock,
+		maskedNCByMock: maskedNCByMock,
+		byFieldVal:     byFieldVal,
+		rule5:          rule5,
+		rule5Prewarmed: rule5Prewarmed,
 	}
 }
 
@@ -674,35 +666,26 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) {
 			return false
 		}
-		// Rule 6: strip structured IDs / Deployment pod suffixes via shared
-		// dynamicval.StripStructuredIDs and compare remaining identity text.
-		if applies, restEqual := mysqlLearnedMarkRestCompare(liveVals, recVals); applies {
-			return !restEqual
-		}
 
 		recSample := ""
 		if len(recVals) > 0 {
 			recSample = recVals[0]
 		}
-		// Rule 5: repeating multi-distinct customer field at a learned mark is
-		// refused (exemptions for masked/fake/<=4-digit/flag/clock/measured are
-		// handled centrally inside rule5.RefusesField without inspecting column
-		// names). When openIdx pre-warmed the shape summary and proved this
-		// field cannot refuse (all-distinct or single-value), skip per-call work.
-		checkRule5 := c.openIdx == nil || !c.openIdx.rule5Prewarmed || c.openIdx.rule5FieldMayRefuse[field]
-		if checkRule5 {
-			for _, lv := range liveVals {
-				if recSample != "" && lv == recSample {
-					continue
-				}
-				if c.rule5.RefusesField(m, field, recSample, lv) {
-					return true
-				}
+		// Rule 5 & Rule 6 (and shared open-test origin/value rules): decided
+		// centrally inside shared rule5.RefusesField. openIdx pre-warms rule5's
+		// maps before publication so direct calls here are O(1) and race-free
+		// with 100% parity against an uncached lookup.
+		for _, lv := range liveVals {
+			if recSample != "" && lv == recSample {
+				continue
 			}
-			if len(liveVals) == 0 && recSample != "" {
-				if c.rule5.RefusesField(m, field, recSample, "") {
-					return true
-				}
+			if c.rule5.RefusesField(m, field, recSample, lv) {
+				return true
+			}
+		}
+		if len(liveVals) == 0 && recSample != "" {
+			if c.rule5.RefusesField(m, field, recSample, "") {
+				return true
 			}
 		}
 
@@ -909,9 +892,6 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 	if mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
 		return false
 	}
-	if applies, restEqual := mysqlLearnedMarkRestCompare([]string{liveVal}, []string{recVal}); applies {
-		return !restEqual
-	}
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
@@ -958,38 +938,4 @@ func mysqlOutsideSlotMarkedAllowed(
 		return false
 	}
 	return !mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQuery, slotIdx, recVal, liveVal, userBodyNoise)
-}
-
-// mysqlLearnedMarkRestCompare implements Rule 6 for a learned-marked MySQL
-// field using the shared dynamicval.StripStructuredIDs helper: when at least
-// one value carries both a structured ID (or Kubernetes Deployment pod suffix)
-// and non-empty remaining text, applies is true and equal reports whether the
-// remaining rests match. Pure IDs (empty rest) or plain strings without a
-// structured ID return (false, false) so Rules 1 to 5 decide unchanged.
-func mysqlLearnedMarkRestCompare(liveVals, recVals []string) (applies bool, equal bool) {
-	if len(liveVals) == 0 || len(recVals) == 0 {
-		return false, false
-	}
-	hasCompound := false
-	normalize := func(vs []string) []string {
-		out := make([]string, len(vs))
-		for i, v := range vs {
-			rest, hadID := dynamicval.StripStructuredIDs(v)
-			if hadID {
-				if rest != "" {
-					hasCompound = true
-				}
-				out[i] = rest
-			} else {
-				out[i] = strings.TrimSpace(v)
-			}
-		}
-		return out
-	}
-	liveRests := normalize(liveVals)
-	recRests := normalize(recVals)
-	if !hasCompound {
-		return false, false
-	}
-	return true, mysqlStringSliceEqualBag(liveRests, recRests)
 }

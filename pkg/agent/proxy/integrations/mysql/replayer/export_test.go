@@ -520,3 +520,46 @@ func InTestRefusalCacheStatsForTest(db integrations.MockMemDb) (entries int, hit
 func ClaimMySQLOutsideChangedForTest(db integrations.MockMemDb, mockName string) bool {
 	return claimMySQLOutsideChangedMock(db, mockName)
 }
+
+// LearnedMarkOpenIdxParityForTest runs filterLearnedNoise on cand using BOTH
+// the cached pre-warmed openIdx path and a fresh uncached Rule 5 lookup,
+// returning whether openIdx was prewarmed and both filtered key sets.
+func LearnedMarkOpenIdxParityForTest(
+	db integrations.MockMemDb,
+	req mysql.Request,
+	liveStmtQuery string,
+	liveParams int,
+	dc *wire.DecodeContext,
+	cand *models.Mock,
+	allMocks []*models.Mock,
+	learned map[string][]string,
+) (prewarmed bool, cached map[string][]string, uncached map[string][]string) {
+	cachedCtx := newMySQLLearnedMarkContext(db, req, "", liveStmtQuery, liveParams, dc, nil)
+	if cachedCtx == nil {
+		return false, nil, nil
+	}
+	prewarmed = cachedCtx.openIdx != nil && cachedCtx.openIdx.rule5Prewarmed
+	uncachedRule5 := integrations.NewLearnedMarkRule5Lookup(
+		db, models.MySQL, allMocks, extractMySQLClearEntriesFromMock, cachedCtx.fakes, nil,
+	)
+	var uncachedOpenIdx *mysqlLearnedMarkOpenShapeIdx
+	if cachedCtx.openIdx != nil {
+		cp := *cachedCtx.openIdx
+		cp.rule5 = uncachedRule5
+		cp.rule5Prewarmed = false
+		uncachedOpenIdx = &cp
+	}
+	uncachedCtx := &mysqlLearnedMarkContext{
+		mockDb:        db,
+		req:           req,
+		decodeCtx:     dc,
+		reqType:       cachedCtx.reqType,
+		liveSQL:       cachedCtx.liveSQL,
+		userBodyNoise: nil,
+		liveByField:   cachedCtx.liveByField,
+		fakes:         cachedCtx.fakes,
+		rule5:         uncachedRule5,
+		openIdx:       uncachedOpenIdx,
+	}
+	return prewarmed, cachedCtx.filterLearnedNoise(cand, learned), uncachedCtx.filterLearnedNoise(cand, learned)
+}

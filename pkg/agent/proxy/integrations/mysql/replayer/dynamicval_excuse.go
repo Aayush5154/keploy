@@ -4618,6 +4618,16 @@ func mysqlRespIsBareOKReceipt(resp *mysql.Response) bool {
 	return ok && okp != nil && okp.LastInsertID == 0 && okp.Info == ""
 }
 
+// mysqlBareOKReceiptAffectedRows reports whether resp is a pure bare-OK write
+// receipt and returns its AffectedRows count.
+func mysqlBareOKReceiptAffectedRows(resp *mysql.Response) (uint64, bool) {
+	if !mysqlRespIsBareOKReceipt(resp) {
+		return 0, false
+	}
+	okp, _ := resp.Message.(*mysql.OKPacket)
+	return okp.AffectedRows, true
+}
+
 // mysqlHasRule2MarkedBareOKSibling reports whether resp is a pure bare-OK write
 // receipt and cands contains a same-shape learned-marked sibling (Rule 2: a
 // spent byte-equal bare receipt confirms instead of stealing the marked sibling

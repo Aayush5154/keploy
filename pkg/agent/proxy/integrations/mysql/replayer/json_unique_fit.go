@@ -2167,12 +2167,12 @@ func (g *strictGate) allowsExcusedExecDirectFastPath(
 		if fv == dynamicval.VerdictDifferent {
 			return true, false, dynamicval.VerdictDifferent, "", ""
 		}
-		if fr != "noise_mark" {
-			if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
-				return true, false, dynamicval.VerdictDifferent, "", ""
-			}
-		}
 		if fv == dynamicval.VerdictUnclear {
+			if fr != "noise_mark" {
+				if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
+					return true, false, dynamicval.VerdictDifferent, "", ""
+				}
+			}
 			if isMySQLStructuralUnclearReason(fr) {
 				tracker.noteNonMeasured()
 			}
@@ -2559,12 +2559,12 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 				return false, false
 			}
 		}
-		if fv != dynamicval.VerdictDifferent && fr != "noise_mark" {
-			if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
-				return false, false
-			}
-		}
 		if fv == dynamicval.VerdictUnclear {
+			if fr != "noise_mark" {
+				if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
+					return false, false
+				}
+			}
 			if isMySQLStructuralUnclearReason(fr) {
 				tracker.noteNonMeasured()
 			}

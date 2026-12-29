@@ -93,6 +93,7 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		t2Own := mkFinalReviewBinMock("own-t2", []byte("SELECT 2"), []byte("2"), baseTS.Add(22*time.Second), models.LifetimePerTest)
 		mm := proxy.NewMockManager(nil, nil, logger)
 		t.Cleanup(mm.Close)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return baseTS.Add(time.Hour + 10*time.Second), true })
 		seedGenericPauseSchedule(mm, baseTS, []time.Duration{1 * time.Second, 21 * time.Second}, 5*time.Second)
 		mm.SetMocksWithWindow([]*models.Mock{t1Own, t2Own}, pool, models.BaseTime, baseTS.Add(time.Hour))
 		names := make([]string, len(pool))
@@ -206,7 +207,7 @@ func TestGeneric_MSSQL_SingleRecordingDataBearingWriteGuard(t *testing.T) {
 		mm := setupManager(t, []*models.Mock{recOne, recBare}, 1, "test-2")
 
 		// Timestamp-only fitting call in open test-2 (curPause=1) succeeds once, then refuses.
-		liveNow := time.Now().UTC()
+		liveNow := baseTS.Add(time.Hour + 10*time.Second)
 		liveOne1 := mkTDSExecSQLOneJSONParam(sqlOne, fmt.Sprintf(`{"worker":"mailer-alpha","ts":"%s"}`, liveNow.Format(time.RFC3339Nano)))
 		if ok, _, err := generic.FuzzyMatchForTest(ctx, logger, [][]byte{liveOne1}, mm); err != nil || !ok {
 			t.Fatalf("open-test call 1 on single fitting data-bearing TDS write must succeed: ok=%v err=%v", ok, err)

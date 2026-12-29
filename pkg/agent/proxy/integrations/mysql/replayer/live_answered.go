@@ -2327,7 +2327,9 @@ func (ev *mysqlOutsideSecondLookEval) allowed(ctx context.Context, m *models.Moc
 	if ev.allowedCache == nil {
 		ev.allowedCache = make(map[*models.Mock]bool, 32)
 	}
-	ev.allowedCache[m] = res
+	if len(ev.allowedCache) < 512 {
+		ev.allowedCache[m] = res
+	}
 	return res
 }
 
@@ -2344,7 +2346,7 @@ func (ev *mysqlOutsideSecondLookEval) quickRejectPlainIntMismatch(m *models.Mock
 	if reqType != comQuery && reqType != comStmtExecute {
 		return false
 	}
-	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+	if mysqlMockHasRequestMaskOrNoise(m) {
 		return false
 	}
 	if !ev.isWrite && isMySQLAtAppStart(ev.mockDb) &&

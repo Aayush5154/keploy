@@ -388,7 +388,7 @@ func (b *mysqlWriteUUIDRepeatBuilder) Observe(m *models.Mock, slots []integratio
 		b.seenNames[m.Name] = struct{}{}
 	}
 	b.recCount++
-	if b.hasMarked || len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+	if b.hasMarked || mysqlMockHasRequestMaskOrNoise(m) {
 		b.hasMarked = true
 		return
 	}

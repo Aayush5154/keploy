@@ -3340,7 +3340,7 @@ func mysqlSetHasUnmarkedMovedDateMatch(ctx context.Context, mockDb integrations.
 		if err != nil || m == nil || m.Kind != models.MySQL {
 			return true
 		}
-		if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(m) {
 			return true
 		}
 		rk, ok := mysqlShapeBucketKeyForRec(m, false)

@@ -1359,7 +1359,7 @@ func decideMySQLOutsidePauseMock(
 			if recSQL == "" {
 				continue
 			}
-			candNoDataDedup := isWrite && !inOpenTest && !liveHasClock && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && mysqlMockIsPlainOKNoData(m)
+			candNoDataDedup := isWrite && !inOpenTest && !liveHasClock && !mysqlMockHasRequestMaskOrNoise(m) && mysqlMockIsPlainOKNoData(m)
 			candNoDataKey := rejectedPlainOKKey{sig: recSQL, recAtSec: m.Spec.ReqTimestampMock.Unix()}
 			if candNoDataDedup && rejectedPlainOKSig != nil {
 				if _, dupRej := rejectedPlainOKSig[candNoDataKey]; dupRej {
@@ -1656,7 +1656,7 @@ func decideMySQLOutsidePauseMock(
 			}
 			var candExecDedupKey rejectedPlainOKKey
 			hasCandExecDedup := false
-			if isWrite && !inOpenTest && !liveHasClock && len(m.Noise) == 0 && len(m.Spec.ReqBodyNoise) == 0 && len(recParams) <= 4 && mysqlMockIsPlainOKNoData(m) {
+			if isWrite && !inOpenTest && !liveHasClock && !mysqlMockHasRequestMaskOrNoise(m) && len(recParams) <= 4 && mysqlMockIsPlainOKNoData(m) {
 				var kb strings.Builder
 				kb.WriteString(recSQL)
 				allScalar := true

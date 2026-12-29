@@ -173,7 +173,7 @@ func (x *mysqlOwnExactIndex) ensureLocked(view uint64, owned []*models.Mock) {
 		if mk == nil || mk.Kind != models.MySQL {
 			continue
 		}
-		if len(mk.Noise) > 0 || len(mk.Spec.ReqBodyNoise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(mk) {
 			hasNoise = true
 		}
 		if rk, ok := ownExactKeyForMock(mk); ok {

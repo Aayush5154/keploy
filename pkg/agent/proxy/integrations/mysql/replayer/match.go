@@ -2480,9 +2480,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				// unused residents and resident used mocks, and phase 2 decodes
 				// only those deferred indexes so each off-heap mock is decoded
 				// at most once.
-				fallbackChunkSize := 2048
-				if exactGiantMySQL {
-					fallbackChunkSize = 256
+				fallbackChunkSize := 64
+				relStreamSlot, slotOK := integrations.AcquireShapeScanStreamSlot(ctx, mockDb, models.MySQL, 4)
+				if !slotOK {
+					if ctx != nil && ctx.Err() != nil {
+						walkErr = ctx.Err()
+						return
+					}
+				} else {
+					defer relStreamSlot()
 				}
 				if err := integrations.StreamWindowOffHeapCohortPartitioned(
 					mockDb,
@@ -3604,7 +3610,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			return gate.allowsOutsideIdentityJSONAppMinted(ctx, mockDb, m)
 		}
 	}
-	fallbacks := execFallbacks{gate: gate, sameStatementOnly: sameStatementOnly, testsOwn: testsOwn, ownerRank: ownerRank, strictAllowFallback: strictExecFallback, eager: opts.eagerGate}
+	fallbacksGiantCap := 0
+	if giantMySQL {
+		fallbacksGiantCap = 256
+	}
+	fallbacks := execFallbacks{gate: gate, sameStatementOnly: sameStatementOnly, testsOwn: testsOwn, ownerRank: ownerRank, strictAllowFallback: strictExecFallback, eager: opts.eagerGate, giantCap: fallbacksGiantCap}
 
 	var (
 		// Score-based candidate tracking. Every non-definitive matcher returns
@@ -4283,7 +4293,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if opts.outsideSecondLookRepeatLast {
 			var rev []*models.Mock
 			for mk := range candidates {
-				rev = append(rev, mk)
+				if giantMySQL && len(rev) >= 64 {
+					copy(rev, rev[1:])
+					rev[len(rev)-1] = mk
+				} else {
+					rev = append(rev, mk)
+				}
 			}
 			for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
 				rev[i], rev[j] = rev[j], rev[i]
@@ -5055,7 +5070,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					expectedQuery := ev.recorded
-					gate.recordedQuery(mock, expectedQuery)
+					if !giantMySQL || ev.ok || testsOwn(mock) || fallbacks.nonOwnCount < 256 {
+						gate.recordedQuery(mock, expectedQuery)
+					}
 					if expectedQuery == "" && windowActive && mockInCurrentWindow(mock) &&
 						sameParameterShape(expMsg, actMsg, liveStatementParams) && !slices.Contains(unknownStatements, mock) {
 						unknownStatements = append(unknownStatements, mock)
@@ -5109,13 +5126,13 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							continue
 						}
 						if outsideWriteStrict && ev.usedMask {
-							if !opts.exactOnly && !isAhead(mock) && (expectedQuery != "" || liveStmtQuery == "") {
+							if !opts.exactOnly && !isAhead(mock) && (expectedQuery != "" || liveStmtQuery == "") && (!giantMySQL || len(outsideWriteExecNoiseCands) < 64) {
 								outsideWriteExecNoiseCands = append(outsideWriteExecNoiseCands, mock)
 							}
 							continue
 						}
 						if (outside || opts.outsideSecondLook) && !outsideWriteStrict && ev.usedMask {
-							if !opts.exactOnly && !isAhead(mock) && (expectedQuery != "" || liveStmtQuery == "") {
+							if !opts.exactOnly && !isAhead(mock) && (expectedQuery != "" || liveStmtQuery == "") && (!giantMySQL || len(outsideExecMaskedCands) < 64) {
 								outsideExecMaskedCands = append(outsideExecMaskedCands, mock)
 							}
 							continue
@@ -5146,7 +5163,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									})
 								}
 							} else {
-								if len(maskedExecPoolCands) == 0 || maskedExecPoolCands[len(maskedExecPoolCands)-1].mock != mock {
+								if (!giantMySQL || len(maskedExecPoolCands) < 64) && (len(maskedExecPoolCands) == 0 || maskedExecPoolCands[len(maskedExecPoolCands)-1].mock != mock) {
 									maskedExecPoolCands = append(maskedExecPoolCands, maskedExecCand{
 										mock:          mock,
 										resp:          &mock.Spec.MySQLResponses[0],

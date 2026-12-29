@@ -90,7 +90,7 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 						}
 						extraBind := ep.NewParamsBindFlag == 1 && (executeAttributesFrom(ep, -1) != len(ep.Parameters) || len(ep.Parameters) > countSQLPlaceholders(id))
 						canParamKey := !legacyRecorded(ep) && !readsQueryAttributes(q) && !extraBind
-						if len(m.Noise) > 0 || !canParamKey {
+						if mysqlMockHasRequestMaskOrNoise(m) || !canParamKey {
 							keys = appendKey(keys, executeParamSkipKey(stmtFold))
 						}
 						if canParamKey {
@@ -151,7 +151,7 @@ func mysqlColdCacheRequestKeysOfMock(m *models.Mock) []string {
 	if len(m.Spec.ReqBodyNoise) > 0 {
 		keys = append(keys, mysqlReqBodyNoiseKey)
 	}
-	if len(m.Noise) > 0 {
+	if mysqlMockHasRequestMaskOrNoise(m) {
 		keys = append(keys, mysqlWholeMockNoiseKey)
 	}
 	return keys
@@ -785,7 +785,7 @@ func mysqlColdCacheIdentityMatches(
 	}
 	// Never cross-serve a recording carrying secret/regex or body noise masks
 	// across tests (prevents masked auth/tenant confusion).
-	if len(cand.Noise) > 0 || len(cand.Spec.ReqBodyNoise) > 0 {
+	if mysqlMockHasRequestMaskOrNoise(cand) {
 		return false
 	}
 	liveDB := ""

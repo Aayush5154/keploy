@@ -330,7 +330,7 @@ func mysqlPerTestMayMatchLive(m *models.Mock, cmdType, liveStatement, liveMasked
 			if id == liveStatement {
 				return true
 			}
-			if (len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0) && liveMasked != "" && maskSQLLiterals(id) == liveMasked {
+			if mysqlMockHasRequestMaskOrNoise(m) && liveMasked != "" && maskSQLLiterals(id) == liveMasked {
 				return true
 			}
 		case comStmtExecute:
@@ -338,7 +338,7 @@ func mysqlPerTestMayMatchLive(m *models.Mock, cmdType, liveStatement, liveMasked
 			if q == "" || strings.EqualFold(sqlStatementIdentity(q), liveExecIdentity) {
 				return true
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				return true
 			}
 		}
@@ -560,7 +560,7 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		if a.exactServing && !a.testsOwn(m) && mysqlResponseHasIncompleteExchange(m) {
 			return false
 		}
-		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(m) {
 			return false
 		}
 		if mysqlExactMatching(a.mockDb) {

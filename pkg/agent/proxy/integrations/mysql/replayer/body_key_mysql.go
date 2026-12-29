@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 	"go.uber.org/zap"
@@ -477,9 +476,7 @@ func mysqlBodyKeyConfig(
 			if at := models.PlaceOf(m); !at.IsZero() {
 				recUnix = at.UnixNano()
 			}
-			if m.HasSpilledResponse() ||
-				len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 ||
-				placesOf(m).redactsAny() || mocknoise.HasProvenMasks(m) {
+			if m.HasSpilledResponse() || mysqlMockHasRequestMaskOrNoise(m) {
 				return integrations.BodyKeyExtracted{Marked: true, RecUnix: recUnix}
 			}
 			rawVals, isNulls, colNames, hasCompound, ok := mysqlBodyKeyRawSlotsFromRec(m)

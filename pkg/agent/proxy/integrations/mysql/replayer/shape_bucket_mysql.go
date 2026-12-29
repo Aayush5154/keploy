@@ -666,7 +666,7 @@ func recordMySQLClosedTestMockUUIDs(mockDb integrations.MockMemDb, shapeKey stri
 	if mockDb == nil || shapeKey == "" || m == nil || len(m.Spec.MySQLRequests) == 0 {
 		return
 	}
-	if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+	if mysqlMockHasRequestMaskOrNoise(m) {
 		return
 	}
 	req := m.Spec.MySQLRequests[0]
@@ -1333,6 +1333,45 @@ func mysqlSlotsHaveClock(rawVals []string, isTimes []bool) (hasClock bool, nonCl
 	return hasClock, nonClockCount, hasUUID
 }
 
+// mysqlMockHasRequestMaskOrNoise reports whether m carries request-side noise
+// or masking (ReqBodyNoise, request-targeted Noise paths, redacted request
+// places, or mocknoise.HasMaskedRequestValues). Recordings carrying only a bare
+// keployPII stamp or response-only Noise/keployPIIFields return false so fast
+// paths stay enabled.
+func mysqlMockHasRequestMaskOrNoise(m *models.Mock) bool {
+	if m == nil {
+		return false
+	}
+	if len(m.Spec.ReqBodyNoise) > 0 {
+		return true
+	}
+	if len(m.Noise) > 0 {
+		for _, n := range m.Noise {
+			ln := strings.ToLower(strings.TrimSpace(n))
+			if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" ||
+				strings.HasPrefix(ln, "body.query.") || strings.HasPrefix(ln, "query.literals.") ||
+				strings.HasPrefix(ln, "body.params.") || strings.HasPrefix(ln, "params.") ||
+				strings.HasPrefix(ln, "body.parameters.") || strings.HasPrefix(ln, "parameters.") {
+				return true
+			}
+		}
+		if placesOf(m).redactsAny() {
+			return true
+		}
+	}
+	return mocknoise.HasMaskedRequestValues(m)
+}
+
+func mysqlPlaceRedactsSlot(p redactedPlaces, isQuery bool, slotIdx int) bool {
+	if p.statement || p.whole {
+		return true
+	}
+	if isQuery {
+		return p.literals != nil && p.literals[slotIdx]
+	}
+	return p.everyParam || (p.params != nil && p.params[slotIdx])
+}
+
 // extractMySQLShapeBucketRec extracts ShapeBucketExtracted for one recorded
 // MySQL mock (COM_QUERY or COM_STMT_EXECUTE) for integrations.ShapeBucketIndex.
 func extractMySQLShapeBucketRec(m *models.Mock, scope mysqlShapeBucketScope) integrations.ShapeBucketExtracted {
@@ -1343,7 +1382,7 @@ func extractMySQLShapeBucketRecOpts(m *models.Mock, scope mysqlShapeBucketScope,
 	if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 || m.HasSpilledResponse() {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
-	if placesOf(m).redactsAny() || mocknoise.HasProvenMasks(m) {
+	if !extractMarkedReadSlots && (placesOf(m).redactsAny() || mocknoise.HasMaskedRequestValues(m)) {
 		return integrations.ShapeBucketExtracted{Undecided: true}
 	}
 	req := m.Spec.MySQLRequests[0]
@@ -2067,7 +2106,7 @@ func mysqlRunShapeBucketQuery(
 		StreamResident: residentStream,
 		IsHidden:       isHidden,
 		Extract: func(m *models.Mock) integrations.ShapeBucketExtracted {
-			if m != nil && m.Name != "" && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) {
+			if m != nil && m.Name != "" && mysqlMockHasRequestMaskOrNoise(m) {
 				recordMySQLShapeMarkedName(mockDb, shapeKey, m.Name)
 			}
 			ex := extractMySQLShapeBucketRec(m, scope)
@@ -2189,6 +2228,28 @@ func mysqlRunShapeBucketQuery(
 	const mysqlBigShapeWindowCap = 64
 	bigShapeNoWalk := !atAppStart && idx.NumRecs > mysqlBigShapeNoWalkMin && hydrateOne != nil
 	if res.UseSlowPath {
+		if !atAppStart && bigShapeNoWalk && idx.Complete && !idx.Truncated && streamFn != nil && idx.NumRecs > 0 && idx.NumSlots == 0 && len(liveSlots) > 0 {
+			isQueryReq := req.Header != nil && req.Header.Type == comQuery
+			baseSlotCount := len(liveSlots)
+			for p := range liveSlots {
+				if strings.HasPrefix(liveSlots[p].Value, "jkeys:") {
+					baseSlotCount = p
+					break
+				}
+			}
+			var calReadSlots []int
+			if !isWrite {
+				for p := 0; p < baseSlotCount; p++ {
+					if mysqlGiantReadSlotIsCalendar(req, liveSQL, liveParams, p, liveSlots[p]) {
+						calReadSlots = append(calReadSlots, p)
+					}
+				}
+			}
+			return mysqlRunScalarWindowBatchedFallback(
+				ctx, mockDb, idx, shapeKey, tag, now, appZone, isWrite, isQueryReq, outside,
+				scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, false, qOpts, streamFn, isHidden, hasRedaction, hydrateOne,
+			)
+		}
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
@@ -2227,7 +2288,7 @@ func mysqlRunShapeBucketQuery(
 					}
 					continue
 				}
-				if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
+				if mysqlMockHasRequestMaskOrNoise(m) &&
 					mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
 					continue
 				}
@@ -2460,7 +2521,7 @@ func mysqlRunShapeBucketQuery(
 					}
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
-				isMarked := len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0
+				isMarked := mysqlMockHasRequestMaskOrNoise(m)
 				if !isMarked {
 					anyUnmarked = true
 				}
@@ -2745,7 +2806,7 @@ func mysqlRunShapeBucketQuery(
 				}
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
-			if (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0) &&
+			if mysqlMockHasRequestMaskOrNoise(m) &&
 				mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
 				return integrations.ShapeBucketClaimSkipCaller, nil
 			}
@@ -2763,7 +2824,7 @@ func mysqlRunShapeBucketQuery(
 				// here and collect up to 64 fitting marked reads for full
 				// comparison once per call (if >64 looks hit WindowEnded,
 				// route to ONE shared batched pass, never per-caller SlowPath).
-				if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
+				if mysqlMockHasRequestMaskOrNoise(m) {
 					isQueryReq := req.Header != nil && req.Header.Type == comQuery
 					if !pickLatestPresent && len(markedReadCands) < mysqlBigShapeWindowCap &&
 						mysqlMarkedReadFitsUnmarkedSlots(m, isQueryReq, scope, liveSlots, baseSlotCount, calReadSlots, baseOpts) {
@@ -3866,7 +3927,7 @@ func mysqlRunCompoundJSONBatchedFallback(
 		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 			return false
 		}
-		if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(m) {
 			if mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
 				return false
 			}
@@ -4563,7 +4624,7 @@ func mysqlExtractShapeBucketRecBatched(m *models.Mock, scope mysqlShapeBucketSco
 		return ex
 	}
 	mysqlWindowBatchRecCache.mu.Unlock()
-	return extractMySQLShapeBucketRecOpts(m, scope, m != nil && (len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0))
+	return extractMySQLShapeBucketRecOpts(m, scope, m != nil && mysqlMockHasRequestMaskOrNoise(m))
 }
 
 func mysqlScalarWindowExactLiveKey(
@@ -4687,7 +4748,7 @@ func mysqlRunScalarWindowBatchedFallback(
 			hasMarkedNonDate := false
 			var kept []*models.Mock
 			for _, mm := range out {
-				if (len(mm.Spec.ReqBodyNoise) > 0 || len(mm.Noise) > 0) && mysqlMockHasNonDateReqNoise(mm, isQueryReq, liveSlots) {
+				if mysqlMockHasRequestMaskOrNoise(mm) && mysqlMockHasNonDateReqNoise(mm, isQueryReq, liveSlots) {
 					hasMarkedNonDate = true
 				} else {
 					kept = append(kept, mm)
@@ -4803,7 +4864,7 @@ func mysqlRunScalarWindowBatchedFallback(
 				return visit(m)
 			}
 			rk := mysqlWindowBatchRecKey{m: m, scope: scopeKey}
-			ex := extractMySQLShapeBucketRecOpts(m, scope, len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0)
+			ex := extractMySQLShapeBucketRecOpts(m, scope, true)
 			mysqlWindowBatchRecCache.mu.Lock()
 			mysqlWindowBatchRecCache.m[rk] = ex
 			mysqlWindowBatchRecCache.mu.Unlock()
@@ -4816,8 +4877,17 @@ func mysqlRunScalarWindowBatchedFallback(
 		})
 	}
 	matchedCount := 0
+	exactMatched := 0
+	curPauseMatched := 0
+	otherPauseMatched := 0
+	spentWriteWitness := 0
 	capHit := false
-	const capCandidates = 64
+	const (
+		capCandidates      = 64
+		capExactCandidates = 16
+		capCurPause        = 48
+		capOtherPause      = 16
+	)
 	matchFn := func(m *models.Mock) bool {
 		if m == nil {
 			return false
@@ -4828,7 +4898,7 @@ func mysqlRunScalarWindowBatchedFallback(
 		if isWrite && outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
 			return false
 		}
-		isMarked := len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0
+		isMarked := mysqlMockHasRequestMaskOrNoise(m)
 		if isMarked && mysqlMockBelongsToOtherTest(m, outside, sched, hasOpenWin, openWin) {
 			return false
 		}
@@ -4844,11 +4914,25 @@ func mysqlRunScalarWindowBatchedFallback(
 			matchedCount++
 			return true
 		}
+		var redPlaces redactedPlaces
+		redPlacesReady := false
+		allExact := true
 		for p := 0; p < baseSlotCount; p++ {
 			ls := liveSlots[p]
 			rs := recEx.Slots[p]
-			if isMarked && mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, rs.Value) {
-				continue
+			if isMarked {
+				if mysqlMockSlotMarkedNoiseWithVal(m, isQueryReq, p, rs.Value, rs.Value) {
+					allExact = false
+					continue
+				}
+				if !redPlacesReady {
+					redPlaces = placesOf(m)
+					redPlacesReady = true
+				}
+				if mysqlPlaceRedactsSlot(redPlaces, isQueryReq, p) {
+					allExact = false
+					continue
+				}
 			}
 			if ls.IsNullOrAbsent != rs.IsNullOrAbsent {
 				return false
@@ -4859,6 +4943,10 @@ func mysqlRunScalarWindowBatchedFallback(
 			rv := strings.TrimSpace(rs.Value)
 			lv := strings.TrimSpace(ls.Value)
 			if strings.EqualFold(rv, lv) {
+				continue
+			}
+			allExact = false
+			if isMarked && mocknoise.MatchMaskedValue(m, ls.FieldName, rv, lv).Matched {
 				continue
 			}
 			if mysqlSlotValueIsListOrCompound(rv) || mysqlSlotValueIsListOrCompound(lv) {
@@ -4912,10 +5000,42 @@ func mysqlRunScalarWindowBatchedFallback(
 				return false
 			}
 		}
-		if matchedCount >= capCandidates {
-			capHit = true
+		if isWrite && m.Name != "" &&
+			(isMySQLOutsideUsedByEitherLedger(mockDb, m.Name) ||
+				isMySQLMockServedInReplay(mockDb, m.Name) ||
+				mysqlStoreOutsideUsed(mockDb, m.Name)) {
+			if spentWriteWitness >= 1 {
+				return false
+			}
+			spentWriteWitness++
+			return true
+		}
+		if allExact {
+			if exactMatched >= capExactCandidates {
+				return false
+			}
+			exactMatched++
+			matchedCount++
+			return true
+		}
+		inCurPause := !hasCurPause
+		if hasCurPause && sched != nil {
+			if rp, okRP := integrations.RecordingPauseIndex(sched, m); okRP && rp == curPause {
+				inCurPause = true
+			}
+		}
+		if inCurPause {
+			if curPauseMatched >= capCurPause || matchedCount >= capCandidates {
+				return false
+			}
+			curPauseMatched++
+			matchedCount++
+			return true
+		}
+		if otherPauseMatched >= capOtherPause || matchedCount >= capCandidates {
 			return false
 		}
+		otherPauseMatched++
 		matchedCount++
 		return true
 	}
@@ -5906,7 +6026,7 @@ func mysqlGiantStructOnlyNoCandidate(
 				if m == nil || len(m.Spec.MySQLRequests) == 0 {
 					continue
 				}
-				if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+				if mysqlMockHasRequestMaskOrNoise(m) {
 					foundPossible = true
 					return false
 				}

@@ -408,11 +408,11 @@ func (s *mysqlOutsideSnapshot) prepareShapeCandidates(liveStmt string, userBodyN
 			sqlCouldDifferInDynamicTable(recStmt, liveStmt) ||
 			sqlCouldDifferInReorderedWriteCols(recStmt, liveStmt)
 		if !matched {
-			if first != nil && len(first.Noise) > 0 {
+			if first != nil && mysqlMockHasRequestMaskOrNoise(first) {
 				matched = true
 			} else {
 				for _, m := range list {
-					if m != nil && len(m.Noise) > 0 {
+					if m != nil && mysqlMockHasRequestMaskOrNoise(m) {
 						matched = true
 						break
 					}
@@ -681,8 +681,17 @@ func mockHasWholeQueryNoise(m *models.Mock) bool {
 	if m == nil {
 		return false
 	}
+	for _, n := range m.Noise {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "body" || ln == "query" || ln == "body.query" || ln == "request.body" || ln == "body.query.template" {
+			return true
+		}
+	}
 	if len(m.Noise) > 0 {
-		return true
+		p := placesOf(m)
+		if p.whole || p.statement {
+			return true
+		}
 	}
 	for k := range m.Spec.ReqBodyNoise {
 		if k == "body.query" || k == "body.query.template" || k == "query" {
@@ -835,7 +844,7 @@ func (s *mysqlOutsideSnapshot) ensureQueryShapes() *mysqlOutsideQueryShapeIndex 
 				b.sampleMock = m
 				b.sampleSQL = recID
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				b.hasNoise = true
 			}
 			if len(qPacket.Parameters) > 0 {
@@ -1771,7 +1780,7 @@ func mysqlSetHasWholeMockNoise(mockDb integrations.MockMemDb) (hasNoise bool, ke
 		if m == nil {
 			return true
 		}
-		if len(m.Noise) > 0 {
+		if mysqlMockHasRequestMaskOrNoise(m) {
 			found = true
 			return false
 		}
@@ -1879,7 +1888,7 @@ func mysqlGiantCohortHasMultiPlainIntSlot0(
 				}
 				continue
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				return false
 			}
 			qp, ok := m.Spec.MySQLRequests[0].Message.(*mysql.QueryPacket)
@@ -2238,7 +2247,7 @@ func mysqlGiantExecCohortHasMultiPlainIntSlot0(
 				}
 				continue
 			}
-			if len(m.Noise) > 0 || len(m.Spec.ReqBodyNoise) > 0 {
+			if mysqlMockHasRequestMaskOrNoise(m) {
 				return false
 			}
 			r := &m.Spec.MySQLRequests[0]

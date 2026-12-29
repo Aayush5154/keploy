@@ -279,6 +279,7 @@ type mysqlGiantExactArgs struct {
 	waitsForBound       func(*models.Mock) bool
 	skippedAtCmdPhase   func(*models.Mock) bool
 	outsideGapEffRank   func(*models.Mock) int
+	exactReadPauseRank  func(*models.Mock) int
 	compareQuery        func(*models.Mock, int, mysql.PacketBundle, func(mysql.PacketBundle) string) (bool, int, string)
 }
 
@@ -580,9 +581,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		if a.outside {
 			rank := a.outsideGapEffRank(m)
 			if a.pastFirstTest && a.gapsKnown {
-				// Only unused rank 0 (gap before open) or rank 1 (own gap) cannot
-				// be outranked by any used mock (ranks >= 2).
-				if rank > 1 {
+				// Only unused rank 0 (present pause) cannot be outranked by
+				// recordings in another pause.
+				if rank > 0 {
 					return false
 				}
 			} else if a.gapsKnown {
@@ -594,6 +595,9 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 			}
 		} else {
 			if a.testsOwn(m) || mysqlOutsideSnapshotUsed(a.mockDb, m.Name) {
+				return false
+			}
+			if a.exactServing && a.exactReadPauseRank != nil && a.exactReadPauseRank(m) != 0 {
 				return false
 			}
 		}

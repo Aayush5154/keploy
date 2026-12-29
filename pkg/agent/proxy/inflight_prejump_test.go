@@ -606,3 +606,134 @@ func TestWaitProxyInFlight_MarkIdleIgnoresUntakenSocketBytesAndDropsAtAnswer(t *
 		}
 	})
 }
+
+func TestWaitIdle_PreJumpWakeCumulativeAndPeerClose(t *testing.T) {
+	p := &Proxy{}
+	p.setSession(&agent.Session{Mode: models.MODE_TEST})
+
+	t.Run("cumulative_jumps_wake_before_app_timeout_and_hold_until_write", func(t *testing.T) {
+		c1, s1 := net.Pipe()
+		defer func() { _ = c1.Close(); _ = s1.Close() }()
+		_, tracked := p.acceptedConn(context.Background(), s1)
+		if tracked == nil {
+			t.Fatal("acceptedConn in MODE_TEST must return trackedConn")
+		}
+		defer tracked.forget()
+
+		// Simulate an incoming 20s SQS long-poll request read by parser.
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			buf := make([]byte, 16)
+			_, _ = tracked.Read(buf)
+		}()
+		if _, err := c1.Write([]byte("POLL")); err != nil {
+			t.Fatalf("write POLL: %v", err)
+		}
+		<-readDone
+
+		// Parser enters shared integrations.WaitIdle for 19.5s.
+		ctx := integrations.WithRequestHolder(context.Background(), tracked)
+		writeGate := make(chan struct{})
+		waitRes := make(chan bool, 1)
+		go func() {
+			early := integrations.WaitIdle(ctx, tracked, 19500*time.Millisecond)
+			waitRes <- early
+			if !early {
+				<-writeGate
+				_, _ = tracked.Write([]byte("EMPTY_POLL"))
+			}
+		}()
+		// Allow WaitIdle to register.
+		time.Sleep(25 * time.Millisecond)
+
+		// Jump 1 (+10s): remaining 19.5s > 10s, so WaitIdle survives and
+		// shifts its virtual deadline down by 10s (to ~9.5s remaining).
+		if woke := p.WakeIdleWaitsForJump(10 * time.Second); woke != 0 {
+			t.Fatalf("jump 1 (+10s): woke=%d, want 0", woke)
+		}
+		if n, timedOut := p.WaitProxyInFlight(context.Background(), 50*time.Millisecond); n != 0 || timedOut {
+			t.Fatalf("idle poll after non-waking jump 1: got (n=%d timedOut=%v), want (0, false)", n, timedOut)
+		}
+
+		// Jump 2 (+12s): cumulative 10s + 12s = 22s >= 19.5s -> MUST wake now!
+		if woke := p.WakeIdleWaitsForJump(12 * time.Second); woke != 1 {
+			t.Fatalf("jump 2 (+12s): woke=%d, want 1", woke)
+		}
+		select {
+		case early := <-waitRes:
+			if early {
+				t.Fatal("pre-jump wake returned endedEarly=true, want false so parser writes empty poll")
+			}
+		case <-time.After(300 * time.Millisecond):
+			t.Fatal("WaitIdle did not wake promptly on cumulative jump 2")
+		}
+
+		// While the woken parser has not written its response yet, wakingForJump
+		// MUST keep WaitProxyInFlight waiting so the jump never races the answer.
+		if n := p.clockInFlightPending(); n != 1 {
+			t.Fatalf("wakingForJump before Write: clockInFlightPending=%d, want 1", n)
+		}
+
+		// Release the parser write and read the response on the client side.
+		respCh := make(chan string, 1)
+		go func() {
+			buf := make([]byte, 32)
+			n, _ := c1.Read(buf)
+			respCh <- string(buf[:n])
+		}()
+		close(writeGate)
+
+		start := time.Now()
+		if n, timedOut := p.WaitProxyInFlight(context.Background(), 500*time.Millisecond); n != 0 || timedOut {
+			t.Fatalf("after woken parser wrote empty poll: got (n=%d timedOut=%v dur=%v), want (0, false)", n, timedOut, time.Since(start))
+		}
+		if got := <-respCh; got != "EMPTY_POLL" {
+			t.Fatalf("client got %q, want EMPTY_POLL", got)
+		}
+	})
+
+	t.Run("tcp_peer_close_exits_early", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		defer func() { _ = ln.Close() }()
+		srvCh := make(chan net.Conn, 1)
+		go func() {
+			if c, aerr := ln.Accept(); aerr == nil {
+				srvCh <- c
+			}
+		}()
+		cli, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		srv := <-srvCh
+		defer func() { _ = srv.Close() }()
+
+		_, tracked := p.acceptedConn(context.Background(), srv)
+		defer tracked.forget()
+		ctx := integrations.WithRequestHolder(context.Background(), tracked)
+
+		resCh := make(chan bool, 1)
+		go func() {
+			resCh <- integrations.WaitIdle(ctx, tracked, 15*time.Second)
+		}()
+		time.Sleep(25 * time.Millisecond)
+
+		start := time.Now()
+		_ = cli.Close()
+		select {
+		case early := <-resCh:
+			if !early {
+				t.Fatal("TCP peer close returned endedEarly=false, want true")
+			}
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Fatalf("TCP peer close took %v, want <500ms", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("WaitIdle did not exit promptly after TCP peer close")
+		}
+	})
+}

@@ -69,7 +69,10 @@ func (p *servingProxy) ServeExactPool(key string, names []string) error {
 	p.mm.ServeExactPool(key, names)
 	return nil
 }
-func (p *servingProxy) SetExactMatching(on bool) bool { return p.mm.SetExactMatching(on) }
+func (p *servingProxy) SetExactMatching(on bool) bool        { return p.mm.SetExactMatching(on) }
+func (p *servingProxy) SetMockMode(on bool)                  { p.mm.SetMockMode(on) }
+func (p *servingProxy) SetStrictMockWindowOptedOut(opt bool) { p.mm.SetStrictMockWindowOptedOut(opt) }
+func (p *servingProxy) StrictMockWindowOptedOut() bool       { return p.mm.StrictMockWindowOptedOut() }
 func (p *servingProxy) NoteStatedKinds(kinds map[models.Kind]bool) error {
 	p.mm.NoteStatedKinds(kinds)
 	return nil

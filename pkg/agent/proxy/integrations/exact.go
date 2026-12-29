@@ -44,6 +44,20 @@ func MockReplaySession(db MockMemDb) bool {
 	return ok && r.MockReplaySession()
 }
 
+// MockModeReader is an optional MockMemDb capability reporting whether the
+// active agent session is running in `keploy mock replay` mode (Agent.MockMode
+// == true), independent of KEPLOY_PROVEN.
+type MockModeReader interface {
+	IsMockMode() bool
+}
+
+// IsMockMode reports whether db belongs to a `keploy mock replay` agent
+// session (config.Agent.MockMode == true).
+func IsMockMode(db MockMemDb) bool {
+	r, ok := db.(MockModeReader)
+	return ok && r.IsMockMode()
+}
+
 // ExactMatchingReader is an optional MockMemDb capability: a store that can
 // enforce exact request matching (refusing fuzzy or similarity fallbacks)
 // even when no per-test exact view is armed (for example during keploy mock

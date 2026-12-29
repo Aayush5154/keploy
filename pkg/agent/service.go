@@ -1483,6 +1483,12 @@ type StrictMockWindowOptOutSetter interface {
 	SetStrictMockWindowOptedOut(optedOut bool)
 }
 
+// MockModeSetter records whether the active agent session is running in
+// keploy mock replay mode (config.Agent.MockMode == true) vs keploy test.
+type MockModeSetter interface {
+	SetMockMode(on bool)
+}
+
 // ExactSkippedReadsReader is an optional ExactServer capability:
 // ExactTestSkippedReads is the latest test opened, open or ended, as
 // ExactTestOutcome names it, and the reads of the tests the replay's gate

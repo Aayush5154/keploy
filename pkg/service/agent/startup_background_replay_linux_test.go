@@ -983,3 +983,92 @@ func TestUnsetBootDeleteFilteredFallsThroughToStartupAndSpendsOnce(t *testing.T)
 	require.True(t, integrations.S12Background(p.mm))
 	require.Empty(t, p.mm.Background(models.Mongo), "boot-consumed @startup mock must stay spent inside Test 1")
 }
+
+// TestBeginScope_StrictMockWindowOptOutAndNextNonExactSetDisarms verifies
+// INBOX 22:43 #3:
+//  1. Opting out via config.Test.StrictMockWindow=false (ExplicitOff) OR
+//     KEPLOY_STRICT_MOCK_WINDOW=0 keeps ExactMatchingArmed off across BeginScope.
+//  2. Under default strict mode, BeginScope arms ExactMatchingArmed for the
+//     open scope and EndScope disarms it again when BeginScope was what armed
+//     it; staging a subsequent non-exact set via UpdateMockParams also disarms.
+func TestBeginScope_StrictMockWindowOptOutAndNextNonExactSetDisarms(t *testing.T) {
+	base := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+
+	setup := func(t *testing.T, explicitOff bool, envOff string) (*Agent, *servingProxy) {
+		t.Helper()
+		a, _ := wireAgent(t, models.MODE_TEST)
+		t.Setenv(provenswitch.Env, "")
+		t.Setenv("KEPLOY_STRICT_MOCK_WINDOW", envOff)
+		if explicitOff {
+			a.config.Test.StrictMockWindow = false
+			a.config.Test.StrictMockWindowExplicitOff = true
+		}
+		p := newServingProxy()
+		t.Cleanup(p.mm.Close)
+		a.Proxy = p
+		ownItem := httpStartupMock("mock-own-item", "/items/1001", "own-item", base.Add(2*time.Second))
+		require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{ownItem}))
+		require.NoError(t, a.SetScopeTable(ctx, map[string][]string{".::TestOptOut": {"mock-own-item"}}))
+		require.NoError(t, a.SetRecordedWindows(ctx, []models.TestWindow{
+			{TestCase: ".::TestOptOut", Start: base.Add(time.Second), End: base.Add(3 * time.Second)},
+		}))
+		return a, p
+	}
+
+	t.Run("config_strictMockWindow_false_stays_off", func(t *testing.T) {
+		a, p := setup(t, true, "")
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "strictMockWindow: false must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("env_KEPLOY_STRICT_MOCK_WINDOW_0_stays_off", func(t *testing.T) {
+		a, p := setup(t, false, "0")
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "KEPLOY_STRICT_MOCK_WINDOW=0 must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("proxy_per_call_strictMockWindow_false_stays_off", func(t *testing.T) {
+		a, p := setup(t, false, "")
+		// Simulate per-call StrictMockWindow: false propagated onto the proxy
+		// (real *proxy.Proxy implements StrictMockWindowOptOutChecker too).
+		var _ integrations.StrictMockWindowOptOutChecker = (*proxyPkg.Proxy)(nil)
+		p.SetStrictMockWindowOptedOut(true)
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "proxy-level StrictMockWindowOptedOut must keep ExactMatchingArmed off")
+		require.False(t, a.exactMatching.Load())
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+	})
+
+	t.Run("default_begin_arms_end_and_next_non_exact_set_disarm", func(t *testing.T) {
+		a, p := setup(t, false, "")
+		require.False(t, p.mm.ExactMatchingArmed())
+		require.NoError(t, a.BeginScope(ctx, ".::TestOptOut", 0))
+		require.True(t, p.mm.ExactMatchingArmed(), "default BeginScope must arm ExactMatchingArmed")
+		stDrift, _ := p.call(t, "/items/9999")
+		require.NotEqual(t, 200, stDrift, "armed scope must refuse drifted own call")
+
+		require.NoError(t, a.EndScope(ctx, ".::TestOptOut", 0))
+		require.False(t, p.mm.ExactMatchingArmed(), "EndScope must restore ExactMatchingArmed when BeginScope armed it")
+		require.False(t, a.exactMatching.Load())
+
+		// Explicit set-level arming followed by a non-exact replacement set disarms.
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    time.Now(),
+			ExactMatching: true,
+		}))
+		require.True(t, p.mm.ExactMatchingArmed())
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    time.Now(),
+			ExactMatching: false,
+		}))
+		require.False(t, p.mm.ExactMatchingArmed(), "staging a non-exact replacement set must disarm ExactMatchingArmed")
+		require.False(t, a.exactMatching.Load())
+	})
+}

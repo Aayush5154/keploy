@@ -238,7 +238,23 @@ func isGenericOutsideBrokerProtocolWrite(raw []byte) bool {
 	if _, ok := parseLDAPBERRequestOp(raw); ok {
 		return true
 	}
+	if isNATSPublishFrame(raw) {
+		return true
+	}
 	return false
+}
+
+// isNATSPublishFrame reports whether raw starts with a NATS PUB or HPUB
+// command line ("PUB <subject> [reply-to] <bytes>\r\n...").
+func isNATSPublishFrame(raw []byte) bool {
+	if len(raw) < 8 {
+		return false
+	}
+	if !bytes.HasPrefix(raw, []byte("PUB ")) && !bytes.HasPrefix(raw, []byte("HPUB ")) &&
+		!bytes.HasPrefix(raw, []byte("pub ")) && !bytes.HasPrefix(raw, []byte("hpub ")) {
+		return false
+	}
+	return bytes.Contains(raw, []byte("\r\n"))
 }
 
 func genericShapeIsReceiptOnly(echo *genericDynamicEchoState, echoEpoch uint64, shapeKey string, shapeCands []*models.Mock) bool {

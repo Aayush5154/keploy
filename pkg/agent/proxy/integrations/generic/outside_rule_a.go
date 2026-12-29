@@ -1204,6 +1204,9 @@ func isGenericOutsideHandshakeOrLogin(raw []byte) bool {
 	if len(raw) == 2 && raw[0] == 0xc0 && raw[1] == 0x00 {
 		return true
 	}
+	if isOracleTNSConnectOrAuthHandshake(raw) {
+		return true
+	}
 	if utf8.Valid(raw) {
 		fields := strings.Fields(strings.ToLower(string(raw)))
 		if len(fields) > 0 {
@@ -1214,6 +1217,31 @@ func isGenericOutsideHandshakeOrLogin(raw []byte) bool {
 		}
 	}
 	return false
+}
+
+// isNATSConnectHandshake reports whether raw is a NATS client CONNECT
+// handshake ("CONNECT {...}\r\n"), which carries a per-run nonce/client name.
+func isNATSConnectHandshake(raw []byte) bool {
+	return len(raw) >= 9 && (raw[0] == 'C' || raw[0] == 'c') &&
+		strings.HasPrefix(strings.ToUpper(string(raw[:8])), "CONNECT ") &&
+		bytes.Contains(raw[8:], []byte("{"))
+}
+
+// isOracleTNSConnectOrAuthHandshake reports whether raw is an Oracle TNS
+// Connect (type 0x01 with CONNECT_DATA) or TNS Auth data packet (type 0x06
+// carrying AUTH_SESSKEY / AUTH_TERMINAL).
+func isOracleTNSConnectOrAuthHandshake(raw []byte) bool {
+	if len(raw) < 10 || raw[2] != 0x00 || raw[3] != 0x00 {
+		return false
+	}
+	pktLen := int(binary.BigEndian.Uint16(raw[0:2]))
+	if pktLen < 10 || pktLen > len(raw) {
+		return false
+	}
+	if raw[4] == 0x01 && bytes.Contains(raw, []byte("CONNECT_DATA")) {
+		return true
+	}
+	return raw[4] == 0x06 && (bytes.Contains(raw, []byte("AUTH_SESSKEY")) || bytes.Contains(raw, []byte("AUTH_TERMINAL")))
 }
 
 // outsideRuleAViolatesKnownCustomerGuard implements Guard (b): refuse when a

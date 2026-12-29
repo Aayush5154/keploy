@@ -19,11 +19,13 @@ import (
 // TestExactMatchingAllowlist with file:line and instructions.
 var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/app_start.go":                                  true,
+	"pkg/agent/proxy/app_start_bg_notice.go":                        true,
 	"pkg/agent/proxy/background_hook.go":                            true,
 	"pkg/agent/proxy/diskmocks.go":                                  true,
 	"pkg/agent/proxy/exact.go":                                      true,
 	"pkg/agent/proxy/exact_background.go":                           true,
 	"pkg/agent/proxy/exact_round.go":                                true,
+	"pkg/agent/proxy/exact_view_read_cache.go":                      true,
 	"pkg/agent/proxy/integrations/dynamicval_options.go":            true,
 	"pkg/agent/proxy/integrations/exact.go":                         true,
 	"pkg/agent/proxy/integrations/generic/outside_notice.go":        true,
@@ -45,6 +47,7 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/agent/proxy/mockmanager.go":                                true,
 	"pkg/agent/proxy/recorded_destinations.go":                      true,
 	"pkg/agent/proxy/scoped_mockdb.go":                              true,
+	"pkg/agent/proxy/waybtest/waybtest.go":                          true,
 	"pkg/agent/routes/replay.go":                                    true,
 	"pkg/agent/routes/scope.go":                                     true,
 	"pkg/agent/routes/storemocks_batched.go":                        true,
@@ -52,7 +55,6 @@ var allowedExactMatchingFiles = map[string]bool{
 	"pkg/matcher/learn/follows.go":                                  true,
 	"pkg/matcher/learn/reader_instant.go":                           true,
 	"pkg/matcher/learn/tracker.go":                                  true,
-	"pkg/matcher/utils.go":                                          true,
 	"pkg/models/agent.go":                                           true,
 	"pkg/service/agent/background_recordings.go":                    true,
 	"pkg/service/agent/exact_proven.go":                             true,
@@ -99,7 +101,7 @@ var allowedMixedExactMatchingFuncs = map[string]map[string]bool{
 		"(Agent).StoreMocks":               true,
 		"(Agent).StoreMocksStream":         true,
 		"(Agent).UpdateMockParams":         true,
-		"(Agent).stageMocks":               true,
+		"(Agent).stageMocksWithMode":       true,
 		"(Agent).wireAppClock":             true,
 	},
 }

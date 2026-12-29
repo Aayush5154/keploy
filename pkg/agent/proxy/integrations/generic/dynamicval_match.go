@@ -6979,6 +6979,10 @@ func judgeMockRefusedByClosedList(ctx context.Context, mockDb integrations.MockM
 		return true
 	}
 	liveRaw := joinChunksBounded(reqBuff, total)
+	if (isNATSConnectHandshake(recRaw) && isNATSConnectHandshake(liveRaw)) ||
+		(isOracleTNSConnectOrAuthHandshake(recRaw) && isOracleTNSConnectOrAuthHandshake(liveRaw)) {
+		return false
+	}
 	return judgeGenericPairWithScopeAndDB(ctx, mockDb, mock, ownMocks, recRaw, liveRaw, opts, echo, echoEpoch, scopeKey, hasScope, nc).isRefused()
 }
 
@@ -9661,8 +9665,20 @@ func matchAMQP091Method(sess *dynamicMatchSession, rPay, lPay []byte) genericMat
 		if v := matchShortField("queue"); v.isRefused() {
 			return v
 		}
-		if v := matchShortField("consumer_tag"); v.isRefused() {
-			return v
+		// consumer_tag is a client-generated per-subscription identifier (like
+		// amq.ctag-... or pod-scoped tag); when both recorded and live carry a
+		// non-empty consumer_tag and the queue/flags/args match, accept the new
+		// client-generated tag without marking the frame unclear.
+		rTag, rTagNext, rTagOK := readAMQPShortStr(rPay, rPos)
+		lTag, lTagNext, lTagOK := readAMQPShortStr(lPay, lPos)
+		if !rTagOK || !lTagOK {
+			return sess.markUnclear("consumer_tag", "amqp_parse_unclear")
+		}
+		rPos, lPos = rTagNext, lTagNext
+		if rTag == lTag {
+			sess.equalLeafCount++
+		} else if len(rTag) == 0 || len(lTag) == 0 {
+			sess.markUnclear("consumer_tag", "amqp_consumer_tag_empty_mismatch")
 		}
 		if v := matchFlagsOctet("basic_consume_flags"); v.isRefused() {
 			return v

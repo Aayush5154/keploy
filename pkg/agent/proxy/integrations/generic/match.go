@@ -2759,6 +2759,18 @@ func fuzzyMatchWithMode(ctx context.Context, logger *zap.Logger, reqBuff [][]byt
 					if lastDoorHandshake || !genericExactMatching(mockDb) {
 						return true
 					}
+					// Unscoped whole-pool keploy mock replay with ExactMatchingArmed
+					// (MockMode == true, no exact view, before first test, no recorded
+					// test windows): never fall back to 0.4-Jaccard binary matching on
+					// unclear non-handshake payloads, while keeping keploy test startup
+					// on old recordings without windows untouched.
+					if integrations.IsMockMode(mockDb) && !integrations.ExactServing(mockDb) {
+						if b, ok := mockDb.(integrations.BeforeFirstTestChecker); ok && b.BeforeFirstTest() {
+							if sched := integrations.RecordedWindowScheduleOf(mockDb); sched == nil || sched.Len() == 0 {
+								return false
+							}
+						}
+					}
 					return genericAllowChangedValue(mockDb, cand, dynamicval.VerdictUnclear, dynamicval.KindNone, false, !isReadReq())
 				}
 				if !mockReplay && len(filteredMocks) > 0 {

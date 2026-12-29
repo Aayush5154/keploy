@@ -7410,7 +7410,34 @@ func (p *Proxy) SetStrictMockWindowOptedOut(optedOut bool) {
 	})
 }
 
-var _ agent.StrictMockWindowOptOutSetter = (*Proxy)(nil)
+// StrictMockWindowOptedOut implements integrations.StrictMockWindowOptOutChecker,
+// reporting whether the active test set opted out of strict mock-window
+// containment on the run's mock manager.
+func (p *Proxy) StrictMockWindowOptedOut() bool {
+	m := p.getMockManager()
+	if m == nil {
+		return false
+	}
+	return m.StrictMockWindowOptedOut()
+}
+
+var (
+	_ agent.StrictMockWindowOptOutSetter         = (*Proxy)(nil)
+	_ integrations.StrictMockWindowOptOutChecker = (*Proxy)(nil)
+)
+
+// SetMockMode implements agent.MockModeSetter.
+func (p *Proxy) SetMockMode(on bool) {
+	m := p.getMockManager()
+	if m == nil {
+		return
+	}
+	p.stage(m, "mock-mode", func(mm *MockManager) {
+		mm.SetMockMode(on)
+	})
+}
+
+var _ agent.MockModeSetter = (*Proxy)(nil)
 
 // ServeExactPoolAhead implements agent.ExactAheadServer (exact.go).
 func (p *Proxy) ServeExactPoolAhead(key string, names []string, ahead []*models.Mock) error {

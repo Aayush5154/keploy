@@ -120,10 +120,12 @@ type Agent struct {
 	// every miss, never a return to reads that do not settle.
 	countsCalls atomic.Bool
 	// exactMatchingMu serializes Proxy.SetExactMatching, Agent.exactMatching,
-	// and pool publication in stageMocks so concurrent staging calls cannot
-	// desync Agent vs Proxy, apply stale rollbacks, or run out-of-order disarms.
+	// scopeArmedExact, and pool publication in stageMocks/stageScopeForTest so
+	// concurrent staging calls cannot desync Agent vs Proxy, apply stale
+	// rollbacks, or run out-of-order disarms.
 	exactMatchingMu sync.Mutex
 	exactMatching   atomic.Bool
+	scopeArmedExact bool
 	// readLosses is the agent's count of its capture losses at the last read
 	// of a test's misses settled with the switch off (lostSinceLastRead).
 	readLosses atomic.Uint64
@@ -3138,6 +3140,9 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 			}
 		}
 	}
+	if mmSetter, ok := a.Proxy.(coreAgent.MockModeSetter); ok {
+		mmSetter.SetMockMode(a.config != nil && a.config.Agent.MockMode)
+	}
 	if em, ok := a.Proxy.(coreAgent.ExactMatchingSetter); ok {
 		// Hold exactMatchingMu across arm -> pool publish -> rollback/disarm so
 		// concurrent staging calls are strictly serialized with the proxy pool.
@@ -3147,11 +3152,14 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 		defer a.exactMatchingMu.Unlock()
 		if params.ExactMatching && provenswitch.ExactMatching() {
 			prev := em.SetExactMatching(true)
+			prevScopeArmed := a.scopeArmedExact
 			a.exactMatching.Store(true)
+			a.scopeArmedExact = false
 			defer func() {
 				if retErr != nil {
 					em.SetExactMatching(prev)
 					a.exactMatching.Store(prev)
+					a.scopeArmedExact = prevScopeArmed
 				}
 			}()
 		} else if params.StagesSet() || params.ExactStaging {
@@ -3159,6 +3167,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				if retErr == nil {
 					em.SetExactMatching(false)
 					a.exactMatching.Store(false)
+					a.scopeArmedExact = false
 				}
 			}()
 		}

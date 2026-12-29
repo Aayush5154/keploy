@@ -841,6 +841,11 @@ type exactState struct {
 	// Suites with the SDK get OutsideTestPool (released outside-test handling)
 	// when no scope is open; suites without the SDK stay exact.
 	scopedSuite atomic.Bool
+	// mockMode records whether the active agent session is running in keploy
+	// mock replay mode (config.Agent.MockMode == true), independent of
+	// KEPLOY_PROVEN, so parsers can distinguish unmapped mock replay from
+	// keploy test startup on old recordings without recorded test windows.
+	mockMode atomic.Bool
 	// unscopedSpent tracks single-use recordings (delete doors and message
 	// deliveries) consumed outside any open scope in unscoped/scoped mock
 	// replay (v == nil) so every read door omits them until the next staging
@@ -3658,6 +3663,22 @@ func (m *MockManager) IsScopedSuite() bool {
 }
 
 var _ integrations.ScopedSuiteReader = (*MockManager)(nil)
+
+// SetMockMode records whether the active agent session is running in keploy
+// mock replay mode (config.Agent.MockMode == true).
+func (m *MockManager) SetMockMode(on bool) {
+	if m == nil {
+		return
+	}
+	m.exact.mockMode.Store(on)
+}
+
+// IsMockMode implements integrations.MockModeReader.
+func (m *MockManager) IsMockMode() bool {
+	return m != nil && m.exact.mockMode.Load()
+}
+
+var _ integrations.MockModeReader = (*MockManager)(nil)
 
 // ExactMatchingSuppressed reports whether exact request matching has been
 // relaxed for the current test because it has already been served an answer

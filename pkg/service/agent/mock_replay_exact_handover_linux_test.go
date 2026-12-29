@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -590,4 +591,158 @@ func TestMockReplayExactMatching_ConcurrentArmDisarmSerialized(t *testing.T) {
 	require.NoError(t, <-err2Ch, "G2 must succeed after G1 rolls back")
 	require.True(t, base.mm.ExactMatchingArmed(), "serialized G2 must leave ExactMatchingArmed true")
 	require.True(t, a.exactMatching.Load(), "serialized G2 must leave Agent.exactMatching true")
+}
+
+// TestMockReplayAndOldRecordingGenericParityWith31323 proves INBOX 22:43 #2:
+//  1. keploy test (MockMode=false) on an old recording with no RecordedWindows
+//     before Test 1 still answers session startup calls with changed fields
+//     just as v3.13.23 (ExactMatching=false) does.
+//  2. keploy mock replay (MockMode=true, ExactMatching=true) still answers
+//     ordinary app binary calls with a new nonce or client id across NATS
+//     (CONNECT, SUB _INBOX, PUB), AMQP after start-ok (queue.declare,
+//     basic.consume with short or UUID consumer_tag), and Oracle (TNS Connect,
+//     TNS Auth) everywhere v3.13.23 answers, while refusing an unrelated
+//     1-byte business-word mutation ("book" -> "booK").
+func TestMockReplayAndOldRecordingGenericParityWith31323(t *testing.T) {
+	ctx := context.Background()
+	at := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+
+	mkAMQPQueueDeclare := func(qname string) string {
+		var pay []byte
+		pay = append(pay, 0x00, 0x32, 0x00, 0x0a, 0x00, 0x00, byte(len(qname)))
+		pay = append(pay, qname...)
+		pay = append(pay, 0x02, 0x00, 0x00, 0x00, 0x00)
+		frame := make([]byte, 7+len(pay)+1)
+		frame[0] = 1
+		binary.BigEndian.PutUint16(frame[1:3], 1)
+		binary.BigEndian.PutUint32(frame[3:7], uint32(len(pay)))
+		copy(frame[7:], pay)
+		frame[len(frame)-1] = 0xCE
+		return string(frame)
+	}
+	mkAMQPBasicConsume := func(ctag string) string {
+		var pay []byte
+		pay = append(pay, 0x00, 0x3c, 0x00, 0x14, 0x00, 0x00)
+		q := "orders.q"
+		pay = append(pay, byte(len(q)))
+		pay = append(pay, q...)
+		pay = append(pay, byte(len(ctag)))
+		pay = append(pay, ctag...)
+		pay = append(pay, 0x00, 0x00, 0x00, 0x00, 0x00)
+		frame := make([]byte, 7+len(pay)+1)
+		frame[0] = 1
+		binary.BigEndian.PutUint16(frame[1:3], 1)
+		binary.BigEndian.PutUint32(frame[3:7], uint32(len(pay)))
+		copy(frame[7:], pay)
+		frame[len(frame)-1] = 0xCE
+		return string(frame)
+	}
+	mkOracleTNSConnect := func(host, pid string) string {
+		desc := fmt.Sprintf("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db.internal)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=orcl)(CID=(PROGRAM=orders-app)(HOST=%s)(USER=app)(PID=%s))))", host, pid)
+		hdr := make([]byte, 58)
+		binary.BigEndian.PutUint16(hdr[0:2], uint16(len(hdr)+len(desc)))
+		hdr[4] = 0x01
+		binary.BigEndian.PutUint16(hdr[8:10], 314)
+		binary.BigEndian.PutUint16(hdr[24:26], uint16(len(desc)))
+		binary.BigEndian.PutUint16(hdr[26:28], uint16(len(hdr)))
+		return string(append(hdr, []byte(desc)...))
+	}
+	mkOracleTNSDataAuth := func(sessKey, terminal string) string {
+		body := fmt.Sprintf("\x03\x76\x01AUTH_TERMINAL=%s\x00AUTH_SESSKEY=%s\x00AUTH_PROGRAM_NM=orders-app", terminal, sessKey)
+		hdr := make([]byte, 10)
+		binary.BigEndian.PutUint16(hdr[0:2], uint16(len(hdr)+len(body)))
+		hdr[4] = 0x06
+		return string(append(hdr, []byte(body)...))
+	}
+
+	runCase := func(t *testing.T, mockMode, exact bool, rec, live string) bool {
+		t.Helper()
+		p := &diskServingProxy{servingProxy: newServingProxy()}
+		t.Cleanup(p.mm.Close)
+		cfg := &config.Config{}
+		cfg.Agent.Mode = models.MODE_TEST
+		cfg.Agent.MockMode = mockMode
+		cfg.Test.StrictMockWindow = true
+		a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg, Hooks: &countHooks{}}
+		m := genericMock("m1", rec, "OK", at, models.MetadataLifetimeSession)
+		require.NoError(t, a.StoreMocks(ctx, nil, []*models.Mock{m}))
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:     models.BaseTime,
+			BeforeTime:    at.Add(time.Hour),
+			ExactMatching: exact,
+		}))
+		got, ok := callGeneric(t, p, live)
+		if ok {
+			require.Equal(t, "OK", got)
+		}
+		return ok
+	}
+
+	// Row 1: keploy test (MockMode=false) on an old recording with no recorded
+	// test windows before Test 1 must match v3.13.23 (ExactMatching=false) on
+	// unclear startup payloads, whereas keploy mock replay (MockMode=true)
+	// refuses the same 1-byte mutation.
+	t.Run("old_keploy_test_recording_without_windows", func(t *testing.T) {
+		rec := genericWirePayload("BOOT", "book")
+		live := genericWirePayload("BOOT", "booK")
+		laxOK := runCase(t, false, false, rec, live)
+		strictOK := runCase(t, false, true, rec, live)
+		require.True(t, laxOK, "v3.13.23 baseline must answer old-recording startup call")
+		require.True(t, strictOK, "keploy test (MockMode=false) on old recording without windows must still answer")
+	})
+
+	// Row 2: keploy mock replay (MockMode=true, ExactMatching=true) ordinary
+	// NATS, AMQP after start-ok, and Oracle binary calls with new nonce or
+	// client id must answer everywhere v3.13.23 answers.
+	protoCases := []struct {
+		name string
+		rec  string
+		live string
+	}{
+		{"nats_connect_nonce_clientid",
+			"CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"go\",\"version\":\"1.31.0\",\"name\":\"orders-pod-a\",\"nonce\":\"a1b2c3d4e5f60718293a4b5c6d7e8f90\"}\r\n",
+			"CONNECT {\"verbose\":false,\"pedantic\":false,\"lang\":\"go\",\"version\":\"1.31.0\",\"name\":\"orders-pod-b\",\"nonce\":\"9f8e7d6c5b4a39281706f5e4d3c2b1a0\"}\r\n",
+		},
+		{"nats_pub_client_uuid_nonce",
+			"PUB orders.service.bootstrap.v1 150\r\n{\"service\":\"orders\",\"env\":\"prod\",\"region\":\"us-east-1\",\"client_id\":\"7c9e6679-7425-40de-944b-e07fc1f90ae7\",\"nonce\":\"4f9c2a7e1d8b6035a4e9f2c17b8d306a\"}\r\n",
+			"PUB orders.service.bootstrap.v1 150\r\n{\"service\":\"orders\",\"env\":\"prod\",\"region\":\"us-east-1\",\"client_id\":\"3f2504e0-4f89-41d3-9a0c-0305e82c3301\",\"nonce\":\"8c3e71b50a4f9d26e1c8b3a75d094f2e\"}\r\n",
+		},
+		{"amqp_queue_declare_random_name",
+			mkAMQPQueueDeclare("amq.gen-a1b2c3d4e5f60718"),
+			mkAMQPQueueDeclare("amq.gen-9f8e7d6c5b4a3928"),
+		},
+		{"amqp_basic_consume_new_ctag_short",
+			mkAMQPBasicConsume("ctag-pod-a"),
+			mkAMQPBasicConsume("ctag-pod-b"),
+		},
+		{"amqp_basic_consume_new_ctag_uuid",
+			mkAMQPBasicConsume("ctag-11111111-2222-4333-8444-555555555555"),
+			mkAMQPBasicConsume("ctag-99999999-8888-4777-8666-555555555555"),
+		},
+		{"oracle_tns_connect_new_host_pid",
+			mkOracleTNSConnect("dev-laptop-1", "10421"),
+			mkOracleTNSConnect("ci-runner-9", "88312"),
+		},
+		{"oracle_tns_auth_new_sesskey_terminal",
+			mkOracleTNSDataAuth("0123456789ABCDEF0123456789ABCDEF", "term-a"),
+			mkOracleTNSDataAuth("FEDCBA9876543210FEDCBA9876543210", "term-b"),
+		},
+	}
+	for _, tc := range protoCases {
+		t.Run("mock_replay_"+tc.name, func(t *testing.T) {
+			laxOK := runCase(t, true, false, tc.rec, tc.live)
+			strictOK := runCase(t, true, true, tc.rec, tc.live)
+			t.Logf("%s: 3.13.23_lax=%v strict_mock_replay=%v", tc.name, laxOK, strictOK)
+			require.True(t, strictOK, "mock replay must answer %s with new nonce/client-id (3.13.23_lax=%v)", tc.name, laxOK)
+		})
+	}
+
+	// Negative control: unrelated 1-byte business-word mutation in mock replay
+	// stays strictly refused while v3.13.23 lax serves it.
+	t.Run("mock_replay_1byte_business_word_refused", func(t *testing.T) {
+		rec := genericWirePayload("ITEM", "book")
+		live := genericWirePayload("ITEM", "booK")
+		require.True(t, runCase(t, true, false, rec, live), "v3.13.23 lax negative control serves 1-byte mutation")
+		require.False(t, runCase(t, true, true, rec, live), "strict mock replay must refuse 1-byte business-word mutation")
+	})
 }

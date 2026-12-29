@@ -338,12 +338,18 @@ func TestStoreMocksBatched_EarlyReplyDoesNotRaceNextBatchBuffer(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	defer srv.Close()
+	defer func() {
+		srv.Close()
+		wg.Wait()
+	}()
 
 	client := newClient(t, srv.URL+"/agent")
 	if err := client.StoreMocks(context.Background(), mocks, nil); err != nil {
 		t.Fatalf("StoreMocks: %v", err)
 	}
+	// Close the test server before waiting on hijacked goroutines and reading
+	// shared results so no HTTP handler goroutine can outlive the test.
+	srv.Close()
 	wg.Wait()
 
 	mu.Lock()

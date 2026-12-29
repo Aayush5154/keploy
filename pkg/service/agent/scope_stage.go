@@ -4,8 +4,11 @@ import (
 	"context"
 	"time"
 
+	"go.keploy.io/server/v3/config"
 	coreAgent "go.keploy.io/server/v3/pkg/agent"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.keploy.io/server/v3/utils"
 )
 
@@ -57,11 +60,22 @@ func (a *Agent) stageScope(ctx context.Context, names []string, open bool) error
 	return a.stageScopeForTest(ctx, "", names, open)
 }
 
+func (a *Agent) scopeExactOptedOut() bool {
+	if config.StrictMockWindowOptedOut(a.config) {
+		return true
+	}
+	if c, ok := a.Proxy.(integrations.StrictMockWindowOptOutChecker); ok && c.StrictMockWindowOptedOut() {
+		return true
+	}
+	return false
+}
+
 func (a *Agent) stageScopeForTest(ctx context.Context, testName string, names []string, open bool) error {
+	armExact := open && provenswitch.ExactMatching() && !a.scopeExactOptedOut()
 	params := models.MockFilterParams{
 		AfterTime:     models.BaseTime,
 		BeforeTime:    time.Now(),
-		ExactMatching: a.exactMatching.Load(),
+		ExactMatching: a.exactMatching.Load() || armExact,
 	}
 	if open {
 		// Exact: an empty mapping is the test's whole recording, not "none
@@ -77,6 +91,34 @@ func (a *Agent) stageScopeForTest(ctx context.Context, testName string, names []
 		return err
 	}
 	a.readKindFromDisk()
+	var stageErr error
+	if em, hasEM := a.Proxy.(coreAgent.ExactMatchingSetter); hasEM {
+		a.exactMatchingMu.Lock()
+		defer a.exactMatchingMu.Unlock()
+		if armExact {
+			prev := em.SetExactMatching(true)
+			prevScopeArmed := a.scopeArmedExact
+			a.exactMatching.Store(true)
+			if !prev {
+				a.scopeArmedExact = true
+			}
+			defer func() {
+				if stageErr != nil {
+					em.SetExactMatching(prev)
+					a.exactMatching.Store(prev)
+					a.scopeArmedExact = prevScopeArmed
+				}
+			}()
+		} else if !open && a.scopeArmedExact {
+			defer func() {
+				if stageErr == nil {
+					em.SetExactMatching(false)
+					a.exactMatching.Store(false)
+					a.scopeArmedExact = false
+				}
+			}()
+		}
+	}
 	ots, hasOTS := a.Proxy.(coreAgent.ScopeOpenTestSetter)
 	if hasOTS {
 		if open {
@@ -85,7 +127,6 @@ func (a *Agent) stageScopeForTest(ctx context.Context, testName string, names []
 			ots.SetScopeOpenTest("")
 		}
 	}
-	var stageErr error
 	if rs, ok := a.Proxy.(coreAgent.ScopeReplacedStager); ok {
 		var replaced map[string]struct{}
 		if open && len(names) > 0 {

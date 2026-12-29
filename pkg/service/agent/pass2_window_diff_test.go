@@ -411,6 +411,9 @@ func runPass2ReplayDiffArm(t *testing.T, v pass2DiffVariant) ([]string, proxyPkg
 	ctx := context.Background()
 	p := &legacyReplayProxy{retainingMgrProxy: newRetainingMgrProxy()}
 	t.Cleanup(p.mm.Close)
+	// Arm per-store exact matching on the Pass-2 MockManager to match default
+	// strict replay (runner.go sends ExactMatching: true under StrictMockWindow).
+	p.mm.SetExactMatching(true)
 	cfg := &config.Config{Agent: config.Agent{Mode: models.MODE_TEST}, Test: config.Test{StrictMockWindow: true}}
 	a := &Agent{logger: zap.NewNop(), Proxy: p, config: cfg}
 	t.Cleanup(func() { a.finalizeClientMocks(ctx, &ClientMockStorage{}) })
@@ -570,13 +573,13 @@ func hashDiffOutcomes(lines []string) string {
 // the window-off baseline for each variant under default ExactMatching so CI
 // detects regressions on the window-off path as well as windowed arms.
 var windowOffGoldenSHAs = map[string]string{
-	"plain":   "69ce0dbe4dcdc568",
-	"restart": "69ce0dbe4dcdc568",
-	"filt":    "0a9f428fec0b836b",
-	"worker":  "69ce0dbe4dcdc568",
-	"giant":   "aaa76256d2beda26",
-	"exact":   "040230bb9c79083a",
-	"combo":   "8f632877a6f3751f",
+	"plain":   "c3dd04fc9e5e9df6",
+	"restart": "c3dd04fc9e5e9df6",
+	"filt":    "4e520ab15d25da34",
+	"worker":  "c3dd04fc9e5e9df6",
+	"giant":   "98071a00f1f381b1",
+	"exact":   "93c9d4d7d8a80ec4",
+	"combo":   "cc57cdd1899adbe3",
 }
 
 // TestPass2Window_AgentEndToEndDifferential_TinyVsMidVsOff drives

@@ -2670,6 +2670,17 @@ func (s *scopedMockDb) MockReplaySession() bool {
 	return integrations.MockReplaySession(s.MockMemDb)
 }
 
+// IsMockMode implements integrations.MockModeReader.
+func (s *scopedMockDb) IsMockMode() bool {
+	if s == nil {
+		return false
+	}
+	if s.live || s.src != nil {
+		return true
+	}
+	return integrations.IsMockMode(s.MockMemDb)
+}
+
 // ColdCacheReadPool implements integrations.ColdCacheReadPoolReader on
 // scopedMockDb.
 func (s *scopedMockDb) ColdCacheReadPool(kind models.Kind, keys []string) (integrations.ColdCacheSet, bool) {

@@ -5155,9 +5155,9 @@ func findAnsweredOwnDynamicReadMode(ctx context.Context, db integrations.MockMem
 		if len(liveCands) == 0 {
 			return nil, genericDynamicMatchOutcome{}, false
 		}
-		out := findDynamicValMatchOutcomeInternal(ctx, liveCands, reqBuff, db, baseOpts, logger, true, allowUnclear)
+		out := findDynamicValMatchOutcomeInternalMode(ctx, liveCands, reqBuff, db, baseOpts, logger, true, allowUnclear, false, false, nil, nil, nil, true)
 		if out.index == -1 {
-			origOut := findDynamicValMatchOutcomeInternal(ctx, orig, reqBuff, db, baseOpts, logger, true, allowUnclear)
+			origOut := findDynamicValMatchOutcomeInternalMode(ctx, orig, reqBuff, db, baseOpts, logger, true, allowUnclear, false, false, nil, nil, nil, true)
 			if origOut.index != -1 && (allowUnclear || (!origOut.unclear && !origOut.softDateUnclear)) {
 				out = origOut
 			}
@@ -5224,39 +5224,10 @@ func findRepeatAnsweredOwnAppMinted(
 		opts := baseOpts
 		opts.RecordedAt = m.Spec.ReqTimestampMock
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
-		var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
-		if len(livePrep.raw) >= 8 && (livePrep.raw[0] == 0x01 || livePrep.raw[0] == 0x03) {
-			candMock := m
-			tdsReadAllow = func(recVal, liveVal string, isGUID bool) bool {
-				if recVal == "" || liveVal == "" {
-					return false
-				}
-				if !opts.IndexIncomplete && opts.IsKnownValue != nil {
-					if recNeedles := buildTDSUUIDNeedles(recVal, isGUID); recNeedles != nil {
-						for _, ks := range recNeedles.knownStrings {
-							if opts.IsKnownValue(ks) {
-								return false
-							}
-						}
-					}
-				}
-				liveNeedles := buildTDSUUIDNeedles(liveVal, isGUID)
-				if liveNeedles != nil {
-					if opts.IsKnownRecordedValue != nil {
-						for _, ks := range liveNeedles.knownStrings {
-							if opts.IsKnownRecordedValue(ks) {
-								return false
-							}
-						}
-					}
-					if tdsSetUUIDBelongsToOtherMock(db, st, echoEpoch, candMock.Name, liveNeedles) {
-						return false
-					}
-				}
-				return true
-			}
-		}
-		res := matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, tdsReadAllow, &totalWork, false)
+		// Never install tdsReadAllow on already-spent own SQL Server recordings
+		// so a brand-new unbound UUID never repeats a used own row (unused own
+		// recordings keep tdsReadAllow intact).
+		res := matchGenericDynamicPreparedWithLookupsMode(ctx, recPrep, livePrep, opts, nil, scopeKey, false, true, nil, nil, nil, &totalWork, false)
 		if res.aborted {
 			return -1, genericDynamicMatchOutcome{}, false
 		}
@@ -5994,6 +5965,10 @@ func findDynamicValMatchOutcomeInternalSkipping(ctx context.Context, tcsMocks []
 }
 
 func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear, allMasked, allowOutside bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool, bucketHint *genericLeafIndexHint) genericDynamicMatchOutcome {
+	return findDynamicValMatchOutcomeInternalMode(ctx, tcsMocks, reqBuffs, db, baseOpts, logger, useEcho, allowUnclear, allMasked, allowOutside, skipFn, servedFn, bucketHint, false)
+}
+
+func findDynamicValMatchOutcomeInternalMode(ctx context.Context, tcsMocks []*models.Mock, reqBuffs [][]byte, db integrations.MockMemDb, baseOpts dynamicval.Options, logger *zap.Logger, useEcho, allowUnclear, allMasked, allowOutside bool, skipFn func(*models.Mock) bool, servedFn func(*models.Mock) bool, bucketHint *genericLeafIndexHint, disableTDSUnboundRead bool) genericDynamicMatchOutcome {
 	none := genericDynamicMatchOutcome{index: -1}
 	if ctx != nil && ctx.Err() != nil {
 		return none
@@ -6423,7 +6398,7 @@ func findDynamicValMatchOutcomeInternalWithHintsServedBucket(ctx context.Context
 		opts.RecordedAt = mock.Spec.ReqTimestampMock
 		opts.ClockZonePin = baseOpts.ClockZonePin.Clone()
 		var tdsReadAllow func(recVal, liveVal string, isGUID bool) bool
-		if candLivePrep != nil && len(candLivePrep.raw) >= 8 && (candLivePrep.raw[0] == 0x01 || candLivePrep.raw[0] == 0x03) {
+		if !disableTDSUnboundRead && candLivePrep != nil && len(candLivePrep.raw) >= 8 && (candLivePrep.raw[0] == 0x01 || candLivePrep.raw[0] == 0x03) {
 			tdsReadAllow = newTDSReadUnboundIDChecker(db, mock, tcsMocks, echo, echoEpoch, scopeKey, matchHasScope, opts)
 		}
 		outsideRec := allowOutside || servedFn != nil

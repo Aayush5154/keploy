@@ -3190,6 +3190,41 @@ func collectOpenTestOutsideReadCandidates(mockDb integrations.MockMemDb, bgUnf [
 // distance), returning the real per-slot diffs observed. Non-TDS protocols,
 // text entity IDs (e.g. U7 -> U11), known recorded values, and distinct-answer
 // entity lookups across all pauses stay refused.
+func openTestHasAnsweredOwnTDSReadShape(mockDb integrations.MockMemDb, liveRaw []byte) bool {
+	if mockDb == nil || len(liveRaw) < 8 || (liveRaw[0] != 0x01 && liveRaw[0] != 0x03) {
+		return false
+	}
+	echo, _, scopeKey, hasScope := getGenericDynamicEcho(mockDb)
+	if echo == nil || !hasScope {
+		return false
+	}
+	answered := echo.answeredOwnMocksSnapshot(scopeKey, hasScope)
+	if len(answered) == 0 && echo.inFlightLiveTakes.Load() > 0 {
+		echo.waitInFlightLiveTakes(50 * time.Millisecond)
+		answered = echo.answeredOwnMocksSnapshot(scopeKey, hasScope)
+	}
+	if len(answered) == 0 {
+		return false
+	}
+	liveTmpl := extractOutsideReadSQLTemplateMaskedComparedNumbers(liveRaw)
+	if liveTmpl == "" {
+		return false
+	}
+	for _, own := range answered {
+		if own == nil || own.Kind != models.GENERIC {
+			continue
+		}
+		ownRaw, ok := mockRecordedRawBounded(own)
+		if !ok || len(ownRaw) < 8 || (ownRaw[0] != 0x01 && ownRaw[0] != 0x03) {
+			continue
+		}
+		if extractOutsideReadSQLTemplateMaskedComparedNumbers(ownRaw) == liveTmpl {
+			return true
+		}
+	}
+	return false
+}
+
 func openTestTDSOutsideReadAllowed(
 	mockDb integrations.MockMemDb,
 	cand *models.Mock,
@@ -3333,6 +3368,14 @@ func openTestTDSOutsideReadAllowed(
 			// INBOX 21:57 #2: a mark on another field (e.g. date) frees ONLY
 			// its own field; an unmarked differing UUID must be refused.
 			if nc != nil {
+				return false, nil
+			}
+			// When the open test already owns spent recordings of this SQL
+			// Server read shape, an unmarked outside recording with a differing
+			// UUID must never answer a brand-new unrecorded UUID (refuse instead
+			// of leaking a foreign pause row; marked outside rows and exact
+			// recorded outside UUIDs still match above).
+			if openTestHasAnsweredOwnTDSReadShape(mockDb, liveRaw) {
 				return false, nil
 			}
 			if outsideTDSUUIDSlotConflict(mockDb, cand, recSlots[i].val, liveSlots[i].val, baseOpts) {

@@ -4466,6 +4466,17 @@ func tryGenericShapeBucketOpenRead(
 		}
 		return false, nil, nil, ""
 	}
+	// For a scalar-UUID SQL Server read (not a JSON container with a top-level
+	// request_id beside an unchanged list), once the open test's own recordings
+	// of this SQL shape are spent and exact-UUID Step 1 missed, serve a matching
+	// marked outside recording if present and refuse otherwise (never falling
+	// through to an unmarked foreign row).
+	if hasUUID && !strings.Contains(live.ShapeKey, ":json:") && openTestHasAnsweredOwnTDSReadShape(mockDb, liveRaw) {
+		if wonM := tryMarked("openread", qOpts); wonM != nil {
+			return true, copyResp(wonM), wonM, live.ShapeKey
+		}
+		return true, nil, nil, ""
+	}
 	if res.GiantBucket {
 		won, refuseBad, winEnded := tryGenericShapeBucketClaimTDSRead(
 			ctx, mockDb, reqBuff, liveRaw, live, allSlots, provenWD, idx, res, qOpts,

@@ -319,6 +319,7 @@ func mysqlRecordingIsWriteCached(mockDb integrations.MockMemDb, m *models.Mock) 
 
 	isW := models.ClassifyOutsideCall(m) == models.OutsideCallWrite
 	st.mu.Lock()
+	shouldArm := !st.armed || st.builtKey != curKey
 	if st.builtKey != curKey {
 		st.byShapeTuple = nil
 		st.markedByShape = nil
@@ -336,7 +337,9 @@ func mysqlRecordingIsWriteCached(mockDb integrations.MockMemDb, m *models.Mock) 
 		st.recIsWrite[m.Name] = isW
 	}
 	st.mu.Unlock()
-	st.armWhenRestaged(mockDb)
+	if shouldArm {
+		st.armWhenRestaged(mockDb)
+	}
 	return isW
 }
 
@@ -2642,6 +2645,7 @@ func mysqlRunShapeBucketQuery(
 		sawCompoundMismatch := false
 		var markedReadCands []*models.Mock
 		allowAnyPause := false
+		pickLatestPresent := false
 		maxLooks := 0
 		if bigShapeNoWalk {
 			maxLooks = mysqlBigShapeWindowCap
@@ -2697,7 +2701,7 @@ func mysqlRunShapeBucketQuery(
 				// route to ONE shared batched pass, never per-caller SlowPath).
 				if len(m.Spec.ReqBodyNoise) > 0 || len(m.Noise) > 0 {
 					isQueryReq := req.Header != nil && req.Header.Type == comQuery
-					if len(markedReadCands) < mysqlBigShapeWindowCap &&
+					if !pickLatestPresent && len(markedReadCands) < mysqlBigShapeWindowCap &&
 						mysqlMarkedReadFitsUnmarkedSlots(m, isQueryReq, scope, liveSlots, baseSlotCount, calReadSlots, baseOpts) {
 						markedReadCands = append(markedReadCands, m)
 					}
@@ -2725,6 +2729,9 @@ func mysqlRunShapeBucketQuery(
 					}
 				}
 				picked = m
+				if pickLatestPresent {
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
 				return integrations.ShapeBucketClaimWonKeepUnspent, nil
 			}
 			if outside && mysqlOutsideWriteBelongsToAnyTest(mockDb, m) {
@@ -2783,7 +2790,7 @@ func mysqlRunShapeBucketQuery(
 			return integrations.ShapeBucketClaimSkipCaller, nil
 		}
 		firstQOpts := qOpts
-		if outside && hasCurPause {
+		if hasCurPause && (outside || !isWrite) {
 			firstQOpts.PresentPauseOnly = true
 		}
 		wrapQOpts := qOpts
@@ -2802,13 +2809,32 @@ func mysqlRunShapeBucketQuery(
 				isSpent,
 				tryGiant,
 			)
+			if !claimRes.Won && claimErr == nil && picked == nil && hasCurPause &&
+				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
+					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll ||
+					(len(calReadSlots) > 0 && claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded)) {
+				// Present pause has no unspent matching read left: repeat the
+				// LAST matching recording in the present pause (unused present
+				// -> last used present -> older) before wrapping to older pauses.
+				pickLatestPresent = true
+				claimRes, claimErr = idx.ClaimNextOrderedDetailed(
+					ctx,
+					res.BucketSig,
+					liveSlots,
+					firstQOpts,
+					integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: mysqlBigShapeWindowCap},
+					nil,
+					tryGiant,
+				)
+				pickLatestPresent = false
+			}
 			if !claimRes.Won && claimErr == nil && picked == nil &&
 				(claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
 					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates ||
 					claimRes.Outcome == integrations.ShapeBucketClaimOutcomeSkippedAll ||
-					(outside && hasCurPause && len(calReadSlots) > 0 && claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded)) {
-				// Present pause has no unspent matching read left: wrap once to
-				// the front in recorded order as a repeatable read.
+					(hasCurPause && len(calReadSlots) > 0 && claimRes.Outcome == integrations.ShapeBucketClaimOutcomeWindowEnded)) {
+				// Present pause has no matching read at all: wrap once to
+				// older pauses in recorded order as a repeatable read.
 				allowAnyPause = true
 				claimRes, claimErr = idx.ClaimNextOrderedDetailed(
 					ctx,
@@ -3684,7 +3710,7 @@ func mysqlRunCompoundJSONBatchedFallback(
 			}
 			var recU string
 			var okU, matchedU bool
-			if strings.HasSuffix(lr.key, "[]") {
+			if strings.Contains(lr.key, "[]") {
 				matchedU, recU, okU = mysqlMatchJSONArrayIdentityUUIDForKey(cachedSlotRaw, lr.key, lr.uuid)
 			} else {
 				_, recU, okU = mysqlExtractJSONTopLevelIdentityUUIDForKey(cachedSlotRaw, lr.key)
@@ -4065,11 +4091,13 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			return nil
 		}
 		var (
-			curGapMocks  []*models.Mock
-			curGapUnused *models.Mock
-			anyGapUnused *models.Mock
-			curGapSpent  *models.Mock
-			lastSpent    *models.Mock
+			curGapMocks       []*models.Mock
+			curGapUnused      *models.Mock
+			anyGapUnused      *models.Mock
+			anyGapUnusedPause = -1
+			curGapSpent       *models.Mock
+			lastSpent         *models.Mock
+			lastSpentPause    = -1
 		)
 		for _, name := range readNames {
 			if ctx != nil && ctx.Err() != nil {
@@ -4079,10 +4107,15 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			if herr != nil || !validExactMock(m) {
 				continue
 			}
+			rp := -1
 			inCurPause := hasCurPause && curPause > 0 && sched != nil
 			if inCurPause {
-				rp, okRP := integrations.RecordingPauseIndex(sched, m)
-				inCurPause = okRP && rp == curPause
+				if pIdx, okRP := integrations.RecordingPauseIndex(sched, m); okRP {
+					rp = pIdx
+					inCurPause = pIdx == curPause
+				} else {
+					inCurPause = false
+				}
 			}
 			if inCurPause {
 				curGapMocks = append(curGapMocks, m)
@@ -4096,14 +4129,17 @@ func tryMySQLExactKeyBeforeShapeBucket(
 				continue
 			}
 			if !isUsed(m.Name) {
-				if anyGapUnused == nil {
+				if anyGapUnused == nil || (rp >= 0 && rp > anyGapUnusedPause) {
 					anyGapUnused = m
+					anyGapUnusedPause = rp
 				}
 				if !hasCurPause || curPause <= 0 || sched == nil {
 					break
 				}
-			} else if lastSpent == nil || !m.Spec.ReqTimestampMock.Before(lastSpent.Spec.ReqTimestampMock) {
+			} else if lastSpent == nil || (rp >= 0 && rp > lastSpentPause) ||
+				(rp == lastSpentPause && !m.Spec.ReqTimestampMock.Before(lastSpent.Spec.ReqTimestampMock)) {
 				lastSpent = m
+				lastSpentPause = rp
 			}
 		}
 		if len(curGapMocks) > 1 {
@@ -5186,7 +5222,11 @@ func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v strin
 			return i, true
 		}
 	}
-	scanUUIDArray := func(i int, arrKey string) (int, bool, bool) {
+	const maxJSONWalkDepth = 6
+	var walkObj func(i int, prefix string, depth int) (int, bool, bool)
+	var walkArr func(i int, arrKey string, depth int) (int, bool, bool)
+
+	walkArr = func(i int, arrKey string, depth int) (int, bool, bool) {
 		if i >= n || s[i] != '[' {
 			return i, false, false
 		}
@@ -5216,6 +5256,95 @@ func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v strin
 				i = afterV
 				continue
 			}
+			if s[i] == '{' && depth < maxJSONWalkDepth && (wantKey == "" || strings.HasPrefix(wantKey, arrKey+".")) {
+				afterV, okV, cont := walkObj(i, arrKey, depth+1)
+				if !okV || !cont {
+					return afterV, okV, false
+				}
+				i = afterV
+				continue
+			}
+			if s[i] == '[' && depth < maxJSONWalkDepth && (wantKey == "" || strings.HasPrefix(wantKey, arrKey+"[]")) {
+				afterV, okV, cont := walkArr(i, arrKey+"[]", depth+1)
+				if !okV || !cont {
+					return afterV, okV, false
+				}
+				i = afterV
+				continue
+			}
+			afterV, okV := skipVal(i)
+			if !okV {
+				return afterV, false, false
+			}
+			i = afterV
+		}
+		return i, false, false
+	}
+
+	walkObj = func(i int, prefix string, depth int) (int, bool, bool) {
+		if i >= n || s[i] != '{' {
+			return i, false, false
+		}
+		i++
+		for i < n {
+			i = skipWS(i)
+			if i >= n {
+				return i, false, false
+			}
+			if s[i] == '}' {
+				return i + 1, true, true
+			}
+			if s[i] == ',' {
+				i++
+				continue
+			}
+			k, next, ok := readStr(i)
+			if !ok {
+				return next, false, false
+			}
+			i = skipWS(next)
+			if i >= n || s[i] != ':' {
+				return i, false, false
+			}
+			i = skipWS(i + 1)
+			fullKey := k
+			if prefix != "" {
+				fullKey = prefix + "." + k
+			}
+			if i < n && s[i] == '"' {
+				v, afterV, okV := readStr(i)
+				if !okV {
+					return afterV, false, false
+				}
+				if (wantKey == "" || fullKey == wantKey) && !isMySQLUnsafeJSONUUIDKey(k) && looksLikeMySQLUUID36(v) {
+					if !yield(fullKey, v) {
+						return afterV, true, false
+					}
+				}
+				i = afterV
+				continue
+			}
+			if i < n && s[i] == '[' && !isMySQLUnsafeJSONUUIDKey(k) && depth < maxJSONWalkDepth {
+				arrKey := fullKey + "[]"
+				if wantKey == "" || wantKey == arrKey || strings.HasPrefix(wantKey, arrKey+".") || strings.HasPrefix(wantKey, arrKey+"[]") {
+					afterV, okV, cont := walkArr(i, arrKey, depth+1)
+					if !okV || !cont {
+						return afterV, okV, false
+					}
+					i = afterV
+					continue
+				}
+			}
+			if i < n && s[i] == '{' && !isMySQLUnsafeJSONUUIDKey(k) && depth < maxJSONWalkDepth {
+				if wantKey == "" || strings.HasPrefix(wantKey, fullKey+".") {
+					afterV, okV, cont := walkObj(i, fullKey, depth+1)
+					if !okV || !cont {
+						return afterV, okV, false
+					}
+					i = afterV
+					continue
+				}
+			}
 			afterV, okV := skipVal(i)
 			if !okV {
 				return afterV, false, false
@@ -5226,61 +5355,12 @@ func mysqlWalkJSONTopLevelIdentityUUIDs(s, wantKey string, yield func(k, v strin
 	}
 
 	if isArr {
-		if wantKey == "" || wantKey == "[]" {
-			_, _, _ = scanUUIDArray(0, "[]")
+		if wantKey == "" || wantKey == "[]" || strings.HasPrefix(wantKey, "[].") || strings.HasPrefix(wantKey, "[][]") {
+			_, _, _ = walkArr(0, "[]", 0)
 		}
 		return
 	}
-
-	i := 1
-	for i < n {
-		i = skipWS(i)
-		if i >= n || s[i] == '}' {
-			return
-		}
-		if s[i] == ',' {
-			i++
-			continue
-		}
-		k, next, ok := readStr(i)
-		if !ok {
-			return
-		}
-		i = skipWS(next)
-		if i >= n || s[i] != ':' {
-			return
-		}
-		i = skipWS(i + 1)
-		if i < n && s[i] == '"' {
-			v, afterV, okV := readStr(i)
-			if !okV {
-				return
-			}
-			if (wantKey == "" || k == wantKey) && !isMySQLUnsafeJSONUUIDKey(k) && looksLikeMySQLUUID36(v) {
-				if !yield(k, v) {
-					return
-				}
-			}
-			i = afterV
-			continue
-		}
-		if i < n && s[i] == '[' {
-			arrKey := k + "[]"
-			if (wantKey == "" || wantKey == arrKey) && !isMySQLUnsafeJSONUUIDKey(k) {
-				afterV, okV, cont := scanUUIDArray(i, arrKey)
-				if !okV || !cont {
-					return
-				}
-				i = afterV
-				continue
-			}
-		}
-		afterV, okV := skipVal(i)
-		if !okV {
-			return
-		}
-		i = afterV
-	}
+	_, _, _ = walkObj(0, "", 0)
 }
 
 func mysqlColNameIsWeekday(col string) bool {

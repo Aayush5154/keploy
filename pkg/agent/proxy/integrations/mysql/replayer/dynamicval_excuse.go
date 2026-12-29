@@ -926,10 +926,16 @@ type mysqlReadHighWater struct {
 
 type mysqlExactReadKey struct {
 	cmdKey   [32]byte
+	viewRev  uint64
 	outside  bool
 	hasPause bool
 	curPause int
 	winIdx   int
+}
+
+type mysqlExactReadInFlightKey struct {
+	viewRev uint64
+	name    string
 }
 
 type mysqlDynamicNoticeState struct {
@@ -949,7 +955,7 @@ type mysqlDynamicNoticeState struct {
 	outsideWriteTakers   map[[32]byte]*mysql.Response
 	outsideWriteGapUsed  map[[32]byte]mysqlOutsideGapID
 	readHighWater        map[[32]byte]mysqlReadHighWater
-	exactReadInFlight    map[string]int
+	exactReadInFlight    map[mysqlExactReadInFlightKey]int
 	exactReadLastPresent map[mysqlExactReadKey]*models.Mock
 	servedWrites         []*models.Mock
 }
@@ -1168,7 +1174,7 @@ func (s *mysqlDynamicNoticeState) armWhenRestaged(mockDb integrations.MockMemDb,
 		if s.outsideStaleLocked(curEpoch, curGen) {
 			s.clearOutsideLocked()
 		}
-		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.outsideWriteTakers) > 0 || len(s.readHighWater) > 0
+		keepArmed := sameSet || len(s.outsideServed) > 0 || len(s.outsideChangedUsed) > 0 || len(s.outsideLastRead) > 0 || len(s.outsideWriteTakers) > 0 || len(s.readHighWater) > 0 || len(s.exactReadInFlight) > 0 || len(s.exactReadLastPresent) > 0
 		s.mu.Unlock()
 		if keepArmed && !inArm.Load() {
 			s.armWhenRestaged(target, curKey)
@@ -2001,7 +2007,21 @@ func lookupMySQLReadHighWater(mockDb integrations.MockMemDb, req mysql.Request, 
 	return entry.reqAt, respCopy, entry.fromOutside, true
 }
 
+func mysqlExactReadViewRev(mockDb integrations.MockMemDb) uint64 {
+	if mockDb == nil {
+		return 0
+	}
+	viewDb := unwrapMySQLViewMockDb(mockDb)
+	if viewDb != nil {
+		if rev, ok := integrations.OutsidePoolRevision(viewDb, models.MySQL); ok && rev != 0 && !integrations.KeptGeneration(rev) {
+			return rev
+		}
+	}
+	return 0
+}
+
 func mysqlExactReadKeyFor(
+	mockDb integrations.MockMemDb,
 	req mysql.Request,
 	decodeCtx *wire.DecodeContext,
 	outside bool,
@@ -2019,6 +2039,7 @@ func mysqlExactReadKeyFor(
 	}
 	return mysqlExactReadKey{
 		cmdKey:   cmdKey,
+		viewRev:  mysqlExactReadViewRev(mockDb),
 		outside:  outside,
 		hasPause: hasPause,
 		curPause: curPause,
@@ -2026,11 +2047,11 @@ func mysqlExactReadKeyFor(
 	}, true
 }
 
-func (s *mysqlDynamicNoticeState) exactReadUsedLocked(mockDb integrations.MockMemDb, name string, outside bool, curSet, curView uint64) bool {
+func (s *mysqlDynamicNoticeState) exactReadUsedLocked(mockDb integrations.MockMemDb, viewRev uint64, name string, outside bool, curSet, curView uint64) bool {
 	if name == "" {
 		return false
 	}
-	if s.exactReadInFlight[name] > 0 {
+	if s.exactReadInFlight[mysqlExactReadInFlightKey{viewRev: viewRev, name: name}] > 0 {
 		return true
 	}
 	if outside {
@@ -2069,14 +2090,14 @@ func (s *mysqlDynamicNoticeState) exactReadLastPresentLocked(mockDb integrations
 		return nil
 	}
 	if m.Name != "" &&
-		s.exactReadInFlight[m.Name] == 0 &&
+		s.exactReadInFlight[mysqlExactReadInFlightKey{viewRev: ek.viewRev, name: m.Name}] == 0 &&
 		integrations.OutsideTestView(mockDb) &&
 		!mysqlStoreOutsideUsed(mockDb, m.Name) {
 		spent := false
 		if sg, hasSG := mockDb.(integrations.StagingGenerations); hasSG && sg.MockSpent(m.Name) {
 			spent = true
 		}
-		if !spent && !s.exactReadUsedLocked(mockDb, m.Name, ek.outside, curSet, curView) {
+		if !spent && !s.exactReadUsedLocked(mockDb, ek.viewRev, m.Name, ek.outside, curSet, curView) {
 			delete(s.exactReadLastPresent, ek)
 			return nil
 		}
@@ -2104,11 +2125,11 @@ func tryClaimMySQLExactRead(
 	if mockDb == nil || m == nil || m.Name == "" || isProbeMockDb(mockDb) {
 		return false, false, nil
 	}
-	ek, okKey := mysqlExactReadKeyFor(req, decodeCtx, outside, hasPause, curPause, winIdx)
+	ek, okKey := mysqlExactReadKeyFor(mockDb, req, decodeCtx, outside, hasPause, curPause, winIdx)
 	if !okKey {
 		return false, false, nil
 	}
-	target := unwrapMySQLRootMockDb(mockDb)
+	target := unwrapMySQLViewMockDb(mockDb)
 	if target == nil {
 		return false, false, nil
 	}
@@ -2137,7 +2158,7 @@ func tryClaimMySQLExactRead(
 	}
 	state.recordOutsideKeysLocked(curEpoch, curGen)
 
-	if state.exactReadUsedLocked(mockDb, m.Name, outside, setKey, viewKey) {
+	if state.exactReadUsedLocked(mockDb, ek.viewRev, m.Name, outside, setKey, viewKey) {
 		if isPresent {
 			if state.exactReadLastPresent == nil {
 				state.exactReadLastPresent = make(map[mysqlExactReadKey]*models.Mock, 16)
@@ -2154,9 +2175,10 @@ func tryClaimMySQLExactRead(
 	}
 
 	if state.exactReadInFlight == nil {
-		state.exactReadInFlight = make(map[string]int, 16)
+		state.exactReadInFlight = make(map[mysqlExactReadInFlightKey]int, 16)
 	}
-	state.exactReadInFlight[m.Name]++
+	flyKey := mysqlExactReadInFlightKey{viewRev: ek.viewRev, name: m.Name}
+	state.exactReadInFlight[flyKey]++
 	var prevLast *models.Mock
 	if isPresent {
 		if state.exactReadLastPresent == nil {
@@ -2176,10 +2198,10 @@ func tryClaimMySQLExactRead(
 	mName := m.Name
 	rel := func(committed bool) {
 		state.mu.Lock()
-		if n := state.exactReadInFlight[mName]; n <= 1 {
-			delete(state.exactReadInFlight, mName)
+		if n := state.exactReadInFlight[flyKey]; n <= 1 {
+			delete(state.exactReadInFlight, flyKey)
 		} else {
-			state.exactReadInFlight[mName] = n - 1
+			state.exactReadInFlight[flyKey] = n - 1
 		}
 		if committed && outside && !mysqlStoreIsWorkerScope(mockDb, mName) {
 			if state.outsideServed == nil {
@@ -2231,11 +2253,11 @@ func resolveMySQLExactReadUnderLock(
 	if mockDb == nil || len(cands) == 0 || isProbeMockDb(mockDb) {
 		return nil, false, nil
 	}
-	ek, okKey := mysqlExactReadKeyFor(req, decodeCtx, outside, hasPause, curPause, winIdx)
+	ek, okKey := mysqlExactReadKeyFor(mockDb, req, decodeCtx, outside, hasPause, curPause, winIdx)
 	if !okKey {
 		return nil, false, nil
 	}
-	target := unwrapMySQLRootMockDb(mockDb)
+	target := unwrapMySQLViewMockDb(mockDb)
 	if target == nil {
 		return nil, false, nil
 	}
@@ -2291,7 +2313,7 @@ func resolveMySQLExactReadUnderLock(
 		if m == nil || len(m.Spec.MySQLResponses) == 0 || isRefused(m) {
 			continue
 		}
-		used := state.exactReadUsedLocked(mockDb, m.Name, outside, setKey, viewKey)
+		used := state.exactReadUsedLocked(mockDb, ek.viewRev, m.Name, outside, setKey, viewKey)
 		if isPresentFn != nil && isPresentFn(m) {
 			if !used {
 				if unusedPresent == nil {
@@ -2327,9 +2349,10 @@ func resolveMySQLExactReadUnderLock(
 
 	claimLocked := func(pick *models.Mock, isPres bool) func(committed bool) {
 		if state.exactReadInFlight == nil {
-			state.exactReadInFlight = make(map[string]int, 16)
+			state.exactReadInFlight = make(map[mysqlExactReadInFlightKey]int, 16)
 		}
-		state.exactReadInFlight[pick.Name]++
+		flyKey := mysqlExactReadInFlightKey{viewRev: ek.viewRev, name: pick.Name}
+		state.exactReadInFlight[flyKey]++
 		var prevLast *models.Mock
 		if isPres {
 			if state.exactReadLastPresent == nil {
@@ -2345,10 +2368,10 @@ func resolveMySQLExactReadUnderLock(
 		mName := pick.Name
 		return func(committed bool) {
 			state.mu.Lock()
-			if n := state.exactReadInFlight[mName]; n <= 1 {
-				delete(state.exactReadInFlight, mName)
+			if n := state.exactReadInFlight[flyKey]; n <= 1 {
+				delete(state.exactReadInFlight, flyKey)
 			} else {
-				state.exactReadInFlight[mName] = n - 1
+				state.exactReadInFlight[flyKey] = n - 1
 			}
 			if committed && outside && !mysqlStoreIsWorkerScope(mockDb, mName) {
 				if state.outsideServed == nil {

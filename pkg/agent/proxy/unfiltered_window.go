@@ -3146,10 +3146,10 @@ func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFu
 		td.insert(mock.TestModeInfo, mock)
 		b.touched[k] = struct{}{}
 		if mock.Name != "" && models.MockHasPIIMaskedValues(mock) {
-			if b.piiMaskedNames == nil {
-				b.piiMaskedNames = make(map[string]struct{})
+			if b.piiMaskedMocks == nil {
+				b.piiMaskedMocks = make(map[string]*models.Mock)
 			}
-			b.piiMaskedNames[mock.Name] = struct{}{}
+			b.piiMaskedMocks[mock.Name] = mock
 		}
 		if k == models.DNS {
 			if b.stateless[k] == nil {

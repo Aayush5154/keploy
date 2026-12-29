@@ -297,13 +297,7 @@ func TestShapeBucketBuild_OwnRepeatAndBypassNeverPoisonStagingIndex(t *testing.T
 		t.Fatalf("OwnRepeat must bypass without building: err=%v complete=%v fromCache=%v builds=%d", err, idxOwn.Complete, fromCache, builds.Load())
 	}
 
-	// ExactMatchingSuppressed and StrictMockWindowOptedOut MUST bypass too.
-	db.mu.Lock()
-	db.suppressed = true
-	db.mu.Unlock()
-	if idx, _, _ := GetOrBuildShapeBucketIndex(context.Background(), db, cfg); idx.Complete || builds.Load() != 0 {
-		t.Fatalf("ExactMatchingSuppressed must bypass")
-	}
+	// StrictMockWindowOptedOut MUST bypass (ExactMatchingSuppressed never does).
 	db.mu.Lock()
 	db.suppressed = false
 	db.optedOut = true

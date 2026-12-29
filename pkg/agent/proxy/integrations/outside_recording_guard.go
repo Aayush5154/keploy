@@ -172,9 +172,6 @@ func outsideGuardBypassed(db MockMemDb) bool {
 	if c, ok := db.(StrictMockWindowOptOutChecker); ok && c.StrictMockWindowOptedOut() {
 		return true
 	}
-	if sup, ok := db.(ExactMatchingSuppressedReader); ok && sup.ExactMatchingSuppressed() {
-		return true
-	}
 	return false
 }
 

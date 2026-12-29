@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash"
@@ -32,7 +33,7 @@ const (
 	MaxBodyKeyLoadLimit = 64
 
 	bodyKeySmallBucketCap      = 64
-	bodyKeyMaxTemplateReps     = 32
+	bodyKeyMaxTemplateReps     = 21
 	bodyKeyMaxMarkedInline     = 256
 	bodyKeyMaxUnindexedInline  = 64
 	bodyKeyMaxConcurrentBuilds = 4
@@ -114,6 +115,8 @@ type BodyKeyLookupResult struct {
 	// Fallback is true when the index cannot narrow this lookup (over byte cap,
 	// marked/unindexed overflow, or non-uniform bucket larger than the inline cap).
 	// Callers must fall back to their full scan path and never treat Fallback as a refusal.
+	// A plain miss (!HitPrimary && !Fallback) also requires the caller's normal scan
+	// path unless the caller proves a miss is definitive for its protocol.
 	Fallback                bool
 	HitPrimary              bool
 	BucketCount             int
@@ -157,6 +160,11 @@ type bodyKeyRecMeta struct {
 	rawReqHash uint64
 }
 
+type bodyKeyRepGroup struct {
+	off   uint32
+	count uint32
+}
+
 type bodyKeyBucket struct {
 	off      uint32
 	count    uint32
@@ -190,7 +198,7 @@ type BodyKeyIndex struct {
 	recs           []bodyKeyRecMeta
 	postings       []uint32
 	buckets        map[[16]byte]bodyKeyBucket
-	repIndices     []uint32
+	repGroups      []bodyKeyRepGroup
 	coarseEarliest map[[16]byte]bodyKeyCoarseEntry
 	globalMarked   []uint32
 	unindexed      []uint32
@@ -266,9 +274,161 @@ func bodyKeyShouldLogCount(n int64) bool {
 	return n > 256 && (n&(n-1)) == 0
 }
 
-// Lookup returns candidate recording positions and names for q. When
-// res.Fallback is true the caller must run its normal scan path without refusing.
-func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap.Logger) BodyKeyLookupResult {
+func bodyKeyRouteHashHex(kind models.Kind, routeKey string) string {
+	sum := sha256.Sum256([]byte(string(kind) + "\x00" + routeKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (idx *BodyKeyIndex) lessRec(a, b uint32) bool {
+	ra, rb := idx.recs[a], idx.recs[b]
+	return bodyKeyEarlierUnix(ra.recUnix, rb.recUnix, bodyKeySlabNameAt(idx.nameSlab, ra), bodyKeySlabNameAt(idx.nameSlab, rb))
+}
+
+func (idx *BodyKeyIndex) collectExactCandidates(span bodyKeyBucket, rawHash uint64, used func(name string) bool) []uint32 {
+	type pauseSlot struct {
+		pauseIdx    int32
+		hasEarliest bool
+		earliest    uint32
+		hasLatest   bool
+		latest      uint32
+		hasUnused   bool
+		unused      uint32
+	}
+	var slots []pauseSlot
+	var allUnused []uint32
+	var allMatched []uint32
+
+	end := span.off + span.count
+	for pos := span.off; pos < end; pos++ {
+		ri := idx.postings[pos]
+		r := idx.recs[ri]
+		if r.rawReqHash != rawHash {
+			continue
+		}
+		nm := bodyKeySlabNameAt(idx.nameSlab, r)
+		if nm == "" {
+			continue
+		}
+		isUnused := used == nil || !used(nm)
+		slotIdx := -1
+		for i := range slots {
+			if slots[i].pauseIdx == r.pauseIdx {
+				slotIdx = i
+				break
+			}
+		}
+		if slotIdx < 0 {
+			slots = append(slots, pauseSlot{pauseIdx: r.pauseIdx})
+			slotIdx = len(slots) - 1
+		}
+		sl := &slots[slotIdx]
+		if !sl.hasEarliest || idx.lessRec(ri, sl.earliest) {
+			sl.earliest = ri
+			sl.hasEarliest = true
+		}
+		if !sl.hasLatest || idx.lessRec(sl.latest, ri) {
+			sl.latest = ri
+			sl.hasLatest = true
+		}
+		if isUnused && (!sl.hasUnused || idx.lessRec(ri, sl.unused)) {
+			sl.unused = ri
+			sl.hasUnused = true
+		}
+		if isUnused {
+			allUnused = append(allUnused, ri)
+		}
+		allMatched = append(allMatched, ri)
+	}
+	if len(allMatched) == 0 {
+		return nil
+	}
+
+	out := make([]uint32, 0, bodyKeySmallBucketCap)
+	seen := make(map[uint32]struct{}, bodyKeySmallBucketCap)
+	add := func(ri uint32) bool {
+		if len(out) >= bodyKeySmallBucketCap {
+			return false
+		}
+		if _, dup := seen[ri]; dup {
+			return true
+		}
+		seen[ri] = struct{}{}
+		out = append(out, ri)
+		return true
+	}
+
+	// Ensure every pause with an exact match contributes its earliest unused,
+	// latest, and earliest representative first so later pauses and terminal
+	// poll states are never starved by >64 exact matches.
+	if len(slots) > 1 {
+		sort.Slice(slots, func(i, j int) bool {
+			return idx.lessRec(slots[i].earliest, slots[j].earliest)
+		})
+	}
+	for i := range slots {
+		if slots[i].hasUnused {
+			if !add(slots[i].unused) {
+				break
+			}
+		}
+	}
+	for i := range slots {
+		if slots[i].hasLatest {
+			if !add(slots[i].latest) {
+				break
+			}
+		}
+	}
+	for i := range slots {
+		if slots[i].hasEarliest {
+			if !add(slots[i].earliest) {
+				break
+			}
+		}
+	}
+	if len(out) < bodyKeySmallBucketCap && len(allUnused) > 0 {
+		if len(allUnused) > 1 {
+			sort.Slice(allUnused, func(i, j int) bool {
+				return idx.lessRec(allUnused[i], allUnused[j])
+			})
+		}
+		for _, ri := range allUnused {
+			if !add(ri) {
+				break
+			}
+		}
+	}
+	if len(out) < bodyKeySmallBucketCap {
+		if len(allMatched) > 1 {
+			sort.Slice(allMatched, func(i, j int) bool {
+				return idx.lessRec(allMatched[i], allMatched[j])
+			})
+		}
+		for _, ri := range allMatched {
+			if !add(ri) {
+				break
+			}
+		}
+	}
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool {
+			return idx.lessRec(out[i], out[j])
+		})
+	}
+	return out
+}
+
+// Lookup returns candidate recording positions and names for q.
+// Callers should pass used (reporting whether a recording name has already been
+// consumed in this replay) so large buckets (>64) return the earliest unused
+// recording per (pause, template) group alongside both the earliest and latest
+// representatives (keeping <=64 total candidates and preserving terminal poll
+// answers once all recordings are spent).
+// When res.Fallback is true the caller must run its normal scan path without
+// refusing. A plain miss (!res.HitPrimary && !res.Fallback) likewise requires
+// the caller's normal scan path unless the caller proves a miss is definitive
+// for its protocol.
+func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, used func(name string) bool, stats *BodyKeyStats, logger *zap.Logger) BodyKeyLookupResult {
 	if idx == nil || !idx.Complete || idx.OverCap || idx.MarkedOverflow || idx.UnindexedOverflow {
 		if stats != nil {
 			stats.FallbackCalls.Add(1)
@@ -278,7 +438,7 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 			if logger != nil && bodyKeyShouldLogCount(n) {
 				logger.Debug("body-key index fallback",
 					zap.String("kind", string(idx.Kind)),
-					zap.String("route", idx.RouteKey),
+					zap.String("route_hash", bodyKeyRouteHashHex(idx.Kind, idx.RouteKey)),
 					zap.Bool("over_cap", idx.OverCap),
 					zap.Bool("marked_overflow", idx.MarkedOverflow),
 					zap.Bool("unindexed_overflow", idx.UnindexedOverflow),
@@ -317,16 +477,13 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 		res.BucketCount = int(span.count)
 
 		if q.HasRawHash {
-			end := span.off + span.count
-			for pos := span.off; pos < end; pos++ {
-				ri := idx.postings[pos]
-				if idx.recs[ri].rawReqHash == q.RawHash {
+			exactIdxs := idx.collectExactCandidates(span, q.RawHash, used)
+			if len(exactIdxs) > 0 {
+				res.ExactCandidatePositions = exactIdxs
+				res.ExactCandidateNames = make([]string, 0, len(exactIdxs))
+				for _, ri := range exactIdxs {
 					if nm := idx.RecName(ri); nm != "" {
-						res.ExactCandidatePositions = append(res.ExactCandidatePositions, ri)
 						res.ExactCandidateNames = append(res.ExactCandidateNames, nm)
-						if len(res.ExactCandidatePositions) >= bodyKeySmallBucketCap {
-							break
-						}
 					}
 				}
 			}
@@ -336,7 +493,37 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 		if span.count <= bodyKeySmallBucketCap {
 			candIdxs = idx.postings[span.off : span.off+span.count]
 		} else if span.flags&bodyKeyBucketUniformOverflow == 0 && span.repCount > 0 {
-			candIdxs = idx.repIndices[span.repOff : span.repOff+uint32(span.repCount)]
+			groups := idx.repGroups[span.repOff : span.repOff+uint32(span.repCount)]
+			picked := make([]uint32, 0, len(groups)*3)
+			for _, g := range groups {
+				grp := idx.postings[g.off : g.off+g.count]
+				if len(grp) == 0 {
+					continue
+				}
+				firstRep := grp[0]
+				lastRep := grp[len(grp)-1]
+				picked = append(picked, firstRep)
+				if lastRep != firstRep {
+					picked = append(picked, lastRep)
+				}
+				if used != nil {
+					for _, ri := range grp {
+						nm := idx.RecName(ri)
+						if nm != "" && !used(nm) {
+							if ri != firstRep && ri != lastRep {
+								picked = append(picked, ri)
+							}
+							break
+						}
+					}
+				}
+			}
+			if len(picked) > 1 {
+				sort.Slice(picked, func(i, j int) bool {
+					return idx.lessRec(picked[i], picked[j])
+				})
+			}
+			candIdxs = picked
 		} else {
 			res.Fallback = true
 			if stats != nil {
@@ -346,7 +533,7 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 			if logger != nil && bodyKeyShouldLogCount(n) {
 				logger.Debug("body-key index large non-uniform bucket fallback",
 					zap.String("kind", string(idx.Kind)),
-					zap.String("route", idx.RouteKey),
+					zap.String("route_hash", bodyKeyRouteHashHex(idx.Kind, idx.RouteKey)),
 					zap.Int("bucket_count", int(span.count)),
 					zap.Int64("hits", idx.hits.Load()),
 					zap.Int64("misses", idx.misses.Load()),
@@ -373,7 +560,7 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 		if logger != nil && bodyKeyShouldLogCount(n) {
 			logger.Debug("body-key index lookup hit",
 				zap.String("kind", string(idx.Kind)),
-				zap.String("route", idx.RouteKey),
+				zap.String("route_hash", bodyKeyRouteHashHex(idx.Kind, idx.RouteKey)),
 				zap.Int("bucket_count", res.BucketCount),
 				zap.Int("candidates", len(res.CandidatePositions)),
 				zap.Int64("hits", n),
@@ -398,7 +585,7 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 	if logger != nil && bodyKeyShouldLogCount(n) {
 		logger.Debug("body-key index lookup miss",
 			zap.String("kind", string(idx.Kind)),
-			zap.String("route", idx.RouteKey),
+			zap.String("route_hash", bodyKeyRouteHashHex(idx.Kind, idx.RouteKey)),
 			zap.Bool("has_coarse", res.HasCoarsePos),
 			zap.Int64("hits", idx.hits.Load()),
 			zap.Int64("misses", n),
@@ -410,7 +597,12 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 
 // LoadBodyKeyCandidates hydrates at most opts.Limit (capped at 64) recordings
 // for the given index positions directly by name, in earliest-recorded order
-// with present-pause recordings first when opts.PresentPauseFirst is set.
+// with present-pause recordings first when opts.PresentPauseFirst is set
+// (present pause first in recorded order, then all other pauses -- both earlier
+// and later -- in recorded order, so callers can confirm bare-receipt writes
+// differing only by request ID from any pause without per-protocol ordering).
+// The returned truncated flag is true whenever the deduplicated valid candidate
+// list exceeded the effective limit and had to be cut.
 // It never streams the full cohort from disk.
 func LoadBodyKeyCandidates(
 	ctx context.Context,
@@ -418,9 +610,9 @@ func LoadBodyKeyCandidates(
 	idx *BodyKeyIndex,
 	positions []uint32,
 	opts BodyKeyLoadOpts,
-) ([]*models.Mock, error) {
+) ([]*models.Mock, bool, error) {
 	if idx == nil || len(positions) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	limit := opts.Limit
 	if limit <= 0 || limit > MaxBodyKeyLoadLimit {
@@ -441,13 +633,13 @@ func LoadBodyKeyCandidates(
 		ordered = append(ordered, pos)
 	}
 	if len(ordered) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	curPause := 0
 	hasCurPause := false
 	if opts.PresentPauseFirst && db != nil {
-		if cp, _, okP := CurrentPauseIndex(db); okP && cp > 0 {
+		if cp, _, okP := CurrentPauseIndex(db); okP && cp >= 0 {
 			curPause = cp
 			hasCurPause = true
 		}
@@ -468,14 +660,16 @@ func LoadBodyKeyCandidates(
 		})
 	}
 
+	truncated := false
 	if len(ordered) > limit {
 		ordered = ordered[:limit]
+		truncated = true
 	}
 
 	hydrate := opts.Hydrate
 	if hydrate == nil {
 		if db == nil {
-			return nil, nil
+			return nil, truncated, nil
 		}
 		kind := idx.Kind
 		keys := opts.Keys
@@ -487,7 +681,7 @@ func LoadBodyKeyCandidates(
 	out := make([]*models.Mock, 0, len(ordered))
 	for _, pos := range ordered {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, truncated, ctx.Err()
 		}
 		nm := idx.RecName(pos)
 		if nm == "" {
@@ -498,13 +692,81 @@ func LoadBodyKeyCandidates(
 		}
 		m, err := hydrate(nm)
 		if err != nil {
-			return nil, err
+			return nil, truncated, err
 		}
 		if m != nil {
 			out = append(out, m)
 		}
 	}
-	return out, nil
+	return out, truncated, nil
+}
+
+// OrderBodyKeyMocksPresentPauseFirst returns a copy of mocks ordered using the
+// shared pause order: recordings from the present pause first (in recorded
+// order), followed by recordings from all other pauses (both earlier and later)
+// in recorded order. The input slice is not modified.
+func OrderBodyKeyMocksPresentPauseFirst(db MockMemDb, mocks []*models.Mock) []*models.Mock {
+	if len(mocks) <= 1 {
+		if len(mocks) == 0 {
+			return nil
+		}
+		return []*models.Mock{mocks[0]}
+	}
+	out := append([]*models.Mock(nil), mocks...)
+	curPause := -1
+	var sched *models.WindowSchedule
+	hasCurPause := false
+	if db != nil {
+		if cp, sc, okP := CurrentPauseIndex(db); okP && cp >= 0 && sc != nil {
+			curPause = cp
+			sched = sc
+			hasCurPause = true
+		}
+	}
+	mockUnix := func(m *models.Mock) int64 {
+		if m == nil {
+			return 0
+		}
+		if at := models.PlaceOf(m); !at.IsZero() {
+			return at.UnixNano()
+		}
+		if !m.Spec.ReqTimestampMock.IsZero() {
+			return m.Spec.ReqTimestampMock.UnixNano()
+		}
+		return 0
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a == nil || b == nil {
+			return a != nil
+		}
+		if hasCurPause {
+			pa, oka := RecordingPauseIndex(sched, a)
+			pb, okb := RecordingPauseIndex(sched, b)
+			aCur := oka && pa == curPause
+			bCur := okb && pb == curPause
+			if aCur != bCur {
+				return aCur
+			}
+		}
+		return bodyKeyEarlierUnix(mockUnix(a), mockUnix(b), a.Name, b.Name)
+	})
+	return out
+}
+
+// AllowAnyPauseReceiptWrite reports whether a write recording mk from any pause
+// (including a later pause) may confirm a live write when only the request ID
+// differs and the recorded response is a bare receipt. Pass isBareReceipt=true
+// when the caller already verified its protocol's receipt-only response; when
+// false, the built-in receipt detector is checked.
+func AllowAnyPauseReceiptWrite(db MockMemDb, mk *models.Mock, isBareReceipt, onlyRequestIDDiffers bool) bool {
+	if mk == nil || !onlyRequestIDDiffers {
+		return false
+	}
+	if outsideGuardBypassed(db) {
+		return true
+	}
+	return isBareReceipt || isReceiptOnlyWriteMock(mk)
 }
 
 type bodyKeyStoreSlot struct{}
@@ -948,30 +1210,34 @@ func (b *BodyKeyBuilder) Add(m *models.Mock) {
 	tb.indices = append(tb.indices, ri)
 	b.estBytes += 4
 
-	if ext.HasTemplateHash && !tb.uniformOverflow {
-		repKey := bodyKeyRepKey{pauseIdx: pauseIdx, hash: ext.TemplateHash}
-		foundRep := -1
-		for i := range tb.repKeys {
-			if tb.repKeys[i] == repKey {
-				foundRep = i
-				break
-			}
-		}
-		if foundRep >= 0 {
-			if bodyKeyEarlierUnix(ext.RecUnix, tb.repTimes[foundRep], m.Name, bodyKeySlabNameAt(b.slab.String(), b.recs[tb.repIndices[foundRep]])) {
-				tb.repIndices[foundRep] = ri
-				tb.repTimes[foundRep] = ext.RecUnix
-			}
-		} else if len(tb.repKeys) < bodyKeyMaxTemplateReps {
-			tb.repKeys = append(tb.repKeys, repKey)
-			tb.repIndices = append(tb.repIndices, ri)
-			tb.repTimes = append(tb.repTimes, ext.RecUnix)
-			b.estBytes += 4
-		} else {
+	if !tb.uniformOverflow {
+		if !ext.HasTemplateHash {
+			// Any recording without a template hash makes large-bucket group
+			// deduplication incomplete; mark overflow so >64 buckets fall back
+			// instead of dropping un-templated recordings.
 			tb.uniformOverflow = true
 			tb.repKeys = nil
-			tb.repIndices = nil
-			tb.repTimes = nil
+			tb.repGroups = nil
+		} else {
+			repKey := bodyKeyRepKey{pauseIdx: pauseIdx, hash: ext.TemplateHash}
+			foundRep := -1
+			for i := range tb.repKeys {
+				if tb.repKeys[i] == repKey {
+					foundRep = i
+					break
+				}
+			}
+			if foundRep >= 0 {
+				tb.repGroups[foundRep] = append(tb.repGroups[foundRep], ri)
+			} else if len(tb.repKeys) < bodyKeyMaxTemplateReps {
+				tb.repKeys = append(tb.repKeys, repKey)
+				tb.repGroups = append(tb.repGroups, []uint32{ri})
+				b.estBytes += 8
+			} else {
+				tb.uniformOverflow = true
+				tb.repKeys = nil
+				tb.repGroups = nil
+			}
 		}
 	}
 
@@ -994,6 +1260,9 @@ func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 	if b == nil || b.disabled {
 		return nil, false
 	}
+	// Mark builder single-use so subsequent calls cannot mutate slices/maps
+	// handed off to the published immutable BodyKeyIndex.
+	b.disabled = true
 	if b.cfg.Stats != nil {
 		b.cfg.Stats.Builds.Add(1)
 	}
@@ -1012,13 +1281,15 @@ func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 
 	nameSlab := b.slab.String()
 	totalPostings := 0
-	totalReps := 0
+	totalRepGroups := 0
 	for _, tb := range b.tempBuckets {
 		totalPostings += len(tb.indices)
-		totalReps += len(tb.repIndices)
+		if len(tb.indices) > bodyKeySmallBucketCap && !tb.uniformOverflow && len(tb.repGroups) > 0 {
+			totalRepGroups += len(tb.repGroups)
+		}
 	}
 	postings := make([]uint32, 0, totalPostings)
-	repIndices := make([]uint32, 0, totalReps)
+	repGroups := make([]bodyKeyRepGroup, 0, totalRepGroups)
 	buckets := make(map[[16]byte]bodyKeyBucket, len(b.tempBuckets))
 
 	lessRec := func(a, c uint32) bool {
@@ -1027,31 +1298,59 @@ func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 	}
 
 	for k, tb := range b.tempBuckets {
-		if len(tb.indices) > 1 {
-			sort.Slice(tb.indices, func(i, j int) bool {
-				return lessRec(tb.indices[i], tb.indices[j])
-			})
-		}
-		off := uint32(len(postings))
-		postings = append(postings, tb.indices...)
-
-		if len(tb.repIndices) > 1 {
-			sort.Slice(tb.repIndices, func(i, j int) bool {
-				return lessRec(tb.repIndices[i], tb.repIndices[j])
-			})
-		}
-		repOff := uint32(len(repIndices))
-		repIndices = append(repIndices, tb.repIndices...)
-
 		var bFlags uint16
 		if tb.uniformOverflow {
 			bFlags |= bodyKeyBucketUniformOverflow
 		}
+		off := uint32(len(postings))
+		var repOff uint32
+		var repCount uint16
+
+		if len(tb.indices) > bodyKeySmallBucketCap && !tb.uniformOverflow && len(tb.repGroups) > 0 {
+			// Partition the large uniform bucket's postings contiguously by
+			// (pause, template) group, each group sorted earliest-first, so
+			// Lookup can pick the earliest representative + earliest unused per
+			// group without duplicating postings in memory.
+			for i := range tb.repGroups {
+				grp := tb.repGroups[i]
+				if len(grp) > 1 {
+					sort.Slice(grp, func(a, c int) bool {
+						return lessRec(grp[a], grp[c])
+					})
+				}
+			}
+			if len(tb.repGroups) > 1 {
+				sort.Slice(tb.repGroups, func(i, j int) bool {
+					return lessRec(tb.repGroups[i][0], tb.repGroups[j][0])
+				})
+			}
+			repOff = uint32(len(repGroups))
+			for _, grp := range tb.repGroups {
+				if len(grp) == 0 {
+					continue
+				}
+				grpOff := uint32(len(postings))
+				postings = append(postings, grp...)
+				repGroups = append(repGroups, bodyKeyRepGroup{
+					off:   grpOff,
+					count: uint32(len(grp)),
+				})
+			}
+			repCount = uint16(len(repGroups) - int(repOff))
+		} else {
+			if len(tb.indices) > 1 {
+				sort.Slice(tb.indices, func(i, j int) bool {
+					return lessRec(tb.indices[i], tb.indices[j])
+				})
+			}
+			postings = append(postings, tb.indices...)
+		}
+
 		buckets[k] = bodyKeyBucket{
 			off:      off,
 			count:    uint32(len(tb.indices)),
 			repOff:   repOff,
-			repCount: uint16(len(tb.repIndices)),
+			repCount: repCount,
 			flags:    bFlags,
 		}
 	}
@@ -1059,7 +1358,7 @@ func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 	finalBytes := int64(len(nameSlab)) +
 		int64(len(b.recs))*bodyKeyRecMetaBytes +
 		int64(len(postings))*4 +
-		int64(len(repIndices))*4 +
+		int64(len(repGroups))*8 +
 		int64(len(buckets))*64 +
 		int64(len(b.coarse))*64 +
 		int64(len(b.globalMarked))*4 +
@@ -1088,7 +1387,7 @@ func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 		recs:              b.recs,
 		postings:          clipUint32(postings),
 		buckets:           buckets,
-		repIndices:        clipUint32(repIndices),
+		repGroups:         repGroups[:len(repGroups):len(repGroups)],
 		coarseEarliest:    b.coarse,
 		globalMarked:      clipUint32(b.globalMarked),
 		unindexed:         clipUint32(b.unindexed),
@@ -1137,7 +1436,7 @@ func (b *BodyKeyBuilder) Commit() (*BodyKeyIndex, bool) {
 		b.cfg.Logger.Info(
 			"body-key index exceeded route byte cap; falling back to scan",
 			zap.String("kind", string(b.cfg.Kind)),
-			zap.String("route", b.cfg.RouteKey),
+			zap.String("route_hash", bodyKeyRouteHashHex(b.cfg.Kind, b.cfg.RouteKey)),
 			zap.Int64("cap_bytes", b.maxRouteBytes),
 		)
 	}
@@ -1306,13 +1605,16 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 		}
 	}
 
+	var snapAfter bodyKeyStagingSnap
+	if err == nil && ok && idx != nil {
+		snapAfter = captureBodyKeyStagingSnap(db, base)
+	}
 	shouldLogCap := false
 	st.mu.Lock()
 	if st.inFlight[key] == call {
 		delete(st.inFlight, key)
 	}
 	if err == nil && ok && idx != nil {
-		snapAfter := captureBodyKeyStagingSnap(db, base)
 		if snapAfter.kept &&
 			snapAfter.recGen == snap.recGen &&
 			snapAfter.structGen == snap.structGen &&
@@ -1348,7 +1650,7 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 		cfg.Logger.Info(
 			"body-key index exceeded route byte cap; falling back to scan",
 			zap.String("kind", string(cfg.Kind)),
-			zap.String("route", cfg.RouteKey),
+			zap.String("route_hash", bodyKeyRouteHashHex(cfg.Kind, cfg.RouteKey)),
 			zap.Int64("cap_bytes", maxRouteBytes),
 		)
 	}
@@ -1363,8 +1665,7 @@ type bodyKeyRepKey struct {
 type bodyKeyTempBucket struct {
 	indices         []uint32
 	repKeys         []bodyKeyRepKey
-	repIndices      []uint32
-	repTimes        []int64
+	repGroups       [][]uint32
 	uniformOverflow bool
 }
 
@@ -1408,10 +1709,119 @@ type BodyKeyJSONResult struct {
 	OK               bool
 }
 
-func defaultBodyKeyDynamicKey(k string) bool {
-	return dynamicval.IsOpaqueTokenFieldName(k) ||
-		dynamicval.IsCredentialFieldName(k) ||
-		HasLockOwnerOrTimeField(k)
+func defaultBodyKeyDynamicKey(fieldPath, leaf string) bool {
+	return dynamicval.IsOpaqueTokenFieldName(fieldPath) ||
+		dynamicval.IsCredentialFieldName(fieldPath) ||
+		HasLockOwnerOrTimeField(leaf)
+}
+
+func bodyKeyLooksLikeTokenValue(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < 16 {
+		return false
+	}
+	if defaultBodyKeyNonOpaqueID(s) ||
+		dynamicval.IsJWT(s) ||
+		dynamicval.IsBase64Token(s) ||
+		dynamicval.IsHighEntropyOpaqueToken(s) {
+		return true
+	}
+	if len(s) <= 128 {
+		allHex := true
+		hasDigit := false
+		hasAlpha := false
+		var seen uint32
+		distinct := 0
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			var idx uint32
+			switch {
+			case c >= '0' && c <= '9':
+				hasDigit = true
+				idx = uint32(c - '0')
+			case c >= 'a' && c <= 'f':
+				hasAlpha = true
+				idx = uint32(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				hasAlpha = true
+				idx = uint32(c-'A') + 10
+			default:
+				allHex = false
+			}
+			if !allHex {
+				break
+			}
+			bit := uint32(1) << idx
+			if seen&bit == 0 {
+				seen |= bit
+				distinct++
+			}
+		}
+		if allHex && hasDigit && hasAlpha && distinct >= 5 {
+			return true
+		}
+	}
+	return false
+}
+
+func bodyKeyCanonicalNumber(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return s
+	}
+	start := 0
+	neg := false
+	if s[0] == '-' {
+		neg = true
+		start = 1
+	}
+	if start < len(s) {
+		allDigits := true
+		for i := start; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			i := start
+			for i < len(s)-1 && s[i] == '0' {
+				i++
+			}
+			digits := s[i:]
+			if digits == "0" {
+				return "0"
+			}
+			if neg {
+				return "-" + digits
+			}
+			return digits
+		}
+	}
+	// Preserve high-precision numbers (>15 significant digits) as exact text to
+	// avoid float64 rounding collisions.
+	sigDigits := 0
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c >= '0' && c <= '9' {
+			if sigDigits > 0 || c != '0' {
+				sigDigits++
+			}
+		}
+	}
+	if sigDigits > 15 {
+		return s
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		if f == 0 {
+			return "0"
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64)
+	}
+	return s
 }
 
 func defaultBodyKeyNonOpaqueID(s string) bool {
@@ -1496,10 +1906,24 @@ func WriteCanonicalBodyKeyScalar(
 	}
 	if dynamicval.IsMeasuredEqualValue(fieldName, trimmed) {
 		_, _ = h.Write([]byte{'M', 0})
+		if dwHash != nil {
+			_, _ = dwHash.Write([]byte{'M'})
+			_, _ = dwHash.Write([]byte(fieldName))
+			_, _ = dwHash.Write([]byte{0})
+			_, _ = dwHash.Write([]byte(trimmed))
+			_, _ = dwHash.Write([]byte{0})
+		}
 		return
 	}
 	if opts.IsCounterValue != nil && opts.IsCounterValue(fieldName, trimmed) {
 		_, _ = h.Write([]byte{'C', 0})
+		if dwHash != nil {
+			_, _ = dwHash.Write([]byte{'C'})
+			_, _ = dwHash.Write([]byte(fieldName))
+			_, _ = dwHash.Write([]byte{0})
+			_, _ = dwHash.Write([]byte(trimmed))
+			_, _ = dwHash.Write([]byte{0})
+		}
 		return
 	}
 	if defaultBodyKeyNonOpaqueID(trimmed) {
@@ -1545,17 +1969,28 @@ func writeCanonicalJSONNode(
 		}
 		return true
 	case json.Number:
-		s := strings.TrimSpace(v.String())
+		s := bodyKeyCanonicalNumber(v.String())
 		if opts.IsCounterValue != nil && opts.IsCounterValue(fieldName, s) {
 			_, _ = h.Write([]byte{'C', 0})
+			if dwHash != nil {
+				_, _ = dwHash.Write([]byte{'C'})
+				_, _ = dwHash.Write([]byte(fieldName))
+				_, _ = dwHash.Write([]byte{0})
+				_, _ = dwHash.Write([]byte(s))
+				_, _ = dwHash.Write([]byte{0})
+			}
 			return true
 		}
 		if dynamicval.IsMeasuredEqualValue(fieldName, s) {
 			_, _ = h.Write([]byte{'M', 0})
+			if dwHash != nil {
+				_, _ = dwHash.Write([]byte{'M'})
+				_, _ = dwHash.Write([]byte(fieldName))
+				_, _ = dwHash.Write([]byte{0})
+				_, _ = dwHash.Write([]byte(s))
+				_, _ = dwHash.Write([]byte{0})
+			}
 			return true
-		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil {
-			s = strconv.FormatFloat(f, 'g', -1, 64)
 		}
 		_, _ = h.Write([]byte{'#'})
 		_, _ = h.Write([]byte(s))
@@ -1578,18 +2013,46 @@ func writeCanonicalJSONNode(
 			_, _ = h.Write([]byte(k))
 			_, _ = h.Write([]byte{0})
 			child := v[k]
-			isDyn := defaultBodyKeyDynamicKey(k)
-			if !isDyn && opts.IsDynamicKey != nil {
-				isDyn = opts.IsDynamicKey(k)
+			childPath := k
+			if fieldName != "" {
+				childPath = fieldName + "." + k
 			}
-			if isDyn {
-				switch child.(type) {
-				case nil, bool, json.Number, string:
-					_, _ = h.Write([]byte{'X', 0})
-					continue
+			if strings.EqualFold(strings.TrimSpace(k), "state") {
+				// Only drop "state" when the field path allows an auth/opaque
+				// state AND the value actually looks like an opaque token.
+				// Never drop literal business states such as "open"/"closed"
+				// or non-auth nested fields such as "order.state".
+				allowStateDrop := dynamicval.IsOpaqueTokenFieldName(childPath)
+				if !allowStateDrop && opts.IsDynamicKey != nil {
+					allowStateDrop = opts.IsDynamicKey(childPath)
+				}
+				if allowStateDrop {
+					if strVal, okStr := child.(string); okStr && bodyKeyLooksLikeTokenValue(strVal) {
+						_, _ = h.Write([]byte{'X', 0})
+						if dwHash != nil {
+							_, _ = dwHash.Write([]byte{'S'})
+							_, _ = dwHash.Write([]byte(childPath))
+							_, _ = dwHash.Write([]byte{0})
+							_, _ = dwHash.Write([]byte(strings.TrimSpace(strVal)))
+							_, _ = dwHash.Write([]byte{0})
+						}
+						continue
+					}
+				}
+			} else {
+				isDyn := defaultBodyKeyDynamicKey(childPath, k)
+				if !isDyn && opts.IsDynamicKey != nil {
+					isDyn = opts.IsDynamicKey(k)
+				}
+				if isDyn {
+					switch child.(type) {
+					case nil, bool, json.Number, string:
+						_, _ = h.Write([]byte{'X', 0})
+						continue
+					}
 				}
 			}
-			if !writeCanonicalJSONNode(h, dwHash, k, child, depth+1, nodes, stripIDs, nonOpaqueIDCount, opts) {
+			if !writeCanonicalJSONNode(h, dwHash, childPath, child, depth+1, nodes, stripIDs, nonOpaqueIDCount, opts) {
 				return false
 			}
 		}

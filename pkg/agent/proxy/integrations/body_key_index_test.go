@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -391,15 +392,15 @@ func TestBodyKeyIndex_TableSizesShapesCollisionAndCap(t *testing.T) {
 				Stats: &stats,
 			})
 			wantFirst := fmt.Sprintf("c%04d-r00", custIdx)
-			if lErr != nil || len(loaded) != 1 || loaded[0].Name != wantFirst {
-				t.Fatalf("call %d cust %d: want own candidate %s, got len=%d err=%v", i, custIdx, wantFirst, len(loaded), lErr)
+			if lErr != nil || len(loaded) != recsPerCust || loaded[0].Name != wantFirst {
+				t.Fatalf("call %d cust %d: want all %d bucket candidates starting with %s, got len=%d err=%v", i, custIdx, recsPerCust, wantFirst, len(loaded), lErr)
 			}
 			if callReads := store.diskReads.Load() - beforeReads; callReads > MaxBodyKeyLoadLimit {
 				t.Fatalf("call %d cust %d: disk reads %d exceeded cap %d", i, custIdx, callReads, MaxBodyKeyLoadLimit)
 			}
 		}
-		if store.diskReads.Load() != calls {
-			t.Fatalf("5000cust %d calls: want %d disk reads, got %d", calls, calls, store.diskReads.Load())
+		if store.diskReads.Load() != calls*recsPerCust {
+			t.Fatalf("5000cust %d calls: want %d disk reads (%d/call <=64), got %d", calls, calls*recsPerCust, recsPerCust, store.diskReads.Load())
 		}
 	})
 
@@ -475,6 +476,186 @@ func TestBodyKeyIndex_TableSizesShapesCollisionAndCap(t *testing.T) {
 		}
 		if store.diskReads.Load() != MaxBodyKeyLoadLimit {
 			t.Fatalf("want exactly 64 disk reads, got %d", store.diskReads.Load())
+		}
+	})
+
+	t.Run("lookup_present_pause_first_small_and_large_buckets", func(t *testing.T) {
+		windows := []models.TestWindow{
+			{TestCase: "t1", Start: baseTime.Add(10 * time.Second), End: baseTime.Add(20 * time.Second)},
+			{TestCase: "t2", Start: baseTime.Add(40 * time.Second), End: baseTime.Add(50 * time.Second)},
+		}
+		sched := models.NewWindowSchedule(windows)
+		for _, tc := range []struct {
+			name string
+			p1   int
+			p2   int
+		}{
+			{name: "small_bucket_20", p1: 10, p2: 10},
+			{name: "large_bucket_120", p1: 60, p2: 60},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				store := newBodyKeyTestStore()
+				store.sched = sched
+				store.curPause = 2
+				mocks := make([]*models.Mock, 0, tc.p1+tc.p2)
+				for i := 0; i < tc.p1; i++ {
+					body := fmt.Sprintf(`{"request_id":"req-p1-%03d","status":"open"}`, i)
+					mk := makeBodyKeyMock(fmt.Sprintf("p1-%02d", i), body, baseTime.Add(22*time.Second+time.Duration(i)*time.Millisecond))
+					mocks = append(mocks, mk)
+					store.byName[mk.Name] = mk
+				}
+				for i := 0; i < tc.p2; i++ {
+					body := fmt.Sprintf(`{"request_id":"req-p2-%03d","status":"open"}`, i)
+					mk := makeBodyKeyMock(fmt.Sprintf("p2-%02d", i), body, baseTime.Add(55*time.Second+time.Duration(i)*time.Millisecond))
+					mocks = append(mocks, mk)
+					store.byName[mk.Name] = mk
+				}
+				cfg := BodyKeyConfig{
+					Kind:     models.HTTP2,
+					ViewTag:  "read",
+					RouteKey: "POST:/pause-lookup/" + tc.name,
+					Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+						for _, m := range mocks {
+							if !visit(m) {
+								return nil
+							}
+						}
+						return nil
+					},
+					Extract: extractTestJSONBodyKey,
+				}
+				idx, ok, err := LoadBodyKeyIndex(ctx, store, cfg)
+				if err != nil || !ok || idx == nil {
+					t.Fatalf("LoadBodyKeyIndex: ok=%v err=%v", ok, err)
+				}
+				live := []byte(`{"request_id":"req-live-999","status":"open"}`)
+				kr := ComputeCanonicalJSONBodyKey([]byte("POST:/own/find"), live, BodyKeyJSONOpts{})
+				res := idx.Lookup(BodyKeyQuery{PrimaryKey: kr.PrimaryKey}, nil, nil)
+				if res.Fallback || !res.HitPrimary {
+					t.Fatalf("expected primary hit, got %+v", res)
+				}
+				if tc.p1+tc.p2 <= bodyKeySmallBucketCap && len(res.CandidatePositions) != tc.p1+tc.p2 {
+					t.Fatalf("small bucket must surface all %d members, got %d", tc.p1+tc.p2, len(res.CandidatePositions))
+				}
+				loaded, lErr := LoadBodyKeyCandidates(ctx, store, idx, res.CandidatePositions, BodyKeyLoadOpts{
+					Limit:             MaxBodyKeyLoadLimit,
+					PresentPauseFirst: true,
+				})
+				if lErr != nil || len(loaded) == 0 {
+					t.Fatalf("LoadBodyKeyCandidates: len=%d err=%v", len(loaded), lErr)
+				}
+				if loaded[0].Name != "p2-00" {
+					t.Fatalf("present pause recording p2-00 must lead ahead of p1-00, got %s", loaded[0].Name)
+				}
+			})
+		}
+	})
+
+	t.Run("singleflight_leader_panic_and_cancel_do_not_hang_or_fail_waiters", func(t *testing.T) {
+		mocks := []*models.Mock{
+			makeBodyKeyMock("ok-0", `{"request_id":"req-1","status":"open"}`, baseTime),
+		}
+
+		// Subcase 1: leader panics inside Stream; waiter must wake cleanly and next build must succeed.
+		storePanic := newBodyKeyTestStore()
+		var panicStats BodyKeyStats
+		var panicOnce atomic.Bool
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cfgPanic := BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/sf-panic",
+			Stream: func(_ context.Context, visit func(m *models.Mock) bool) error {
+				if panicOnce.CompareAndSwap(false, true) {
+					close(started)
+					<-release
+					panic("simulated stream panic")
+				}
+				for _, m := range mocks {
+					if !visit(m) {
+						return nil
+					}
+				}
+				return nil
+			},
+			Extract: extractTestJSONBodyKey,
+			Stats:   &panicStats,
+		}
+
+		leaderDone := make(chan any, 1)
+		go func() {
+			defer func() { leaderDone <- recover() }()
+			_, _, _ = LoadBodyKeyIndex(ctx, storePanic, cfgPanic)
+		}()
+		<-started
+
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, ok, err := LoadBodyKeyIndex(ctx, storePanic, cfgPanic)
+			if err != nil {
+				waiterDone <- fmt.Errorf("waiter got unexpected err=%v", err)
+				return
+			}
+			if ok {
+				waiterDone <- fmt.Errorf("waiter expected fallback ok=false after leader panic")
+				return
+			}
+			waiterDone <- nil
+		}()
+		for panicStats.SingleflightWaits.Load() == 0 {
+			runtime.Gosched()
+		}
+		close(release)
+
+		if rec := <-leaderDone; rec == nil {
+			t.Fatalf("expected leader panic to propagate to leader caller")
+		}
+		if err := <-waiterDone; err != nil {
+			t.Fatalf("waiter after leader panic: %v", err)
+		}
+		idxNext, okNext, errNext := LoadBodyKeyIndex(ctx, storePanic, cfgPanic)
+		if errNext != nil || !okNext || idxNext == nil {
+			t.Fatalf("subsequent build after leader panic must succeed: ok=%v err=%v", okNext, errNext)
+		}
+
+		// Subcase 2: leader cancels ctx mid-stream; live waiter must not receive context.Canceled.
+		storeCancel := newBodyKeyTestStore()
+		var cancelStats BodyKeyStats
+		startedC := make(chan struct{})
+		leaderCtx, cancelLeader := context.WithCancel(ctx)
+		cfgCancel := BodyKeyConfig{
+			Kind:     models.HTTP2,
+			ViewTag:  "read",
+			RouteKey: "POST:/sf-cancel",
+			Stream: func(sctx context.Context, visit func(m *models.Mock) bool) error {
+				close(startedC)
+				<-sctx.Done()
+				return sctx.Err()
+			},
+			Extract: extractTestJSONBodyKey,
+			Stats:   &cancelStats,
+		}
+		leaderErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := LoadBodyKeyIndex(leaderCtx, storeCancel, cfgCancel)
+			leaderErrCh <- err
+		}()
+		<-startedC
+		waiterErrCh := make(chan error, 1)
+		go func() {
+			_, _, err := LoadBodyKeyIndex(ctx, storeCancel, cfgCancel)
+			waiterErrCh <- err
+		}()
+		for cancelStats.SingleflightWaits.Load() == 0 {
+			runtime.Gosched()
+		}
+		cancelLeader()
+		if err := <-leaderErrCh; err == nil {
+			t.Fatalf("canceled leader expected ctx.Err()")
+		}
+		if err := <-waiterErrCh; err != nil {
+			t.Fatalf("live waiter must not receive canceled leader's error, got %v", err)
 		}
 	})
 

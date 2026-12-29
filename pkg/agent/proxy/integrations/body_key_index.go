@@ -32,12 +32,12 @@ const (
 	MaxBodyKeyLoadLimit = 64
 
 	bodyKeySmallBucketCap      = 64
-	bodyKeyMaxTemplateReps     = 8
+	bodyKeyMaxTemplateReps     = 32
 	bodyKeyMaxMarkedInline     = 256
 	bodyKeyMaxUnindexedInline  = 64
 	bodyKeyMaxConcurrentBuilds = 4
 	bodyKeyMarkerBytes         = 128
-	bodyKeyRecMetaBytes        = 28
+	bodyKeyRecMetaBytes        = 32
 	bodyKeyMaxJSONDepth        = 16
 	bodyKeyMaxJSONNodes        = 1024
 )
@@ -333,10 +333,10 @@ func (idx *BodyKeyIndex) Lookup(q BodyKeyQuery, stats *BodyKeyStats, logger *zap
 		}
 
 		var candIdxs []uint32
-		if span.flags&bodyKeyBucketUniformOverflow == 0 && span.repCount > 0 {
-			candIdxs = idx.repIndices[span.repOff : span.repOff+uint32(span.repCount)]
-		} else if span.count <= bodyKeySmallBucketCap {
+		if span.count <= bodyKeySmallBucketCap {
 			candIdxs = idx.postings[span.off : span.off+span.count]
+		} else if span.flags&bodyKeyBucketUniformOverflow == 0 && span.repCount > 0 {
+			candIdxs = idx.repIndices[span.repOff : span.repOff+uint32(span.repCount)]
 		} else {
 			res.Fallback = true
 			if stats != nil {
@@ -873,9 +873,6 @@ func NewBodyKeyBuilder(db MockMemDb, cfg BodyKeyConfig) *BodyKeyBuilder {
 	b.recs = make([]bodyKeyRecMeta, 0, 256)
 	b.tempBuckets = make(map[[16]byte]*bodyKeyTempBucket, 64)
 	b.coarse = make(map[[16]byte]bodyKeyCoarseEntry, 16)
-	if cfg.Stats != nil {
-		cfg.Stats.Builds.Add(1)
-	}
 	return b
 }
 
@@ -952,9 +949,10 @@ func (b *BodyKeyBuilder) Add(m *models.Mock) {
 	b.estBytes += 4
 
 	if ext.HasTemplateHash && !tb.uniformOverflow {
+		repKey := bodyKeyRepKey{pauseIdx: pauseIdx, hash: ext.TemplateHash}
 		foundRep := -1
-		for i := range tb.repDigests {
-			if tb.repDigests[i] == ext.TemplateHash {
+		for i := range tb.repKeys {
+			if tb.repKeys[i] == repKey {
 				foundRep = i
 				break
 			}
@@ -964,14 +962,14 @@ func (b *BodyKeyBuilder) Add(m *models.Mock) {
 				tb.repIndices[foundRep] = ri
 				tb.repTimes[foundRep] = ext.RecUnix
 			}
-		} else if len(tb.repDigests) < bodyKeyMaxTemplateReps {
-			tb.repDigests = append(tb.repDigests, ext.TemplateHash)
+		} else if len(tb.repKeys) < bodyKeyMaxTemplateReps {
+			tb.repKeys = append(tb.repKeys, repKey)
 			tb.repIndices = append(tb.repIndices, ri)
 			tb.repTimes = append(tb.repTimes, ext.RecUnix)
 			b.estBytes += 4
 		} else {
 			tb.uniformOverflow = true
-			tb.repDigests = nil
+			tb.repKeys = nil
 			tb.repIndices = nil
 			tb.repTimes = nil
 		}
@@ -995,6 +993,9 @@ func (b *BodyKeyBuilder) Add(m *models.Mock) {
 func (b *BodyKeyBuilder) finalize() (*BodyKeyIndex, bool) {
 	if b == nil || b.disabled {
 		return nil, false
+	}
+	if b.cfg.Stats != nil {
+		b.cfg.Stats.Builds.Add(1)
 	}
 	if b.overCap {
 		if b.cfg.Stats != nil {
@@ -1249,6 +1250,21 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 	st.inFlight[key] = call
 	st.mu.Unlock()
 
+	published := false
+	defer func() {
+		if !published {
+			st.mu.Lock()
+			if st.inFlight[key] == call {
+				delete(st.inFlight, key)
+			}
+			call.idx = nil
+			call.ok = false
+			call.err = nil
+			close(call.done)
+			st.mu.Unlock()
+		}
+	}()
+
 	var (
 		idx *BodyKeyIndex
 		ok  bool
@@ -1292,7 +1308,9 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 
 	shouldLogCap := false
 	st.mu.Lock()
-	delete(st.inFlight, key)
+	if st.inFlight[key] == call {
+		delete(st.inFlight, key)
+	}
 	if err == nil && ok && idx != nil {
 		snapAfter := captureBodyKeyStagingSnap(db, base)
 		if snapAfter.kept &&
@@ -1313,9 +1331,16 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 			idx = nil
 		}
 	}
+	// Do not propagate a canceled leader's ctx.Err() to unrelated live waiters;
+	// waiters receive (nil, false, nil) and cleanly fall back.
+	waiterErr := err
+	if ctx != nil && ctx.Err() != nil {
+		waiterErr = nil
+	}
 	call.idx = idx
-	call.ok = ok
-	call.err = err
+	call.ok = ok && waiterErr == nil
+	call.err = waiterErr
+	published = true
 	close(call.done)
 	st.mu.Unlock()
 
@@ -1330,9 +1355,14 @@ func LoadBodyKeyIndex(ctx context.Context, db MockMemDb, cfg BodyKeyConfig) (*Bo
 	return idx, ok, err
 }
 
+type bodyKeyRepKey struct {
+	pauseIdx int32
+	hash     [32]byte
+}
+
 type bodyKeyTempBucket struct {
 	indices         []uint32
-	repDigests      [][32]byte
+	repKeys         []bodyKeyRepKey
 	repIndices      []uint32
 	repTimes        []int64
 	uniformOverflow bool

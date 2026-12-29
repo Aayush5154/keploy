@@ -1755,3 +1755,396 @@ func TestSelectOwnMaskedShapeFallback_ClockAndMeasured(t *testing.T) {
 		}
 	})
 }
+
+type windowOwnedRecordedSetStore struct {
+	*recordedSetTestStore
+	ownerByMock map[string]models.TestWindow
+}
+
+func (s *windowOwnedRecordedSetStore) OwnerTestWindow(t time.Time) (models.TestWindow, bool, bool) {
+	for _, w := range s.ownerByMock {
+		if !w.Start.IsZero() && !w.End.IsZero() && !t.Before(w.Start) && !t.After(w.End) {
+			return w, true, true
+		}
+	}
+	return models.TestWindow{}, false, true
+}
+
+func (s *windowOwnedRecordedSetStore) OwnerTestWindowSpan(start, end time.Time) (models.TestWindow, bool) {
+	for _, w := range s.ownerByMock {
+		if !w.Start.IsZero() && !w.End.IsZero() && !start.Before(w.Start) && !end.After(w.End) {
+			return w, true
+		}
+	}
+	return models.TestWindow{}, false
+}
+
+func (s *windowOwnedRecordedSetStore) EdgeOwnerWindow(m *models.Mock) (models.TestWindow, bool) {
+	if m == nil {
+		return models.TestWindow{}, false
+	}
+	w, ok := s.ownerByMock[m.Name]
+	return w, ok
+}
+
+func TestSelectOwnMaskedShapeFallback_WantsAnswerSeparation(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("+15550006795")
+
+	const (
+		u1    = "11111111-1111-4111-8111-111111111111"
+		u2    = "22222222-2222-4222-8222-222222222222"
+		uLive = "99999999-9999-4999-8999-999999999999"
+	)
+
+	// 1. Memcached text noreply + answered pair writing the same request UUID
+	// twice (set sms:4 ... noreply followed by set sms:4 ...) MUST stay in
+	// separate shape keys so neither side looks repeated.
+	t.Run("memcached_text_noreply_vs_reply_do_not_mix", func(t *testing.T) {
+		mkMC := func(name, reqID string, noreply bool) *models.Mock {
+			body := `{"last4":"6761","request_id":"` + reqID + `","verified":"true"}`
+			hdr := "set sms:4 0 0 67"
+			if noreply {
+				hdr += " noreply"
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: models.Kind("Memcached"),
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{
+							Type: "utf-8",
+							Data: hdr + "\r\n" + body + "\r\n",
+						}},
+					}},
+					Metadata: map[string]string{"req_id": reqID, "last4": "6761"},
+				},
+			}
+		}
+		mNoRep1 := mkMC("mc-nr-1", u1, true)
+		mRep1 := mkMC("mc-rep-1", u1, false)
+		mNoRep2 := mkMC("mc-nr-2", u2, true)
+		mRep2 := mkMC("mc-rep-2", u2, false)
+		all := []*models.Mock{mNoRep1, mRep1, mNoRep2, mRep2}
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{
+				{Field: "last4", Value: m.Spec.Metadata["last4"]},
+				{Field: "request_id", Value: m.Spec.Metadata["req_id"]},
+			}
+		}
+		lk := func(field, val string) bool {
+			return (field == "last4" && val == "6761") || (field == "request_id" && (val == u1 || val == u2))
+		}
+		live := []ClearIDEntry{
+			{Field: "last4", Value: "6795"},
+			{Field: "request_id", Value: uLive},
+		}
+
+		// Both whole-shape RecordedSet path and in-memory OwnedRecordings path
+		// (after noreply-1 is already consumed) must serve reply-1 and reply-2.
+		for _, useSet := range []bool{true, false} {
+			ownMap := map[string]bool{mNoRep1.Name: true, mRep1.Name: true, mNoRep2.Name: true, mRep2.Name: true}
+			usedMap := map[string]bool{mNoRep1.Name: true}
+			var db MockMemDb
+			if useSet {
+				db = &recordedSetTestStore{
+					fakes:      df,
+					setGen:     1,
+					allMocks:   all,
+					owned:      all,
+					ownMock:    ownMap,
+					usedMock:   usedMap,
+					rangeWhole: true,
+				}
+			} else {
+				db = &recordedSetTestStore{
+					fakes:      df,
+					setGen:     0,
+					allMocks:   all,
+					owned:      all,
+					ownMock:    ownMap,
+					usedMock:   usedMap,
+					rangeWhole: false,
+				}
+			}
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live, []*models.Mock{mRep1, mRep2}, lk, extract)
+			if !ok || got != mRep1 {
+				t.Fatalf("useSet=%v: Memcached reply write after noreply with same UUID must serve mc-rep-1, got (%v, %v)", useSet, got, ok)
+			}
+		}
+	})
+
+	// 2. MongoDB OP_MSG w:0 (moreToCome / writeConcern w:0) vs acknowledged w:1
+	// writing the same request UUID MUST stay in separate shape keys.
+	t.Run("mongodb_w0_vs_acked_do_not_mix", func(t *testing.T) {
+		mkMongo := func(name, reqID string, w0 bool) *models.Mock {
+			flagBits := 0
+			sec := `{"update":"counters","updates":[{"q":{"_id":"sms"},"u":{"$push":{"req_id":"` + reqID + `"}}}],"writeConcern":{"w":1}}`
+			if w0 {
+				flagBits = 2
+				sec = `{"update":"counters","updates":[{"q":{"_id":"sms"},"u":{"$push":{"req_id":"` + reqID + `"}}}],"writeConcern":{"w":0}}`
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					MongoRequests: []models.MongoRequest{{
+						Message: &models.MongoOpMessage{
+							FlagBits: flagBits,
+							Sections: []string{sec},
+						},
+					}},
+					Metadata: map[string]string{
+						"operation":  "update",
+						"collection": "counters",
+						"req_id":     reqID,
+					},
+				},
+			}
+		}
+		mW0_1 := mkMongo("mg-w0-1", u1, true)
+		mW1_1 := mkMongo("mg-w1-1", u1, false)
+		mW0_2 := mkMongo("mg-w0-2", u2, true)
+		mW1_2 := mkMongo("mg-w1-2", u2, false)
+		all := []*models.Mock{mW0_1, mW1_1, mW0_2, mW1_2}
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "request_id", Value: m.Spec.Metadata["req_id"]}}
+		}
+		lk := func(field, val string) bool { return field == "request_id" && (val == u1 || val == u2) }
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     2,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{mW0_1.Name: true, mW1_1.Name: true, mW0_2.Name: true, mW1_2.Name: true},
+			usedMock:   map[string]bool{mW0_1.Name: true},
+			rangeWhole: true,
+		}
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "request_id", Value: uLive}}, []*models.Mock{mW1_1, mW1_2}, lk, extract)
+		if !ok || got != mW1_1 {
+			t.Fatalf("MongoDB acked write after w:0 write with same UUID must serve mg-w1-1, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 3. Kafka Produce acks=0 vs acks=1 writing the same request UUID MUST stay
+	// in separate shape keys.
+	t.Run("kafka_acks0_vs_acks1_do_not_mix", func(t *testing.T) {
+		mkKafka := func(name, reqID string, acks0 bool) *models.Mock {
+			acks := "1"
+			if acks0 {
+				acks = "0"
+			}
+			frame := `{"apiKeyName":"Produce","body":{"acks":` + acks + `,"topics":[{"name":"sms"}]}}`
+			return &models.Mock{
+				Name: name,
+				Kind: models.KAFKA,
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "utf-8", Data: frame}},
+					}},
+					Metadata: map[string]string{
+						"operation": "Produce",
+						"topic":     "sms",
+						"req_id":    reqID,
+					},
+				},
+			}
+		}
+		mA0_1 := mkKafka("kf-a0-1", u1, true)
+		mA1_1 := mkKafka("kf-a1-1", u1, false)
+		mA0_2 := mkKafka("kf-a0-2", u2, true)
+		mA1_2 := mkKafka("kf-a1-2", u2, false)
+		all := []*models.Mock{mA0_1, mA1_1, mA0_2, mA1_2}
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "request_id", Value: m.Spec.Metadata["req_id"]}}
+		}
+		lk := func(field, val string) bool { return field == "request_id" && (val == u1 || val == u2) }
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     3,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{mA0_1.Name: true, mA1_1.Name: true, mA0_2.Name: true, mA1_2.Name: true},
+			usedMock:   map[string]bool{mA0_1.Name: true},
+			rangeWhole: true,
+		}
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "request_id", Value: uLive}}, []*models.Mock{mA1_1, mA1_2}, lk, extract)
+		if !ok || got != mA1_1 {
+			t.Fatalf("Kafka acks=1 Produce after acks=0 Produce with same UUID must serve kf-a1-1, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 4. Genuine repeating customer on the reply side MUST STILL REFUSE.
+	t.Run("memcached_reply_repeating_customer_still_refused", func(t *testing.T) {
+		mkMC := func(name, cust string, noreply bool) *models.Mock {
+			hdr := "set sms:4 0 0 67"
+			if noreply {
+				hdr += " noreply"
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: models.Kind("Memcached"),
+				Spec: models.MockSpec{
+					GenericRequests: []models.Payload{{
+						Message: []models.OutputBinary{{Type: "utf-8", Data: hdr + "\r\n{\"customer\":\"" + cust + "\"}\r\n"}},
+					}},
+					Metadata: map[string]string{"customer": cust},
+				},
+			}
+		}
+		m1 := mkMC("mc-c-1", "cust-a", false)
+		m2 := mkMC("mc-c-2", "cust-a", false)
+		m3 := mkMC("mc-c-3", "cust-b", false)
+		all := []*models.Mock{m1, m2, m3}
+		extract := func(m *models.Mock) []ClearIDEntry {
+			return []ClearIDEntry{{Field: "customer", Value: m.Spec.Metadata["customer"]}}
+		}
+		lk := func(field, val string) bool { return field == "customer" && (val == "cust-a" || val == "cust-b") }
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     4,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{m1.Name: true, m2.Name: true, m3.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "customer", Value: "cust-never"}}, all, lk, extract); ok || got != nil {
+			t.Fatalf("repeating customer on Memcached reply shape must still refuse, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T) {
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("fake.user@example.org")
+
+	t0 := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+	mkEvent := func(name, reqID string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://svc/events"},
+				Metadata:         map[string]string{"req_id": reqID},
+			},
+		}
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		return []ClearIDEntry{{Field: "req_id", Value: m.Spec.Metadata["req_id"]}}
+	}
+
+	const (
+		p1    = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c51"
+		p2    = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d62"
+		u1    = "c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e73"
+		u2    = "d4e5f6a7-b8c9-4d0e-9f1a-3b4c5d6e7f84"
+		u3a   = "e5f6a7b8-c9d0-4e1f-8a2b-4c5d6e7f8a95"
+		u3b   = "f6a7b8c9-d0e1-4f2a-9b3c-5d6e7f8a9b06"
+		uLive = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c67"
+	)
+
+	// 1. Two tests each write ONE UUID twice ([u1, u1] in tc-1, [u2, u2] in tc-2),
+	// pauses write distinct UUIDs ([p1, p2]), and tc-3 writes distinct UUIDs
+	// ([u3a, u3b]). Counting each same-test single-UUID pair as one keeps the
+	// whole shape non-repeating so tc-3 (and tc-1) serve new live UUIDs.
+	t.Run("two_tests_writing_one_uuid_twice_do_not_refuse_new_uuid", func(t *testing.T) {
+		mP1 := mkEvent("pause-1", p1, t0)
+		mP2 := mkEvent("pause-2", p2, t0.Add(time.Second))
+		mT1a := mkEvent("t1-a", u1, t0.Add(10*time.Second))
+		mT1b := mkEvent("t1-b", u1, t0.Add(11*time.Second))
+		mT2a := mkEvent("t2-a", u2, t0.Add(20*time.Second))
+		mT2b := mkEvent("t2-b", u2, t0.Add(21*time.Second))
+		mT3a := mkEvent("t3-a", u3a, t0.Add(30*time.Second))
+		mT3b := mkEvent("t3-b", u3b, t0.Add(31*time.Second))
+		all := []*models.Mock{mP1, mP2, mT1a, mT1b, mT2a, mT2b, mT3a, mT3b}
+
+		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(15 * time.Second)}
+		w2 := models.TestWindow{TestCase: "tc-2", Start: t0.Add(19 * time.Second), End: t0.Add(25 * time.Second)}
+		w3 := models.TestWindow{TestCase: "tc-3", Start: t0.Add(29 * time.Second), End: t0.Add(35 * time.Second)}
+		ownerByMock := map[string]models.TestWindow{
+			mT1a.Name: w1, mT1b.Name: w1,
+			mT2a.Name: w2, mT2b.Name: w2,
+			mT3a.Name: w3, mT3b.Name: w3,
+		}
+		base := &recordedSetTestStore{
+			fakes:       df,
+			setGen:      10,
+			allMocks:    all,
+			owned:       []*models.Mock{mT3a, mT3b},
+			ownMock:     map[string]bool{mT3a.Name: true, mT3b.Name: true},
+			outsideMock: map[string]bool{mP1.Name: true, mP2.Name: true},
+			usedMock:    map[string]bool{},
+			rangeWhole:  true,
+		}
+		db := &windowOwnedRecordedSetStore{recordedSetTestStore: base, ownerByMock: ownerByMock}
+		lk := func(field, val string) bool {
+			return field == "req_id" && (val == p1 || val == p2 || val == u1 || val == u2 || val == u3a || val == u3b)
+		}
+		live := []ClearIDEntry{
+			{Field: "email_user", Value: "fake.user"},
+			{Field: "req_id", Value: uLive},
+		}
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live, []*models.Mock{mT3a, mT3b}, lk, extract)
+		if !ok || got != mT3a {
+			t.Fatalf("new live UUID in tc-3 must be allowed when tc-1/tc-2 only repeat one UUID within each test, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 2. A UUID that repeats ACROSS two different tests (tc-1 and tc-2 both use u1,
+	// while tc-3 uses u2) is a real cross-test repeating customer UUID -> STILL REFUSED.
+	t.Run("cross_test_repeating_uuid_still_refused", func(t *testing.T) {
+		mT1 := mkEvent("t1-u1", u1, t0.Add(10*time.Second))
+		mT2 := mkEvent("t2-u1", u1, t0.Add(20*time.Second))
+		mT3 := mkEvent("t3-u2", u2, t0.Add(30*time.Second))
+		all := []*models.Mock{mT1, mT2, mT3}
+		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(15 * time.Second)}
+		w2 := models.TestWindow{TestCase: "tc-2", Start: t0.Add(19 * time.Second), End: t0.Add(25 * time.Second)}
+		w3 := models.TestWindow{TestCase: "tc-3", Start: t0.Add(29 * time.Second), End: t0.Add(35 * time.Second)}
+		base := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     11,
+			allMocks:   all,
+			owned:      []*models.Mock{mT3},
+			ownMock:    map[string]bool{mT3.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		db := &windowOwnedRecordedSetStore{
+			recordedSetTestStore: base,
+			ownerByMock:          map[string]models.TestWindow{mT1.Name: w1, mT2.Name: w2, mT3.Name: w3},
+		}
+		lk := func(field, val string) bool { return field == "req_id" && (val == u1 || val == u2) }
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: uLive}}, []*models.Mock{mT3}, lk, extract); ok || got != nil {
+			t.Fatalf("UUID repeating across tc-1 and tc-2 alongside u2 in tc-3 must still refuse, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 3. A single test containing [u1, u1, u2] (one UUID repeated alongside a
+	// different UUID inside the SAME test) MUST STILL REFUSE never-recorded uLive.
+	t.Run("same_test_multi_uuid_with_repeat_still_refused", func(t *testing.T) {
+		m1 := mkEvent("t1-1", u1, t0.Add(10*time.Second))
+		m2 := mkEvent("t1-2", u1, t0.Add(11*time.Second))
+		m3 := mkEvent("t1-3", u2, t0.Add(12*time.Second))
+		all := []*models.Mock{m1, m2, m3}
+		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(15 * time.Second)}
+		base := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     12,
+			allMocks:   all,
+			owned:      all,
+			ownMock:    map[string]bool{m1.Name: true, m2.Name: true, m3.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		db := &windowOwnedRecordedSetStore{
+			recordedSetTestStore: base,
+			ownerByMock:          map[string]models.TestWindow{m1.Name: w1, m2.Name: w1, m3.Name: w1},
+		}
+		lk := func(field, val string) bool { return field == "req_id" && (val == u1 || val == u2) }
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: uLive}}, all, lk, extract); ok || got != nil {
+			t.Fatalf("single test with [u1,u1,u2] must still refuse never-recorded UUID, got (%v, %v)", got, ok)
+		}
+	})
+}

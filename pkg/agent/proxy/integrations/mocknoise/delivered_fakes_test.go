@@ -13,6 +13,7 @@ import (
 	"unicode/utf16"
 
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
 )
 
 func testSHA256Hex(s string) string {
@@ -577,6 +578,197 @@ func TestDeliveredFakes_IsDerivedFromLiveFake(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := df.IsDerivedFromLiveFake(tc.val); got != tc.want {
 				t.Fatalf("IsDerivedFromLiveFake(%q) = %v, want %v", tc.val, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeliveredFakes_LegacyPIIFieldsResponseExtraction(t *testing.T) {
+	cases := []struct {
+		name      string
+		mock      *models.Mock
+		wantLit   string
+		wantDeriv string
+	}{
+		{
+			name: "http_response_body_phone",
+			mock: &models.Mock{
+				Name: "http-legacy-phone",
+				Kind: models.HTTP,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef0",
+						models.PIIFieldsMetadataKey: "phone: response.body.phone",
+					},
+					HTTPResp: &models.HTTPResp{
+						StatusCode: 200,
+						Body:       `{"id":2,"phone":"+919202260202"}`,
+					},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "http2_phone",
+			mock: &models.Mock{
+				Name: "h2-legacy-phone",
+				Kind: models.HTTP2,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef1",
+						models.PIIFieldsMetadataKey: "phone: http2.phone",
+					},
+					HTTP2Resp: &models.HTTP2Resp{
+						StatusCode: 200,
+						Body:       `{"id":2,"phone":"+919202260202"}`,
+					},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "mysql_column_phone",
+			mock: &models.Mock{
+				Name: "mysql-legacy-phone",
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef2",
+						models.PIIFieldsMetadataKey: "phone: mysql.phone",
+					},
+					MySQLResponses: []mysql.Response{{
+						Message: &mysql.TextResultSet{
+							Columns: []*mysql.ColumnDefinition41{
+								{Name: "id"},
+								{Name: "phone"},
+							},
+							Rows: []*mysql.TextRow{{
+								Values: []mysql.ColumnEntry{
+									{Value: "2"},
+									{Value: "+919202260202"},
+								},
+							}},
+						},
+					}},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "postgresv3_column_phone",
+			mock: &models.Mock{
+				Name: "pg3-legacy-phone",
+				Kind: models.PostgresV3,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef3",
+						models.PIIFieldsMetadataKey: "phone: postgresv3.phone",
+					},
+					PostgresV3: &models.PostgresV3Spec{
+						Type: models.PostgresV3TypeQuery,
+						Query: &models.PostgresV3QuerySpec{
+							Response: &models.PostgresV3Response{
+								RowDescription: []models.PostgresV3ColumnDescriptor{
+									{Name: "id"},
+									{Name: "phone"},
+								},
+								Rows: []models.PostgresV3Cells{{
+									{Value: "2"},
+									{Value: "+919202260202"},
+								}},
+							},
+						},
+					},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "mongo_cursor_firstBatch_phone",
+			mock: &models.Mock{
+				Name: "mongo-legacy-phone",
+				Kind: models.Mongo,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef4",
+						models.PIIFieldsMetadataKey: "phone: mongo.cursor.firstBatch[].phone",
+					},
+					MongoResponses: []models.MongoResponse{{
+						Message: &models.MongoOpMessage{
+							Sections: []string{`{"cursor":{"firstBatch":[{"_id":2,"phone":"+919202260202"}]}}`},
+						},
+					}},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "redis_resp_json_phone",
+			mock: &models.Mock{
+				Name: "redis-legacy-phone",
+				Kind: models.REDIS,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef5",
+						models.PIIFieldsMetadataKey: "phone: redis",
+					},
+					GenericResponses: []models.Payload{{
+						Message: []models.OutputBinary{{
+							Type: "utf-8",
+							Data: "$32\r\n{\"id\":2,\"phone\":\"+919202260202\"}\r\n",
+						}},
+					}},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+		{
+			name: "grpc_decoded_phone_shape",
+			mock: &models.Mock{
+				Name: "grpc-legacy-phone",
+				Kind: models.GRPC_EXPORT,
+				Spec: models.MockSpec{
+					Metadata: map[string]string{
+						models.PIIMetadataKey:       "v1:9f2d8358eef6",
+						models.PIIFieldsMetadataKey: "phone: grpc",
+					},
+					GRPCResp: &models.GrpcResp{
+						Body: models.GrpcLengthPrefixedMessage{
+							DecodedData: `{"name":"2","root":"+919202260202"}`,
+						},
+					},
+				},
+			},
+			wantLit:   "+919202260202",
+			wantDeriv: "0202",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, ok := ExtractAnswerFakeLiterals(tc.mock)
+			if !ok || !entry.Legacy {
+				t.Fatalf("ExtractAnswerFakeLiterals = (%+v, %v), want Legacy=true, ok=true", entry, ok)
+			}
+			if len(entry.Literals) == 0 || entry.Literals[0] != tc.wantLit {
+				t.Fatalf("ExtractAnswerFakeLiterals literals = %v, want [%q]", entry.Literals, tc.wantLit)
+			}
+			df := NewDeliveredFakes()
+			df.AddEntry(entry)
+			if !df.ContainsLiveFake(tc.wantLit) {
+				t.Fatalf("ContainsLiveFake(%q) = false, want true", tc.wantLit)
+			}
+			if !df.IsDerivedFromLiveFake(tc.wantDeriv) {
+				t.Fatalf("IsDerivedFromLiveFake(%q) = false, want true", tc.wantDeriv)
+			}
+			if df.IsDerivedFromLiveFake("cust-c") {
+				t.Fatalf("IsDerivedFromLiveFake(cust-c) = true, want false")
 			}
 		})
 	}

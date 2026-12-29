@@ -194,6 +194,44 @@ func extractAnswerCacheKey(m *models.Mock) ([16]byte, bool) {
 			_, _ = h.Write([]byte(m.Spec.HTTPResp.Body[:head]))
 		}
 	}
+	if m.Spec.HTTP2Resp != nil {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.HTTP2Resp.Body)))
+		_, _ = h.Write(buf[:])
+		if len(m.Spec.HTTP2Resp.Body) > 0 {
+			head := len(m.Spec.HTTP2Resp.Body)
+			if head > 64 {
+				head = 64
+			}
+			_, _ = h.Write([]byte(m.Spec.HTTP2Resp.Body[:head]))
+		}
+	}
+	if m.Spec.GRPCResp != nil {
+		d := m.Spec.GRPCResp.Body.DecodedData
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(d)))
+		_, _ = h.Write(buf[:])
+		if len(d) > 0 {
+			head := len(d)
+			if head > 64 {
+				head = 64
+			}
+			_, _ = h.Write([]byte(d[:head]))
+		}
+	}
+	if len(m.Spec.MongoResponses) > 0 {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.MongoResponses)))
+		_, _ = h.Write(buf[:])
+		if op, ok := m.Spec.MongoResponses[0].Message.(*models.MongoOpMessage); ok && op != nil && len(op.Sections) > 0 {
+			head := len(op.Sections[0])
+			if head > 64 {
+				head = 64
+			}
+			_, _ = h.Write([]byte(op.Sections[0][:head]))
+		}
+	}
+	if m.Spec.PostgresV3 != nil && m.Spec.PostgresV3.Query != nil && m.Spec.PostgresV3.Query.Response != nil {
+		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.PostgresV3.Query.Response.Rows)))
+		_, _ = h.Write(buf[:])
+	}
 	if len(m.Spec.MySQLResponses) > 0 {
 		binary.LittleEndian.PutUint64(buf[:], uint64(len(m.Spec.MySQLResponses)))
 		_, _ = h.Write(buf[:])
@@ -234,6 +272,11 @@ func extractAnswerFakeLiteralsUncached(m *models.Mock) (DeliveredFakeEntry, bool
 		}
 	}
 	if len(rawLits) == 0 {
+		if mockHasInspectableResponse(m) {
+			if legacyLits := extractLegacyPIIFieldLiterals(m); len(legacyLits) > 0 {
+				return DeliveredFakeEntry{Literals: legacyLits, Legacy: true}, true
+			}
+		}
 		return DeliveredFakeEntry{Legacy: true}, true
 	}
 
@@ -1227,4 +1270,400 @@ func MockMatchesRecordedFake(m *models.Mock, recVal string) bool {
 		}
 	}
 	return false
+}
+
+type legacyPIIFieldSpec struct {
+	targetFields map[string]struct{}
+	piiTypes     map[string]struct{}
+	scanShapes   bool
+}
+
+func parseLegacyPIIFieldSpec(raw string) legacyPIIFieldSpec {
+	spec := legacyPIIFieldSpec{}
+	if strings.TrimSpace(raw) == "" {
+		return spec
+	}
+	addField := func(f string) {
+		f = strings.ToLower(strings.TrimSpace(strings.ReplaceAll(f, "[]", "")))
+		if f == "" {
+			return
+		}
+		if spec.targetFields == nil {
+			spec.targetFields = make(map[string]struct{}, 4)
+		}
+		spec.targetFields[f] = struct{}{}
+	}
+	addType := func(t string) {
+		t = strings.ToLower(strings.TrimSpace(t))
+		if t == "" {
+			return
+		}
+		if spec.piiTypes == nil {
+			spec.piiTypes = make(map[string]struct{}, 4)
+		}
+		spec.piiTypes[t] = struct{}{}
+	}
+	for _, item := range strings.Split(raw, ",") {
+		p := strings.TrimSpace(item)
+		if p == "" {
+			continue
+		}
+		piiType := ""
+		path := p
+		if colon := strings.IndexByte(p, ':'); colon >= 0 {
+			piiType = strings.ToLower(strings.TrimSpace(p[:colon]))
+			path = strings.TrimSpace(p[colon+1:])
+		}
+		if piiType != "" {
+			addType(piiType)
+		}
+		if path == "" {
+			spec.scanShapes = true
+			continue
+		}
+		segs := strings.Split(path, ".")
+		if len(segs) >= 2 {
+			last := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(segs[len(segs)-1], "[]", "")))
+			if last != "" && last != "body" && last != "response" && last != "resp" && last != "raw_body" && last != "info_command" {
+				addField(last)
+			} else if piiType != "" {
+				addField(piiType)
+				spec.scanShapes = true
+			}
+		} else {
+			// Bare protocol tag (e.g. "phone: redis", "phone: grpc", "email").
+			if piiType != "" {
+				addField(piiType)
+				spec.scanShapes = true
+			} else {
+				addField(path)
+				addType(path)
+				spec.scanShapes = true
+			}
+		}
+	}
+	return spec
+}
+
+func (s legacyPIIFieldSpec) matchesField(name string) bool {
+	if name == "" {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(name))
+	if _, ok := s.targetFields[low]; ok {
+		return true
+	}
+	if s.scanShapes {
+		if _, ok := s.piiTypes[low]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// extractLegacyPIIFieldLiterals extracts the actual masked fake literal values
+// from m's inspectable response when a recording carries keployPIIFields
+// metadata without Mock.Noise regex patterns (for example recordings produced
+// by v3.13.23), so DeliveredFakes.ContainsLiveFake and IsDerivedFromLiveFake
+// recognize full and cut/derived fake values across protocols.
+func extractLegacyPIIFieldLiterals(m *models.Mock) []string {
+	if m == nil {
+		return nil
+	}
+	spec := parseLegacyPIIFieldSpec(m.Spec.Metadata[models.PIIFieldsMetadataKey])
+	if len(spec.targetFields) == 0 && len(spec.piiTypes) == 0 {
+		return nil
+	}
+
+	var out []string
+	seen := make(map[string]struct{}, 8)
+	addVal := func(v string) {
+		v = strings.TrimSpace(v)
+		if len(v) < minDeliveredFakeExactLen || len(out) >= maxDeliveredFakesCount {
+			return
+		}
+		if _, dup := seen[v]; dup {
+			return
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+
+	var walkJSON func(v any, depth int)
+	walkJSON = func(v any, depth int) {
+		if depth > 8 || v == nil || len(out) >= maxDeliveredFakesCount {
+			return
+		}
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				if spec.matchesField(k) {
+					if str, ok := val.(string); ok {
+						addVal(str)
+					}
+				}
+				if spec.scanShapes {
+					if str, ok := val.(string); ok && legacyStringMatchesPIITypes(str, spec.piiTypes) {
+						addVal(str)
+					}
+				}
+				walkJSON(val, depth+1)
+			}
+		case []any:
+			limit := len(x)
+			if limit > 64 {
+				limit = 64
+			}
+			for i := 0; i < limit; i++ {
+				walkJSON(x[i], depth+1)
+			}
+		}
+	}
+
+	scanJSONText := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			var doc any
+			if json.Unmarshal([]byte(trimmed), &doc) == nil {
+				walkJSON(doc, 0)
+				return
+			}
+		}
+		// Embedded JSON payload inside RESP/wire framing (e.g. "$34\r\n{...}\r\n").
+		if idx := strings.IndexByte(trimmed, '{'); idx >= 0 {
+			if end := strings.LastIndexByte(trimmed, '}'); end > idx {
+				var doc any
+				if json.Unmarshal([]byte(trimmed[idx:end+1]), &doc) == nil {
+					walkJSON(doc, 0)
+					return
+				}
+			}
+		}
+		if spec.scanShapes {
+			collectLegacyPIIShapeTokens(trimmed, spec.piiTypes, addVal)
+		}
+	}
+
+	s := &m.Spec
+	if s.HTTPResp != nil {
+		if s.HTTPResp.Body != "" {
+			scanJSONText(s.HTTPResp.Body)
+		} else if len(s.HTTPResp.BodyRaw) > 0 {
+			scanJSONText(string(s.HTTPResp.BodyRaw))
+		}
+	}
+	if s.HTTP2Resp != nil && s.HTTP2Resp.Body != "" {
+		scanJSONText(s.HTTP2Resp.Body)
+	}
+	if s.GRPCResp != nil {
+		if s.GRPCResp.Body.DecodedData != "" {
+			scanJSONText(s.GRPCResp.Body.DecodedData)
+		}
+		for i := range s.GRPCResp.AdditionalMessages {
+			if s.GRPCResp.AdditionalMessages[i].DecodedData != "" {
+				scanJSONText(s.GRPCResp.AdditionalMessages[i].DecodedData)
+			}
+		}
+	}
+	for i := range s.MySQLResponses {
+		switch msg := s.MySQLResponses[i].Message.(type) {
+		case *mysql.TextResultSet:
+			if msg == nil {
+				continue
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				for j := range row.Values {
+					colName := ""
+					orgName := ""
+					if j < len(msg.Columns) && msg.Columns[j] != nil {
+						colName = msg.Columns[j].Name
+						orgName = msg.Columns[j].OrgName
+					}
+					var sv string
+					switch val := row.Values[j].Value.(type) {
+					case string:
+						sv = val
+					case []byte:
+						sv = string(val)
+					}
+					if sv == "" {
+						continue
+					}
+					if spec.matchesField(colName) || spec.matchesField(orgName) {
+						addVal(sv)
+					} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
+						scanJSONText(sv)
+					}
+				}
+			}
+		case *mysql.BinaryProtocolResultSet:
+			if msg == nil {
+				continue
+			}
+			for _, row := range msg.Rows {
+				if row == nil {
+					continue
+				}
+				for j := range row.Values {
+					colName := ""
+					orgName := ""
+					if j < len(msg.Columns) && msg.Columns[j] != nil {
+						colName = msg.Columns[j].Name
+						orgName = msg.Columns[j].OrgName
+					}
+					var sv string
+					switch val := row.Values[j].Value.(type) {
+					case string:
+						sv = val
+					case []byte:
+						sv = string(val)
+					}
+					if sv == "" {
+						continue
+					}
+					if spec.matchesField(colName) || spec.matchesField(orgName) {
+						addVal(sv)
+					} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
+						scanJSONText(sv)
+					}
+				}
+			}
+		}
+	}
+	if s.PostgresV3 != nil && s.PostgresV3.Query != nil && s.PostgresV3.Query.Response != nil {
+		resp := s.PostgresV3.Query.Response
+		for _, row := range resp.Rows {
+			for j, cell := range row {
+				colName := ""
+				if j < len(resp.RowDescription) {
+					colName = resp.RowDescription[j].Name
+				}
+				var sv string
+				switch val := cell.Value.(type) {
+				case string:
+					sv = val
+				case []byte:
+					sv = string(val)
+				}
+				if sv == "" {
+					continue
+				}
+				if spec.matchesField(colName) {
+					addVal(sv)
+				} else if strings.HasPrefix(strings.TrimSpace(sv), "{") {
+					scanJSONText(sv)
+				}
+			}
+		}
+	}
+	for i := range s.MongoResponses {
+		switch msg := s.MongoResponses[i].Message.(type) {
+		case *models.MongoOpMessage:
+			if msg == nil {
+				continue
+			}
+			for _, sec := range msg.Sections {
+				scanJSONText(sec)
+			}
+		case *models.MongoOpReply:
+			if msg == nil {
+				continue
+			}
+			for _, doc := range msg.Documents {
+				scanJSONText(doc)
+			}
+		}
+	}
+	if len(s.GenericResponses) > 0 {
+		texts, _ := collectMockResponseTexts(&models.Mock{
+			Spec: models.MockSpec{GenericResponses: s.GenericResponses},
+		})
+		for _, txt := range texts {
+			scanJSONText(txt)
+		}
+	}
+	return out
+}
+
+func legacyStringMatchesPIITypes(s string, types map[string]struct{}) bool {
+	s = strings.TrimSpace(s)
+	if len(s) < minDeliveredFakeExactLen || len(types) == 0 {
+		return false
+	}
+	if _, ok := types["email"]; ok {
+		if at := strings.IndexByte(s, '@'); at > 0 && at < len(s)-3 && strings.Contains(s[at+1:], ".") && !strings.ContainsAny(s, " \t\r\n") {
+			return true
+		}
+	}
+	if _, ok := types["phone"]; ok {
+		digits := 0
+		valid := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case c >= '0' && c <= '9':
+				digits++
+			case c == '+' || c == '-' || c == ' ' || c == '(' || c == ')' || c == '.':
+			default:
+				valid = false
+			}
+		}
+		if valid && digits >= 7 && digits <= 16 {
+			return true
+		}
+	}
+	if _, ok := types["ssn"]; ok {
+		if len(s) == 11 && s[3] == '-' && s[6] == '-' &&
+			isAllASCIIDigits(s[:3]) && isAllASCIIDigits(s[4:6]) && isAllASCIIDigits(s[7:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func collectLegacyPIIShapeTokens(raw string, types map[string]struct{}, addVal func(string)) {
+	if len(types) == 0 || raw == "" {
+		return
+	}
+	// Check quoted values first (handles JSON-like or protobuf text dumps such as
+	// `name:"2" root:"+919202260202"`), then whitespace/line-delimited tokens.
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '"' {
+			continue
+		}
+		j := i + 1
+		for j < len(raw) && raw[j] != '"' && j-i < 128 {
+			if raw[j] == '\\' && j+1 < len(raw) {
+				j += 2
+				continue
+			}
+			j++
+		}
+		if j < len(raw) && raw[j] == '"' && j > i+1 {
+			tok := raw[i+1 : j]
+			if legacyStringMatchesPIITypes(tok, types) {
+				addVal(tok)
+			}
+			i = j
+		}
+	}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if legacyStringMatchesPIITypes(line, types) {
+			addVal(line)
+			continue
+		}
+		for _, tok := range strings.Fields(line) {
+			tok = strings.Trim(tok, `"'<>,;()[]{}`)
+			if legacyStringMatchesPIITypes(tok, types) {
+				addVal(tok)
+			}
+		}
+	}
 }

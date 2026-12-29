@@ -3,6 +3,7 @@ package integrations
 import (
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"net/url"
 	"sort"
 	"strconv"
@@ -243,6 +244,46 @@ func hashMaskedFieldValue(s string) maskedValueHash {
 	return maskedValueHash{hi: hi, lo: lo}
 }
 
+// maskedFieldTestAgg tracks values observed for one (shape, field, test) so
+// writing the same app-made ID twice inside a single test counts as one
+// occurrence across the set while a single test containing [u1, u1, u2] still
+// flags a repeating multi-value slot.
+type maskedFieldTestAgg struct {
+	hasFirst  bool
+	firstKey  maskedValueHash
+	hasRepeat bool
+	multi     bool
+	distinct  map[maskedValueHash]struct{}
+}
+
+func (a *maskedFieldTestAgg) observe(k maskedValueHash) bool {
+	if !a.hasFirst {
+		a.hasFirst = true
+		a.firstKey = k
+		return true
+	}
+	if a.distinct == nil {
+		if k == a.firstKey {
+			a.hasRepeat = true
+			return true
+		}
+		a.distinct = make(map[maskedValueHash]struct{}, 4)
+		a.distinct[a.firstKey] = struct{}{}
+		a.distinct[k] = struct{}{}
+		a.multi = true
+		return true
+	}
+	if _, seen := a.distinct[k]; seen {
+		a.hasRepeat = true
+		return true
+	}
+	if len(a.distinct) >= maxMaskedFallbackFieldDistinct {
+		return false
+	}
+	a.distinct[k] = struct{}{}
+	return true
+}
+
 // maskedFieldRepeatTracker streams values across recordings of one shape field
 // without retaining raw strings, performing zero heap allocations when all
 // recordings carry a single value and capping distinct keys at
@@ -256,47 +297,123 @@ type maskedFieldRepeatTracker struct {
 	multi      bool
 	overflow   bool
 	counts     map[maskedValueHash]uint8
+
+	// Per-test collapsing for app-made identifier slots (e.g. UUIDs): when
+	// every observed value at this field satisfies IsAppMadePerStartValue and
+	// test ownership is known, multiple writes of one app-made ID within the
+	// same single-value test count as one occurrence across the set.
+	hasNonAppValue bool
+	hasOwnedObs    bool
+	perTest        map[string]*maskedFieldTestAgg
+	unownedAppKeys []maskedValueHash
 }
 
 func (t *maskedFieldRepeatTracker) observe(k maskedValueHash) {
+	t.observeWithOwner(k, false, "")
+}
+
+func (t *maskedFieldRepeatTracker) observeWithOwner(k maskedValueHash, isAppMade bool, ownerTest string) {
 	if !t.hasFirst {
 		t.hasFirst = true
 		t.firstKey = k
 		t.firstCount = 1
-		return
-	}
-	if t.counts == nil {
+	} else if t.counts == nil {
 		if k == t.firstKey {
 			if t.firstCount == 1 {
 				t.firstCount = 2
 				t.hasRepeat = true
 			}
-			return
+		} else {
+			t.counts = make(map[maskedValueHash]uint8, 4)
+			t.counts[t.firstKey] = t.firstCount
+			t.counts[k] = 1
+			t.multi = true
 		}
-		t.counts = make(map[maskedValueHash]uint8, 4)
-		t.counts[t.firstKey] = t.firstCount
-		t.counts[k] = 1
-		t.multi = true
+	} else {
+		switch t.counts[k] {
+		case 0:
+			if len(t.counts) < maxMaskedFallbackFieldDistinct {
+				t.counts[k] = 1
+			} else {
+				t.overflow = true
+			}
+		case 1:
+			t.counts[k] = 2
+			t.hasRepeat = true
+		}
+	}
+
+	if !isAppMade {
+		t.hasNonAppValue = true
+		t.perTest = nil
+		t.unownedAppKeys = nil
 		return
 	}
-	switch t.counts[k] {
-	case 0:
-		if len(t.counts) < maxMaskedFallbackFieldDistinct {
-			t.counts[k] = 1
+	if t.hasNonAppValue || t.overflow {
+		return
+	}
+	if ownerTest == "" {
+		if len(t.unownedAppKeys) < maxMaskedFallbackFieldDistinct {
+			t.unownedAppKeys = append(t.unownedAppKeys, k)
 		} else {
 			t.overflow = true
 		}
-	case 1:
-		t.counts[k] = 2
-		t.hasRepeat = true
+		return
+	}
+	t.hasOwnedObs = true
+	if t.perTest == nil {
+		t.perTest = make(map[string]*maskedFieldTestAgg, 4)
+	}
+	agg := t.perTest[ownerTest]
+	if agg == nil {
+		if len(t.perTest) >= maxMaskedFallbackFieldDistinct {
+			t.overflow = true
+			return
+		}
+		agg = &maskedFieldTestAgg{}
+		t.perTest[ownerTest] = agg
+	}
+	if !agg.observe(k) {
+		t.overflow = true
 	}
 }
 
 func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
+	if t.overflow {
+		return maskedFieldSummary{incomplete: true}
+	}
+	if t.hasNonAppValue || !t.hasOwnedObs || len(t.perTest) == 0 {
+		return maskedFieldSummary{
+			multiDistinct: t.multi,
+			hasRepeat:     t.hasRepeat,
+			incomplete:    t.overflow,
+		}
+	}
+	// Every observed value at this field is an app-made ID and at least one
+	// recording carried a test owner: collapse single-value tests (e.g. [u1,u1])
+	// to one occurrence per test while preserving intra-test multi-value repeats
+	// ([uuidA,uuidA,uuidB] in one test) and cross-test repeats ([u1] in tc-1
+	// and [u1] in tc-2).
+	var collapsed maskedFieldRepeatTracker
+	for _, k := range t.unownedAppKeys {
+		collapsed.observe(k)
+	}
+	for _, agg := range t.perTest {
+		if agg.multi && agg.hasRepeat {
+			return maskedFieldSummary{multiDistinct: true, hasRepeat: true}
+		}
+		if agg.distinct != nil {
+			for k := range agg.distinct {
+				collapsed.observe(k)
+			}
+		} else if agg.hasFirst {
+			collapsed.observe(agg.firstKey)
+		}
+	}
 	return maskedFieldSummary{
-		multiDistinct: t.multi,
-		hasRepeat:     t.hasRepeat,
-		incomplete:    t.overflow,
+		multiDistinct: collapsed.multi,
+		hasRepeat:     collapsed.hasRepeat,
+		incomplete:    collapsed.overflow,
 	}
 }
 
@@ -462,9 +579,6 @@ func buildWholeShapeRepeatSummaries(
 		if m == nil || (kind != "" && m.Kind != kind) {
 			return true
 		}
-		if IsOutsideEveryTestRecording(db, m) {
-			return true
-		}
 		entries := extractClearIDs(m)
 		if len(entries) == 0 {
 			return true
@@ -482,7 +596,8 @@ func buildWholeShapeRepeatSummaries(
 			fieldTrackers = make(map[string]*maskedFieldRepeatTracker, 4)
 			builders[shapeKey] = fieldTrackers
 		}
-		observeEntriesIntoTrackers(entries, nil, fieldTrackers)
+		ownerTest := maskedMockOwnerTestKey(db, m)
+		observeEntriesIntoTrackersWithOwner(entries, nil, fieldTrackers, ownerTest)
 		return true
 	}
 
@@ -502,17 +617,43 @@ func buildWholeShapeRepeatSummaries(
 	return out, false
 }
 
-// observeEntriesIntoTrackers records entries from a single mock into
+func maskedMockOwnerTestKey(db MockMemDb, m *models.Mock) string {
+	if m == nil {
+		return ""
+	}
+	if wo, ok := db.(WindowOwnership); ok && wo != nil {
+		if ow, owned := wo.EdgeOwnerWindow(m); owned && ow.TestCase != "" {
+			return ow.TestCase
+		}
+		if ts := mockRecordedTime(m); !ts.IsZero() {
+			if ow, inside, owned := wo.OwnerTestWindow(ts); inside && owned && ow.TestCase != "" {
+				return ow.TestCase
+			}
+		}
+	}
+	if len(m.Spec.Metadata) > 0 {
+		if tc := strings.TrimSpace(m.Spec.Metadata["test_case"]); tc != "" {
+			return tc
+		}
+		if tc := strings.TrimSpace(m.Spec.Metadata["testCase"]); tc != "" {
+			return tc
+		}
+	}
+	return ""
+}
+
+// observeEntriesIntoTrackersWithOwner records entries from a single mock into
 // fieldTrackers, deduplicating (field, value) within that mock so duplicate
 // list elements inside one recording do not count as a cross-recording repeat.
 // When checkFields is non-nil, only fields present in checkFields are tracked.
-func observeEntriesIntoTrackers(
+func observeEntriesIntoTrackersWithOwner(
 	entries []ClearIDEntry,
 	checkFields map[string]struct{},
 	fieldTrackers map[string]*maskedFieldRepeatTracker,
-) bool {
+	ownerTest string,
+) {
 	if len(entries) == 0 {
-		return false
+		return
 	}
 	var smallSeen [8]ClearIDEntry
 	smallN := 0
@@ -559,12 +700,9 @@ func observeEntriesIntoTrackers(
 			tr = &maskedFieldRepeatTracker{}
 			fieldTrackers[e.Field] = tr
 		}
-		tr.observe(hashMaskedFieldValue(e.Value))
-		if checkFields != nil && tr.summary().shouldRefuse() {
-			return true
-		}
+		isAppMade := dynamicval.IsAppMadePerStartValue(e.Field, e.Value)
+		tr.observeWithOwner(hashMaskedFieldValue(e.Value), isAppMade, ownerTest)
 	}
-	return false
 }
 
 // hasRefusedUnrecordedClearValue reports whether any live clear-text entry in
@@ -699,8 +837,9 @@ func hasRefusedUnrecordedClearValue(
 	// Fallback path for in-memory stores without RecordedSetRanger (such as
 	// minimal unit test doubles or SelectOwnMaskedShapeFallback with
 	// allShapeMocks): inspect validOwn + shapeHintMocks + same-shape spent own
-	// recordings from OwnedRecordings().
-	fieldTrackers := make(map[string]*maskedFieldRepeatTracker, len(checkFields))
+	// recordings from OwnedRecordings(), keeping distinct operation shapes
+	// (including wants-an-answer vs fire-and-forget) strictly isolated.
+	trackersByShape := make(map[string]map[string]*maskedFieldRepeatTracker, 2)
 	visitedPtr := make(map[*models.Mock]struct{}, len(validOwn)+len(shapeHintMocks))
 	visitedName := make(map[string]struct{}, len(validOwn)+len(shapeHintMocks))
 	markVisited := func(m *models.Mock) bool {
@@ -719,8 +858,17 @@ func hasRefusedUnrecordedClearValue(
 		visitedPtr[m] = struct{}{}
 		return true
 	}
+	observeInMem := func(m *models.Mock, ents []ClearIDEntry, sk string) {
+		ft := trackersByShape[sk]
+		if ft == nil {
+			ft = make(map[string]*maskedFieldRepeatTracker, len(checkFields))
+			trackersByShape[sk] = ft
+		}
+		observeEntriesIntoTrackersWithOwner(ents, checkFields, ft, maskedMockOwnerTestKey(db, m))
+	}
 
 	ownShapeKeys := make(map[string]struct{}, 2)
+	hasUnknownOwnShape := false
 	for idx, m := range validOwn {
 		if !markVisited(m) {
 			continue
@@ -733,21 +881,30 @@ func hasRefusedUnrecordedClearValue(
 		}
 		if sk, known := maskedFallbackShapeKeyOf(m, ents); known {
 			ownShapeKeys[sk] = struct{}{}
-		}
-		if observeEntriesIntoTrackers(ents, checkFields, fieldTrackers) {
-			return true
+			observeInMem(m, ents, sk)
+		} else {
+			hasUnknownOwnShape = true
+			observeInMem(m, ents, "")
 		}
 	}
 
 	for _, m := range shapeHintMocks {
-		if m == nil || IsOutsideEveryTestRecording(db, m) {
+		if m == nil {
 			continue
 		}
 		if !markVisited(m) {
 			continue
 		}
-		if observeEntriesIntoTrackers(extractClearIDs(m), checkFields, fieldTrackers) {
-			return true
+		ents := extractClearIDs(m)
+		if sk, known := maskedFallbackShapeKeyOf(m, ents); known {
+			if len(ownShapeKeys) > 0 {
+				if _, match := ownShapeKeys[sk]; !match {
+					continue
+				}
+			}
+			observeInMem(m, ents, sk)
+		} else if hasUnknownOwnShape || len(ownShapeKeys) == 0 {
+			observeInMem(m, ents, "")
 		}
 	}
 
@@ -769,7 +926,7 @@ func hasRefusedUnrecordedClearValue(
 							continue
 						}
 					}
-					if IsOutsideEveryTestRecording(db, m) || MappedToOtherTest(db, m.Name) {
+					if MappedToOtherTest(db, m.Name) {
 						continue
 					}
 					if !IsRecordingUsed(db, m) {
@@ -789,14 +946,19 @@ func hasRefusedUnrecordedClearValue(
 					if !markVisited(m) {
 						continue
 					}
-					if observeEntriesIntoTrackers(ents, checkFields, fieldTrackers) {
-						return true
-					}
+					observeInMem(m, ents, sk)
 				}
 			}
 		}
 	}
 
+	for _, ft := range trackersByShape {
+		for _, tr := range ft {
+			if tr.summary().shouldRefuse() {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -935,6 +1097,7 @@ func maskedFallbackShapeKeyOf(m *models.Mock, entries []ClearIDEntry) (string, b
 		}
 		b.WriteString("mongo|")
 		b.WriteString(metaSig)
+		appendMaskedWantsAnswerTag(&b, m)
 		b.WriteByte(0)
 		b.WriteString(fieldSig)
 		return b.String(), true
@@ -946,6 +1109,7 @@ func maskedFallbackShapeKeyOf(m *models.Mock, entries []ClearIDEntry) (string, b
 		}
 		b.WriteString("wire|")
 		b.WriteString(disc)
+		appendMaskedWantsAnswerTag(&b, m)
 		b.WriteByte(0)
 		b.WriteString(fieldSig)
 		return b.String(), true
@@ -960,10 +1124,227 @@ func maskedFallbackShapeKeyOf(m *models.Mock, entries []ClearIDEntry) (string, b
 		}
 		b.WriteString("meta|")
 		b.WriteString(metaSig)
+		appendMaskedWantsAnswerTag(&b, m)
 		b.WriteByte(0)
 		b.WriteString(fieldSig)
 		return b.String(), true
 	}
+}
+
+func appendMaskedWantsAnswerTag(b *strings.Builder, m *models.Mock) {
+	if maskedMockWantsAnswer(m) {
+		b.WriteString("|ans=1")
+	} else {
+		b.WriteString("|ans=0")
+	}
+}
+
+// maskedMockWantsAnswer reports whether m's recorded request expects a reply
+// from the dependency (true) or is fire-and-forget / no-reply (false:
+// Memcached noreply or binary quiet opcodes, MongoDB w:0 / moreToCome / legacy
+// unacknowledged writes, Kafka Produce acks=0, or explicit metadata flags).
+// Derived strictly from request payload and metadata so requests-only scans
+// and in-memory mocks always produce identical operation keys.
+func maskedMockWantsAnswer(m *models.Mock) bool {
+	if m == nil {
+		return true
+	}
+	if meta := m.Spec.Metadata; len(meta) > 0 {
+		for _, k := range [...]string{"noreply", "no_reply", "quiet", "more_to_come"} {
+			v := strings.ToLower(strings.TrimSpace(meta[k]))
+			if v == "true" || v == "1" || v == "yes" {
+				return false
+			}
+		}
+		for _, k := range [...]string{"expect_response", "wants_answer"} {
+			v := strings.ToLower(strings.TrimSpace(meta[k]))
+			if v == "false" || v == "0" || v == "no" {
+				return false
+			}
+		}
+		for _, k := range [...]string{"acks", "required_acks", "kafka_acks", "w"} {
+			if strings.TrimSpace(meta[k]) == "0" {
+				return false
+			}
+		}
+		if wc := strings.ToLower(strings.ReplaceAll(meta["write_concern"], " ", "")); wc != "" {
+			if strings.Contains(wc, "w:0") || strings.Contains(wc, `"w":0`) || strings.Contains(wc, "unacknowledged") {
+				return false
+			}
+		}
+		for _, k := range [...]string{"operation", "command"} {
+			op := strings.ToLower(strings.TrimSpace(meta[k]))
+			if isQuietProtocolCommandName(op) {
+				return false
+			}
+		}
+	}
+	if len(m.Spec.MongoRequests) > 0 {
+		switch msg := m.Spec.MongoRequests[0].Message.(type) {
+		case *models.MongoOpMessage:
+			if msg != nil {
+				if msg.FlagBits&0x0002 != 0 {
+					return false
+				}
+				for _, sec := range msg.Sections {
+					if mongoSectionHasW0(sec) {
+						return false
+					}
+				}
+			}
+		case *models.MongoOpInsert, *models.MongoOpUpdate, *models.MongoOpDelete:
+			return false
+		}
+	}
+	if len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+		msg0 := m.Spec.GenericRequests[0].Message[0]
+		var raw []byte
+		if strings.EqualFold(msg0.Type, "base64") || strings.EqualFold(msg0.Type, "binary") {
+			if dec, ok := decodeBase64PayloadBytes(msg0.Data); ok {
+				raw = dec
+			}
+		} else {
+			raw = []byte(msg0.Data)
+		}
+		if len(raw) > 0 {
+			if rawWireIsMemcachedNoReply(raw) {
+				return false
+			}
+			if rawWireIsKafkaProduceAcksZero(m.Kind, raw) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isQuietProtocolCommandName(op string) bool {
+	if op == "" {
+		return false
+	}
+	if strings.HasSuffix(op, "_noreply") || strings.HasSuffix(op, " noreply") {
+		return true
+	}
+	switch op {
+	case "setq", "addq", "replaceq", "deleteq", "incrementq", "decrementq",
+		"quitq", "appendq", "prependq", "getq", "getkq", "gatq", "gatkq":
+		return true
+	}
+	return false
+}
+
+func mongoSectionHasW0(sec string) bool {
+	if !strings.Contains(sec, "writeConcern") {
+		return false
+	}
+	compact := strings.ReplaceAll(strings.ReplaceAll(sec, " ", ""), "\t", "")
+	idx := strings.Index(compact, `"writeConcern":{`)
+	if idx < 0 {
+		return false
+	}
+	rest := compact[idx:]
+	if end := strings.IndexByte(rest, '}'); end > 0 {
+		rest = rest[:end+1]
+	}
+	return strings.Contains(rest, `"w":0,`) || strings.Contains(rest, `"w":0}`) || strings.Contains(rest, `"w":{"$numberInt":"0"}`)
+}
+
+func rawWireIsMemcachedNoReply(raw []byte) bool {
+	// Memcached / Couchbase binary protocol request magic 0x80 with quiet opcode.
+	if len(raw) >= 24 && raw[0] == 0x80 {
+		switch raw[1] {
+		case 0x09, 0x0d, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x19, 0x1a, 0x1f, 0x24:
+			return true
+		}
+		return false
+	}
+	// Memcached text protocol: first command line ends with "noreply".
+	line := string(raw)
+	if nl := strings.IndexAny(line, "\r\n"); nl >= 0 {
+		line = line[:nl]
+	}
+	fields := strings.Fields(line)
+	if len(fields) >= 2 && strings.EqualFold(fields[len(fields)-1], "noreply") {
+		return true
+	}
+	return false
+}
+
+func rawWireIsKafkaProduceAcksZero(kind models.Kind, raw []byte) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(trimmed, "{") && (kind == models.KAFKA || strings.Contains(trimmed, `"apiKeyName"`)) {
+		var frame struct {
+			APIKeyName string `json:"apiKeyName"`
+			Body       struct {
+				Acks *int `json:"acks"`
+			} `json:"body"`
+		}
+		if json.Unmarshal([]byte(trimmed), &frame) == nil &&
+			strings.EqualFold(strings.TrimSpace(frame.APIKeyName), "Produce") &&
+			frame.Body.Acks != nil && *frame.Body.Acks == 0 {
+			return true
+		}
+		return false
+	}
+	if kind != models.KAFKA || len(raw) < 14 {
+		return false
+	}
+	// Binary Kafka TCP Produce request: [4B len][2B apiKey=0][2B apiVersion][4B corrID][2B clientIDLen][clientID]...
+	apiKey := int16(binary.BigEndian.Uint16(raw[4:6]))
+	if apiKey != 0 {
+		return false
+	}
+	apiVer := int16(binary.BigEndian.Uint16(raw[6:8]))
+	if apiVer < 0 || apiVer > 20 {
+		return false
+	}
+	pos := 12
+	if pos+2 > len(raw) {
+		return false
+	}
+	cidLen := int(int16(binary.BigEndian.Uint16(raw[pos : pos+2])))
+	pos += 2
+	if cidLen > 0 {
+		pos += cidLen
+	}
+	if pos > len(raw) {
+		return false
+	}
+	if apiVer >= 9 {
+		// Flexible header v2 tagged fields (uvarint count).
+		tagCnt, n := binary.Uvarint(raw[pos:])
+		if n <= 0 || tagCnt > 64 {
+			return false
+		}
+		pos += n
+		if tagCnt != 0 || pos >= len(raw) {
+			return false
+		}
+		// Compact nullable string transactional_id: uvarint(len+1), 0 = null.
+		txLen, n := binary.Uvarint(raw[pos:])
+		if n <= 0 {
+			return false
+		}
+		pos += n
+		if txLen > 1 {
+			pos += int(txLen - 1)
+		}
+	} else if apiVer >= 3 {
+		// Nullable string transactional_id: int16 len (-1 = null).
+		if pos+2 > len(raw) {
+			return false
+		}
+		txLen := int(int16(binary.BigEndian.Uint16(raw[pos : pos+2])))
+		pos += 2
+		if txLen > 0 {
+			pos += txLen
+		}
+	}
+	if pos+2 > len(raw) {
+		return false
+	}
+	acks := int16(binary.BigEndian.Uint16(raw[pos : pos+2]))
+	return acks == 0
 }
 
 func canonicalMaskedFieldSignature(entries []ClearIDEntry) string {

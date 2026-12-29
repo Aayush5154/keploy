@@ -7756,9 +7756,11 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// later (one --keep-app-alive keeps for a later set, one keploy did not
 	// start) is read here, with it running.
 	stopForRead := r.stopForSetEndRead(stopAppBeforeReport)
+	var releaseAnsweredAfter []models.UnmatchedCall
 	if !provenswitch.On() && captureOpened && stopForRead == nil {
 		readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
-		r.readAfterLastTest(readCtx, testSetID)
+		ans, _ := r.readAfterLastTest(readCtx, testSetID)
+		releaseAnsweredAfter = append(releaseAnsweredAfter, ans...)
 		cancelRead()
 	}
 	if conf.PostScript != "" {
@@ -8305,7 +8307,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 		stoppedBeforeLate = !hadLateBeforeStop
 		if !composeHalted {
 			readCtx, cancelRead := context.WithTimeout(ctx, setEndDrainBudget)
-			if r.readAfterLastTest(readCtx, testSetID) {
+			ans, cut := r.readAfterLastTest(readCtx, testSetID)
+			releaseAnsweredAfter = append(releaseAnsweredAfter, ans...)
+			if cut {
 				testSetStatus = cutReadStatus(testSetStatus)
 			}
 			cancelRead()
@@ -8416,6 +8420,9 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	// written whole in its misses file, since nothing else names them
 	// (outside_test_misses.go).
 	outsideTest := r.outsideTestMisses(testSetID)
+	if !provenswitch.On() {
+		setAnswers = r.releaseSetAnswers(testSetID, releaseAnsweredAfter)
+	}
 	// A set whose recording's agent dropped mocks: with the switch off a
 	// WARN names the drop beside a test's miss and these, every read of
 	// the set made; under the switch, beside these when no call the

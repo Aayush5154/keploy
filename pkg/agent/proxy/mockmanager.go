@@ -6124,9 +6124,9 @@ func (m *MockManager) loadWindowMockByNameIn(v *exactView, kind models.Kind, nam
 		return cand
 	}
 
-	// 2. Resident outsideState staged map (O(1)).
+	// 2. Resident outsideState staged map (O(1)), skipping identityOnly PG copies.
 	if st := m.outsideNow(); st != nil && st.epoch == m.stagingEpoch.Load() {
-		if cand := st.lookupStaged(name); cand != nil && (kind == "" || cand.Kind == kind) {
+		if cand := st.lookupStagedFull(name); cand != nil && (kind == "" || cand.Kind == kind) {
 			return checkVisibleResident(cand), nil
 		}
 	}

@@ -2801,8 +2801,11 @@ func mysqlRunShapeBucketQuery(
 		return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 	}
 	if res.NeverRecorded {
-		if !isWrite && hydrateOne != nil {
+		if !isWrite {
 			if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveSQL, liveParams, decodeCtx, nil); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 {
+				if hydrateOne == nil {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				}
 				return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: eaMock, noConsume: true}
 			}
 		}

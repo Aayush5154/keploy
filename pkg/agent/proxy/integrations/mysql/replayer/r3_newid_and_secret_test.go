@@ -1193,4 +1193,64 @@ func TestMySQL_CaseE_NewID_Legacy31323UnnamedExec_AndAutoReplayNoise(t *testing.
 			t.Fatalf("PII-masked legacy unnamed exec must refuse, got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 		}
 	})
+
+	// Giant prepared shape (>256 mocks on disk): probe-only NeverRecorded
+	// pre-check (hydrateOne == nil) must let equal-answer Case e proceed rather
+	// than setting outsidePauseRefused before matching.
+	t.Run("giant_prepared_300_mocks_probe_only_confirms_in_pause", func(t *testing.T) {
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(64 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+		var names []string
+		for i := 0; i < 300; i++ {
+			at := t0.Add(20*time.Second + time.Duration(i)*10*time.Millisecond)
+			m := mkLegacyUnnamedExec(fmt.Sprintf("giant-newid-%03d", i), 1, r11UUID(8600001+i), 0, at, int64(i+1), "shop", false, false)
+			m.Spec.MySQLRequests[0].SetStoredQuery(sqlText)
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %d: %v", i, err)
+			}
+			names = append(names, m.Name)
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		pw, err := proxy.NewExactPoolWindow(disk, 64<<10, names, false, t0, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(2*time.Hour))
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("gap1", names)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: r11UUID(8699999)},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("giant 300-mock prepared equal-answer read must confirm in pause, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
 }

@@ -29,7 +29,7 @@ func isTrackerAheadStore(db integrations.MockMemDb) bool {
 	return ok && t.TrackerAhead()
 }
 
-type httpOutsidePauseClaimSlot struct{}
+type httpOutsidePauseClaimSlot struct{ scopeRev uint64 }
 
 // httpOutsidePauseClaims atomically reserves a keeping-door outside-of-test
 // recording across concurrent replay goroutines so two simultaneous calls
@@ -39,6 +39,7 @@ type httpOutsidePauseClaimSlot struct{}
 type httpOutsidePauseClaims struct {
 	mu       sync.Mutex
 	root     integrations.MockMemDb
+	slotKey  any
 	armed    bool
 	reserved map[string]struct{}
 }
@@ -47,30 +48,13 @@ func outsidePauseClaimsFor(db integrations.MockMemDb) *httpOutsidePauseClaims {
 	if db == nil {
 		return nil
 	}
-	root := db
-	type rootUnwrapper interface {
-		RootMockMemDb() integrations.MockMemDb
+	root := unwrapHTTPCacheKeyDb(db)
+	if root == nil {
+		root = db
 	}
-	type baseProvider interface {
-		BaseMockDb() integrations.MockMemDb
-	}
-	for depth := 0; depth < 16 && root != nil; depth++ {
-		var next integrations.MockMemDb
-		if u, ok := root.(rootUnwrapper); ok {
-			next = u.RootMockMemDb()
-		}
-		if next == nil || next == root {
-			if b, ok := root.(baseProvider); ok {
-				next = b.BaseMockDb()
-			}
-		}
-		if next == nil || next == root {
-			break
-		}
-		root = next
-	}
-	raw, ok := integrations.Keep(root, httpOutsidePauseClaimSlot{}, func() any {
-		return &httpOutsidePauseClaims{root: root}
+	slot := httpOutsidePauseClaimSlot{scopeRev: httpScopedKeepRev(db)}
+	raw, ok := integrations.Keep(root, slot, func() any {
+		return &httpOutsidePauseClaims{root: root, slotKey: slot}
 	})
 	if !ok {
 		return nil
@@ -109,7 +93,11 @@ func (c *httpOutsidePauseClaims) tryReserve(name string) bool {
 	root := c.root
 	c.mu.Unlock()
 	if needArm {
-		integrations.WhenRestaged(root, httpOutsidePauseClaimSlot{}, func() {
+		key := c.slotKey
+		if key == nil {
+			key = httpOutsidePauseClaimSlot{}
+		}
+		integrations.WhenRestaged(root, key, func() {
 			c.mu.Lock()
 			c.reserved = nil
 			c.armed = false
@@ -419,7 +407,7 @@ func (h *HTTP) pickHTTPLoginTokenOutsidePause(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	if isReadOnlyHTTPInput(input) {
-		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		// Repeatable reads never single-reserve in outsidePauseClaims.
 		claims = nil
 	}
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
@@ -510,8 +498,43 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 			return nil, 0, true
 		}
 		if len(maskedDiffs) == 0 {
+			if !integrations.MockReplaySession(mockDb) && !isBucketNarrowed(ctx) && h.hasOtherUnmarkedSameShapeFitInSet(ctx, input, live, mockDb, n, map[string]struct{}{m.Name: {}}) {
+				return nil, 0, false
+			}
 			return []integrations.OutsideWriteDiff{{
 				Verdict:        dynamicval.VerdictAppMinted,
+				MarkedOrMasked: true,
+			}}, len(unmaskedDiffs), true
+		}
+		// Marked recording whose only remaining unmarked diffs are moved
+		// calendar dates/timestamps (e.g. app-start or pause-3 read marked on
+		// body.ids[] replayed one day later): verify clock distance so wrong-day
+		// dates stay refused, step aside if another unmarked recording fits,
+		// else accept as clock+marked.
+		allDateMoved := true
+		recAt := recordedTimestampOf(m)
+		for _, md := range maskedDiffs {
+			if strings.HasPrefix(md.diff.Path, "header.") {
+				continue
+			}
+			rv := unquoteStrictDiffVal(md.diff.Expected)
+			lv := unquoteStrictDiffVal(md.diff.Actual)
+			if !isDateOrTimestampLikePair(rv, lv) {
+				allDateMoved = false
+				break
+			}
+			if !now.IsZero() && !recAt.IsZero() && !sameClockDistanceAcrossZonesHTTP(rv, recAt, lv, now) {
+				allDateMoved = false
+				break
+			}
+		}
+		if allDateMoved {
+			if !integrations.MockReplaySession(mockDb) && !isBucketNarrowed(ctx) && h.hasOtherUnmarkedSameShapeFitInSet(ctx, input, live, mockDb, n, map[string]struct{}{m.Name: {}}) {
+				return nil, 0, false
+			}
+			return []integrations.OutsideWriteDiff{{
+				Verdict:        dynamicval.VerdictAppMinted,
+				Kind:           dynamicval.KindTimestamp,
 				MarkedOrMasked: true,
 			}}, len(unmaskedDiffs), true
 		}
@@ -522,10 +545,16 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return nil, 0, false
 	}
 	if allDiffsAreNonEntityEphemeral(maskedDiffs) {
-		if !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
+		if !isReadOnlyHTTPInput(input) && !integrations.OutsideTestView(mockDb) && !isTrackerAheadStore(mockDb) && hasOpenExactTest(mockDb) && integrations.InBackground(mockDb, m.Name) && !isHTTPDataFreeResp(m) {
 			return nil, 0, false
 		}
 		return nil, 0, true
+	}
+	if httpArrayBodyOnlyClockOrEphemeralDiff(mockDb, input, m, maskedDiffs, false) {
+		return []integrations.OutsideWriteDiff{{
+			Verdict: dynamicval.VerdictAppMinted,
+			Kind:    dynamicval.KindTimestamp,
+		}}, len(maskedDiffs), true
 	}
 	for _, d := range maskedDiffs {
 		if isOutsideWriteEnvOrServiceBodyKey(d.diff.Path) && outsideEnvOrServiceDiffBlocked(mockDb, m, cands, d) {
@@ -667,8 +696,10 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		if !inGap && len(cands) > 1 && cand.hasTimeDiff && !allNonClockDiffsAreSeqCounter(maskedDiffs) {
 			return nil, 0, false
 		}
-		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs) {
-			return nil, 0, false
+		if !isReadOnlyHTTPInput(input) && len(m.Spec.Correlations) == 0 {
+			if ((inGap || len(cands) > 1) && responseEchoesNonClockRecordedDiffValue(mockDb, m, maskedDiffs)) || responseEchoesAppMintedDiffValue(mockDb, m, maskedDiffs) {
+				return nil, 0, false
+			}
 		}
 		// Do not drop unused/unclear write recordings before
 		// DecideOutsideChangedCall; let the shared pause function decide
@@ -677,6 +708,16 @@ func (h *HTTP) httpOutsideWriteDiffsForMock(
 		return []integrations.OutsideWriteDiff{{Verdict: dynamicval.VerdictUnclear}}, len(maskedDiffs), true
 	}
 	if isReadOnlyHTTPInput(input) {
+		if liveDateSig := liveReadDateSignature(input); liveDateSig != "" {
+			if st := servedInReplayFor(mockDb); st != nil {
+				if prevSig, okSig := st.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
+					if !st.wasServedByLookalike(m.Name) || cand.hasClockMismatch || !cand.exactTZTimeDiffs ||
+						!allTimePairsNearClock(cand, recAt, now, 31*24*time.Hour) {
+						return nil, 0, false
+					}
+				}
+			}
+		}
 		if hasClockDateDiff(mockDb, m, maskedDiffs) && hasNonClockNonEphemeralReadDiff(mockDb, m, maskedDiffs) {
 			return nil, 0, false
 		}
@@ -997,7 +1038,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}
 	}
 	allCands := shortListed
-	if outsidePool != nil && input.url != nil {
+	if !isBucketNarrowed(ctx) && outsidePool != nil && input.url != nil {
 		var rawBucket []*models.Mock
 		if idVaried {
 			rawBucket = outsidePool.idBucket(input.method, input.url.Path)
@@ -1041,7 +1082,7 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	if isReadOnlyHTTPInput(input) {
-		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		// Repeatable reads never single-reserve in outsidePauseClaims.
 		claims = nil
 	}
 	unmaskedN := unmaskedStrictNoise(n)
@@ -1060,8 +1101,8 @@ func (h *HTTP) resolveOutsideBeforeFuzzy(
 		}
 		if isReadOnlyHTTPInput(input) {
 			// Repeatable equal reads never single-reserve in claims or
-			// hard-refuse concurrent callers (INBOX 11:50 #1, 11:51 #3,
-			// SR#205/#206): prefer the earliest unused in present pause, else
+			// hard-refuse concurrent callers:
+			// prefer the earliest unused in present pause, else
 			// earliest unused overall, else repeat the first matching row.
 			if u := pickHTTPEarliestUnusedInPresentPause(mockDb, servedTracker, oneLoginTr, nil, exactAll); u != nil {
 				return u, false, true
@@ -1437,7 +1478,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	// Row 118: if an exact byte-equal recording exists anywhere in the full
 	// recorded set while none of cands is byte-equal, refuse unrelated outside
 	// recordings.
-	if len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0 {
+	if !isBucketNarrowed(ctx) && (len(h.byteEqualBodyMatches(input.body, cands)) == 0 || len(input.body) == 0) {
 		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
 			hasExactInCands := false
 			livePath := normalizeExactPath(input.url.Path)
@@ -1463,7 +1504,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	// retained in outsidePool's immutable bucket so AnswersHasData is accurate
 	// even if the first recording of a shape was consumed by an equal call.
 	allCands := cands
-	if outsidePool != nil && input.url != nil {
+	if !isBucketNarrowed(ctx) && outsidePool != nil && input.url != nil {
 		var rawBucket []*models.Mock
 		if idVaried {
 			rawBucket = outsidePool.idBucket(input.method, input.url.Path)
@@ -1500,7 +1541,7 @@ func (h *HTTP) filterOutsideChangedWriteCandidatesWithPause(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	if isReadOnlyHTTPInput(input) {
-		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		// Repeatable reads never single-reserve in outsidePauseClaims.
 		claims = nil
 	}
 	liveHostKnown := recordedSetHasDestination(mockDb, allCands, live)
@@ -1900,8 +1941,23 @@ func (h *HTTP) shouldEnforceHTTPOutsidePauseInStrict(
 	if !isNarrowOutsideHTTPWrite(input) {
 		// Also enforce for ALL outside-of-test calls (login/token renewal,
 		// GET/POST heartbeats hbhead/hbbody) under KEPLOY_PROVEN=1 so strict
-		// never jumps recorded order or steals a later pause.
-		return isOutside
+		// never jumps recorded order or steals a later pause, and for open-test
+		// read/lookup calls when strict dynamicval found no direct fits but a
+		// noise-marked outside recording exists in pool.
+		if isOutside {
+			return true
+		}
+		if len(fits) == 0 && isReadOnlyOrLookupHTTPInput(input) {
+			if _, _, hasSched := integrations.CurrentPauseIndex(mockDb); hasSched {
+				for _, pm := range pool {
+					if pm != nil && (own == nil || !own(pm)) && !integrations.OwnedByOpenTest(mockDb, pm) &&
+						(len(pm.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(pm.Noise)) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	}
 	if isOutside {
 		return true
@@ -2023,7 +2079,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	for _, m := range raw {
 		if mockMatchesExactPathAndQuery(input, m) {
 			exactRoute = append(exactRoute, m)
-		} else if mayFitDynamicRoute(livePath, liveQuery, m, n) {
+		} else if mayFitDynamicRoute(livePath, liveQuery, m, n) || isBucketNarrowed(ctx) {
 			dynRoute = append(dynRoute, m)
 		}
 	}
@@ -2066,7 +2122,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	// full recorded set (e.g. an ended test's mock), never serve an unrelated
 	// outside recording in its place -- except when strictDynamicValServe already
 	// verified an exact clock-distance shift (e.g. 2026-11 + 1 month == 2026-12).
-	if len(fits) == 0 || !requestHasClockDateOrTime(input) {
+	if !isBucketNarrowed(ctx) && (len(fits) == 0 || !requestHasClockDateOrTime(input)) {
 		if exactInSet, _ := findExactHTTPMatchInRecordedSet(mockDb, input, live); exactInSet {
 			return integrations.OutsidePauseRefuse, nil, true
 		}
@@ -2103,9 +2159,16 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		}
 	}
 	if !isNarrowOutsideHTTPWrite(input) && len(fits) == 0 {
-		allowOutsideReadOrDataFree := (isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb))) ||
+		hasMarkedRouteCand := false
+		for _, rc := range routeCands {
+			if rc != nil && (len(rc.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(rc.Noise)) {
+				hasMarkedRouteCand = true
+				break
+			}
+		}
+		allowOutsideReadOrDataFree := (isReadOnlyHTTPInput(input) && (integrations.OutsideTestView(mockDb) || isTrackerAheadStore(mockDb) || hasMarkedRouteCand)) ||
 			isHTTPShapeDataFreeFromAnswers(input, routeCands)
-		if allowOutsideReadOrDataFree && isReadOnlyHTTPInput(input) {
+		if allowOutsideReadOrDataFree && isReadOnlyHTTPInput(input) && !hasMarkedRouteCand {
 			for _, rc := range routeCands {
 				if mockMayHaveMaskedURL(rc) || (provenswitch.On() && mockHasRedactedURLSlot(rc)) {
 					allowOutsideReadOrDataFree = false
@@ -2122,7 +2185,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	if isReadOnlyHTTPInput(input) {
-		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		// Repeatable reads never single-reserve in outsidePauseClaims.
 		claims = nil
 	}
 	liveHostKnown := recordedSetHasDestination(mockDb, routeCands, live)
@@ -2142,6 +2205,7 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		diffs     []integrations.OutsideWriteDiff
 		diffCount int
 		clean     bool
+		allMarked bool
 	}
 	var elig []strictElig
 	curPause, sched, hasSched := integrations.CurrentPauseIndex(mockDb)
@@ -2171,11 +2235,21 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 				}
 			}
 		}
+		isAllMarked := len(wDiffs) > 0 && (len(m.Spec.ReqBodyNoise) > 0 || httpNoiseAffectsRequest(m.Noise))
+		if isAllMarked {
+			for _, wd := range wDiffs {
+				if !wd.MarkedOrMasked {
+					isAllMarked = false
+					break
+				}
+			}
+		}
 		elig = append(elig, strictElig{
 			mock:      m,
 			diffs:     wDiffs,
 			diffCount: dCount,
 			clean:     !outsideWriteDiffsHaveUnclear(wDiffs),
+			allMarked: isAllMarked,
 		})
 	}
 	eligMocks := make([]*models.Mock, len(elig))
@@ -2284,6 +2358,11 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 					}
 				}
 			}
+			if isReadOnlyHTTPInput(input) && len(orderedShape) > 0 {
+				if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, orderedShape, servedTracker, oneLoginTr, nil, false); fb != nil {
+					return integrations.OutsidePauseServe, fb, true
+				}
+			}
 		}
 		return integrations.OutsidePauseAsToday, nil, false
 	}
@@ -2314,6 +2393,14 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			return httpOutsideWriteDiffsWithDateRank(combinedDiffs, r)
 		},
 	}
+	markedOutsideSet := make(map[*models.Mock]bool)
+	var markedOutsideElig []*models.Mock
+	for _, e := range elig {
+		if e.allMarked && e.mock != nil && !blockedByExactOwner[e.mock] && !integrations.OwnedByOpenTest(mockDb, e.mock) {
+			markedOutsideSet[e.mock] = true
+			markedOutsideElig = append(markedOutsideElig, e.mock)
+		}
+	}
 	for attempt := 0; attempt <= len(wholeShape); attempt++ {
 		if attempt > 0 {
 			// Lost claim: recompute owner filter and servable diff tier with
@@ -2327,21 +2414,82 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 		} else {
 			dec = integrations.DecideOutsideChangedCall(mockDb, req, wholeShape)
 		}
+		allMarkedLookupRead := (isReadOnlyOrLookupHTTPInput(input) || (len(shapeCands) > 0 && isHTTPDataFreeWrite(input, shapeCands[0]))) && len(combinedDiffs) > 0
+		if allMarkedLookupRead {
+			for _, d := range combinedDiffs {
+				if !d.MarkedOrMasked {
+					allMarkedLookupRead = false
+					break
+				}
+			}
+		}
+		hasMarkedOutsideRepeatable := len(markedOutsideElig) > 0 && (isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, markedOutsideElig[0]))
 		switch dec.Action {
 		case integrations.OutsidePauseServe:
+			if !integrations.OwnedByOpenTest(mockDb, dec.Mock) &&
+				((allMarkedLookupRead) || (markedOutsideSet[dec.Mock] && (isReadOnlyOrLookupHTTPInput(input) || isHTTPDataFreeWrite(input, dec.Mock)))) {
+				return integrations.OutsidePauseServe, dec.Mock, true
+			}
 			if claims != nil && !claims.tryReserve(dec.Mock.Name) {
 				continue
 			}
+			if isHTTPLockRenewalCall(input) && !integrations.OwnedByOpenTest(mockDb, dec.Mock) &&
+				integrations.IsOutsideEveryTestRecording(mockDb, dec.Mock) &&
+				isHTTPDataFreeWrite(input, dec.Mock) {
+				httpLockRenewalWrapCacheFor(mockDb).record(httpLockRenewalWrapKeyFor(input, live), dec.Mock)
+			}
 			return integrations.OutsidePauseServe, dec.Mock, true
 		case integrations.OutsidePauseRefuse:
-			if (isReadOnlyHTTPInput(input) || !isNarrowOutsideHTTPWrite(input)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
+			if allMarkedLookupRead || hasMarkedOutsideRepeatable {
+				hasUnusedOwn := false
+				if inOpenTest {
+					for _, sm := range wholeShape {
+						if sm != nil && integrations.OwnedByOpenTest(mockDb, sm) && !req.IsUsed(sm) {
+							hasUnusedOwn = true
+							break
+						}
+					}
+				}
+				if !inOpenTest || !hasUnusedOwn {
+					candPool := shapeCands
+					if hasMarkedOutsideRepeatable {
+						candPool = markedOutsideElig
+					}
+					var bestEarlier *models.Mock
+					for _, sm := range sortMocksRecordedOrder(candPool) {
+						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
+							continue
+						}
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+							continue
+						}
+						if !hasSched {
+							return integrations.OutsidePauseServe, sm, true
+						}
+						if rp, placed := integrations.RecordingPauseIndex(sched, sm); placed {
+							if rp == curPause {
+								return integrations.OutsidePauseServe, sm, true
+							}
+							if (rp == 0 || rp < curPause) && bestEarlier == nil {
+								bestEarlier = sm
+							}
+						} else if bestEarlier == nil {
+							bestEarlier = sm
+						}
+					}
+					if bestEarlier != nil {
+						return integrations.OutsidePauseServe, bestEarlier, true
+					}
+				}
+			}
+			if !allMarkedLookupRead && !hasMarkedOutsideRepeatable && (isReadOnlyHTTPInput(input) || !isNarrowOutsideHTTPWrite(input)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
 				if fb := h.pickHTTPOutsideChangedReadFallback(mockDb, input, sortMocksRecordedOrder(shapeCands), servedTracker, oneLoginTr, claims, false); fb != nil {
 					return integrations.OutsidePauseServe, fb, true
 				}
 				// Repeatable equal-answer ephemeral-only read inside an open
 				// test (e.g. GET /own/settings?request_id=<uuid> with 1 narrowed
 				// candidate already served once): repeat the same recording
-				// instead of refusing (SR#206).
+				// instead of refusing.
 				if isReadOnlyHTTPInput(input) && len(shapeCands) > 0 && allDiffsAreNonEntityEphemeral(strictDiff(ctx, input, live, shapeCands[0], n)) {
 					return integrations.OutsidePauseServe, shapeCands[0], true
 				}
@@ -2349,6 +2497,48 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 			httpOutsidePauseLogRefusal(h.Logger, input, dec)
 			return integrations.OutsidePauseRefuse, nil, true
 		case integrations.OutsidePauseFallbackReleased:
+			if allMarkedLookupRead || hasMarkedOutsideRepeatable {
+				hasUnusedOwn := false
+				if inOpenTest {
+					for _, sm := range wholeShape {
+						if sm != nil && integrations.OwnedByOpenTest(mockDb, sm) && !req.IsUsed(sm) {
+							hasUnusedOwn = true
+							break
+						}
+					}
+				}
+				if !inOpenTest || !hasUnusedOwn {
+					candPool := shapeCands
+					if hasMarkedOutsideRepeatable {
+						candPool = markedOutsideElig
+					}
+					var bestEarlier *models.Mock
+					for _, sm := range sortMocksRecordedOrder(candPool) {
+						if sm == nil || blockedByExactOwner[sm] || integrations.RefusesAnswer(mockDb, sm) || integrations.OwnedByOpenTest(mockDb, sm) {
+							continue
+						}
+						if len(sm.Spec.ReqBodyNoise) == 0 && !httpNoiseAffectsRequest(sm.Noise) {
+							continue
+						}
+						if !hasSched {
+							return integrations.OutsidePauseServe, sm, true
+						}
+						if rp, placed := integrations.RecordingPauseIndex(sched, sm); placed {
+							if rp == curPause {
+								return integrations.OutsidePauseServe, sm, true
+							}
+							if (rp == 0 || rp < curPause) && bestEarlier == nil {
+								bestEarlier = sm
+							}
+						} else if bestEarlier == nil {
+							bestEarlier = sm
+						}
+					}
+					if bestEarlier != nil {
+						return integrations.OutsidePauseServe, bestEarlier, true
+					}
+				}
+			}
 			if len(shapeCands) == 1 {
 				m := shapeCands[0]
 				if isReadOnlyHTTPInput(input) && (inGap || integrations.OutsideTestView(mockDb)) && allOutsideDiffsAppMadeOrUnclear(combinedDiffs) {
@@ -2362,12 +2552,10 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 							return integrations.OutsidePauseRefuse, nil, true
 						}
 					}
-					if !isHTTPDataFreeWrite(input, m) {
-						if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) || !claims.tryReserve(m.Name) {
-							return integrations.OutsidePauseRefuse, nil, true
-						}
-						return integrations.OutsidePauseServe, m, true
+					if httpIsOutsideWriteMockUsed(mockDb, servedTracker, oneLoginTr, claims, m) || !claims.tryReserve(m.Name) {
+						return integrations.OutsidePauseRefuse, nil, true
 					}
+					return integrations.OutsidePauseServe, m, true
 				}
 			}
 			return integrations.OutsidePauseFallbackReleased, nil, false
@@ -2393,6 +2581,9 @@ func (h *HTTP) decideHTTPOutsidePauseForStrict(
 					}
 				}
 				eligible = append(eligible, m)
+			}
+			if len(eligible) == 0 && (httpInputIsLockRenewal(input) || integrations.HasLockOwnerOrTimeField(string(input.body))) && len(orderedShape) > 0 {
+				eligible = orderedShape
 			}
 			if len(eligible) == 0 {
 				return integrations.OutsidePauseRefuse, nil, true
@@ -2437,7 +2628,7 @@ func (h *HTTP) matchGiantOutsidePause(
 	oneLoginTr := h.oneLoginCITrackerFor(mockDb)
 	claims := outsidePauseClaimsFor(mockDb)
 	if isReadOnlyHTTPInput(input) {
-		// Repeatable reads never single-reserve in outsidePauseClaims (SR#206).
+		// Repeatable reads never single-reserve in outsidePauseClaims.
 		claims = nil
 	}
 	inGap := isOutsideCallInGap(mockDb)
@@ -3162,18 +3353,6 @@ func (memo *outsideReadPoolMemo) otherMockHasBodyValue(pool []*models.Mock, self
 	return exists && owner != self
 }
 
-func (h *HTTP) outsideDiffsAllowedForReadInGap(
-	ctx context.Context,
-	mockDb integrations.MockMemDb,
-	input *req,
-	live destination,
-	m *models.Mock,
-	n strictNoise,
-	pool []*models.Mock,
-) bool {
-	return h.outsideDiffsAllowedForReadInGapWithMemo(ctx, mockDb, input, live, m, n, pool, nil)
-}
-
 func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemo(
 	ctx context.Context,
 	mockDb integrations.MockMemDb,
@@ -3250,6 +3429,16 @@ func (h *HTTP) outsideDiffsAllowedForReadInGapWithMemoOpt(
 	cand, ok := evalCandidateDynamicDiffs(ctx, input, livePath, liveRawQuery, liveQuery, m, n, diffs, opts, dynamicBindingSnapshot{})
 	if cand.hasClockMismatch {
 		return false
+	}
+	if liveDateSig := liveReadDateSignature(input); liveDateSig != "" {
+		if st := servedInReplayFor(mockDb); st != nil {
+			if prevSig, okSig := st.servedDateSigOf(m.Name); okSig && prevSig != "" && prevSig != liveDateSig {
+				if !st.wasServedByLookalike(m.Name) || cand.hasClockMismatch || !cand.exactTZTimeDiffs ||
+					!allTimePairsNearClock(cand, recAt, opts.Now, 31*24*time.Hour) {
+					return false
+				}
+			}
+		}
 	}
 	// A read carrying BOTH a changed date/time AND a changed non-clock,
 	// non-ephemeral value (e.g. a new UUID alongside a new date) must be
@@ -3401,8 +3590,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			isDatedTextAllowedPair(recVal, recAt, liveVal, liveNow) {
 			return true
 		}
-		if isHTTPBucketWeekdayField(p) && httpBucketWeekdayMatchesTime(liveVal, liveNow, httpAppZoneOf(ctx)) {
-			return true
+		if isHTTPBucketWeekdayField(p) {
+			return httpInputMovedDateMatchesWeekday(input, m, liveVal)
 		}
 		if hasDatedTextNonDateMismatch(recVal, recAt, liveVal, liveNow) ||
 			(isOutsidePlainNumberedID(recVal) && isOutsidePlainNumberedID(liveVal)) {
@@ -3452,10 +3641,8 @@ func outsideReadDiffValueAllowed(ctx context.Context, mockDb integrations.MockMe
 			if rc == "" || rc != lc {
 				return false
 			}
-			if rc == "digits" && (len(rSegs[i]) < 10 || len(lSegs[i]) < 10) {
-				if !isOutsideCallInGap(mockDb) {
-					return false
-				}
+			if rc == "digits" {
+				return false
 			}
 		}
 		return anyDiff
@@ -3951,7 +4138,12 @@ func extractHTTPOutsideLiveFields(input *req, n strictNoise, refTime time.Time, 
 		}
 		dropped[path] = true
 	}
+	isLockInput := httpInputIsLockRenewal(input) || integrations.HasLockOwnerOrTimeField(string(input.body))
 	setField := func(path, val string) bool {
+		if isLockInput && isHTTPBucketLockOwnerFieldName(path) {
+			markDropped(path)
+			return true
+		}
 		norm, skip := normalizeOutsideOwnerFieldValue(val, refTime)
 		if skip {
 			markDropped(path)

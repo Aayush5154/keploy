@@ -202,7 +202,7 @@ func liveCallKindSignature(input *req, urlNoise []*regexp.Regexp) string {
 	return httpCallKindSignature(input.method, lp, lq, ct, input.body, urlNoise)
 }
 
-type callKindNoiseSlot struct{}
+type callKindNoiseSlot struct{ scopeRev uint64 }
 
 type callKindNoiseEntry struct {
 	gen    uint64
@@ -292,7 +292,8 @@ func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *r
 	}
 	if base, ok := cacheKeyBase(mockDb); ok {
 		if gen, genOK := integrations.StagingGenerationOf(base, models.HTTP); genOK && integrations.KeptGeneration(gen) {
-			rawHolder, kept := integrations.Keep(base, callKindNoiseSlot{}, func() any {
+			slot := callKindNoiseSlot{scopeRev: httpScopedKeepRev(mockDb)}
+			rawHolder, kept := integrations.Keep(base, slot, func() any {
 				return &callKindNoiseHolder{byURL: make(map[string]*callKindNoiseEntry)}
 			})
 			if kept {
@@ -307,7 +308,7 @@ func (h *HTTP) callKindUnionReqBodyNoise(mockDb integrations.MockMemDb, input *r
 					if afterOK && afterGen == gen && integrations.KeptGeneration(afterGen) {
 						byKind, hasAny := buildCallKindNoiseFromSlice(all, n.url)
 						built := &callKindNoiseEntry{gen: gen, hasAny: hasAny, byKind: byKind}
-						integrations.WhenRestaged(base, callKindNoiseSlot{}, func() { holder.clear() })
+						integrations.WhenRestaged(base, slot, func() { holder.clear() })
 						holder.mu.Lock()
 						holder.byURL[uKey] = built
 						holder.mu.Unlock()

@@ -545,3 +545,224 @@ func runFastVsFullCompareForSize(t *testing.T, rng *rand.Rand, totalMocks, numCa
 	}
 	return executed
 }
+
+// TestHTTPNeverRecorded_FastVsFullCompare_UUIDWrites extends the fast-vs-full
+// parity receipt with >256 recordings per UUID-write template (crossing the
+// 256-mock ShapeBucketIndex threshold), production ConsumeCursorSaturate
+// metadata, and repeats past the recorded count across start, inside-test,
+// between-tests, and next-test phases.
+func TestHTTPNeverRecorded_FastVsFullCompare_UUIDWrites(t *testing.T) {
+	httpparser.SetCompareBypassFastPathsForTest(false)
+	t.Cleanup(func() { httpparser.SetCompareBypassFastPathsForTest(false) })
+
+	base := time.Date(2026, 12, 27, 4, 0, 0, 0, time.UTC)
+	t1Start := base.Add(10 * time.Minute)
+	t1End := t1Start.Add(2 * time.Minute)
+	t2Start := t1End.Add(2 * time.Minute)
+	t2End := t2Start.Add(2 * time.Minute)
+
+	const (
+		hbFixedUID = "550e8400-e29b-41d4-a716-446655449901"
+		nPerTpl    = 280
+	)
+
+	buildEnv := func(enableFast bool) (*proxy.MockManager, []*models.Mock, []*models.Mock, []*models.Mock, []string) {
+		newStore := func() *proxy.DiskMocks {
+			d, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = d.Close() })
+			d.SetIndexBudget(16 << 20)
+			d.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			return d
+		}
+		diskSess := newStore()
+		diskPT := newStore()
+		var allMocks, t1Mocks, t2Mocks []*models.Mock
+		var sessNames []string
+
+		addMock := func(m *models.Mock, perTest bool, inT2 bool) {
+			allMocks = append(allMocks, m)
+			if perTest {
+				if err := diskPT.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				if inT2 {
+					t2Mocks = append(t2Mocks, m)
+				} else {
+					t1Mocks = append(t1Mocks, m)
+				}
+			} else {
+				if err := diskSess.Add(m); err != nil {
+					t.Fatal(err)
+				}
+				sessNames = append(sessNames, m.Name)
+			}
+		}
+
+		// Template 1: >256 fixed-UUID heartbeats across pauses, prod ConsumeCursorSaturate.
+		for i := 0; i < nPerTpl; i++ {
+			ts := base.Add(time.Duration(i+1) * time.Millisecond)
+			if i >= nPerTpl/2 {
+				ts = t1End.Add(time.Duration(i+1) * time.Millisecond)
+			}
+			m := makeR5ProdMock(
+				fmt.Sprintf("hb-%03d", i), "POST", "http://127.0.0.1:8097/v1/heartbeat", "",
+				fmt.Sprintf(`{"instance_id":%q,"status":"UP"}`, hbFixedUID),
+				`{"status":"ok"}`, ts, false,
+			)
+			addMock(m, false, false)
+		}
+
+		// Template 2: >256 varying-UUID bare-receipt writes, prod ConsumeCursorSaturate.
+		for i := 0; i < nPerTpl; i++ {
+			u := fmt.Sprintf("660e8400-e29b-41d4-a716-%012x", i+1)
+			ts := t1End.Add(time.Duration(i+10) * time.Millisecond)
+			m := makeR5ProdMock(
+				fmt.Sprintf("ev-%03d", i), "POST", "http://127.0.0.1:8097/v1/events", "",
+				fmt.Sprintf(`{"event_id":%q,"kind":"signup"}`, u),
+				`{"ok":true}`, ts, false,
+			)
+			addMock(m, false, false)
+		}
+
+		// Template 3: >256 varying-UUID data-bearing writes, prod ConsumeCursorSaturate.
+		for i := 0; i < nPerTpl; i++ {
+			u := fmt.Sprintf("770e8400-e29b-41d4-a716-%012x", i+1)
+			ts := t1End.Add(time.Duration(i+20) * time.Millisecond)
+			m := makeR5ProdMock(
+				fmt.Sprintf("inv-%03d", i), "POST", "http://127.0.0.1:8097/v1/invoices", "",
+				fmt.Sprintf(`{"invoice_id":%q,"amount":10}`, u),
+				fmt.Sprintf(`{"invoice_no":%d}`, i+1), ts, false,
+			)
+			addMock(m, false, false)
+		}
+
+		// Template 4: >256 equal GETs with UUID + Bearer token across pauses (B5).
+		for i := 0; i < nPerTpl; i++ {
+			u := fmt.Sprintf("880e8400-e29b-41d4-a716-%012x", (i%40)+1)
+			ts := base.Add(time.Duration(i+5) * time.Millisecond)
+			if i%2 == 1 {
+				ts = t2End.Add(time.Duration(i+5) * time.Millisecond)
+			}
+			m := makeR5ProdMock(
+				fmt.Sprintf("qt-%03d", i), "GET", "http://127.0.0.1:8097/v1/quota?tenant="+u,
+				"Bearer tok-b6", "", fmt.Sprintf(`{"tenant":%q}`, u), ts, false,
+			)
+			addMock(m, false, false)
+		}
+
+		// Seed per-test mocks for test-1 and test-2.
+		addMock(makeR5ProdMock("pt-t1", "GET", "http://127.0.0.1:8097/v1/t1", "", "", `{"t":1}`, t1Start.Add(time.Second), true), true, false)
+		addMock(makeR5ProdMock("pt-t2", "GET", "http://127.0.0.1:8097/v1/t2", "", "", `{"t":2}`, t2Start.Add(time.Second), true), true, true)
+
+		if err := diskSess.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		diskSess.Finalize()
+		if err := diskPT.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		diskPT.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(mm.Close)
+		pw, err := proxy.NewExactPoolWindow(diskSess, 32<<20, sessNames, false, t1Start, zap.NewNop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mm.SetExactPoolWindow(pw)
+		if enableFast {
+			mm.SetRecordedDiskStores([]*proxy.DiskMocks{diskPT, diskSess})
+			mm.SetRecordingSource(func(kind models.Kind, keys []string, fn func(string, func() (*models.Mock, error)) bool) error {
+				stop := false
+				if err := diskPT.RangeKeys(kind, keys, func(name string, load func() (*models.Mock, error)) bool {
+					if !fn(name, load) {
+						stop = true
+						return false
+					}
+					return true
+				}); err != nil || stop {
+					return err
+				}
+				return diskSess.RangeKeys(kind, keys, fn)
+			})
+		}
+		mm.SetRecordedOfKind(func(kind models.Kind, fn func(string, func() (*models.Mock, error)) bool) error {
+			stop := false
+			if err := diskPT.RangeKind(kind, func(name string, load func() (*models.Mock, error)) bool {
+				if !fn(name, load) {
+					stop = true
+					return false
+				}
+				return true
+			}); err != nil || stop {
+				return err
+			}
+			return diskSess.RangeKind(kind, fn)
+		})
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "test-1", Start: t1Start, End: t1End},
+			{TestCase: "test-2", Start: t2Start, End: t2End},
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t2End.Add(time.Hour))
+		return mm, allMocks, t1Mocks, t2Mocks, sessNames
+	}
+
+	hFast := httpparser.New(zap.NewNop())
+	hFull := httpparser.New(zap.NewNop())
+	mmFast, _, t1Fast, t2Fast, sessNames := buildEnv(true)
+	mmFull, _, t1Full, t2Full, _ := buildEnv(false)
+
+	type callSpec struct {
+		desc   string
+		method string
+		url    string
+		auth   string
+		body   string
+	}
+	checkCall := func(phase string, c callSpec) {
+		t.Helper()
+		httpparser.SetCompareBypassFastPathsForTest(false)
+		fCode, fName, fBody := sendR5HTTP(t, hFast, mmFast, c.method, c.url, c.auth, c.body)
+		httpparser.SetCompareBypassFastPathsForTest(true)
+		uCode, uName, uBody := sendR5HTTP(t, hFull, mmFull, c.method, c.url, c.auth, c.body)
+		httpparser.SetCompareBypassFastPathsForTest(false)
+		if fCode != uCode || fBody != uBody {
+			t.Fatalf("UUID_WRITES FAST!=FULL phase=%s desc=%s: fast=(%d mock=%q body=%q) full=(%d mock=%q body=%q)",
+				phase, c.desc, fCode, fName, fBody, uCode, uName, uBody)
+		}
+	}
+
+	// Start phase
+	mmFast.ServeExactPool("start-0", sessNames)
+	mmFull.ServeExactPool("start-0", sessNames)
+	checkCall("start", callSpec{"hb_start", "POST", "http://127.0.0.1:8097/v1/heartbeat", "", fmt.Sprintf(`{"instance_id":%q,"status":"UP"}`, hbFixedUID)})
+
+	// Inside test-1
+	mmFast.ServeExactTest("test-1", t1Fast)
+	mmFull.ServeExactTest("test-1", t1Full)
+	checkCall("inside_t1", callSpec{"inv_rec", "POST", "http://127.0.0.1:8097/v1/invoices", "", `{"invoice_id":"770e8400-e29b-41d4-a716-000000000001","amount":10}`})
+	checkCall("inside_t1", callSpec{"inv_new", "POST", "http://127.0.0.1:8097/v1/invoices", "", `{"invoice_id":"999e8400-e29b-41d4-a716-000000000999","amount":10}`})
+
+	// Between tests (gap-1): repeat heartbeat past pause count and past all 280 recorded,
+	// repeat exact recorded event, send new-UUID bare event, and equal GET across pauses.
+	mmFast.ServeExactPool("gap-1", sessNames)
+	mmFull.ServeExactPool("gap-1", sessNames)
+	for i := 0; i < nPerTpl+3; i++ {
+		checkCall("gap-1", callSpec{fmt.Sprintf("hb_repeat_%d", i), "POST", "http://127.0.0.1:8097/v1/heartbeat", "", fmt.Sprintf(`{"instance_id":%q,"status":"UP"}`, hbFixedUID)})
+	}
+	checkCall("gap-1", callSpec{"ev_rec_1", "POST", "http://127.0.0.1:8097/v1/events", "", `{"event_id":"660e8400-e29b-41d4-a716-000000000001","kind":"signup"}`})
+	checkCall("gap-1", callSpec{"ev_rec_repeat", "POST", "http://127.0.0.1:8097/v1/events", "", `{"event_id":"660e8400-e29b-41d4-a716-000000000001","kind":"signup"}`})
+	checkCall("gap-1", callSpec{"ev_new", "POST", "http://127.0.0.1:8097/v1/events", "", `{"event_id":"999e8400-e29b-41d4-a716-000000000777","kind":"signup"}`})
+	checkCall("gap-1", callSpec{"inv_rec_1", "POST", "http://127.0.0.1:8097/v1/invoices", "", `{"invoice_id":"770e8400-e29b-41d4-a716-000000000002","amount":10}`})
+	checkCall("gap-1", callSpec{"inv_rec_repeat", "POST", "http://127.0.0.1:8097/v1/invoices", "", `{"invoice_id":"770e8400-e29b-41d4-a716-000000000002","amount":10}`})
+	checkCall("gap-1", callSpec{"quota_other_pause", "GET", "http://127.0.0.1:8097/v1/quota?tenant=880e8400-e29b-41d4-a716-000000000005", "Bearer tok-b6", ""})
+
+	// Next test-2 open
+	mmFast.ServeExactTest("test-2", t2Fast)
+	mmFull.ServeExactTest("test-2", t2Full)
+	checkCall("open_t2", callSpec{"hb_open", "POST", "http://127.0.0.1:8097/v1/heartbeat", "", fmt.Sprintf(`{"instance_id":%q,"status":"UP"}`, hbFixedUID)})
+	checkCall("open_t2", callSpec{"quota_open", "GET", "http://127.0.0.1:8097/v1/quota?tenant=880e8400-e29b-41d4-a716-000000000005", "Bearer tok-b6", ""})
+}

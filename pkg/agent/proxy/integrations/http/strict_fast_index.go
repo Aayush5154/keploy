@@ -256,12 +256,9 @@ func sampleStringBytes(s string) [64]byte {
 	return out
 }
 
-type rootMockMemDbUnwrapper interface {
-	RootMockMemDb() integrations.MockMemDb
-}
-
-// cacheKeyBase unwraps per-call wrappers (such as heldScope) to the underlying
-// store pointer so caches never key on ephemeral per-call scopes or unhashable
+// cacheKeyBase unwraps per-call round wrappers (such as heldScope) via
+// unwrapHTTPCacheKeyDb while stopping at per-connection scoped views (such as
+// scopedMockDb with its own OutsidePoolRevision) and rejecting unhashable
 // value-typed MockMemDb wrappers (such as answeredOnly).
 func cacheKeyBase(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 	if db == nil {
@@ -270,22 +267,14 @@ func cacheKeyBase(db integrations.MockMemDb) (integrations.MockMemDb, bool) {
 	if _, isAO := db.(answeredOnly); isAO {
 		return nil, false
 	}
-	cur := db
-	for i := 0; i < 8 && cur != nil; i++ {
-		if _, isAO := cur.(answeredOnly); isAO {
-			return nil, false
-		}
-		u, ok := cur.(rootMockMemDbUnwrapper)
-		if !ok {
-			break
-		}
-		next := u.RootMockMemDb()
-		if next == nil || next == cur {
-			break
-		}
-		cur = next
+	cur := unwrapHTTPCacheKeyDb(db)
+	if cur == nil {
+		return nil, false
 	}
-	if cur == nil || reflect.ValueOf(cur).Kind() != reflect.Pointer {
+	if _, isAO := cur.(answeredOnly); isAO {
+		return nil, false
+	}
+	if reflect.ValueOf(cur).Kind() != reflect.Pointer {
 		return nil, false
 	}
 	return cur, true
@@ -1665,7 +1654,7 @@ type stagedRouteIndex struct {
 	byMethodWild map[string][]*models.Mock
 }
 
-type stagedRouteSlot struct{}
+type stagedRouteSlot struct{ scopeRev uint64 }
 
 type stagedRouteHolder struct {
 	mu    sync.Mutex
@@ -1698,7 +1687,8 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 			return nil, false
 		}
 	}
-	rawHolder, kept := integrations.Keep(base, stagedRouteSlot{}, func() any {
+	slot := stagedRouteSlot{scopeRev: httpScopedKeepRev(mockDb)}
+	rawHolder, kept := integrations.Keep(base, slot, func() any {
 		return &stagedRouteHolder{byURL: make(map[string]*stagedRouteIndex)}
 	})
 	if !kept {
@@ -1742,7 +1732,7 @@ func stagedCandidatesForGroup(mockDb integrations.MockMemDb, live []*models.Mock
 				built.byMethodPath[pk] = b
 			}
 		}
-		integrations.WhenRestaged(base, stagedRouteSlot{}, func() { holder.clear() })
+		integrations.WhenRestaged(base, slot, func() { holder.clear() })
 		holder.mu.Lock()
 		holder.byURL[uKey] = built
 		holder.mu.Unlock()

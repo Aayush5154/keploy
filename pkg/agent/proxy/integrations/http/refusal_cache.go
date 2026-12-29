@@ -18,7 +18,7 @@ const (
 	httpEmptyOutsideCohortMaxEntries = 2048
 )
 
-type httpRefusalCacheSlot struct{}
+type httpRefusalCacheSlot struct{ scopeRev uint64 }
 
 type httpEmptyCohortKey struct {
 	recGen          uint64
@@ -40,7 +40,8 @@ type httpRefusalEntry struct {
 }
 
 type httpRefusalCache struct {
-	mutVer atomic.Uint64
+	mutVer  atomic.Uint64
+	slotKey httpRefusalCacheSlot
 
 	mu           sync.RWMutex
 	hooked       bool
@@ -67,7 +68,7 @@ func (c *httpRefusalCache) armWhenRestaged(base integrations.MockMemDb) {
 	c.mu.Unlock()
 	// Always register WhenRestaged outside any mutex lock to avoid lock-order
 	// inversion with store restaging locks.
-	integrations.WhenRestaged(base, httpRefusalCacheSlot{}, func() {
+	integrations.WhenRestaged(base, c.slotKey, func() {
 		c.clear()
 	})
 }
@@ -85,8 +86,9 @@ func httpRefusalCacheFor(db integrations.MockMemDb) (*httpRefusalCache, bool) {
 	if !ok {
 		return nil, false
 	}
-	raw, kept := integrations.Keep(base, httpRefusalCacheSlot{}, func() any {
-		return &httpRefusalCache{}
+	slot := httpRefusalCacheSlot{scopeRev: httpScopedKeepRev(db)}
+	raw, kept := integrations.Keep(base, slot, func() any {
+		return &httpRefusalCache{slotKey: slot}
 	})
 	if !kept {
 		return nil, false
@@ -103,8 +105,9 @@ func bumpHTTPRefusalCacheVersion(db integrations.MockMemDb) {
 	if !ok {
 		return
 	}
-	raw, kept := integrations.Keep(base, httpRefusalCacheSlot{}, func() any {
-		return &httpRefusalCache{}
+	slot := httpRefusalCacheSlot{scopeRev: httpScopedKeepRev(db)}
+	raw, kept := integrations.Keep(base, slot, func() any {
+		return &httpRefusalCache{slotKey: slot}
 	})
 	if !kept {
 		return

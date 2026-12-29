@@ -30,11 +30,11 @@ func TestHTTP_List1k_OverlappingPerTestArrayPayload_ExactBodyTextMatch(t *testin
 	baseT := time.Date(2026, 12, 25, 17, 6, 44, 0, time.UTC)
 
 	for _, tc := range []struct {
-		name           string
-		addTags        bool
-		withReqNoise   bool
-		withNoise      bool
-		withMixedText  bool
+		name          string
+		addTags       bool
+		withReqNoise  bool
+		withNoise     bool
+		withMixedText bool
 	}{
 		{name: "body1k_control", addTags: false, withReqNoise: false, withNoise: true},
 		{name: "list1k_no_noise", addTags: true, withReqNoise: false, withNoise: false},

@@ -649,6 +649,77 @@ func isHTTPBucketLockOwnerFieldName(fieldName string) bool {
 	return false
 }
 
+func isHTTPBucketHostOrPodFieldName(fieldName string) bool {
+	low := strings.ToLower(strings.TrimSpace(fieldName))
+	if i := strings.LastIndexByte(low, '.'); i >= 0 {
+		low = low[i+1:]
+	}
+	switch low {
+	case "pod", "pod_name", "podname", "pod-name", "pod_id", "podid", "pod-id",
+		"caller_pod", "source_pod", "target_pod",
+		"host", "hostname", "host_name", "host-name",
+		"node", "nodename", "node_name", "node-name",
+		"instance", "instance_id", "instanceid", "instance-id",
+		"worker", "worker_name", "workername", "worker_id", "workerid",
+		"container", "container_name", "containername", "container_id", "containerid",
+		"replica", "replica_name", "replica_id":
+		return true
+	}
+	return false
+}
+
+// httpBucketValueLooksLikePodName detects Kubernetes Deployment/ReplicaSet pod
+// names (<prefix>-<8..10-lower-alnum-with-digit>-<5-lower-alnum>) so a live
+// pod rollout in any field name never hard-refuses in the quick index.
+func httpBucketValueLooksLikePodName(trimmed string) bool {
+	if len(trimmed) < 16 || len(trimmed) > 128 {
+		return false
+	}
+	lastDash := strings.LastIndexByte(trimmed, '-')
+	if lastDash <= 0 || len(trimmed)-lastDash-1 != 5 {
+		return false
+	}
+	tail := trimmed[lastDash+1:]
+	for i := 0; i < len(tail); i++ {
+		c := tail[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	rest := trimmed[:lastDash]
+	prevDash := strings.LastIndexByte(rest, '-')
+	if prevDash <= 0 {
+		return false
+	}
+	mid := rest[prevDash+1:]
+	if len(mid) < 8 || len(mid) > 10 {
+		return false
+	}
+	hasDigit := false
+	for i := 0; i < len(mid); i++ {
+		c := mid[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		} else if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	if !hasDigit {
+		return false
+	}
+	prefix := rest[:prevDash]
+	hasAlpha := false
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if c >= 'a' && c <= 'z' {
+			hasAlpha = true
+		} else if !((c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return hasAlpha
+}
+
 func isHTTPBucketWeekdayField(fieldName string) bool {
 	low := strings.ToLower(strings.TrimSpace(fieldName))
 	if i := strings.LastIndexByte(low, '.'); i >= 0 {
@@ -695,7 +766,7 @@ func classifyHTTPBucketSlot(fieldName, val string, isNull, forceUnsafe, isWrite 
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
-	if isHTTPBucketUnsafeFieldName(fieldName) || isHTTPBucketLockOwnerFieldName(fieldName) || (!isWrite && (isHTTPBucketWeekdayField(fieldName) || isHTTPBucketWeekdayToken(val))) {
+	if isHTTPBucketUnsafeFieldName(fieldName) || isHTTPBucketLockOwnerFieldName(fieldName) || isHTTPBucketHostOrPodFieldName(fieldName) || (!isWrite && (isHTTPBucketWeekdayField(fieldName) || isHTTPBucketWeekdayToken(val))) {
 		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
@@ -720,6 +791,10 @@ func classifyHTTPBucketSlot(fieldName, val string, isNull, forceUnsafe, isWrite 
 	}
 	if httpBucketValueLooksLikeDate(trimmed) {
 		slot.Class = integrations.ShapeBucketSlotDate
+		return slot
+	}
+	if httpBucketValueLooksLikePodName(trimmed) {
+		slot.Class = integrations.ShapeBucketSlotUnsafe
 		return slot
 	}
 	slot.Class = integrations.ShapeBucketSlotPlain
@@ -2731,6 +2806,7 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		}
 		return !strings.Contains(u[qIdx+1:], fastSingleQueryVal)
 	}
+	sawHostOrPodDiff := false
 	candidateFitsLive := func(m *models.Mock, allowUUIDSameDay, allowEphemeralOnly, requireExactDate bool) (bool, bool) {
 		if m == nil || m.Kind != models.HTTP || m.Spec.HTTPReq == nil {
 			return false, false
@@ -2789,6 +2865,12 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 			if lv == rv {
 				continue
+			}
+			if isHTTPBucketHostOrPodFieldName(liveSl.FieldName) || httpBucketValueLooksLikePodName(lv) || httpBucketValueLooksLikePodName(rv) {
+				if !(spec.slotKeys[p].origin == httpBucketFromQuery && isHTTPBucketLockOwnerFieldName(liveSl.FieldName)) {
+					sawHostOrPodDiff = true
+					continue
+				}
 			}
 			if isReadLookup && (isHTTPBucketWeekdayField(liveSl.FieldName) || isHTTPBucketWeekdayToken(lv)) {
 				// Equal weekdays (plain search value and twin alike) already
@@ -3914,6 +3996,10 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 			}
 		}
 	}
+	if sawHostOrPodDiff {
+		httpShapeBucketSlowPathCount.Add(1)
+		return httpBucketFallback, nil, ""
+	}
 	if isReadLookup && len(narrowed) > 0 && !integrations.OwnedByOpenTest(mockDb, narrowed[0]) {
 		sameResp := true
 		if len(narrowed) > 1 {
@@ -3933,14 +4019,16 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 }
 
 type httpArrayBodySummary struct {
-	nonDynHash          [32]byte
-	unorderedHash       uint64
-	stableUnorderedHash uint64
-	nonListHash         uint64
-	uuids               map[string]string
-	listUUIDs           map[string]string
-	dates               map[string]string
-	hasLargeArray       bool
+	nonDynHash           [32]byte
+	unorderedHash        uint64
+	stableUnorderedHash  uint64
+	nonListHash          uint64
+	uuids                map[string]string
+	listUUIDs            map[string]string
+	dates                map[string]string
+	hasLargeArray        bool
+	nonListAllSafeStatic bool
+	hasDatedKey          bool
 }
 
 // httpArrayBodySummaryCache keeps only parsed hash summaries keyed by the
@@ -4663,6 +4751,9 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 				return true
 			}
 			if httpBucketValueLooksLikeDate(trimmedVal) {
+				if !isClockDateOrTimeToken(trimmedVal) {
+					out.hasDatedKey = true
+				}
 				if out.dates == nil {
 					out.dates = make(map[string]string, 2)
 				}
@@ -4824,10 +4915,14 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 	// nonListHash strips JSON array contents out of the key while keeping outer
 	// stable fields (customer, route, array lengths) so undecided lists still
 	// narrow to <=64 candidates instead of scanning the route .
+	nonListAllSafe := true
 	var stableHash func(path string, v any, inArr bool, omitArrElems bool, depth int) uint64
 	stableHash = func(path string, v any, inArr bool, omitArrElems bool, depth int) uint64 {
 		u := fnv.New64a()
 		if depth > 12 {
+			if omitArrElems {
+				nonListAllSafe = false
+			}
 			_, _ = u.Write([]byte("*"))
 			return u.Sum64()
 		}
@@ -4846,6 +4941,13 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 				_, _ = u.Write([]byte("U"))
 				return u.Sum64()
 			}
+			if omitArrElems {
+				if isHTTPBucketHostOrPodFieldName(path) || isHTTPBucketLockOwnerFieldName(path) {
+					nonListAllSafe = false
+				} else if _, safe := dynamicval.SafeDifferentBucketKey(httpArrayLeafFieldName(path), s); !safe {
+					nonListAllSafe = false
+				}
+			}
 			if len(s) <= 64 && strings.ContainsAny(s, ".eE") && !hasLargeExponent(s) {
 				if r, ok := new(big.Rat).SetString(s); ok {
 					s = r.RatString()
@@ -4858,6 +4960,13 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 			if httpBucketValueLooksLikeDate(trimmedVal) || httpArrayStrIsUnstable(path, trimmedVal, inArr) {
 				_, _ = u.Write([]byte("U"))
 				return u.Sum64()
+			}
+			if omitArrElems {
+				if isHTTPBucketHostOrPodFieldName(path) || isHTTPBucketLockOwnerFieldName(path) || httpBucketValueLooksLikePodName(trimmedVal) {
+					nonListAllSafe = false
+				} else if _, safe := dynamicval.SafeDifferentBucketKey(httpArrayLeafFieldName(path), trimmedVal); !safe {
+					nonListAllSafe = false
+				}
 			}
 			_, _ = u.Write([]byte("S:"))
 			_, _ = u.Write([]byte(strconv.Itoa(len(tv))))
@@ -4911,6 +5020,7 @@ func summarizeHTTPArrayBody(raw []byte) (httpArrayBodySummary, bool) {
 	}
 	out.stableUnorderedHash = stableHash("", root, false, false, 0)
 	out.nonListHash = stableHash("", root, false, true, 0)
+	out.nonListAllSafeStatic = nonListAllSafe
 	return out, true
 }
 
@@ -5816,6 +5926,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		}
 		var nameSlabB strings.Builder
 		nameSlabB.Grow(4096)
+		respCount := 0
+		firstRespSet := false
+		allRespEqual := true
+		firstRespCode := 0
+		firstRespBody := ""
+		anyRespEchoesUUID := false
 		err := streamFn(bctx, func(m *models.Mock) bool {
 			if m == nil || m.Spec.HTTPReq == nil || m.Name == "" {
 				return true
@@ -5906,6 +6022,25 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			idx.unorderedIdx.append(recSum.unorderedHash, recIdx)
 			idx.stableUnorderedIdx.append(recSum.stableUnorderedHash, recIdx)
 			idx.nonListIdx.append(recSum.nonListHash, recIdx)
+			if isWrite && m.Spec.HTTPResp != nil {
+				respCount++
+				rb := strings.TrimSpace(m.Spec.HTTPResp.Body)
+				if !firstRespSet {
+					firstRespSet = true
+					firstRespCode = m.Spec.HTTPResp.StatusCode
+					firstRespBody = rb
+				} else if m.Spec.HTTPResp.StatusCode != firstRespCode || rb != firstRespBody {
+					allRespEqual = false
+				}
+				if !anyRespEchoesUUID && rb != "" {
+					for _, rv := range recSum.uuids {
+						if rv != "" && strings.Contains(rb, rv) {
+							anyRespEchoesUUID = true
+							break
+						}
+					}
+				}
+			}
 			if isWrite && isHTTPDataFreeWrite(input, m) {
 				echoesUUID := false
 				if m.Spec.HTTPResp != nil && m.Spec.HTTPResp.Body != "" {
@@ -5938,6 +6073,9 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		})
 		if err != nil {
 			return nil, err
+		}
+		if isWrite && respCount >= 2 && allRespEqual && !anyRespEchoesUUID && !idx.specialOverflow {
+			idx.hasAnyBareWrite = true
 		}
 		idx.nameSlab = nameSlabB.String()
 		idx.exactIdx.sort()
@@ -6364,9 +6502,17 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			}
 		}
 		if !outsideTest && len(liveSum.uuids) > 0 && !hasByteExactIdx && len(exactIdxs) > 0 && (hiddenByPause || sawHydrateNil) {
+			if !liveSum.nonListAllSafeStatic || liveSum.hasDatedKey {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			return httpBucketRefuse, nil, ""
 		}
 		if outsideTest && len(liveSum.uuids) > 0 && (!beforeFirst || isHTTPLockRenewalCall(input)) {
+			if !liveSum.nonListAllSafeStatic || liveSum.hasDatedKey {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			return httpBucketRefuse, nil, ""
 		}
 	}
@@ -7242,6 +7388,13 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 			if out, narrowed, preRes, ok := tryUnusedFallbackOwn(); ok {
 				return out, narrowed, preRes
 			}
+			// Only hard-refuse on a nonListHash miss when every outer non-list
+			// field is proven safe-different; a new pod/host name, daily key,
+			// or app-made name/key must fall through to the existing path.
+			if !liveSum.nonListAllSafeStatic {
+				httpShapeBucketSlowPathCount.Add(1)
+				return httpBucketFallback, nil, ""
+			}
 			return httpBucketRefuse, nil, ""
 		}
 		// The list guard refuses ONLY outside recordings when a new entity/list
@@ -7383,7 +7536,7 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 					}
 				}
 			}
-			dataFree := isMutatingWrite && isHTTPDataFreeWrite(input, m)
+			dataFree := isMutatingWrite && (isHTTPDataFreeWrite(input, m) || routeIdx.hasAnyBareWrite)
 			if !dataFree && uuidDiff &&
 				(dateDiff || isMutatingWrite || (isReadLookup && (len(liveSum.listUUIDs) > 0 || checkOuterUUIDs) && (isWrite || !outsideTest))) &&
 				!integrations.OwnedByOpenTest(mockDb, m) {
@@ -7477,6 +7630,12 @@ func (h *HTTP) tryHTTPUnplannableArrayBatchedFallback(
 		}
 	}
 	// Shared pass over every recording in the route confirmed zero candidates.
+	// If any outer non-list field was not proven safe-different (e.g. a new
+	// pod/host name or app-made key), fall through to the existing matcher.
+	if !liveSum.nonListAllSafeStatic {
+		httpShapeBucketSlowPathCount.Add(1)
+		return httpBucketFallback, nil, ""
+	}
 	return httpBucketRefuse, nil, ""
 }
 

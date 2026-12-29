@@ -3572,6 +3572,42 @@ func findNormalizedBgReadPollWithDB(
 		allowPoll = false
 	}
 	pickPollOrFirst := func(allMatches []*models.Mock) (*models.Mock, bool, bool) {
+		if allowPoll && db != nil {
+			// Include SpentBackground recordings so once all present-pause
+			// LifetimePerTest poll rows are marked used on MockManager,
+			// subsequent calls repeat the present pause instead of falling
+			// back to an earlier pause (INBOX 22:28 #1).
+			if spentBg := integrations.SpentBackground(db, models.GENERIC); len(spentBg) > 0 {
+				var seen map[string]struct{}
+				for _, m := range spentBg {
+					if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericResponses) == 0 {
+						continue
+					}
+					if isRefusedMock(refused, m) || len(m.Noise) > 0 || models.IsMessageDelivery(m) {
+						continue
+					}
+					recRaw, okRec := recordedPayloadsBytes(m.Spec.GenericRequests, 64*1024)
+					if !okRec || !probe.matchesRaw(recRaw, m.Spec.ReqTimestampMock, baseOpts) {
+						continue
+					}
+					if seen == nil {
+						seen = make(map[string]struct{}, len(allMatches))
+						for _, em := range allMatches {
+							if em != nil && em.Name != "" {
+								seen[em.Name] = struct{}{}
+							}
+						}
+					}
+					if m.Name != "" {
+						if _, dup := seen[m.Name]; dup {
+							continue
+						}
+						seen[m.Name] = struct{}{}
+					}
+					allMatches = append(allMatches, m)
+				}
+			}
+		}
 		if len(allMatches) == 0 {
 			return nil, false, false
 		}

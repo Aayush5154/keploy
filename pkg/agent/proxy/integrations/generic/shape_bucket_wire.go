@@ -382,7 +382,7 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 	if rootDb == nil {
 		rootDb = db
 	}
-	if recGen, okRec := integrations.RecordedSetGenOf(rootDb); !okRec || recGen == 0 || !integrations.KeptGeneration(recGen) {
+	if recGen, okRec := integrations.RecordedSetGenOf(db); !okRec || recGen == 0 || !integrations.KeptGeneration(recGen) {
 		return nil, false
 	}
 	_, hasAllSet := rootDb.(integrations.AllRecordedSetRanger)
@@ -403,7 +403,7 @@ func getOrBuildGenericAllUnmarkedShapeBucketIndex(
 		}
 		return memoShape, memoExt, memoParsed
 	}
-	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, rootDb, integrations.ShapeBucketConfig{
+	idx, _, err := integrations.GetOrBuildShapeBucketIndex(ctx, db, integrations.ShapeBucketConfig{
 		Kind:    models.GENERIC,
 		SubKind: genericShapeBucketSubKind,
 		IsWrite: live.IsWrite,
@@ -2586,37 +2586,50 @@ func pickGenericExactBgReadFromSlice(
 	return won, true, claimed
 }
 
-func (s *genericDynamicEchoState) setPollBucketLast(epoch uint64, bucketSig [32]byte, m *models.Mock) {
+type genericPollBucketKey struct {
+	viewID string
+	sig    [32]byte
+}
+
+func makeGenericPollBucketKey(db integrations.MockMemDb, bucketSig [32]byte) genericPollBucketKey {
+	id, _ := outsideNonKeptViewIdentity(db)
+	return genericPollBucketKey{viewID: id, sig: bucketSig}
+}
+
+func (s *genericDynamicEchoState) setPollBucketLast(db integrations.MockMemDb, epoch uint64, bucketSig [32]byte, m *models.Mock) {
 	if s == nil || m == nil || bucketSig == ([32]byte{}) {
 		return
 	}
+	k := makeGenericPollBucketKey(db, bucketSig)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if epoch != 0 && s.epoch != epoch {
 		return
 	}
 	if s.pollBucketLast == nil {
-		s.pollBucketLast = make(map[[32]byte]*models.Mock, 8)
+		s.pollBucketLast = make(map[genericPollBucketKey]*models.Mock, 8)
 	}
-	s.pollBucketLast[bucketSig] = m
+	s.pollBucketLast[k] = m
 }
 
-func (s *genericDynamicEchoState) getPollBucketLast(epoch uint64, bucketSig [32]byte) *models.Mock {
+func (s *genericDynamicEchoState) getPollBucketLast(db integrations.MockMemDb, epoch uint64, bucketSig [32]byte) *models.Mock {
 	if s == nil || bucketSig == ([32]byte{}) {
 		return nil
 	}
+	k := makeGenericPollBucketKey(db, bucketSig)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if epoch != 0 && s.epoch != epoch {
 		return nil
 	}
-	return s.pollBucketLast[bucketSig]
+	return s.pollBucketLast[k]
 }
 
-func (s *genericDynamicEchoState) getPollBucketDiff(epoch uint64, bucketSig [32]byte) (diff bool, known bool) {
+func (s *genericDynamicEchoState) getPollBucketDiff(db integrations.MockMemDb, epoch uint64, bucketSig [32]byte) (diff bool, known bool) {
 	if s == nil || bucketSig == ([32]byte{}) {
 		return false, false
 	}
+	k := makeGenericPollBucketKey(db, bucketSig)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if epoch != 0 && s.epoch != epoch {
@@ -2625,23 +2638,24 @@ func (s *genericDynamicEchoState) getPollBucketDiff(epoch uint64, bucketSig [32]
 	if s.pollBucketDiff == nil {
 		return false, false
 	}
-	diff, known = s.pollBucketDiff[bucketSig]
+	diff, known = s.pollBucketDiff[k]
 	return diff, known
 }
 
-func (s *genericDynamicEchoState) setPollBucketDiff(epoch uint64, bucketSig [32]byte, diff bool) {
+func (s *genericDynamicEchoState) setPollBucketDiff(db integrations.MockMemDb, epoch uint64, bucketSig [32]byte, diff bool) {
 	if s == nil || bucketSig == ([32]byte{}) {
 		return
 	}
+	k := makeGenericPollBucketKey(db, bucketSig)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if epoch != 0 && s.epoch != epoch {
 		return
 	}
 	if s.pollBucketDiff == nil {
-		s.pollBucketDiff = make(map[[32]byte]bool, 8)
+		s.pollBucketDiff = make(map[genericPollBucketKey]bool, 8)
 	}
-	s.pollBucketDiff[bucketSig] = diff
+	s.pollBucketDiff[k] = diff
 }
 
 func tryGenericShapeBucketClaimTDSRead(
@@ -2694,7 +2708,7 @@ func tryGenericShapeBucketClaimTDSRead(
 		echo, echoEp, _, _ := getGenericDynamicEcho(mockDb)
 		known := false
 		if echo != nil {
-			bucketDiff, known = echo.getPollBucketDiff(echoEp, res.BucketSig)
+			bucketDiff, known = echo.getPollBucketDiff(mockDb, echoEp, res.BucketSig)
 		}
 		if !known {
 			var firstReq []models.Payload
@@ -2723,7 +2737,7 @@ func tryGenericShapeBucketClaimTDSRead(
 			}
 			_, _ = idx.ClaimNextOrderedDetailed(ctx, res.BucketSig, querySlots, qOpts, integrations.ShapeBucketClaimOpts{RepeatableRead: true, MaxLooks: 64}, nil, probe)
 			if echo != nil {
-				echo.setPollBucketDiff(echoEp, res.BucketSig, bucketDiff)
+				echo.setPollBucketDiff(mockDb, echoEp, res.BucketSig, bucketDiff)
 			}
 		}
 	}
@@ -2810,14 +2824,14 @@ func tryGenericShapeBucketClaimTDSRead(
 		if err == nil && claimRes.Won && wonMock != nil {
 			markGenericAnswerUsedOnStore(integrations.ServingIn(ctx, mockDb), mockDb, wonMock)
 			if echo, echoEp, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
-				echo.setPollBucketLast(echoEp, res.BucketSig, wonMock)
+				echo.setPollBucketLast(mockDb, echoEp, res.BucketSig, wonMock)
 			}
 			return wonMock, false, false
 		}
 		if err == nil && (claimRes.Outcome == integrations.ShapeBucketClaimOutcomeAllSpent ||
 			claimRes.Outcome == integrations.ShapeBucketClaimOutcomeNoCandidates) {
 			if echo, echoEp, _, _ := getGenericDynamicEcho(mockDb); echo != nil {
-				if last := echo.getPollBucketLast(echoEp, res.BucketSig); last != nil && !isRefusedMock(refused, last) {
+				if last := echo.getPollBucketLast(mockDb, echoEp, res.BucketSig); last != nil && !isRefusedMock(refused, last) {
 					return last, false, false
 				}
 			}
@@ -3239,11 +3253,11 @@ func matchOneGenericMarkedRead(
 			nc = util.NewNoiseChecker(cand.Noise)
 		}
 	}
-	if nc != nil && sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
-		return true
-	}
 	if nc != nil && !genericMarkedRowUnmarkedSlotsAllowed(cand, nc, entry.slots, live.Slots, candOpts) {
 		return false
+	}
+	if nc != nil && sentReq != nil && (sentReq.isRecorded(cand.Spec.GenericRequests, nc, false) || sentReq.isRecordedMasked(cand.Spec.GenericRequests, nc)) {
+		return true
 	}
 	if !outsideRuleACandidateAllowed(mockDb, cand, sentReq, liveRaw, allMocks, poolCache, candOpts, true) {
 		return false

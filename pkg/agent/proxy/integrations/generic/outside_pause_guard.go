@@ -3241,6 +3241,7 @@ func tryClaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	}
 	c := kept.(*genericOutsideCache)
 	ep := outsideNoticeEpoch(db)
+	key := outsideServedKey(db, m.Name)
 	c.mu.Lock()
 	if !c.armed {
 		c.armed = true
@@ -3257,12 +3258,12 @@ func tryClaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) bool {
 	if c.servedNames == nil {
 		c.servedNames = make(map[string]struct{})
 	}
-	if _, already := c.servedNames[m.Name]; already {
+	if _, already := c.servedNames[key]; already {
 		c.mu.Unlock()
 		return false
 	}
 	if len(c.servedNames) < 4096 {
-		c.servedNames[m.Name] = struct{}{}
+		c.servedNames[key] = struct{}{}
 	}
 	c.mu.Unlock()
 	return true
@@ -3279,8 +3280,9 @@ func unclaimOutsideServedOnDB(db integrations.MockMemDb, m *models.Mock) {
 		return
 	}
 	c := kept.(*genericOutsideCache)
+	key := outsideServedKey(db, m.Name)
 	c.mu.Lock()
-	delete(c.servedNames, m.Name)
+	delete(c.servedNames, key)
 	c.mu.Unlock()
 }
 

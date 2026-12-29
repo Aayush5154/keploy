@@ -3647,6 +3647,9 @@ type audit9ScopedViewWrapper struct {
 func (w *audit9ScopedViewWrapper) BaseMockDb() integrations.MockMemDb     { return w.base }
 func (w *audit9ScopedViewWrapper) RootMockMemDb() integrations.MockMemDb  { return w.base }
 func (w *audit9ScopedViewWrapper) OutsidePoolRevision(models.Kind) uint64 { return w.rev }
+func (w *audit9ScopedViewWrapper) Keep(slot any, makeVal func() any) (any, bool) {
+	return integrations.Keep(w.base, slot, makeVal)
+}
 
 type audit9HeldScopeWrapper struct {
 	integrations.MockMemDb
@@ -3690,13 +3693,46 @@ func TestAudit8_TwoHeldScopesShareBaseCache(t *testing.T) {
 	}
 	// Audit 9 (INBOX 21:42): unwrap ONLY *heldScope (RoundScope) and STOP at a
 	// view owning its own OutsidePoolRevision (scopedMockDb).
-	scoped1 := &audit9ScopedViewWrapper{MockMemDb: base, base: base, rev: 1001}
+	scoped1 := &audit9ScopedViewWrapper{MockMemDb: base, base: base, rev: integrations.ElsewhereGeneration + 1}
 	heldOverScoped := &audit9HeldScopeWrapper{MockMemDb: scoped1, inner: scoped1}
 	if got := unwrapGenericCacheView(scoped1); got != scoped1 {
 		t.Fatalf("Audit 9: unwrapGenericCacheView stripped scoped view: got %T, want scoped1", got)
 	}
 	if got := unwrapGenericCacheView(heldOverScoped); got != scoped1 {
 		t.Fatalf("Audit 9: unwrapGenericCacheView over heldScope(scoped1) = %T, want scoped1", got)
+	}
+	// B1 (Audit 9): two scoped views with non-kept OutsidePoolRevision (even
+	// when sharing the same revision value) sharing one MockManager via Keep()
+	// must keep servedNames and pollBucket* state completely isolated.
+	scoped2 := &audit9ScopedViewWrapper{MockMemDb: base, base: base, rev: integrations.ElsewhereGeneration + 1}
+	mIso := makePlainLineGenericMock("audit9-iso-m", "READ own iso\n", "own-iso\n", recTS.Add(22*time.Second), false)
+	markOutsideServedOnDB(scoped1, mIso)
+	if !isOutsideServedOnDB(scoped1, mIso) {
+		t.Fatalf("Audit 9: scoped1 did not see its own markOutsideServedOnDB")
+	}
+	if isOutsideServedOnDB(scoped2, mIso) {
+		t.Fatalf("Audit 9: scoped1 markOutsideServedOnDB leaked into scoped2")
+	}
+	mClaim := makePlainLineGenericMock("audit9-claim-m", "READ own claim\n", "own-claim\n", recTS.Add(23*time.Second), false)
+	if !tryClaimOutsideServedOnDB(scoped1, mClaim) {
+		t.Fatalf("Audit 9: scoped1 failed first tryClaimOutsideServedOnDB")
+	}
+	if !tryClaimOutsideServedOnDB(scoped2, mClaim) {
+		t.Fatalf("Audit 9: scoped1 tryClaimOutsideServedOnDB blocked scoped2")
+	}
+	echo1, ep1, _, _ := getGenericDynamicEcho(scoped1)
+	var bSig [32]byte
+	bSig[0] = 0x42
+	echo1.setPollBucketLast(scoped1, ep1, bSig, mIso)
+	echo1.setPollBucketDiff(scoped1, ep1, bSig, true)
+	if got := echo1.getPollBucketLast(scoped1, ep1, bSig); got != mIso {
+		t.Fatalf("Audit 9: scoped1 lost its own pollBucketLast: got %v", got)
+	}
+	if got := echo1.getPollBucketLast(scoped2, ep1, bSig); got != nil {
+		t.Fatalf("Audit 9: scoped1 pollBucketLast leaked into scoped2: got %v", got)
+	}
+	if _, known := echo1.getPollBucketDiff(scoped2, ep1, bSig); known {
+		t.Fatalf("Audit 9: scoped1 pollBucketDiff leaked into scoped2")
 	}
 }
 
@@ -3773,6 +3809,48 @@ func TestMarkedDateBesideStrictID_NewIDRefused_GenericAndMSSQL(t *testing.T) {
 			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-29\n", markedRowUID))}, db)
 			if err != nil || !ok || len(resp) == 0 || resp[0].Message[0].Data != "own-7528bb37\n" {
 				t.Fatalf("generic %s recorded uid with marked date: ok=%v err=%v resp=%v, want own-7528bb37", state, ok, err, resp)
+			}
+		})
+
+		t.Run("generic_binary_non_tds_"+state, func(t *testing.T) {
+			pool := make([]*models.Mock, 0, 281)
+			bgNames := make(map[string]bool, 281)
+			for i := 0; i < 280; i++ {
+				uid := fmt.Sprintf("10000000-0000-4000-a000-%012d", i+1)
+				nm := fmt.Sprintf("genbin-beside-%03d", i)
+				ts := recTS.Add(time.Duration(((i%3)+1)*20+1)*time.Second + time.Duration(i)*time.Millisecond)
+				m := makeBinaryGenericMock(nm, []byte(fmt.Sprintf("READ own %s 2026-12-28\n", uid)), []byte(fmt.Sprintf("own-fill-%03d\n", i)), ts)
+				pool = append(pool, m)
+				bgNames[nm] = true
+			}
+			recMarkedBytes := []byte(fmt.Sprintf("READ own %s 2026-12-28\n", markedRowUID))
+			mMarked := makeBinaryGenericMock("genbin-marked-date", recMarkedBytes, []byte("own-7528bb37\n"), recTS.Add(62*time.Second))
+			// Include both the literal date and a base64-matching pattern to
+			// prove genericMarkedRowUnmarkedSlotsAllowed runs BEFORE
+			// sentReq.isRecordedMasked (B2, INBOX 21:57 #2).
+			mMarked.Noise = []string{"^2026-12-28$", "^" + base64.StdEncoding.EncodeToString(recMarkedBytes) + "$"}
+			pool = append(pool, mMarked)
+			bgNames[mMarked.Name] = true
+			db := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 3, outside)
+			db.now = liveNow
+			db.setRecordedSet(pool)
+
+			for _, uid := range newUIDs {
+				ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-29\n", uid))}, db)
+				if err != nil {
+					t.Fatalf("generic_binary %s new uid %s: err=%v", state, uid, err)
+				}
+				if ok {
+					t.Fatalf("generic_binary %s new uid %s: MUST refuse (unmarked UUID must not be bypassed by binary isRecordedMasked), got %v", state, uid, resp)
+				}
+			}
+			ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{[]byte(fmt.Sprintf("READ own %s 2026-12-29\n", markedRowUID))}, db)
+			if err != nil || !ok || len(resp) == 0 {
+				t.Fatalf("generic_binary %s recorded uid with marked date: ok=%v err=%v", state, ok, err)
+			}
+			raw, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+			if string(raw) != "own-7528bb37\n" {
+				t.Fatalf("generic_binary %s recorded uid: got %q, want own-7528bb37", state, string(raw))
 			}
 		})
 
@@ -4027,5 +4105,112 @@ func TestExactRecordedCallsAllPauses_PerTestAndUnpooled_GenericAndMSSQL(t *testi
 				}
 			}
 		})
+	}
+}
+
+type spentBgPollDB struct {
+	*sharedWriteScanKeptMockDB
+	spent []*models.Mock
+}
+
+func (d *spentBgPollDB) MarkMockAsUsed(m models.Mock) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.usedNames[m.Name] {
+		d.usedNames[m.Name] = true
+		for i, existing := range d.unfiltered {
+			if existing != nil && existing.Name == m.Name {
+				d.spent = append(d.spent, existing)
+				d.unfiltered = append(d.unfiltered[:i], d.unfiltered[i+1:]...)
+				d.stageGen++
+				break
+			}
+		}
+	}
+	return true
+}
+
+func (d *spentBgPollDB) Background(kind models.Kind) []*models.Mock {
+	if kind != models.GENERIC {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]*models.Mock, len(d.unfiltered))
+	copy(out, d.unfiltered)
+	return out
+}
+
+func (d *spentBgPollDB) SpentBackground(kind models.Kind) []*models.Mock {
+	if kind != models.GENERIC {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]*models.Mock, len(d.spent))
+	copy(out, d.spent)
+	return out
+}
+
+// TestTDSPoll40_OpenTest_Call5RepeatsPresentPause covers INBOX 22:28 #1:
+// when pause 3 holds 4 LifetimePerTest poll recordings (own-B) and pause 1
+// holds 36 recordings (own-A), calls 1..4 in an open test consume pause 3 into
+// SpentBackground; call 5 MUST repeat pause 3 (own-B) instead of falling back
+// to pause 1 (own-A).
+func TestTDSPoll40_OpenTest_Call5RepeatsPresentPause(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	recTS := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	windows := make([]models.TestWindow, 4)
+	for i := 0; i < 4; i++ {
+		st := recTS.Add(time.Duration(i*20+10) * time.Second)
+		windows[i] = models.TestWindow{
+			TestCase: fmt.Sprintf("test-%d", i+1),
+			Start:    st,
+			End:      st.Add(10 * time.Second),
+		}
+	}
+	sched := models.NewWindowSchedule(windows)
+	sqlSel := "SELECT value FROM own WHERE id = @p1"
+	paramDecl := "@p1 nvarchar(36)"
+	pollUUID := "30000001-0000-4000-a000-000000000001"
+
+	pool := make([]*models.Mock, 0, 40)
+	bgNames := make(map[string]bool, 40)
+	for i := 0; i < 36; i++ {
+		req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{pollUUID})
+		req[1] |= 0x08
+		nm := fmt.Sprintf("tds-poll40-p1-%02d", i)
+		m := makeBinaryGenericMock(nm, req, []byte("own-ced3789a\n"), recTS.Add(21*time.Second+time.Duration(i)*time.Millisecond))
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		pool = append(pool, m)
+		bgNames[nm] = true
+	}
+	for i := 0; i < 4; i++ {
+		req := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{pollUUID})
+		req[1] |= 0x08
+		nm := fmt.Sprintf("tds-poll40-p3-%02d", i)
+		m := makeBinaryGenericMock(nm, req, []byte("own-8e725969\n"), recTS.Add(61*time.Second+time.Duration(i)*time.Millisecond))
+		m.Spec.Metadata[models.MetadataLifetimeKey] = models.MetadataLifetimePerTest
+		pool = append(pool, m)
+		bgNames[nm] = true
+	}
+	base := newSharedWriteScanKeptMockDB(nil, pool, bgNames, sched, 3, false)
+	base.now = recTS
+	db := &spentBgPollDB{sharedWriteScanKeptMockDB: base}
+
+	for call := 1; call <= 5; call++ {
+		live := buildTDSSpExecuteSQLListWriteRPC(sqlSel, paramDecl, []string{pollUUID})
+		if call == 1 || call == 4 {
+			live[1] |= 0x08
+		}
+		ok, resp, err := fuzzyMatch(ctx, logger, [][]byte{live}, db)
+		if err != nil || !ok || len(resp) == 0 {
+			t.Fatalf("call %d: ok=%v err=%v", call, ok, err)
+		}
+		raw, _ := base64.StdEncoding.DecodeString(resp[0].Message[0].Data)
+		if string(raw) != "own-8e725969\n" {
+			t.Fatalf("call %d: got %q, want own-8e725969 (must repeat pause 3 from SpentBackground, never fall back to pause 1)", call, string(raw))
+		}
 	}
 }

@@ -1355,6 +1355,24 @@ func (snap *genericStagedSnapshot) pickLiteralBgRead(
 					if lastCur != nil {
 						return lastCur, true, false
 					}
+					// If all present-pause poll rows were consumed into
+					// SpentBackground on earlier calls, repeat the last
+					// present-pause answer instead of falling back to an
+					// earlier pause (INBOX 22:28 #1).
+					if spentBg := integrations.SpentBackground(mockDb, models.GENERIC); len(spentBg) > 0 {
+						for i := len(spentBg) - 1; i >= 0; i-- {
+							m := spentBg[i]
+							if m == nil || (refused != nil && isRefusedMock(refused, m)) {
+								continue
+							}
+							if rp, placed := integrations.RecordingPauseIndex(schedP, m); !placed || rp != curP {
+								continue
+							}
+							if sentReq.isRecorded(m.Spec.GenericRequests, nil, true) {
+								return m, true, false
+							}
+						}
+					}
 				}
 			}
 
@@ -1660,8 +1678,8 @@ type genericDynamicEchoState struct {
 	tdsPreparedHandleCols         map[tdsConnHandleKey]tdsPreparedHandleColsEntry
 	tdsSetUUIDOwners              map[string]string
 	tdsSetUUIDScanned             bool
-	pollBucketLast                map[[32]byte]*models.Mock
-	pollBucketDiff                map[[32]byte]bool
+	pollBucketLast                map[genericPollBucketKey]*models.Mock
+	pollBucketDiff                map[genericPollBucketKey]bool
 	inFlightLiveTakes             atomic.Int32
 	setNoticed                    bool
 	setUnclearNoticed             bool

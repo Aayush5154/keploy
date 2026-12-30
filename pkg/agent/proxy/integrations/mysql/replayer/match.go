@@ -978,6 +978,15 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 					servedKey, hasServed := mysqlSpentMockServedDateKey(held, r)
 					return !hasServed || servedKey == liveDateKey
 				}
+				spentParams := -1
+				if req.Header.Type == comStmtExecute {
+					if ep, _ := req.Message.(*mysql.StmtExecutePacket); ep != nil && decodeCtx != nil {
+						if ps := decodeCtx.PreparedStatements[ep.StatementID]; ps != nil {
+							spentParams = int(ps.NumParams)
+						}
+					}
+				}
+				spentGate := newMySQLMayServeGate(held, req, clockReadSQL, spentParams, userBodyNoise, own)
 				if clockReadSQL != "" && mysqlReqHasClockDateOrTime(req, clockReadSQL) {
 					var spentOwn []*models.Mock
 					for _, r := range own {
@@ -985,7 +994,7 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 							spentOwn = append(spentOwn, r)
 						}
 					}
-					if m := pickMySQLSpentOwnClockWithNoise(ctx, held, spentOwn, clockReadSQL, req); m != nil {
+					if m := pickMySQLSpentOwnClockWithNoise(ctx, held, spentOwn, clockReadSQL, req); m != nil && spentGate.Allow(m) {
 						noticeMySQLSpentReadFallbackOnce(logger, held, m.Name, sqlLogShape(clockReadSQL))
 						return bindPreparedStmtResponse(logger, logger != nil && logger.Core().Enabled(zap.DebugLevel), req, &m.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 					}
@@ -999,6 +1008,9 @@ func matchCommand(ctx context.Context, logger *zap.Logger, req mysql.Request, mo
 					for i := len(repeats) - 1; i >= 0; i-- {
 						r := repeats[i]
 						if r != nil && r.Name != "" && sg.MockSpent(r.Name) && len(r.Spec.MySQLResponses) > 0 && !mysqlMockAllRecordedParamsNull(r) && spentDateAllowed(r) {
+							if !spentGate.Allow(r) {
+								continue
+							}
 							var readSQL string
 							switch req.Header.Type {
 							case comQuery:
@@ -6765,7 +6777,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 				if matchedMock == nil && opts.probed == nil && !writeRepeatRefused && !knownWrite && opts.checkSpentOwnClockRead != nil {
-					if m := opts.checkSpentOwnClockRead(liveStatement); m != nil {
+					if m := opts.checkSpentOwnClockRead(liveStatement); m != nil && msGate.Allow(m) {
 						// Only repeat a spent own clock read when no unused own
 						// recording is app-made to the judge (e.g. a slow-LLM
 						// second read 25s after recording vs ~0s live).
@@ -7073,7 +7085,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 	}
 	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !opts.exactOnly && opts.probed == nil && !mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) && !isMockReplay {
-		if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveStatement, -1, decodeCtx, queryLiteralCands); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 {
+		if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveStatement, -1, decodeCtx, queryLiteralCands); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 && msGate.Allow(eaMock) {
 			return &eaMock.Spec.MySQLResponses[0], true, nil, nil
 		}
 	}
@@ -7845,7 +7857,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 								}
 							}
 							if matchedMock == nil && opts.probed == nil && !writeRepeatRefused && !knownWrite && opts.checkSpentOwnClockRead != nil {
-								if m := opts.checkSpentOwnClockRead(liveStmtQuery); m != nil {
+								if m := opts.checkSpentOwnClockRead(liveStmtQuery); m != nil && msGate.Allow(m) {
 									probe := pickExcusedMySQLMockWithOpts(ctx, logger, mockDb, gate, &gate.driftVerdicts, nil, orderedCands, testsOwn, liveStmtQuery, req, false, true)
 									if probe.mock == nil || !testsOwn(probe.mock) || probe.verdict != dynamicval.VerdictAppMinted ||
 										!mysqlCandidateWithinSlowClockWindow(mockDb, probe.mock, gate, liveStmtQuery, req, newMySQLDynamicValBaseOpts(nil, mockDb), 5*time.Minute) {
@@ -8077,7 +8089,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						unclaimMySQLOutsideChangedMock(mockDb, shapeBucketServed.Name)
 					}
 					if matchedMock == nil && !opts.exactOnly && opts.probed == nil && !mysqlCommandIsWrite(req, decodeCtx) && !isMySQLLearnRound(ctx) && !isMockReplay {
-						if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveStmtQuery, liveStatementParams, decodeCtx, execDriftCands); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 {
+						if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveStmtQuery, liveStatementParams, decodeCtx, execDriftCands); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 && msGate.Allow(eaMock) {
 							return bindPreparedStmtResponse(logger, debugOn, req, &eaMock.Spec.MySQLResponses[0], decodeCtx), true, nil, nil
 						}
 					}

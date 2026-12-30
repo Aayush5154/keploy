@@ -1,11 +1,13 @@
 package models
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -84,6 +86,28 @@ type BatchPayloadMutator func(ctx context.Context, mocks []*Mock) error
 type BatchPayloadMutatorSource interface {
 	SetBatchPayloadMutator(mutate BatchPayloadMutator)
 	BatchPayloadMutator() BatchPayloadMutator
+}
+
+// PayloadBatchPrefetcher prefetches external resources (for example, batched
+// KMS plaintexts) across a whole wire batch of mocks before per-mock
+// PayloadMutator calls run.
+type PayloadBatchPrefetcher func(ctx context.Context, mocks []*Mock) error
+
+// BatchPayloadPrefetchSource is an optional PayloadSource capability that
+// registers a PayloadBatchPrefetcher separately from PayloadMutator so
+// streaming hydration (ForEachPayload) can collect encrypted token carriers
+// across an entire wire batch in one prefetch pass before streaming full
+// bodies one mock at a time.
+type BatchPayloadPrefetchSource interface {
+	SetBatchPayloadPrefetcher(prefetch PayloadBatchPrefetcher)
+	BatchPayloadPrefetcher() PayloadBatchPrefetcher
+}
+
+// RawPayloadStreamSource is an optional PayloadSource capability that opens
+// the backing file once, streams each document's raw bytes sequentially via a
+// reused buffer, and lazily decodes only documents for which decode is called.
+type RawPayloadStreamSource interface {
+	StreamRawPayloads(ctx context.Context, ats []PayloadAt, yield func(idx int, raw []byte, decode func() (*Mock, error)) error) error
 }
 
 // PayloadAt is where a mock's document is in its file: the Length bytes from
@@ -1205,7 +1229,85 @@ func ForEachPayload(ctx context.Context, mocks []*Mock, maxBatchBytes int, fn fu
 		if bmSrc, ok := src.(BatchPayloadMutatorSource); ok {
 			bm = bmSrc.BatchPayloadMutator()
 		}
+		var bp PayloadBatchPrefetcher
+		if bpSrc, ok := src.(BatchPayloadPrefetchSource); ok {
+			bp = bpSrc.BatchPayloadPrefetcher()
+		}
 		mut := src.PayloadMutator()
+
+		// Whole-batch streaming prefetch path: when the source supports raw
+		// scanning + single-mock streaming AND a separate batch prefetcher is
+		// wired, collect lightweight token-bearing copies across the entire
+		// wire batch in one pass (zero YAML decode on unencrypted mocks, compact
+		// token-only bodies on encrypted mocks), invoke bp ONCE for the whole
+		// wire batch, then stream full mock bodies one at a time through mut
+		// and fn. This preserves 1-batch KMS round-trip count (~13/100 MB) while
+		// keeping peak live hydrated structs bounded to one mock.
+		if bp != nil && mut != nil {
+			if rawSrc, okRaw := src.(RawPayloadStreamSource); okRaw {
+				if streamer, okStream := src.(StreamPayloadSource); okStream {
+					prefetchBatch := make([]*Mock, runLen)
+					if err := rawSrc.StreamRawPayloads(ctx, ats, func(rel int, raw []byte, decode func() (*Mock, error)) error {
+						stub := mocks[pos+rel]
+						// Binary/base64 protocols may hide ENC: inside base64 payloads;
+						// decode only those mocks when a base64-aligned ENC: signature
+						// is present. All plain/URL-encoded ENC: tokens (HTTP, HTTP/2,
+						// gRPC, MongoDB, YAML/JSON) are extracted directly from raw
+						// bytes with zero second YAML decode.
+						if isBase64EncProtocol(stub.Kind) && rawHasBase64EncMarker(raw) {
+							decoded, err := decode()
+							if err != nil {
+								return err
+							}
+							prefetchBatch[rel] = compactMockForTokenPrefetch(stub, decoded)
+							return nil
+						}
+						prefetchBatch[rel] = extractRawPrefetchCarrier(stub, raw)
+						return nil
+					}); err != nil {
+						clear(prefetchBatch)
+						return readBack, err
+					}
+					if err := bp(ctx, prefetchBatch); err != nil {
+						clear(prefetchBatch)
+						var refusal *MockPayloadRefusal
+						if errors.As(err, &refusal) {
+							return readBack, err
+						}
+						name := ""
+						if runLen > 0 && mocks[pos] != nil {
+							name = mocks[pos].Name
+						}
+						return readBack, &MockPayloadRefusal{Mock: name, Err: err}
+					}
+					clear(prefetchBatch)
+					prefetchBatch = nil
+
+					if err := streamer.StreamPayloads(ctx, ats, 0, func(startRel int, loaded []*Mock) error {
+						readBack += int64(len(loaded))
+						for j, raw := range loaded {
+							loaded[j] = nil
+							stub := mocks[pos+startRel+j]
+							c := stub.ShallowCopy()
+							c.onDisk = nil
+							c.Spec = raw.Spec
+							c.Noise = raw.Noise
+							if err := MutatePayload(ctx, c, mut); err != nil {
+								return err
+							}
+							if err := fn(pos+startRel+j, c); err != nil {
+								return err
+							}
+						}
+						return nil
+					}); err != nil {
+						return readBack, err
+					}
+					pos = runEnd
+					continue
+				}
+			}
+		}
 
 		emitChunk := func(startRel int, loaded []*Mock) error {
 			readBack += int64(len(loaded))
@@ -1374,4 +1476,142 @@ func poolKeyOf(m *Mock) poolKey {
 		req:      m.Spec.ReqTimestampMock.UnixNano(),
 		res:      m.Spec.ResTimestampMock.UnixNano(),
 	}
+}
+
+var (
+	encPrefixPlainBytes   = []byte("ENC:")
+	encPrefixPercentBytes = []byte("ENC%3A")
+	// Base64 encodings of "ENC:" at all 3 byte alignments (mod 3):
+	// offset 0 -> "RU5DO", offset 1 -> "VOQz", offset 2 -> "FTkM6".
+	encPrefixB64A = []byte("RU5DO")
+	encPrefixB64B = []byte("VOQz")
+	encPrefixB64C = []byte("FTkM6")
+)
+
+func isBase64EncProtocol(k Kind) bool {
+	switch k {
+	case HTTP, HTTP2, GRPC_EXPORT, Mongo, DNS, ConnectionFailure:
+		return false
+	default:
+		return true
+	}
+}
+
+func rawHasBase64EncMarker(raw []byte) bool {
+	return bytes.Contains(raw, encPrefixB64A) ||
+		bytes.Contains(raw, encPrefixB64B) ||
+		bytes.Contains(raw, encPrefixB64C)
+}
+
+// extractRawPrefetchCarrier scans raw on-disk document bytes for plain ENC:
+// and URL-encoded ENC%3A token runs without YAML/JSON decoding, placing any
+// discovered tokens into a lightweight *Mock whose HTTPReq.Header is walked
+// by Enterprise's PrefetchMocks/collectMockTokens (which validates every token
+// via kms.IsEncrypted).
+func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
+	out := &Mock{Name: stub.Name, Kind: stub.Kind}
+	hasPlain := bytes.Contains(raw, encPrefixPlainBytes)
+	hasPct := bytes.Contains(raw, encPrefixPercentBytes)
+	if !hasPlain && !hasPct {
+		return out
+	}
+	var hdr map[string]string
+	seen := make(map[string]struct{}, 4)
+	addTok := func(tok string) {
+		if len(tok) <= 4 {
+			return
+		}
+		if _, dup := seen[tok]; dup {
+			return
+		}
+		seen[tok] = struct{}{}
+		if hdr == nil {
+			hdr = make(map[string]string, 4)
+		}
+		hdr[fmt.Sprintf("k%d", len(hdr))] = tok
+	}
+	if hasPlain {
+		for i := 0; i < len(raw); {
+			idx := bytes.Index(raw[i:], encPrefixPlainBytes)
+			if idx < 0 {
+				break
+			}
+			start := i + idx
+			end := start + 4
+			for end < len(raw) && isEncTokenByte(raw[end]) {
+				end++
+			}
+			// Skip JSON object keys shaped like "ENC:...": (both raw JSON and
+			// JSON embedded inside a YAML double-quoted scalar \"ENC:...\":).
+			isJSONKey := false
+			quoteEnd := -1
+			if end < len(raw) && raw[end] == '"' {
+				quoteEnd = end + 1
+			} else if end+1 < len(raw) && raw[end] == '\\' && raw[end+1] == '"' {
+				quoteEnd = end + 2
+			}
+			if quoteEnd >= 0 {
+				k := quoteEnd
+				for k < len(raw) && (raw[k] == ' ' || raw[k] == '\t') {
+					k++
+				}
+				if k < len(raw) && raw[k] == ':' {
+					isJSONKey = true
+				}
+			}
+			if !isJSONKey {
+				addTok(string(raw[start:end]))
+			}
+			i = end
+		}
+	}
+	if hasPct {
+		for i := 0; i < len(raw); {
+			idx := bytes.Index(raw[i:], encPrefixPercentBytes)
+			if idx < 0 {
+				break
+			}
+			start := i + idx
+			end := start + len(encPrefixPercentBytes)
+			for end < len(raw) && (isEncTokenByte(raw[end]) || raw[end] == '%') {
+				end++
+			}
+			if decoded, err := url.QueryUnescape(string(raw[start:end])); err == nil && strings.HasPrefix(decoded, "ENC:") {
+				addTok(decoded)
+			}
+			i = end
+		}
+	}
+	if len(hdr) > 0 {
+		out.Spec.HTTPReq = &HTTPReq{Header: hdr}
+	}
+	return out
+}
+
+func isEncTokenByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == ':' || c == '-' || c == '_' || c == '+' || c == '/' || c == '=' || c == '.'
+}
+
+// compactMockForTokenPrefetch preserves binary/base64 protocol payloads intact
+// when raw bytes matched a base64-aligned ENC: signature.
+func compactMockForTokenPrefetch(stub, raw *Mock) *Mock {
+	out := &Mock{
+		Name: stub.Name,
+		Kind: stub.Kind,
+	}
+	if raw == nil {
+		return out
+	}
+	out.Spec.Metadata = raw.Spec.Metadata
+	out.Spec.MySQLRequests = raw.Spec.MySQLRequests
+	out.Spec.MySQLResponses = raw.Spec.MySQLResponses
+	out.Spec.PostgresRequestsV2 = raw.Spec.PostgresRequestsV2
+	out.Spec.PostgresResponsesV2 = raw.Spec.PostgresResponsesV2
+	out.Spec.PostgresV3 = raw.Spec.PostgresV3
+	out.Spec.GenericRequests = raw.Spec.GenericRequests
+	out.Spec.GenericResponses = raw.Spec.GenericResponses
+	return out
 }

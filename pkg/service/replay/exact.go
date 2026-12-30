@@ -63,6 +63,11 @@ type exactPlan struct {
 	// filter the plan sends says so (models.MockFilterParams.LearnEnded).
 	learnEnded bool
 	owned      map[string][]string
+	// lazyMu guards the lazily populated read-only lookup caches (ownedSet,
+	// workerSet, workerSetLen, stagedCache, stagedCacheLen) so both the main
+	// replay driver goroutine and any concurrent drain/parallel-test reader
+	// remain race-free under go test -race.
+	lazyMu sync.RWMutex
 	// ownedSet is lazily populated on demand for large per-test ownership lists
 	// (or directly set by unit tests); newExactPlanWithExcluded leaves it nil
 	// to avoid duplicating every owned mock name across tests.
@@ -98,9 +103,10 @@ type exactPlan struct {
 	// staging call hands it to the agent, which serves each from its place
 	// on.
 	// worker names the worker-scope mocks of the set; workerSet indexes their
-	// names for O(1) lookup by isWorker.
+	// names for O(1) lookup by isWorker (guarded by lazyMu).
 	worker         []models.MockEntry
 	workerSet      map[string]struct{}
+	workerSetLen   int
 	stagedCache    []models.MockEntry
 	stagedCacheLen int
 	// mockFlags packs per-mock boolean flags (exactFlagIdle, exactFlagOptional,
@@ -254,27 +260,35 @@ func (p *exactPlan) isAnswerPlaced(name string) bool {
 
 // isOwnedByTest reports whether test owns mockName in this plan's mapping.
 // Multi-owner mocks (a mock listed in >1 test's owned slice) are preserved
-// without lossy 1:1 collapsing; ownedSet is built lazily only if a large
-// per-test slice is actually queried.
+// without lossy 1:1 collapsing; ownedSet is built lazily under lazyMu only if
+// a large per-test slice is actually queried.
 func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
 	if p == nil || test == "" || mockName == "" {
 		return false
 	}
-	if set := p.ownedSet[test]; set != nil {
+	p.lazyMu.RLock()
+	set := p.ownedSet[test]
+	p.lazyMu.RUnlock()
+	if set != nil {
 		return set[mockName]
 	}
 	names := p.owned[test]
 	if len(names) > 32 {
+		p.lazyMu.Lock()
 		if p.ownedSet == nil {
 			p.ownedSet = make(map[string]map[string]bool)
 		}
-		set := make(map[string]bool, len(names))
-		for _, n := range names {
-			if n != "" {
-				set[n] = true
+		set = p.ownedSet[test]
+		if set == nil {
+			set = make(map[string]bool, len(names))
+			for _, n := range names {
+				if n != "" {
+					set[n] = true
+				}
 			}
+			p.ownedSet[test] = set
 		}
-		p.ownedSet[test] = set
+		p.lazyMu.Unlock()
 		return set[mockName]
 	}
 	return slices.Contains(names, mockName)
@@ -930,7 +944,8 @@ func (p *exactPlan) isUnheld(name string) bool {
 
 // staged is the worker scope the agent stages: the entries of the mocks it
 // holds, in order. When every worker mock is held (the common case), returns
-// p.worker directly with zero allocation; otherwise caches the filtered slice.
+// p.worker directly with zero allocation; otherwise caches the filtered slice
+// under lazyMu.
 func (p *exactPlan) staged() []models.MockEntry {
 	if p == nil || len(p.worker) == 0 {
 		return nil
@@ -938,6 +953,16 @@ func (p *exactPlan) staged() []models.MockEntry {
 	if p.unheldCount == 0 && len(p.unheld) == 0 {
 		return p.worker
 	}
+	p.lazyMu.RLock()
+	if p.stagedCache != nil && p.stagedCacheLen == len(p.worker) {
+		out := p.stagedCache
+		p.lazyMu.RUnlock()
+		return out
+	}
+	p.lazyMu.RUnlock()
+
+	p.lazyMu.Lock()
+	defer p.lazyMu.Unlock()
 	if p.stagedCache != nil && p.stagedCacheLen == len(p.worker) {
 		return p.stagedCache
 	}
@@ -961,15 +986,27 @@ func (p *exactPlan) isWorker(name string) bool {
 	if p == nil || len(p.worker) == 0 {
 		return false
 	}
-	if p.workerSet == nil {
-		p.workerSet = make(map[string]struct{}, len(p.worker))
+	p.lazyMu.RLock()
+	if p.workerSet != nil && p.workerSetLen == len(p.worker) {
+		_, ok := p.workerSet[name]
+		p.lazyMu.RUnlock()
+		return ok
+	}
+	p.lazyMu.RUnlock()
+
+	p.lazyMu.Lock()
+	if p.workerSet == nil || p.workerSetLen != len(p.worker) {
+		ws := make(map[string]struct{}, len(p.worker))
 		for _, e := range p.worker {
 			if e.Name != "" {
-				p.workerSet[e.Name] = struct{}{}
+				ws[e.Name] = struct{}{}
 			}
 		}
+		p.workerSet = ws
+		p.workerSetLen = len(p.worker)
 	}
 	_, ok := p.workerSet[name]
+	p.lazyMu.Unlock()
 	return ok
 }
 

@@ -9567,6 +9567,13 @@ func (r *Replayer) mutatePayloads(ctx context.Context, payloads models.PayloadSo
 				bmSrc.SetBatchPayloadMutator(nil)
 			}
 		}
+		if bpSrc, ok := payloads.(models.BatchPayloadPrefetchSource); ok {
+			if prefetcher != nil && mutate != nil {
+				bpSrc.SetBatchPayloadPrefetcher(prefetcher.PrefetchMocks)
+			} else {
+				bpSrc.SetBatchPayloadPrefetcher(nil)
+			}
+		}
 	}
 	for _, pool := range pools {
 		if prefetcher != nil && mutate != nil {

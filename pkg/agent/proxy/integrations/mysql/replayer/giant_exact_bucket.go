@@ -915,6 +915,22 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 				return m, &m.Spec.MySQLResponses[0], rel, true
 			}
 			if allSupported {
+				if isReadCmd {
+					var lastUsedRead *models.Mock
+					for _, name := range exactNames {
+						m, supported, herr := integrations.LoadWindowMockByName(a.mockDb, models.MySQL, name)
+						if !supported || herr != nil || m == nil || isRefused(m) || !checkCandidateEligible(m) {
+							continue
+						}
+						if lastUsedRead == nil || !m.Spec.ReqTimestampMock.Before(lastUsedRead.Spec.ReqTimestampMock) {
+							lastUsedRead = m
+						}
+					}
+					if lastUsedRead != nil {
+						mysqlGiantExactServedCount.Add(1)
+						return lastUsedRead, &lastUsedRead.Spec.MySQLResponses[0], nil, true
+					}
+				}
 				return nil, nil, nil, false
 			}
 		}

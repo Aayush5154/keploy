@@ -122,14 +122,15 @@ func (d *DeliveredFakes) HasLegacy() bool {
 }
 
 // HasIncomplete reports whether any delivered masked answer scan hit its size
-// budget before reading the entire response, so callers know the fake set is
-// incomplete and must never refuse based on absence from DeliveredFakes.
+// budget before reading the entire response or overflowed its literal/hash
+// cap, so callers know the fake set is incomplete and must never refuse based
+// on absence from DeliveredFakes.
 func (d *DeliveredFakes) HasIncomplete() bool {
 	if d == nil || !d.hasAny.Load() {
 		return false
 	}
 	d.mu.RLock()
-	v := d.hasIncomplete
+	v := d.hasIncomplete || d.overflow
 	d.mu.RUnlock()
 	return v
 }

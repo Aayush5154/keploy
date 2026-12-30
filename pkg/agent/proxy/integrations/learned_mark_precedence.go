@@ -1,9 +1,12 @@
 package integrations
 
 import (
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
@@ -177,15 +180,17 @@ type LearnedMarkRule5Lookup struct {
 	mockReplay    bool
 	clockPin      *dynamicval.ClockZonePin
 
-	openTest        bool
-	outsideTest     bool
-	beforeFirstTest bool
-	inboundUnread   bool
-	step1OptsBuilt  bool
-	step1BaseOpts   dynamicval.Options
-	openOwnBuilt    bool
-	openStart       time.Time
-	openOwnShapes   map[string]map[string]openTestOwnFieldSummary
+	openTest          bool
+	outsideTest       bool
+	beforeFirstTest   bool
+	inboundUnread     bool
+	step1OptsBuilt    bool
+	step1BaseOpts     dynamicval.Options
+	openOwnBuilt      bool
+	openOwnPreChecked bool
+	openStart         time.Time
+	openOwnShapes     map[string]map[string]openTestOwnFieldSummary
+	openMockShapeKey  map[*models.Mock]string
 
 	useWholeSet  bool
 	incomplete   bool
@@ -628,11 +633,18 @@ func (l *LearnedMarkRule5Lookup) lookupShapeFieldMap(candidate *models.Mock) (fm
 	if l == nil || l.extract == nil || candidate == nil {
 		return nil, "", nil, false
 	}
-	entries = l.extractCached(candidate)
-	var known bool
-	sk, known = maskedFallbackShapeKeyOf(candidate, entries)
-	if !known {
-		return nil, "", entries, false
+	if l.openMockShapeKey != nil {
+		if cachedSK, ok := l.openMockShapeKey[candidate]; ok && cachedSK != "" {
+			sk = cachedSK
+		}
+	}
+	if sk == "" {
+		entries = l.extractCached(candidate)
+		var known bool
+		sk, known = maskedFallbackShapeKeyOf(candidate, entries)
+		if !known {
+			return nil, "", entries, false
+		}
 	}
 	if l.useWholeSet {
 		fm = l.wholeShapes[sk]
@@ -696,6 +708,13 @@ func (l *LearnedMarkRule5Lookup) requestPlaceMatcherFor(candidate *models.Mock) 
 	}
 	if rpm, ok := l.rpmByMock[candidate]; ok {
 		return rpm
+	}
+	if l.db != nil {
+		if c := openOwnShapesCacheFor(l.db); c != nil {
+			rpm := c.getOrBuildRPM(candidate)
+			l.rpmByMock[candidate] = rpm
+			return rpm
+		}
 	}
 	rpm := mocknoise.NewRequestPlaceMatcher(candidate)
 	l.rpmByMock[candidate] = rpm
@@ -764,6 +783,126 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 	return false, false
 }
 
+type openOwnShapesCacheSlot struct{}
+
+type openOwnShapesCacheKey struct {
+	gen               uint64
+	kind              models.Kind
+	extractorPC       uintptr
+	explicitStartNano int64
+	ownLen            int
+	firstMock         *models.Mock
+	lastMock          *models.Mock
+}
+
+type openOwnShapesCacheEntry struct {
+	openStart      time.Time
+	shapes         map[string]map[string]openTestOwnFieldSummary
+	shapeKeyByM    map[*models.Mock]string
+	probeMock      *models.Mock
+	probeShapeKey  string
+	probeEntryHash maskedValueHash
+}
+
+func hashClearIDEntries(ents []ClearIDEntry) maskedValueHash {
+	const (
+		fnvOffset64 uint64 = 14695981039346656037
+		fnvPrime64  uint64 = 10995981039346656037
+		altOffset64 uint64 = 0x9e3779b97f4a7c15
+	)
+	hi := fnvOffset64 ^ uint64(len(ents))
+	lo := altOffset64
+	for _, e := range ents {
+		fh := hashMaskedFieldValue(e.Field)
+		vh := hashMaskedFieldValue(e.Value)
+		hi ^= fh.hi ^ (vh.lo * fnvPrime64)
+		hi *= fnvPrime64
+		lo ^= fh.lo ^ (vh.hi * fnvPrime64)
+		lo *= fnvPrime64
+	}
+	return maskedValueHash{hi: hi, lo: lo}
+}
+
+func (l *LearnedMarkRule5Lookup) openOwnCacheEntryMatches(ent *openOwnShapesCacheEntry) bool {
+	if ent == nil || ent.probeMock == nil {
+		return false
+	}
+	ents := l.extractCached(ent.probeMock)
+	sk, known := maskedFallbackShapeKeyOf(ent.probeMock, ents)
+	return known && sk == ent.probeShapeKey && hashClearIDEntries(ents) == ent.probeEntryHash
+}
+
+const maxOpenOwnRPMCacheEntries = 4096
+
+type openOwnShapesCache struct {
+	mu           sync.Mutex
+	armed        atomic.Bool
+	restageEpoch atomic.Uint64
+	key          openOwnShapesCacheKey
+	entry        *openOwnShapesCacheEntry
+	rpmByMock    map[*models.Mock]*mocknoise.RequestPlaceMatcher
+}
+
+func (c *openOwnShapesCache) invalidate() {
+	c.mu.Lock()
+	c.restageEpoch.Add(1)
+	c.entry = nil
+	c.key = openOwnShapesCacheKey{}
+	c.rpmByMock = nil
+	c.armed.Store(false)
+	c.mu.Unlock()
+}
+
+func (c *openOwnShapesCache) ensureArmed(target MockMemDb) {
+	if c.armed.CompareAndSwap(false, true) {
+		WhenRestaged(target, openOwnShapesCacheSlot{}, c.invalidate)
+	}
+}
+
+func (c *openOwnShapesCache) getOrBuildRPM(candidate *models.Mock) *mocknoise.RequestPlaceMatcher {
+	epochBefore := c.restageEpoch.Load()
+	c.mu.Lock()
+	if rpm, ok := c.rpmByMock[candidate]; ok {
+		c.mu.Unlock()
+		return rpm
+	}
+	c.mu.Unlock()
+	rpm := mocknoise.NewRequestPlaceMatcher(candidate)
+	c.mu.Lock()
+	if c.restageEpoch.Load() == epochBefore && c.armed.Load() {
+		if c.rpmByMock == nil {
+			c.rpmByMock = make(map[*models.Mock]*mocknoise.RequestPlaceMatcher, 8)
+		}
+		if existing, ok := c.rpmByMock[candidate]; ok {
+			c.mu.Unlock()
+			return existing
+		}
+		if len(c.rpmByMock) < maxOpenOwnRPMCacheEntries {
+			c.rpmByMock[candidate] = rpm
+		}
+	}
+	c.mu.Unlock()
+	return rpm
+}
+
+func openOwnShapesCacheFor(db MockMemDb) *openOwnShapesCache {
+	if db == nil {
+		return nil
+	}
+	target := unwrapRootMockMemDb(db)
+	v, ok := Keep(target, openOwnShapesCacheSlot{}, func() any {
+		return &openOwnShapesCache{}
+	})
+	if !ok {
+		return nil
+	}
+	c, _ := v.(*openOwnShapesCache)
+	if c != nil {
+		c.ensureArmed(target)
+	}
+	return c
+}
+
 func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 	if l.openOwnBuilt {
 		return
@@ -803,9 +942,48 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 		l.openStart = explicitStart
 	}
 
+	var cache *openOwnShapesCache
+	var cacheKey openOwnShapesCacheKey
+	var cacheEpoch uint64
+	canCache := false
+	if ownComplete && len(rawOwn) > 0 {
+		if curGen, genOK := maskedFallbackSetGen(l.db); genOK && curGen != 0 {
+			if c := openOwnShapesCacheFor(l.db); c != nil {
+				cache = c
+				cacheEpoch = c.restageEpoch.Load()
+				cacheKey = openOwnShapesCacheKey{
+					gen:               curGen,
+					kind:              l.kind,
+					extractorPC:       reflect.ValueOf(l.extract).Pointer(),
+					explicitStartNano: explicitStart.UnixNano(),
+					ownLen:            len(rawOwn),
+					firstMock:         rawOwn[0],
+					lastMock:          rawOwn[len(rawOwn)-1],
+				}
+				canCache = true
+				c.mu.Lock()
+				var ent *openOwnShapesCacheEntry
+				if c.entry != nil && c.key == cacheKey {
+					ent = c.entry
+				}
+				c.mu.Unlock()
+				if ent != nil && l.openOwnCacheEntryMatches(ent) {
+					l.openStart = ent.openStart
+					l.openOwnShapes = ent.shapes
+					l.openMockShapeKey = ent.shapeKeyByM
+					return
+				}
+			}
+		}
+	}
+
 	to, hasOwner := l.db.(TestOwner)
 	seenPtr := make(map[*models.Mock]struct{}, len(rawOwn))
 	seenName := make(map[string]struct{}, len(rawOwn))
+	shapeKeyByM := make(map[*models.Mock]string, len(rawOwn))
+	var probeMock *models.Mock
+	var probeShapeKey string
+	var probeEntryHash maskedValueHash
 
 	type fieldAcc struct {
 		counts        map[maskedValueHash]int
@@ -856,6 +1034,12 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 		if !known {
 			continue
 		}
+		if probeMock == nil {
+			probeMock = m
+			probeShapeKey = sk
+			probeEntryHash = hashClearIDEntries(ents)
+		}
+		shapeKeyByM[m] = sk
 		ft := builders[sk]
 		if ft == nil {
 			ft = make(map[string]*fieldAcc, 4)
@@ -921,9 +1105,45 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 		out[sk] = fm
 	}
 	l.openOwnShapes = out
+	l.openMockShapeKey = shapeKeyByM
+	if canCache && cache != nil && probeMock != nil {
+		cache.mu.Lock()
+		if cache.restageEpoch.Load() == cacheEpoch && cache.armed.Load() {
+			cache.key = cacheKey
+			cache.entry = &openOwnShapesCacheEntry{
+				openStart:      l.openStart,
+				shapes:         out,
+				shapeKeyByM:    shapeKeyByM,
+				probeMock:      probeMock,
+				probeShapeKey:  probeShapeKey,
+				probeEntryHash: probeEntryHash,
+			}
+		}
+		cache.mu.Unlock()
+	}
 }
 
 func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field string) bool {
+	if !l.openOwnBuilt && !l.openOwnPreChecked && l.openTest && l.db != nil && l.extract != nil {
+		l.openOwnPreChecked = true
+		// Fast-attach cached open-test shape keys (only when gen, kind,
+		// extractor PC, AND a 1-mock probe match, preventing same-PC closures
+		// with different captures from masking a shape mismatch).
+		if curGen, genOK := maskedFallbackSetGen(l.db); genOK && curGen != 0 {
+			if c := openOwnShapesCacheFor(l.db); c != nil {
+				pc := reflect.ValueOf(l.extract).Pointer()
+				c.mu.Lock()
+				var ent *openOwnShapesCacheEntry
+				if c.entry != nil && c.key.gen == curGen && c.key.kind == l.kind && c.key.extractorPC == pc {
+					ent = c.entry
+				}
+				c.mu.Unlock()
+				if ent != nil && l.openOwnCacheEntryMatches(ent) {
+					l.openMockShapeKey = ent.shapeKeyByM
+				}
+			}
+		}
+	}
 	fm, sk, entries, mismatch := l.lookupShapeFieldMap(candidate)
 	if mismatch || fm == nil {
 		return false
@@ -940,6 +1160,9 @@ func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field
 	ownSum, okOwn := lookupOpenOwnSummaryNormalized(ownFM, field)
 	if !okOwn || len(ownSum.valCounts) < 2 {
 		return false
+	}
+	if len(entries) == 0 && len(l.liveFieldHashes) > 0 {
+		entries = l.extractCached(candidate)
 	}
 	liveSkip := l.step2SkipHashes(candidate, field, entries)
 	openStartNano := l.openStart.UnixNano()

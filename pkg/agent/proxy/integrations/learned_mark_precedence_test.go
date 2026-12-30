@@ -1199,3 +1199,79 @@ func TestCommit6C_ExportedClassifyNoMarksAndIncompleteGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenOwnShapesCache_ReusedAcrossCallsAndClearedOnRestage(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	mk := func(name, cust string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				HTTPReq:          &models.HTTPReq{Method: models.Method("POST"), URL: "http://127.0.0.1:8097/orders", Body: cust},
+			},
+		}
+	}
+	e1 := mk("e-1", "cust-a", t0)
+	own := make([]*models.Mock, 0, 20)
+	ownMap := make(map[string]bool, 20)
+	for i := 0; i < 19; i++ {
+		m := mk(fmt.Sprintf("o-%02d", i), "cust-a", t0.Add(time.Duration(10+i)*time.Second))
+		own = append(own, m)
+		ownMap[m.Name] = true
+	}
+	oLast := mk("o-19", "cust-b", t0.Add(30*time.Second))
+	own = append(own, oLast)
+	ownMap[oLast.Name] = true
+	o1 := own[0]
+	all := append([]*models.Mock{e1}, own...)
+
+	var extracts int
+	ext := func(m *models.Mock) []ClearIDEntry {
+		extracts++
+		return []ClearIDEntry{{Field: "body.customer", Value: m.Spec.HTTPReq.Body}}
+	}
+
+	db := &recordedSetTestStore{
+		setGen:      901,
+		allMocks:    all,
+		owned:       own,
+		ownMock:     ownMap,
+		usedMock:    map[string]bool{},
+		rangeWhole:  true,
+		windowStart: t0.Add(9 * time.Second),
+	}
+
+	// Warm whole-set cache and open-own-shapes cache on call 1.
+	r1 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, ext, nil, nil)
+	if !r1.RefusesField(o1, "body.customer", "cust-a", "cust-z") {
+		t.Fatalf("call 1 expected Step 2 refusal for cust-z")
+	}
+	afterCall1 := extracts
+
+	// 100 more calls in the same open test MUST reuse openOwnShapesCache + shapeKeyByM:
+	// at most 1 probe extract per call (O(1)), NEVER O(len(own)) = 2000 extracts!
+	for i := 0; i < 100; i++ {
+		r := NewLearnedMarkRule5Lookup(db, models.HTTP, own, ext, nil, nil)
+		if !r.RefusesField(o1, "body.customer", "cust-a", "cust-z") {
+			t.Fatalf("call %d expected Step 2 refusal for cust-z", i+2)
+		}
+	}
+	if delta := extracts - afterCall1; delta > 100 {
+		t.Fatalf("100 calls in same open test over %d own mocks made %d extract calls, want <=100 (O(1) probe only)", len(own), delta)
+	}
+
+	// Trigger WhenRestaged and switch own recordings to a single-customer test:
+	// cache MUST clear so cust-z is no longer refused.
+	oSingle := mk("o-single", "cust-a", t0.Add(20*time.Second))
+	db.owned = []*models.Mock{oSingle}
+	db.ownMock = map[string]bool{oSingle.Name: true}
+	db.windowStart = t0.Add(19 * time.Second)
+	for _, cb := range db.restagedCBs {
+		cb()
+	}
+	rAfter := NewLearnedMarkRule5Lookup(db, models.HTTP, []*models.Mock{oSingle}, ext, nil, nil)
+	if rAfter.RefusesField(oSingle, "body.customer", "cust-a", "cust-z") {
+		t.Fatalf("after restage to single-customer test, cust-z must NOT be refused")
+	}
+}

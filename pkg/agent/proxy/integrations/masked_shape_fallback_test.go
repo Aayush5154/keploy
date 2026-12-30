@@ -3531,3 +3531,85 @@ func TestCaseDAndLearnedMarks_FlagsExemptAndSpentTrueNeverTakesFalse(t *testing.
 		}
 	})
 }
+
+func TestCaseD_MaskedCandidateNeverRefusedBySiblingInboundCandidate(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("555-0199-4321")
+
+	// Open test with inbound pair env="prod" -> live "staging".
+	// Candidate m1 holds masked "Fake Alice" at body.tag; sibling m2 holds unmasked
+	// inbound "prod" at body.tag. A live call sending "Real Bob" must serve m1
+	// (never whole-call refused because m2 is rejected by the ordinary judge).
+	inIdx := dynamicval.NewKnownSet()
+	inIdx.AddInbound("prod")
+	inIdx.AddInboundFieldPair("body.tag", "prod", "staging")
+	inIdx.AddInboundPair("prod", "staging")
+	inIdx.Freeze()
+
+	piiMD := map[string]string{
+		"keployPII":      "v1:hmac",
+		"keployPIINoise": "1",
+	}
+	m1 := &models.Mock{
+		Name:  "masked-cand-1",
+		Kind:  models.HTTP,
+		Noise: []string{`^Fake Alice$`},
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0,
+			Metadata:         piiMD,
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("POST"),
+				URL:    "http://127.0.0.1:8097/notify",
+				Body:   "tag=Fake Alice;last4=9999",
+			},
+		},
+	}
+	m2 := &models.Mock{
+		Name: "inbound-cand-2",
+		Kind: models.HTTP,
+		Spec: models.MockSpec{
+			ReqTimestampMock: t0.Add(time.Second),
+			HTTPReq: &models.HTTPReq{
+				Method: models.Method("POST"),
+				URL:    "http://127.0.0.1:8097/notify",
+				Body:   "tag=prod;last4=9999",
+			},
+		},
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		parts := strings.Split(m.Spec.HTTPReq.Body, ";")
+		return []ClearIDEntry{
+			{Field: "body.tag", Value: strings.TrimPrefix(parts[0], "tag=")},
+			{Field: "body.last4", Value: "9999"},
+		}
+	}
+	own := []*models.Mock{m1, m2}
+	db := &recordedSetTestStore{
+		fakes:      df,
+		setGen:     750,
+		allMocks:   own,
+		owned:      own,
+		ownMock:    map[string]bool{m1.Name: true, m2.Name: true},
+		usedMock:   map[string]bool{},
+		rangeWhole: true,
+		inbound:    inIdx,
+	}
+	isRec := func(field, val string) bool {
+		return field == "body.tag" && (val == "Fake Alice" || val == "prod")
+	}
+	got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+		db,
+		[]ClearIDEntry{
+			{Field: "body.tag", Value: "Real Bob"},
+			{Field: "body.last4", Value: "4321"},
+		},
+		own, isRec, extract,
+	)
+	if !ok || got != m1 {
+		t.Fatalf("masked candidate m1 must be served (not whole-call refused by sibling inbound m2), got (%v, %v)", got, ok)
+	}
+}

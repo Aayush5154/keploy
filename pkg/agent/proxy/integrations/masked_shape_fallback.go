@@ -1611,20 +1611,16 @@ func hasRefusedUnrecordedClearValue(
 			anyJudgeAllowed := false
 			anyRule5Refused := false
 			judgeRefusedCount := 0
-			judgeAllDifferent := true
 			for _, c := range cands {
-				if judgeAllDifferent {
-					if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
-						if v == dynamicval.VerdictAppMinted {
-							anyJudgeAllowed = true
-							break
-						}
-						if v == dynamicval.VerdictDifferent {
-							judgeRefusedCount++
-							continue
-						}
+				if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
+					if v == dynamicval.VerdictAppMinted {
+						anyJudgeAllowed = true
+						break
 					}
-					judgeAllDifferent = false
+					if v == dynamicval.VerdictDifferent {
+						judgeRefusedCount++
+						continue
+					}
 				}
 				refused, s1Match := rule5.refusesFieldDetailed(c.mock, e.Field, c.val, e.Value)
 				if s1Match {
@@ -1633,14 +1629,6 @@ func hasRefusedUnrecordedClearValue(
 				}
 				if refused {
 					anyRule5Refused = true
-				}
-			}
-			if !anyStep1Match && !anyJudgeAllowed && anyRule5Refused && !judgeAllDifferent {
-				for _, c := range cands {
-					if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided && v == dynamicval.VerdictAppMinted {
-						anyJudgeAllowed = true
-						break
-					}
 				}
 			}
 			if judgeRefusedCount == len(cands) || (!anyStep1Match && !anyJudgeAllowed && anyRule5Refused) {

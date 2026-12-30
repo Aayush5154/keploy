@@ -232,6 +232,7 @@ func TestMySQL_Commit5_Rule6_CompoundExemptions(t *testing.T) {
 			mm.SetRecordedAll(disk.RangeAll)
 			mm.SetRecordingSource(disk.RangeKeys)
 			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
 			mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
 			mm.ServeExactTest("T2", t2Mocks)
 			ks := dynamicval.NewKnownSet()
@@ -293,6 +294,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		mm.SetRecordedAll(disk.RangeAll)
 		mm.SetRecordingSource(disk.RangeKeys)
 		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
 		mm.SetMocksWithWindow(openMocks, nil, win.Start, win.End)
 		mm.ServeExactTest(openTest, openMocks)
 		if ks == nil {
@@ -483,7 +485,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 				mkSel("t1-a", "cust-24567", "row-a", windows[0].Start.Add(time.Second), 1),
 			}
 			ks := dynamicval.NewKnownSet()
-			ks.AddInboundValue("cust-24567")
+			ks.AddInbound("cust-24567")
 			ks.AddInboundPair("cust-24567", "cust-24567")
 			mm := setupOpenTest(t, t1, t1, "T1", windows[0], ks)
 
@@ -498,7 +500,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		})
 	}
 
-	// 4. INBOX 11:02 #4: THREE customer forms (cust-a/b/c, cust-24567, cust-20261230-00017)
+	// 4. Three customer forms (cust-a/b/c, cust-24567, cust-20261230-00017)
 	//    App-held A, A, B in T2 with A in earlier T1 -> live C refused (marked AND unmarked).
 	for _, form := range []struct {
 		name string
@@ -553,7 +555,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		}
 	}
 
-	// 5. INBOX 11:04 #3 ownsess-: T1 1 write S1, T2 2 writes S2 -> live new UUID/ULID/hex served.
+	// 5. ownsess-: T1 1 write S1, T2 2 writes S2 -> live new UUID/ULID/hex served.
 	for _, marked := range []bool{false, true} {
 		suffix := "unmarked"
 		if marked {
@@ -594,6 +596,234 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 				if err != nil || !ok || resp == nil {
 					t.Fatalf("ownsess call %d (%s): want served, got ok=%v resp=%v err=%v miss=%s", i+1, suffix, ok, resp, err, miss)
 				}
+			}
+		})
+	}
+
+	// 6. ordreuse- (11:15 + 11:17): T1 creates ORD-1 (not inbound), T2 receives
+	//    ORD-1 in its inbound URL and writes ORD-1. T1 with new ORD-9001 -> SERVED;
+	//    T2 with ORD-9001 as counterpart of ORD-1 -> SERVED, wrong ORD-8888 -> REFUSED.
+	t.Run("ordreuse_t1_create_t2_url_counterpart", func(t *testing.T) {
+		const sqlText = "INSERT INTO order_flow (order_no, stage) VALUES (?, ?)"
+		mkW := func(name, ordNo, stage string, id uint64, at time.Time, sortOrd int64) *models.Mock {
+			m := mkBareOKExecWriteMock(name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: ordNo},
+				{Type: uint16(mysql.FieldTypeVarString), Value: stage},
+			}, at, sortOrd)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = id
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			m.Spec.ReqBodyNoise = map[string][]string{"parameters.0.value": {}}
+			return m
+		}
+		t1 := []*models.Mock{
+			mkW("t1-create", "ORD-20261230-0001", "created", 11, windows[0].Start.Add(time.Second), 1),
+		}
+		t2 := []*models.Mock{
+			mkW("t2-pay", "ORD-20261230-0001", "paid", 22, windows[1].Start.Add(time.Second), 2),
+		}
+		all := append(append([]*models.Mock{}, t1...), t2...)
+
+		// T1: creates new order number (not inbound) -> SERVED.
+		mm1 := setupOpenTest(t, all, t1, "T1", windows[0], nil)
+		req1, dc1 := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "ORD-20261230-9001"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "created"},
+		})
+		dc1.Database = "shop"
+		if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req1, mm1, dc1, strict); err != nil || !ok || resp == nil {
+			t.Fatalf("ordreuse T1 create must serve, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// T2: ORD-20261230-0001 came in via inbound URL with live counterpart ORD-20261230-9001.
+		ks2 := dynamicval.NewKnownSet()
+		ks2.AddInbound("ORD-20261230-0001")
+		ks2.AddInboundPair("ORD-20261230-0001", "ORD-20261230-9001")
+		mm2 := setupOpenTest(t, all, t2, "T2", windows[1], ks2)
+
+		// Wrong order number -> REFUSED.
+		reqWrong, dcWrong := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "ORD-20261230-8888"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+		})
+		dcWrong.Database = "shop"
+		if resp, ok, _, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqWrong, mm2, dcWrong, strict); err != nil || ok || resp != nil {
+			t.Fatalf("ordreuse T2 wrong order must REFUSE, got ok=%v resp=%v err=%v", ok, resp, err)
+		}
+		// Counterpart order number -> SERVED.
+		reqGood, dcGood := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "ORD-20261230-9001"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+		})
+		dcGood.Database = "shop"
+		if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqGood, mm2, dcGood, strict); err != nil || !ok || resp == nil {
+			t.Fatalf("ordreuse T2 counterpart must serve, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+	})
+
+	// 7. ordtwicep- (11:31 #2 pause Step 2): one new order number per pause
+	//    written twice -> SERVED (each order only in 1 pause); customer appearing
+	//    in 2+ different pauses -> unrecorded C REFUSED.
+	t.Run("ordtwicep_pause_single_pause_served_cross_pause_customer_refused", func(t *testing.T) {
+		const sqlText = "INSERT INTO pause_orders (ord_no, step) VALUES (?, ?)"
+		mkP := func(name, val, step string, at time.Time, sortOrd int64) *models.Mock {
+			m := mkBareOKExecWriteMock(name, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: val},
+				{Type: uint16(mysql.FieldTypeVarString), Value: step},
+			}, at, sortOrd)
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.ReqBodyNoise = map[string][]string{"parameters.0.value": {}}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = false
+			return m
+		}
+		// Subcase A: pause 1 writes ORD-P1 twice, pause 2 writes ORD-P2 twice.
+		// Live pause 1 writes brand-new ORD-LIVE-1 twice -> SERVED!
+		p1At := windows[0].End.Add(2 * time.Second)
+		p2At := windows[1].End.Add(2 * time.Second)
+		ordMocks := []*models.Mock{
+			mkP("p1-1", "ORD-20261230-0101", "created", p1At, 1),
+			mkP("p1-2", "ORD-20261230-0101", "confirmed", p1At.Add(10*time.Millisecond), 2),
+			mkP("p2-1", "ORD-20261230-0202", "created", p2At, 3),
+			mkP("p2-2", "ORD-20261230-0202", "confirmed", p2At.Add(10*time.Millisecond), 4),
+		}
+		poolNames := []string{"p1-1", "p1-2", "p2-1", "p2-2"}
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range ordMocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add: %v", err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+		pw, err := proxy.NewExactPoolWindow(disk, 256<<10, poolNames, false, t0, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.StageExactBackground("")
+		mm.SetMocksWithWindow(nil, ordMocks, models.BaseTime, liveNow)
+		mm.ServeExactTest("T1", nil)
+		mm.ReleaseExactTest("T1", windows[0].End)
+		mm.ServeExactPool("p1", poolNames)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		for _, step := range []string{"created", "confirmed"} {
+			req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "ORD-20261230-9901"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: step},
+			})
+			dc.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, strict); err != nil || !ok || resp == nil {
+				t.Fatalf("ordtwicep pause 1 (%s) must confirm, got ok=%v err=%v miss=%s", step, ok, err, miss)
+			}
+		}
+	})
+
+	// 8. Case D: two own recordings with distinct inbound
+	//    pairs (cust-a->cust-b, cust-x->cust-y). Live cust-y must skip cust-a
+	//    (which refuses via Step 1) and get cust-x's own recording (NEVER
+	//    cust-a's); live cust-b gets cust-a's own recording; live cust-z is
+	//    refused - both unmarked and learned-marked.
+	for _, marked := range []bool{false, true} {
+		suffix := "unmarked"
+		if marked {
+			suffix = "marked"
+		}
+		t.Run("case_d_two_inbound_pairs_skip_non_matching_candidate_"+suffix, func(t *testing.T) {
+			const sqlText = "SELECT payload FROM cust_pair_d WHERE customer = ? AND kind = ?"
+			mkRow := func(name, cust, ans string, at time.Time, sortOrd int64) *models.Mock {
+				m := mkCountedSelectExecMock(name, sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+				}, ans, at, sortOrd)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+				if marked {
+					m.Spec.ReqBodyNoise = map[string][]string{"parameters.0.value": {}}
+				}
+				return m
+			}
+			t1 := []*models.Mock{
+				mkRow("cd-a", "cust-a", "ans-a", windows[0].Start.Add(1*time.Second), 1),
+				mkRow("cd-x", "cust-x", "ans-x", windows[0].Start.Add(2*time.Second), 2),
+			}
+			ks := dynamicval.NewKnownSet()
+			ks.AddInbound("cust-a")
+			ks.AddInbound("cust-x")
+			ks.AddInboundPair("cust-a", "cust-b")
+			ks.AddInboundPair("cust-x", "cust-y")
+			ks.AddInboundFieldPair("customer", "cust-a", "cust-b")
+			ks.AddInboundFieldPair("customer", "cust-x", "cust-y")
+			mm := setupOpenTest(t, t1, t1, "T1", windows[0], ks)
+
+			// Live cust-y comes FIRST: must skip cd-a and answer ans-x (NEVER ans-a).
+			reqY, dcY := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-y"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcY.Database = "shop"
+			respY, okY, missY, errY := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqY, mm, dcY, strict)
+			if errY != nil || !okY || respY == nil || firstRowString(respY) != "ans-x" {
+				t.Fatalf("case D (%s) live cust-y: want ans-x, got ok=%v row=%q err=%v miss=%s", suffix, okY, firstRowString(respY), errY, missY)
+			}
+
+			// Live cust-b comes SECOND: must answer ans-a.
+			reqB, dcB := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-b"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcB.Database = "shop"
+			respB, okB, missB, errB := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqB, mm, dcB, strict)
+			if errB != nil || !okB || respB == nil || firstRowString(respB) != "ans-a" {
+				t.Fatalf("case D (%s) live cust-b: want ans-a, got ok=%v row=%q err=%v miss=%s", suffix, okB, firstRowString(respB), errB, missB)
+			}
+
+			// Live cust-z (no inbound counterpart) on fresh copy: must REFUSE.
+			t1z := []*models.Mock{
+				mkRow("cdz-a", "cust-a", "ans-a", windows[0].Start.Add(1*time.Second), 1),
+				mkRow("cdz-x", "cust-x", "ans-x", windows[0].Start.Add(2*time.Second), 2),
+			}
+			ksZ := dynamicval.NewKnownSet()
+			ksZ.AddInbound("cust-a")
+			ksZ.AddInbound("cust-x")
+			ksZ.AddInboundPair("cust-a", "cust-b")
+			ksZ.AddInboundPair("cust-x", "cust-y")
+			ksZ.AddInboundFieldPair("customer", "cust-a", "cust-b")
+			ksZ.AddInboundFieldPair("customer", "cust-x", "cust-y")
+			mmZ := setupOpenTest(t, t1z, t1z, "T1", windows[0], ksZ)
+			reqZ, dcZ := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-z"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "k1"},
+			})
+			dcZ.Database = "shop"
+			if respZ, okZ, _, errZ := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqZ, mmZ, dcZ, strict); errZ != nil || okZ || respZ != nil {
+				t.Fatalf("case D (%s) live cust-z: must REFUSE, got ok=%v row=%q err=%v", suffix, okZ, firstRowString(respZ), errZ)
 			}
 		})
 	}

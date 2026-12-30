@@ -2469,12 +2469,44 @@ func TestMySQL_MarkedFieldRefusesKnownSetValueKeepsFreshUnion(t *testing.T) {
 					dc.StmtIDToQuery = map[uint32]string{1: prepSQL}
 				}
 
-				// Explicit noise mark on m1 lets the open test's own recording
-				// answer both when the live value stands in m2 (another test)
-				// and when it is fresh/unrecorded.
-				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("same", tc.liveID), mm, dc)
+				// 1. Explicit user noise (keploy.yml / console) lets the open
+				//    test's own recording answer both known_in_other_test and fresh.
+				resp, ok, miss, err := replayer.MatchWithEngineAndUserNoiseForTest(ctx, zap.NewNop(), mkReq("same", tc.liveID), mm, dc, nil, noiseMap)
 				if err != nil || !ok || resp == nil || resp.Payload != "ans-1" {
-					t.Fatalf("live %s with explicit mark on m1: want ans-1, got ok=%v resp=%v err=%v miss=%s", tc.liveID, ok, resp, err, miss)
+					t.Fatalf("live %s with user noise on m1: want ans-1, got ok=%v resp=%v err=%v miss=%s", tc.liveID, ok, resp, err, miss)
+				}
+
+				// 2. Learned mark alone (no user noise): Rule 2 (10:08) refuses
+				//    known_in_other_test (equal data write m2 exists in Test 2),
+				//    while keeping fresh_unrecorded (id-999) answered by m1.
+				mmLearned := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mmLearned.Close() })
+				mmLearned.SetExactMatching(true)
+				mmLearned.SeedRecordedWindows([]models.TestWindow{
+					{Start: recBase, End: recBase.Add(5 * time.Second)},
+					{Start: recBase.Add(8 * time.Second), End: recBase.Add(15 * time.Second)},
+				})
+				mmLearned.ServeExactPool(models.PoolKeyNone, nil)
+				mmLearned.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range []*models.Mock{m1, m2} {
+						visit(m.Name, func() (*models.Mock, error) { return m, nil })
+					}
+					return nil
+				})
+				mmLearned.SetMocksWithWindow([]*models.Mock{m1}, nil, recBase, recBase.Add(5*time.Second))
+				mmLearned.ServeExactTest("T-ends-1", []*models.Mock{m1})
+				ksL := dynamicval.NewKnownSet()
+				ksL.Freeze()
+				mmLearned.SetInboundOrigin(ksL, false)
+				lResp, lOK, lMiss, lErr := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("same", tc.liveID), mmLearned, dc)
+				if tc.name == "known_in_other_test" {
+					if lErr != nil || lOK || lResp != nil {
+						t.Fatalf("live %s with learned mark on m1: Rule 2 must refuse when equal data write m2 exists in other test, got ok=%v resp=%v err=%v", tc.liveID, lOK, lResp, lErr)
+					}
+				} else {
+					if lErr != nil || !lOK || lResp == nil || lResp.Payload != "ans-1" {
+						t.Fatalf("live %s with learned mark on m1: fresh value must answer ans-1, got ok=%v resp=%v err=%v miss=%s", tc.liveID, lOK, lResp, lErr, lMiss)
+					}
 				}
 			})
 		}

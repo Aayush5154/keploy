@@ -98,12 +98,31 @@ func TestMySQL_OwnMarkedFieldPriorityOverOtherExact(t *testing.T) {
 						dc.StmtIDToQuery = map[uint32]string{1: prepSQL}
 					}
 
-					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mm, dc)
+					// 1. Explicit user noise (keploy.yml / console) is never
+					//    restricted by learned-mark Rule 2: own m1 beats m2.
+					resp, ok, miss, err := replayer.MatchWithEngineAndUserNoiseForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mm, dc, nil, noiseMap)
 					if err != nil || !ok || resp == nil {
-						t.Fatalf("own marked recording must answer live call: got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+						t.Fatalf("own user-marked recording must answer live call: got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 					}
 					if resp.Payload != "t1-read-ans" {
-						t.Fatalf("want test 1 own answer t1-read-ans, got %q", resp.Payload)
+						t.Fatalf("want test 1 own answer t1-read-ans with user noise, got %q", resp.Payload)
+					}
+
+					// 2. Learned mark alone (no user noise): Rule 2 (10:08) makes
+					//    mark-only m1 step aside when equal m2 exists in the set.
+					mmLearned := stagePair(t, m1, m2, stageMode)
+					lResp, lOK, _, lErr := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mmLearned, dc)
+					if lErr != nil {
+						t.Fatalf("learned-mark Rule 2 read error: %v", lErr)
+					}
+					if stageMode == "exact_recorded_only" {
+						if lOK && lResp != nil && lResp.Payload == "t1-read-ans" {
+							t.Fatalf("learned-marked m1 must step aside when equal m2 exists in set, got t1-read-ans")
+						}
+					} else {
+						if !lOK || lResp == nil || lResp.Payload != "t2-read-ans" {
+							t.Fatalf("learned-marked m1 must step aside for equal read m2 (t2-read-ans), got ok=%v resp=%v", lOK, lResp)
+						}
 					}
 				})
 			}
@@ -141,12 +160,34 @@ func TestMySQL_OwnMarkedFieldPriorityOverOtherExact(t *testing.T) {
 						dc.StmtIDToQuery = map[uint32]string{1: prepSQL}
 					}
 
-					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mm, dc)
+					// 1. Explicit user noise (keploy.yml / console) is never
+					//    restricted by learned-mark Rule 2: own m1 beats m2.
+					resp, ok, miss, err := replayer.MatchWithEngineAndUserNoiseForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mm, dc, nil, noiseMap)
 					if err != nil || !ok || resp == nil {
-						t.Fatalf("own marked write recording must answer live call: got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
+						t.Fatalf("own user-marked write recording must answer live call: got ok=%v resp=%v err=%v miss=%s", ok, resp, err, miss)
 					}
 					if resp.Payload != "t1-write-ans" {
-						t.Fatalf("want test 1 own answer t1-write-ans, got %q", resp.Payload)
+						t.Fatalf("want test 1 own answer t1-write-ans with user noise, got %q", resp.Payload)
+					}
+
+					// 2. Learned mark alone (no user noise): Rule 2 (10:08) makes
+					//    mark-only m1 step aside when equal data write m2 exists
+					//    in the set (exact_recorded_only refuses because m2 belongs
+					//    to another test; windowed_pool serves unowned pool m2,
+					//    never stealing t1-write-ans).
+					mmLearned := stagePair(t, m1, m2, stageMode)
+					lResp, lOK, _, lErr := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mmLearned, dc)
+					if lErr != nil {
+						t.Fatalf("learned-mark Rule 2 write error: %v", lErr)
+					}
+					if stageMode == "exact_recorded_only" {
+						if lOK || lResp != nil {
+							t.Fatalf("learned-marked m1 must step aside and refuse equal data write m2 in other test, got ok=%v resp=%v", lOK, lResp)
+						}
+					} else {
+						if !lOK || lResp == nil || lResp.Payload != "t2-write-ans" {
+							t.Fatalf("learned-marked m1 must step aside for equal session-pool write m2 (t2-write-ans), got ok=%v resp=%v", lOK, lResp)
+						}
 					}
 				})
 			}

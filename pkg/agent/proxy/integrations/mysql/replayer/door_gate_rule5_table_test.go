@@ -1,0 +1,613 @@
+package replayer_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"regexp"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/replayer"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+	"go.uber.org/zap"
+)
+
+// TestMySQL_CustPod_C_A_A_B_AllDoors verifies INBOX 13:16 #2 / 13:18 #1-#2 /
+// 13:19 #1 / 13:23 #1 / 13:25 #2 (aligned with DOOR-TEST-FRAME-6D.md) across
+// every non-byte-equal serve door in pkg/agent/proxy/integrations/mysql/replayer/match.go:
+//
+//  0. custuuid_unmarked_open_test (INBOX 13:23 #1: prefix_uuid UNMARKED,
+//     A/B both not known earlier and known from T1)
+//  1. decideMySQLOutsidePauseMock (match.go:6500,:6641,:6986,:7494,:7758)
+//  2. pickMySQLOutsideChangedWriteMockWithPause (match.go:6383,:7552)
+//  3. pickMySQLInTestBackgroundWrite (match.go:7073,:8071)
+//  4. pickMaskedExecCand (match.go:7432,:7520,:7786,:8041)
+//  5. shapeBucketServed (match.go:6312,:7049,:7506,:7543,:8053)
+//  6. control_app_start_before_first_test (Pause 0 control: MUST serve, never refuse)
+//
+// Every recorded (slot 1..N) and live (slot 100..103) write carries a distinct
+// app-minted req_id UUID so recA1 and recA2 are never byte-identical (no Step 2
+// dedup) and every live call (C, A1, A2, B) exercises the real non-exact door.
+// Recorded set holds A, A, B (customer is NOT app-made: B occurs once while A
+// repeats). Every non-start row sends C FIRST (must REFUSE without consuming
+// A or B), then A1, A2, B (all three must SERVE their own receipts in order).
+//
+// NOTE FOR 6D WIRE-UP (INBOX 13:18 #1): once the single final MayServe choke
+// point lands in match.go, wire a runtime gateCalls atomic.Int64 test counter
+// inside that choke point and assert gateCalls >= 4 on every non-start row so
+// any door serving past the gate fails at runtime.
+func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(50 * time.Second)},
+	}
+	pause0At := t0.Add(2 * time.Second)
+	pause1At := t0.Add(25 * time.Second)
+
+	reqIDFor := func(slot int) string {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("mysql-door-gate-6d-reqid-slot-%d", slot)))
+		sum[6] = (sum[6] & 0x0f) | 0x40 // RFC 4122 v4
+		sum[8] = (sum[8] & 0x3f) | 0x80 // RFC 4122 variant
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+	}
+
+	type custForm struct {
+		name  string
+		custA string
+		custB string
+		custC string
+	}
+	// INBOX 13:23 #1: prefix_uuid form FIRST, followed by num5 (24567) and date_num.
+	forms := []custForm{
+		{
+			name:  "prefix_uuid",
+			custA: "cust-550e8400-e29b-41d4-a716-446655440001",
+			custB: "cust-550e8400-e29b-41d4-a716-446655440002",
+			custC: "cust-661f9511-f3ac-42e5-b827-557766551199",
+		},
+		{
+			name:  "num5",
+			custA: "cust-24567",
+			custB: "cust-99999",
+			custC: "cust-66666",
+		},
+		{
+			name:  "date_num",
+			custA: "cust-20261229-00017",
+			custB: "cust-20261229-00018",
+			custC: "cust-20261230-00019",
+		},
+	}
+
+	type maskMode struct {
+		name            string
+		recSib          string
+		liveSib         string
+		piiSibling      bool
+		learnedSibling  bool
+		learnedCustomer bool
+	}
+	// Aligned with DOOR-TEST-FRAME-6D.md (4 mask modes).
+	maskModes := []maskMode{
+		{
+			name:    "unmasked",
+			recSib:  "alice@example.invalid",
+			liveSib: "alice@example.invalid",
+		},
+		{
+			name:       "pii_masked_sibling",
+			recSib:     "6760",
+			liveSib:    "8517",
+			piiSibling: true,
+		},
+		{
+			name:           "learned_mark_sibling",
+			recSib:         "rec-sib@example.invalid",
+			liveSib:        "live-sib@example.invalid",
+			learnedSibling: true,
+		},
+		{
+			name:            "learned_mark_customer_and_sibling",
+			recSib:          "rec-sib@example.invalid",
+			liveSib:         "live-sib@example.invalid",
+			learnedSibling:  true,
+			learnedCustomer: true,
+		},
+	}
+
+	type shapeKind string
+	const (
+		shapeSingle      shapeKind = "single"
+		shapeListObjects shapeKind = "list_objects"
+		shapeListStrings shapeKind = "list_strings"
+	)
+	shapes := []shapeKind{shapeSingle, shapeListObjects, shapeListStrings}
+
+	formatCust := func(raw string, sh shapeKind) string {
+		switch sh {
+		case shapeListObjects:
+			return fmt.Sprintf(`{"customers":[{"id":%q,"role":"buyer"}]}`, raw)
+		case shapeListStrings:
+			return fmt.Sprintf(`{"tags":["tier-gold",%q]}`, raw)
+		default:
+			return raw
+		}
+	}
+
+	type doorKind string
+	const (
+		doorOutsidePause        doorKind = "decideMySQLOutsidePauseMock"
+		doorOutsideChangedWrite doorKind = "pickMySQLOutsideChangedWriteMockWithPause"
+		doorInTestBgWrite       doorKind = "pickMySQLInTestBackgroundWrite"
+		doorMaskedExecCand      doorKind = "pickMaskedExecCand"
+		doorShapeBucketServed   doorKind = "shapeBucketServed"
+	)
+	doors := []doorKind{
+		doorOutsidePause,
+		doorOutsideChangedWrite,
+		doorInTestBgWrite,
+		doorMaskedExecCand,
+		doorShapeBucketServed,
+	}
+
+	const selPhoneSQL = "SELECT phone FROM customers WHERE id = ?"
+
+	sqlFor := func(tag string, sh shapeKind, piiSib bool) string {
+		col := "customer"
+		if sh != shapeSingle {
+			col = "payload"
+		}
+		sib := "email"
+		if piiSib {
+			sib = "last4"
+		}
+		return fmt.Sprintf("INSERT INTO door_%s_%s (%s, %s, req_id) VALUES (?, ?, ?)", tag, sh, col, sib)
+	}
+
+	mkPhoneRead := func(name, id, phone string, at time.Time, ord int64, perTest bool) *models.Mock {
+		m := mkCountedSelectExecMock(name, selPhoneSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: id},
+		}, phone, at, ord)
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+		m.Spec.Metadata[models.PIIFieldsMetadataKey] = "phone: mysql.phone"
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.IsFiltered = perTest
+		return m
+	}
+
+	mkWrite := func(
+		name, writeSQL, custVal, sibVal, reqID string,
+		receiptID uint64,
+		at time.Time,
+		ord int64,
+		life models.Lifetime,
+		perTest bool,
+		mm maskMode,
+		useMockNoise bool,
+	) *models.Mock {
+		m := mkBareOKExecWriteMock(name, writeSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: custVal},
+			{Type: uint16(mysql.FieldTypeVarString), Value: sibVal},
+			{Type: uint16(mysql.FieldTypeVarString), Value: reqID},
+		}, at, ord)
+		m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = receiptID
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		if mm.piiSibling {
+			m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+		}
+		if useMockNoise {
+			// Legacy learned Mock.Noise regexes route COM_STMT_EXECUTE through
+			// match.go:5359 -> pickMaskedExecCand (match.go:7432).
+			m.Noise = []string{
+				"^" + regexp.QuoteMeta(custVal) + "$",
+				"^" + regexp.QuoteMeta(reqID) + "$",
+			}
+			if mm.piiSibling || mm.learnedSibling {
+				m.Noise = append(m.Noise, "^"+regexp.QuoteMeta(sibVal)+"$")
+			}
+		} else {
+			reqNoise := map[string][]string{}
+			if mm.learnedCustomer {
+				reqNoise["body.parameters.0.value"] = []string{}
+			}
+			if mm.piiSibling || mm.learnedSibling {
+				reqNoise["body.parameters.1.value"] = []string{}
+			}
+			if len(reqNoise) > 0 {
+				m.Spec.ReqBodyNoise = reqNoise
+			}
+		}
+		m.TestModeInfo.Lifetime = life
+		m.TestModeInfo.IsFiltered = perTest
+		return m
+	}
+
+	newBaseManager := func(t *testing.T, allMocks []*models.Mock, seedWindows bool) *proxy.MockManager {
+		t.Helper()
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(16 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range allMocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", m.Name, err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		if seedWindows {
+			mm.SeedRecordedWindows(windows)
+		}
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	namesOf := func(ms []*models.Mock) []string {
+		out := make([]string, 0, len(ms))
+		for _, m := range ms {
+			if m != nil && m.Name != "" {
+				out = append(out, m.Name)
+			}
+		}
+		return out
+	}
+
+	// Door 0 (INBOX 13:23 #1 priority): custuuid- (prefix_uuid, UNMARKED field,
+	// nothing marked in ReqBodyNoise or Mock.Noise), in an open test with A, A, B
+	// recorded, BOTH with A/B not known earlier and known from earlier test T1.
+	t.Run("custuuid_unmarked_open_test", func(t *testing.T) {
+		f := forms[0] // prefix_uuid
+		unmarked := maskModes[0]
+		for _, knownEarlier := range []bool{false, true} {
+			knownEarlier := knownEarlier
+			tag := "not_known_earlier"
+			if knownEarlier {
+				tag = "known_from_T1"
+			}
+			for _, sh := range shapes {
+				sh := sh
+				t.Run(tag+"/"+string(sh), func(t *testing.T) {
+					writeSQL := sqlFor("custuuid", sh, false)
+					valA := formatCust(f.custA, sh)
+					valB := formatCust(f.custB, sh)
+					valC := formatCust(f.custC, sh)
+
+					t1Mocks := []*models.Mock{
+						mkPhoneRead("t1-ph", "1", "+1-555-010-3428", windows[0].Start.Add(100*time.Millisecond), 1, false),
+					}
+					if knownEarlier {
+						t1Mocks = append(t1Mocks,
+							mkWrite("t1-a1", writeSQL, valA, unmarked.recSib, reqIDFor(1), 5001, windows[0].Start.Add(200*time.Millisecond), 2, models.LifetimePerTest, false, unmarked, false),
+							mkWrite("t1-a2", writeSQL, valA, unmarked.recSib, reqIDFor(2), 5002, windows[0].Start.Add(300*time.Millisecond), 3, models.LifetimePerTest, false, unmarked, false),
+							mkWrite("t1-b1", writeSQL, valB, unmarked.recSib, reqIDFor(3), 5003, windows[0].Start.Add(400*time.Millisecond), 4, models.LifetimePerTest, false, unmarked, false),
+						)
+					}
+					t2Mocks := []*models.Mock{
+						mkWrite("t2-a1", writeSQL, valA, unmarked.recSib, reqIDFor(11), 5037, windows[1].Start.Add(200*time.Millisecond), 11, models.LifetimePerTest, true, unmarked, false),
+						mkWrite("t2-a2", writeSQL, valA, unmarked.recSib, reqIDFor(12), 5038, windows[1].Start.Add(300*time.Millisecond), 12, models.LifetimePerTest, true, unmarked, false),
+						mkWrite("t2-b1", writeSQL, valB, unmarked.recSib, reqIDFor(13), 5039, windows[1].Start.Add(400*time.Millisecond), 13, models.LifetimePerTest, true, unmarked, false),
+					}
+					all := append(append([]*models.Mock{}, t1Mocks...), t2Mocks...)
+					mm := newBaseManager(t, all, true)
+					mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
+					mm.ServeExactTest("T2", t2Mocks)
+
+					// Call 1: unrecorded C MUST REFUSE.
+					cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: valC},
+						{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
+						{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
+					})
+					cDC.Database = "shop"
+					if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || ok || resp != nil {
+						var gotID uint64
+						if resp != nil {
+							if okp, isOK := resp.Message.(*mysql.OKPacket); isOK && okp != nil {
+								gotID = okp.LastInsertID
+							}
+						}
+						t.Fatalf("custuuid unmarked call1 C (%s): want REFUSED, got ok=%v lastInsertID=%d err=%v", valC, ok, gotID, err)
+					}
+					// Calls 2, 3, 4: A1, A2, B -> 5037, 5038, 5039.
+					for idx, step := range []struct {
+						label  string
+						val    string
+						wantID uint64
+					}{
+						{"A1", valA, 5037},
+						{"A2", valA, 5038},
+						{"B1", valB, 5039},
+					} {
+						wReq, wDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: step.val},
+							{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
+							{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(101 + idx)},
+						})
+						wDC.Database = "shop"
+						resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+						if err != nil || !ok || resp == nil {
+							t.Fatalf("custuuid %s (%s): want served id=%d, got ok=%v err=%v miss=%s", step.label, step.val, step.wantID, ok, err, miss)
+						}
+						okp, isOK := resp.Message.(*mysql.OKPacket)
+						if !isOK || okp == nil || okp.LastInsertID != step.wantID {
+							t.Fatalf("custuuid %s (%s): want LastInsertID=%d, got %#v", step.label, step.val, step.wantID, resp.Message)
+						}
+					}
+				})
+			}
+		}
+	})
+
+	// All 5 doors from INBOX 13:16 #3 x 3 forms x 4 mask modes x 3 shapes = 180 rows.
+	for _, door := range doors {
+		door := door
+		t.Run(string(door), func(t *testing.T) {
+			for _, form := range forms {
+				form := form
+				for _, mMode := range maskModes {
+					mMode := mMode
+					for _, sh := range shapes {
+						sh := sh
+						subName := fmt.Sprintf("%s/%s/%s", form.name, mMode.name, sh)
+						t.Run(subName, func(t *testing.T) {
+							writeSQL := sqlFor(string(door), sh, mMode.piiSibling)
+							valA := formatCust(form.custA, sh)
+							valB := formatCust(form.custB, sh)
+							valC := formatCust(form.custC, sh)
+
+							var (
+								mm             *proxy.MockManager
+								expectReceipts = []uint64{5037, 5038, 5039}
+								checkShapeHit  bool
+								shapeBefore    int64
+							)
+
+							t1Phone := mkPhoneRead("t1-ph", "1", "+1-555-010-3428", windows[0].Start.Add(100*time.Millisecond), 1, false)
+							t2Phone := mkPhoneRead("t2-ph", "2", "+1-555-010-8517", windows[1].Start.Add(100*time.Millisecond), 100, true)
+							t2DummyRead := mkPhoneRead("t2-keepopen", "999", "+1-555-010-0000", windows[1].Start.Add(50*time.Millisecond), 99, true)
+							// Earlier-test recA0 so Pause Step 2 always sees A across 2+ distinct scopes.
+							t1RecA0 := mkWrite("t1-a0", writeSQL, valA, mMode.recSib, reqIDFor(1), 5001, windows[0].Start.Add(200*time.Millisecond), 2, models.LifetimePerTest, false, mMode, false)
+
+							switch door {
+							case doorOutsidePause:
+								// Open test T2 with outside-pause (Pause 1) bare-OK mocks A, A, B ->
+								// match.go:7494 decideMySQLOutsidePauseMock (outside_pause_guard.go:2585).
+								expectReceipts = []uint64{0, 0, 0}
+								mA1 := mkWrite("p1-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 0, pause1At.Add(100*time.Millisecond), 11, models.LifetimeSession, false, mMode, false)
+								mA2 := mkWrite("p1-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 0, pause1At.Add(200*time.Millisecond), 12, models.LifetimeSession, false, mMode, false)
+								mB1 := mkWrite("p1-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 0, pause1At.Add(300*time.Millisecond), 13, models.LifetimeSession, false, mMode, false)
+								pool := []*models.Mock{mA1, mA2, mB1}
+								own := []*models.Mock{t2DummyRead}
+								all := []*models.Mock{t1Phone, t1RecA0, t2DummyRead}
+								if mMode.piiSibling {
+									own = append(own, t2Phone)
+									all = append(all, t2Phone)
+								}
+								all = append(all, pool...)
+								mm = newBaseManager(t, all, true)
+								mm.SetMocksWithWindow(own, all, models.BaseTime, liveNow)
+								mm.ServeExactBackground(models.RecordedWithS12Routing, namesOf(pool), nil)
+								mm.ServeExactTest("T2", own)
+
+							case doorOutsideChangedWrite:
+								// Pause 1 (between T1 and T2, beforeFirstTest=false, outside=true) ->
+								// match.go:7552 pickMySQLOutsideChangedWriteMockWithPause.
+								mA1 := mkWrite("p1-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 5037, pause1At.Add(100*time.Millisecond), 11, models.LifetimeSession, false, mMode, false)
+								mA2 := mkWrite("p1-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 5038, pause1At.Add(200*time.Millisecond), 12, models.LifetimeSession, false, mMode, false)
+								mB1 := mkWrite("p1-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 5039, pause1At.Add(300*time.Millisecond), 13, models.LifetimeSession, false, mMode, false)
+								p1Phone := mkPhoneRead("p1-ph", "2", "+1-555-010-8517", pause1At.Add(50*time.Millisecond), 10, false)
+								p1Phone.TestModeInfo.Lifetime = models.LifetimeSession
+								pausePool := []*models.Mock{mA1, mA2, mB1}
+								all := []*models.Mock{t1Phone, t1RecA0}
+								if mMode.piiSibling {
+									pausePool = append([]*models.Mock{p1Phone}, pausePool...)
+									all = append(all, p1Phone)
+								}
+								all = append(all, mA1, mA2, mB1)
+								mm = newBaseManager(t, all, true)
+								mm.StageExactBackground("")
+								mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+								mm.ServeExactTest("T1", []*models.Mock{t1Phone, t1RecA0})
+								mm.ReleaseExactTest("T1", windows[0].End)
+								mm.ServeExactPool("gap-1", namesOf(pausePool))
+
+							case doorInTestBgWrite:
+								// Open test with no pause schedule (hasPauseSched=false) and unowned
+								// equal-OK background mocks -> match.go:8071 pickMySQLInTestBackgroundWrite.
+								expectReceipts = []uint64{0, 0, 0}
+								mA1 := mkWrite("bg-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 0, pause1At.Add(100*time.Millisecond), 11, models.LifetimeSession, false, mMode, false)
+								mA2 := mkWrite("bg-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 0, pause1At.Add(200*time.Millisecond), 12, models.LifetimeSession, false, mMode, false)
+								mB1 := mkWrite("bg-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 0, pause1At.Add(300*time.Millisecond), 13, models.LifetimeSession, false, mMode, false)
+								bgPool := []*models.Mock{mA1, mA2, mB1}
+								own := []*models.Mock{t2DummyRead}
+								all := []*models.Mock{t2DummyRead}
+								if mMode.piiSibling {
+									own = append(own, t2Phone)
+									all = append(all, t2Phone)
+								}
+								all = append(all, bgPool...)
+								mm = newBaseManager(t, all, false)
+								mm.SetMocksWithWindow(own, all, models.BaseTime, liveNow)
+								mm.ServeExactBackground(models.RecordedWithS12Routing, namesOf(bgPool), nil)
+								mm.ServeExactTest("T2", own)
+
+							case doorMaskedExecCand:
+								// Open test T2 with own COM_STMT_EXECUTE mocks carrying Mock.Noise ->
+								// match.go:5359 -> match.go:7432 pickMaskedExecCand.
+								mA1 := mkWrite("t2-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 5037, windows[1].Start.Add(200*time.Millisecond), 11, models.LifetimePerTest, true, mMode, true)
+								mA2 := mkWrite("t2-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 5038, windows[1].Start.Add(300*time.Millisecond), 12, models.LifetimePerTest, true, mMode, true)
+								mB1 := mkWrite("t2-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 5039, windows[1].Start.Add(400*time.Millisecond), 13, models.LifetimePerTest, true, mMode, true)
+								own := []*models.Mock{mA1, mA2, mB1}
+								all := []*models.Mock{t1Phone, t1RecA0}
+								if mMode.piiSibling {
+									own = append([]*models.Mock{t2Phone}, own...)
+									all = append(all, t2Phone)
+								}
+								all = append(all, mA1, mA2, mB1)
+								mm = newBaseManager(t, all, true)
+								mm.SetMocksWithWindow(own, nil, windows[1].Start, windows[1].End)
+								mm.ServeExactTest("T2", own)
+
+							case doorShapeBucketServed:
+								// > 64 same-shape mocks in Pause 1 outside RAM bucket (loadMySQLShapeBucketIndex
+								// requires idx.NumRecs > 64 -> match.go:3054 tryMySQLShapeBucketRAM ->
+								// match.go:7506/:7543 shapeBucketServed). B still occurs ONCE while A repeats
+								// across T1 + Pause 1 -> Rule 5 must refuse C.
+								checkShapeHit = true
+								mA1 := mkWrite("p1-a01", writeSQL, valA, mMode.recSib, reqIDFor(11), 5037, pause1At.Add(100*time.Millisecond), 51, models.LifetimeSession, false, mMode, false)
+								mA2 := mkWrite("p1-a02", writeSQL, valA, mMode.recSib, reqIDFor(12), 5038, pause1At.Add(200*time.Millisecond), 52, models.LifetimeSession, false, mMode, false)
+								mB1 := mkWrite("p1-b01", writeSQL, valB, mMode.recSib, reqIDFor(13), 5039, pause1At.Add(300*time.Millisecond), 53, models.LifetimeSession, false, mMode, false)
+								pausePool := []*models.Mock{mA1, mA2, mB1}
+								for i := 0; i < 65; i++ {
+									m := mkWrite(
+										fmt.Sprintf("p1-a-extra-%02d", i+1),
+										writeSQL,
+										valA,
+										mMode.recSib,
+										reqIDFor(20+i),
+										uint64(5100+i),
+										pause1At.Add(time.Duration(400+i*10)*time.Millisecond),
+										int64(60+i),
+										models.LifetimeSession,
+										false,
+										mMode,
+										false,
+									)
+									pausePool = append(pausePool, m)
+								}
+								p1Phone := mkPhoneRead("p1-ph", "2", "+1-555-010-8517", pause1At.Add(50*time.Millisecond), 50, false)
+								p1Phone.TestModeInfo.Lifetime = models.LifetimeSession
+								if mMode.piiSibling {
+									pausePool = append([]*models.Mock{p1Phone}, pausePool...)
+								}
+								all := append([]*models.Mock{t1Phone, t1RecA0}, pausePool...)
+								mm = newBaseManager(t, all, true)
+								mm.StageExactBackground("")
+								mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+								mm.ServeExactTest("T1", []*models.Mock{t1Phone, t1RecA0})
+								mm.ReleaseExactTest("T1", windows[0].End)
+								mm.ServeExactPool("gap-1", namesOf(pausePool))
+								shapeBefore = replayer.MySQLShapeBucketQueryCallsForTest()
+							}
+
+							if mMode.piiSibling {
+								rReq, rDC := mkMySQLExecLive(1, selPhoneSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeVarString), Value: "2"},
+								})
+								rDC.Database = "shop"
+								if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), rReq, mm, rDC); err != nil || !ok || resp == nil {
+									t.Fatalf("masked phone read: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+								}
+							}
+
+							// Call 1: unrecorded customer C MUST BE REFUSED.
+							cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+								{Type: uint16(mysql.FieldTypeVarString), Value: valC},
+								{Type: uint16(mysql.FieldTypeVarString), Value: mMode.liveSib},
+								{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
+							})
+							cDC.Database = "shop"
+							cResp, cOK, _, cErr := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC)
+							shapeDelta := replayer.MySQLShapeBucketQueryCallsForTest() - shapeBefore
+							if checkShapeHit && shapeDelta <= 0 {
+								t.Fatalf("door=%s: expected ShapeBucketIndex.Query to run (delta=%d)", door, shapeDelta)
+							}
+							if cErr != nil || cOK || cResp != nil {
+								var gotID uint64
+								if cResp != nil {
+									if okp, isOK := cResp.Message.(*mysql.OKPacket); isOK && okp != nil {
+										gotID = okp.LastInsertID
+									}
+								}
+								t.Fatalf("door=%s call1 unrecorded C (%s): want REFUSED, got ok=%v lastInsertID=%d shapeDelta=%d err=%v", door, valC, cOK, gotID, shapeDelta, cErr)
+							}
+
+							// Calls 2, 3, 4: recorded A1, A2, B MUST ALL SERVE their own receipts.
+							for idx, step := range []struct {
+								label  string
+								val    string
+								wantID uint64
+							}{
+								{"A1", valA, expectReceipts[0]},
+								{"A2", valA, expectReceipts[1]},
+								{"B1", valB, expectReceipts[2]},
+							} {
+								wReq, wDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeVarString), Value: step.val},
+									{Type: uint16(mysql.FieldTypeVarString), Value: mMode.liveSib},
+									{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(101 + idx)},
+								})
+								wDC.Database = "shop"
+								resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+								if err != nil || !ok || resp == nil {
+									t.Fatalf("door=%s %s (%s): want served id=%d, got ok=%v err=%v miss=%s", door, step.label, step.val, step.wantID, ok, err, miss)
+								}
+								okp, isOK := resp.Message.(*mysql.OKPacket)
+								if !isOK || okp == nil || okp.LastInsertID != step.wantID {
+									t.Fatalf("door=%s %s (%s): want LastInsertID=%d, got %#v", door, step.label, step.val, step.wantID, resp.Message)
+								}
+							}
+						})
+					}
+				}
+			}
+		})
+	}
+
+	// Control (INBOX 13:18 #1): before the first test (app start / Pause 0),
+	// Rule 5 NEVER refuses even for a new customer value.
+	t.Run("control_app_start_before_first_test", func(t *testing.T) {
+		for _, form := range forms {
+			form := form
+			t.Run(form.name, func(t *testing.T) {
+				writeSQL := sqlFor("appstart", shapeSingle, false)
+				mmMode := maskModes[3] // learned_mark_customer_and_sibling
+				mA1 := mkWrite("p0-a1", writeSQL, form.custA, mmMode.recSib, reqIDFor(1), 5037, pause0At.Add(100*time.Millisecond), 1, models.LifetimeSession, false, mmMode, false)
+				mA2 := mkWrite("p0-a2", writeSQL, form.custA, mmMode.recSib, reqIDFor(2), 5038, pause0At.Add(200*time.Millisecond), 2, models.LifetimeSession, false, mmMode, false)
+				mB1 := mkWrite("p0-b1", writeSQL, form.custB, mmMode.recSib, reqIDFor(3), 5039, pause0At.Add(300*time.Millisecond), 3, models.LifetimeSession, false, mmMode, false)
+				t1A := mkWrite("t1-a1", writeSQL, form.custA, mmMode.recSib, reqIDFor(4), 5040, windows[0].Start.Add(100*time.Millisecond), 4, models.LifetimePerTest, false, mmMode, false)
+				pool := []*models.Mock{mA1, mA2, mB1}
+				all := []*models.Mock{mA1, mA2, mB1, t1A}
+				mm := newBaseManager(t, all, true)
+				mm.SetMocksWithWindow(nil, pool, models.BaseTime, windows[0].Start.Add(-time.Second))
+
+				cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: form.custC},
+					{Type: uint16(mysql.FieldTypeVarString), Value: mmMode.liveSib},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
+				})
+				cDC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || !ok || resp == nil {
+					t.Fatalf("app-start beforeFirstTest (%s): want SERVED (never refuse before first test), got ok=%v err=%v miss=%s", form.custC, ok, err, miss)
+				}
+			})
+		}
+	})
+}

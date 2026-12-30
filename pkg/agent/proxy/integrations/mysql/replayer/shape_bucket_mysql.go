@@ -2858,10 +2858,16 @@ func mysqlRunShapeBucketQuery(
 	if res.NeverRecorded {
 		if !isWrite {
 			if eaMock := pickMySQLAllDistinctEqualAnswerRead(ctx, mockDb, req, liveSQL, liveParams, decodeCtx, nil); eaMock != nil && len(eaMock.Spec.MySQLResponses) > 0 {
-				if hydrateOne == nil {
-					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+				var eaUserBodyNoise map[string][]string
+				if gate != nil {
+					eaUserBodyNoise = gate.userBodyNoise
 				}
-				return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: eaMock, noConsume: true}
+				if newMySQLMayServeGate(mockDb, req, liveSQL, liveParams, eaUserBodyNoise, nil).Allow(eaMock) {
+					if hydrateOne == nil {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
+					}
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: eaMock, noConsume: true}
+				}
 			}
 		}
 		if atAppStart && (!isWrite || !isLockTable) {

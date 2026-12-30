@@ -3585,7 +3585,14 @@ func mysqlCanonicalResponseKey(m *models.Mock) (string, bool) {
 		return "", false
 	}
 	if len(m.Spec.MySQLResponses) == 1 {
-		return packetKey(&m.Spec.MySQLResponses[0].PacketBundle)
+		k, ok := packetKey(&m.Spec.MySQLResponses[0].PacketBundle)
+		if !ok {
+			return "", false
+		}
+		if p := m.Spec.MySQLResponses[0].Payload; p != "" {
+			return k + "\x01" + p, true
+		}
+		return k, true
 	}
 	var b strings.Builder
 	for i := range m.Spec.MySQLResponses {
@@ -3597,6 +3604,10 @@ func mysqlCanonicalResponseKey(m *models.Mock) (string, bool) {
 			return "", false
 		}
 		b.WriteString(k)
+		if p := m.Spec.MySQLResponses[i].Payload; p != "" {
+			b.WriteByte(1)
+			b.WriteString(p)
+		}
 	}
 	return b.String(), true
 }

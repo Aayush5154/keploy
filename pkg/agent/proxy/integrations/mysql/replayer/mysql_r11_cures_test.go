@@ -4519,10 +4519,10 @@ func TestMySQL_R22_MarkedRow_2139_ShortIDAndMarkedHost(t *testing.T) {
 					}
 				} else {
 					// With test T4 open (0 own worker_jobs recordings, background
-					// id=77 matched by learned-marked host): 11:15 Step 2 open-test
+					// id=77 matched by learned-marked host): open-test Step 2
 					// rule restores the original serving expectation (own-77).
 					if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
-						t.Fatalf("%s: id=77 with learned-marked host in open T4 MUST answer own-77 under 11:15 Step 2, got ok=%v resp=%v err=%v miss=%s", state, ok, resp, err, miss)
+						t.Fatalf("%s: id=77 with learned-marked host in open T4 MUST answer own-77 under open-test Step 2, got ok=%v resp=%v err=%v miss=%s", state, ok, resp, err, miss)
 					}
 				}
 
@@ -4914,9 +4914,9 @@ func TestMySQL_R23_B2_RowB_MarkedUUIDSiblingAnswers(t *testing.T) {
 				}
 			} else {
 				// With test T4 open: bare UUID against bare UUID is exempt under
-				// 11:15 + 11:39 #2, restoring the original serving expectation.
+				// the open-test rule, restoring the original serving expectation.
 				if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
-					t.Fatalf("%s: (77, uuid-2, %s) MUST answer own-77 with test open under 11:15/11:39 #2; got ok=%v resp=%v err=%v miss=%s", state, callDay, ok, resp, err, miss)
+					t.Fatalf("%s: (77, uuid-2, %s) MUST answer own-77 with test open; got ok=%v resp=%v err=%v miss=%s", state, callDay, ok, resp, err, miss)
 				}
 			}
 		})

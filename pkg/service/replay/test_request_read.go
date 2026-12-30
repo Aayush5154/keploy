@@ -541,7 +541,7 @@ func withoutUnreadLearning(consumed map[string]models.MockState, consumers map[s
 				}
 			}
 		}
-		st.ReqBodyNoise, st.Variables, st.Binds, st.Clocks = nil, nil, nil, nil
+		st.ReqBodyNoise, st.AutoLearnedNoise, st.Variables, st.Binds, st.Clocks = nil, "", nil, nil, nil
 		out[name] = st
 	}
 	sort.Strings(dropped)

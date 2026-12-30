@@ -534,7 +534,7 @@ func learnedAt(st models.MockState) []string {
 // (models.ConcurrentKeys.Shareable), so any is what the learn step paired a
 // call with it by.
 func learnedOn(st models.MockState) bool {
-	return len(st.ReqBodyNoise) > 0 || len(st.Clocks) > 0 || len(st.Variables) > 0 || len(st.Binds) > 0
+	return len(st.ReqBodyNoise) > 0 || st.AutoLearnedNoise != "" || len(st.Clocks) > 0 || len(st.Variables) > 0 || len(st.Binds) > 0
 }
 
 // learnedPlaces is every place the learn step learned on a consumed
@@ -1150,7 +1150,7 @@ func (p *exactPlan) stripUnresolved(consumed map[string]models.MockState) map[st
 	out := make(map[string]models.MockState, len(consumed))
 	for name, st := range consumed {
 		if _, cand := sp.candOf[name]; cand && sp.settled.Pins[name] == "" {
-			st.ReqBodyNoise, st.Variables, st.Binds, st.Clocks = nil, nil, nil, nil
+			st.ReqBodyNoise, st.AutoLearnedNoise, st.Variables, st.Binds, st.Clocks = nil, "", nil, nil, nil
 		}
 		out[name] = st
 	}

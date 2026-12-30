@@ -53,8 +53,58 @@ const (
 	PostgresV3 Kind = "PostgresV3"
 
 	GRPC_EXPORT Kind = "gRPC"
-	Mongo       Kind = "Mongo"
-	DNS         Kind = "DNS"
+)
+
+// AutoLearnedNoiseMetaKey is the per-field metadata stamp written by
+// mocknoise.CloneWithLearnedNoise alongside Spec.ReqBodyNoise. Older versions
+// ignore unknown Spec.Metadata keys; in CI (learning off), MayServe still runs
+// Step 1 on stamped fields and skips Step 2 (repeats) ONLY for fields listed
+// here (never mock-wide).
+const AutoLearnedNoiseMetaKey = "keployAutoLearnedNoise"
+
+// SplitAutoLearnedNoiseStamp parses a comma-separated per-field auto-learned
+// noise metadata value into sorted, deduplicated non-empty field paths.
+func SplitAutoLearnedNoiseStamp(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	start := 0
+	for i := 0; i <= len(raw); i++ {
+		if i < len(raw) && raw[i] != ',' {
+			continue
+		}
+		tok := strings.TrimSpace(raw[start:i])
+		start = i + 1
+		if tok == "" {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		out = append(out, tok)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// MergeAutoLearnedNoiseStamp returns the sorted, deduplicated comma-separated
+// union of two per-field auto-learned noise stamp strings.
+func MergeAutoLearnedNoiseStamp(existing, incoming string) string {
+	if existing == "" {
+		return strings.Join(SplitAutoLearnedNoiseStamp(incoming), ",")
+	}
+	if incoming == "" {
+		return strings.Join(SplitAutoLearnedNoiseStamp(existing), ",")
+	}
+	return strings.Join(SplitAutoLearnedNoiseStamp(existing+","+incoming), ",")
+}
+
+const (
+	Mongo Kind = "Mongo"
+	DNS   Kind = "DNS"
 
 	// Aerospike covers all Aerospike traffic — info text frames,
 	// AS_MSG binary frames, and their compressed wrapper. It is an
@@ -1434,6 +1484,11 @@ type MockState struct {
 	// store it on the kind-agnostic MockSpec.ReqBodyNoise field. fieldpath
 	// ("body.user.id") -> regex list; empty list means "ignore the whole field".
 	ReqBodyNoise map[string][]string `json:"reqBodyNoise,omitempty"`
+	// AutoLearnedNoise carries the per-field metadata stamp
+	// (Spec.Metadata[AutoLearnedNoiseMetaKey]) written by mocknoise.LearnGuard
+	// back from the agent to the replay service so PersistMockNoise / UpdateMocks
+	// persist it onto the recording. Older versions ignore it.
+	AutoLearnedNoise string `json:"autoLearnedNoise,omitempty"`
 	// CarryOver marks a mock consumed outside the running test's window through
 	// a path that exists for exactly that (see RegisterCarryOver): taken from
 	// the carry-over tier, or a registered kind's per-test mock consumed out of

@@ -113,6 +113,9 @@ var allowedHasAnyInboundFieldValueCallers = map[string]map[string]bool{
 	"integrations/mysql/replayer/sole_own_write.go": {
 		"mysqlSoleWriteValueKnownFromOrigin": true,
 	},
+	"integrations/mocknoise/learn_guard.go": {
+		"isStep1KnownOrigin": true,
+	},
 }
 
 // findHasAnyInboundFieldValueCallers scans non-test Go files under rootDir and

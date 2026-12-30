@@ -10959,6 +10959,7 @@ func (m *MockManager) noteExactReusableUsedRelaxed(mk *models.Mock, piiRelaxed b
 		ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
 		AnswerPlaced:          models.IsAnswerPlaced(mk),
 		ReqBodyNoise:          reqBodyNoiseOf(mk.Spec),
+		AutoLearnedNoise:      autoLearnedNoiseOf(mk.Spec),
 		Variables:             variablesOf(mk.Spec),
 		Clocks:                clocksOf(mk.Spec),
 		Binds:                 bindsOf(mk.Spec),
@@ -10983,6 +10984,7 @@ func (m *MockManager) noteExactServed(owned, served *models.Mock) {
 func (m *MockManager) noteExactServedRelaxed(owned, served *models.Mock, piiRelaxed bool, piiTest string) {
 	state := exactUsedState(owned)
 	state.ReqBodyNoise = reqBodyNoiseOf(served.Spec)
+	state.AutoLearnedNoise = autoLearnedNoiseOf(served.Spec)
 	state.Variables = variablesOf(served.Spec)
 	state.Clocks = clocksOf(served.Spec)
 	state.Binds = bindsOf(served.Spec)
@@ -11009,6 +11011,7 @@ func (m *MockManager) noteExactCarryOverServed(taken, served *models.Mock, evict
 	}
 	state.CarryOver = true
 	state.ReqBodyNoise = reqBodyNoiseOf(served.Spec)
+	state.AutoLearnedNoise = autoLearnedNoiseOf(served.Spec)
 	state.Variables = variablesOf(served.Spec)
 	state.Clocks = clocksOf(served.Spec)
 	state.Binds = bindsOf(served.Spec)

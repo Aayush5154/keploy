@@ -635,6 +635,12 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 		return false, false
 	}
 
+	// Per-field auto-learned noise stamp: Step 1 (origin) still decides while
+	// Step 2 (repeats) is skipped only for fields explicitly listed in
+	// Spec.Metadata[keployAutoLearnedNoise] and present in Spec.ReqBodyNoise.
+	// Unstamped marks keep full Step 1 + Step 2.
+	stampedAutoLearned := mocknoise.HasStampedAutoLearnedNoise(candidate, field)
+
 	// When Step 1 has no usable origin index (no inbound/answer index or unread
 	// inbound), RefusesField can only refuse via Step 2. Check the O(1) Step 2
 	// summary before running expensive dynamicval clock/rest classifiers ONLY
@@ -649,6 +655,9 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 		canPreCheckStep2 := (l.openTest && !l.isPauseCandidateDuringOpenTest(candidate)) ||
 			!l.useWholeSet || l.wholeBuilt
 		if !hasOrigin && canPreCheckStep2 {
+			if stampedAutoLearned {
+				return false, false
+			}
 			if l.incomplete {
 				return false, false
 			}
@@ -686,6 +695,9 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 					return step1Refuses, !step1Refuses
 				}
 			}
+			if stampedAutoLearned {
+				return false, false
+			}
 			if l.incomplete {
 				return false, false
 			}
@@ -718,6 +730,9 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 				return step1Refuses, !step1Refuses
 			}
 		}
+		if stampedAutoLearned {
+			return false, false
+		}
 		if isUpTo4DigitNumber(liveVal) && (recVal == "" || isUpTo4DigitNumber(recVal)) {
 			return false, false
 		}
@@ -738,6 +753,9 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 	}
 
 	// Legacy nil-db path (standalone unit tests with no store).
+	if stampedAutoLearned {
+		return false, false
+	}
 	if isUpTo4DigitNumber(liveVal) && (recVal == "" || isUpTo4DigitNumber(recVal)) {
 		return false, false
 	}

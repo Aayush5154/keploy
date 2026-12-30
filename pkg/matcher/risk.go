@@ -30,6 +30,11 @@ type pathReport struct {
 type pathMaps struct {
 	types  map[string]string // path -> type ("string","number","boolean","null")
 	values map[string]string // path -> scalar stringified value (only for non-typeStrict primitives)
+	// valueSeq is lazily allocated only when a path appears more than once
+	// (e.g. elements of a JSON array under "[]"), preserving every element
+	// value in order so diffMaps never misses an earlier element overwritten
+	// by a later equal element.
+	valueSeq map[string][]string
 	// report is non-nil only when collecting for JSONFieldDiffsWithTypeStrict.
 	report *pathReport
 	// coveredTypes and coveredValues hold, as types and values do, the
@@ -673,6 +678,15 @@ func collectJSON(v interface{}, path string, ni noiseIndex, out *pathMaps, recor
 		typ, val := scalarTypeValue(t)
 		out.types[path] = typ
 		if !typeStrict {
+			if prev, seen := out.values[path]; seen {
+				if out.valueSeq == nil {
+					out.valueSeq = map[string][]string{}
+				}
+				if len(out.valueSeq[path]) == 0 {
+					out.valueSeq[path] = append(out.valueSeq[path], prev)
+				}
+				out.valueSeq[path] = append(out.valueSeq[path], val)
+			}
 			out.values[path] = val
 		} else if out.report != nil {
 			if out.report.strictValues == nil {
@@ -747,12 +761,10 @@ func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []st
 		// same type and it's a primitive leaf we tracked
 		ev, eok := exp.values[k]
 		av, aok := act.values[k]
-		// If both present and differ -> value change
-		if eok && aok && ev != av {
-			if expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av)) {
-				continue
+		if eok && aok {
+			if diffPathValues(expType, ev, av, exp.valueSeq[k], act.valueSeq[k]) {
+				valueChanges = append(valueChanges, k)
 			}
-			valueChanges = append(valueChanges, k)
 		}
 	}
 
@@ -767,6 +779,36 @@ func diffMaps(exp, act pathMaps) (added, removed, typeChanges, valueChanges []st
 	sort.Strings(typeChanges)
 	sort.Strings(valueChanges)
 	return
+}
+
+func diffPathValues(expType, ev, av string, expSeq, actSeq []string) bool {
+	if len(expSeq) == 0 && len(actSeq) == 0 {
+		if ev == av {
+			return false
+		}
+		return !(expType == "number" && equalJSONNumbers(json.Number(ev), json.Number(av)))
+	}
+	eVals := expSeq
+	if len(eVals) == 0 {
+		eVals = []string{ev}
+	}
+	aVals := actSeq
+	if len(aVals) == 0 {
+		aVals = []string{av}
+	}
+	if len(eVals) != len(aVals) {
+		return true
+	}
+	for i := range eVals {
+		if eVals[i] == aVals[i] {
+			continue
+		}
+		if expType == "number" && equalJSONNumbers(json.Number(eVals[i]), json.Number(aVals[i])) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func MaxRisk(a, b models.RiskLevel) models.RiskLevel {

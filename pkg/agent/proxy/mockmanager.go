@@ -8041,6 +8041,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 				ResTimestampMock:      models.FormatMockTimestamp(new.Spec.ResTimestampMock),
 				AnswerPlaced:          models.IsAnswerPlaced(new),
 				ReqBodyNoise:          reqBodyNoiseOf(new.Spec),
+				AutoLearnedNoise:      autoLearnedNoiseOf(new.Spec),
 				Variables:             variablesOf(new.Spec),
 				Clocks:                clocksOf(new.Spec),
 				Binds:                 bindsOf(new.Spec),
@@ -8227,6 +8228,7 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 			ResTimestampMock:      models.FormatMockTimestamp(new.Spec.ResTimestampMock),
 			AnswerPlaced:          models.IsAnswerPlaced(new),
 			ReqBodyNoise:          reqBodyNoiseOf(new.Spec),
+			AutoLearnedNoise:      autoLearnedNoiseOf(new.Spec),
 			Variables:             variablesOf(new.Spec),
 			Clocks:                clocksOf(new.Spec),
 			Binds:                 bindsOf(new.Spec),
@@ -8400,6 +8402,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 			ResTimestampMock:      models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
 			AnswerPlaced:          models.IsAnswerPlaced(&mock),
 			ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+			AutoLearnedNoise:      autoLearnedNoiseOf(mock.Spec),
 			Variables:             variablesOf(mock.Spec),
 			Clocks:                clocksOf(mock.Spec),
 			Binds:                 bindsOf(mock.Spec),
@@ -8487,6 +8490,7 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 				ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
 				AnswerPlaced:          models.IsAnswerPlaced(mk),
 				ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+				AutoLearnedNoise:      autoLearnedNoiseOf(mock.Spec),
 				Variables:             variablesOf(mock.Spec),
 				Clocks:                clocksOf(mock.Spec),
 				Binds:                 bindsOf(mock.Spec),
@@ -8585,6 +8589,7 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 			ResTimestampMock:      models.FormatMockTimestamp(mock.Spec.ResTimestampMock),
 			AnswerPlaced:          models.IsAnswerPlaced(&mock),
 			ReqBodyNoise:          reqBodyNoiseOf(mock.Spec),
+			AutoLearnedNoise:      autoLearnedNoiseOf(mock.Spec),
 			Variables:             variablesOf(mock.Spec),
 			Clocks:                clocksOf(mock.Spec),
 			Binds:                 bindsOf(mock.Spec),
@@ -8803,6 +8808,7 @@ func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Moc
 			ResTimestampMock:      models.FormatMockTimestamp(mk.Spec.ResTimestampMock),
 			AnswerPlaced:          models.IsAnswerPlaced(mk),
 			ReqBodyNoise:          learnedNoiseOf(mk.Spec, mock.Spec),
+			AutoLearnedNoise:      models.MergeAutoLearnedNoiseStamp(autoLearnedNoiseOf(mk.Spec), autoLearnedNoiseOf(mock.Spec)),
 			Variables:             variablesOf(mock.Spec),
 			Clocks:                clocksOf(mock.Spec),
 			Binds:                 bindsOf(mock.Spec),
@@ -9697,7 +9703,8 @@ func (m *MockManager) markUsedTierWithTrackUnmark(mock models.Mock, trackUnscope
 		// Carry schema-detected request noise for non-HTTP integrations
 		// (e.g. Pulsar) that consume via MarkMockAsUsed rather than the
 		// Delete*/Update* paths, so UpdateMocks can persist it back to disk.
-		ReqBodyNoise: reqBodyNoiseOf(mock.Spec),
+		ReqBodyNoise:     reqBodyNoiseOf(mock.Spec),
+		AutoLearnedNoise: autoLearnedNoiseOf(mock.Spec),
 		// What record's full round learned onto a mock this door keeps (a
 		// reusable stateful recording, a scoped worker's held own mock), as
 		// the other doors carry it (nil with the switch off).
@@ -10760,6 +10767,13 @@ func reqBodyNoiseOf(spec models.MockSpec) map[string][]string {
 	return spec.ReqBodyNoise
 }
 
+func autoLearnedNoiseOf(spec models.MockSpec) string {
+	if len(spec.Metadata) == 0 {
+		return ""
+	}
+	return spec.Metadata[models.AutoLearnedNoiseMetaKey]
+}
+
 // learnedNoiseOf is the request noise a consumed start-up mock's state
 // carries: the tree's copy's, as before the proven switch, and under it the
 // caller's (the copy the learn step attached what it learned to).
@@ -10933,8 +10947,18 @@ func (m *MockManager) recordConsumeLocked(mock models.MockState, staged uint64, 
 		} else {
 			mock.ReqBodyNoise = nil
 		}
-	} else if havePrev && len(prev.ReqBodyNoise) > 0 {
-		mock.ReqBodyNoise = mocknoise.MergeLearned(mock.ReqBodyNoise, prev.ReqBodyNoise)
+		if havePrev && prev.AutoLearnedNoise != "" {
+			mock.AutoLearnedNoise = prev.AutoLearnedNoise
+		} else {
+			mock.AutoLearnedNoise = ""
+		}
+	} else {
+		if havePrev && len(prev.ReqBodyNoise) > 0 {
+			mock.ReqBodyNoise = mocknoise.MergeLearned(mock.ReqBodyNoise, prev.ReqBodyNoise)
+		}
+		if havePrev && prev.AutoLearnedNoise != "" {
+			mock.AutoLearnedNoise = models.MergeAutoLearnedNoiseStamp(prev.AutoLearnedNoise, mock.AutoLearnedNoise)
+		}
 	}
 	if havePrev && len(prev.ExcusedAbsentHeaders) > 0 {
 		mock.ExcusedAbsentHeaders = integrations.MergeExcusedAbsentHeaders(prev.ExcusedAbsentHeaders, mock.ExcusedAbsentHeaders)

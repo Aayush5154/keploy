@@ -679,13 +679,16 @@ func (ys *MockYaml) PersistLearned(ctx context.Context, testSetID string, mockSt
 // only merges, and only a new place changes it).
 func mergedOnto(mock *models.Mock, st models.MockState, binds models.MockVariables) ([]string, bool) {
 	if !provenswitch.On() {
+		stampBefore := mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey]
 		a := mergeLearned(mock, st, binds)
-		return a, len(a) > 0
+		return a, len(a) > 0 || mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey] != stampBefore
 	}
 	vars, noise := mock.Spec.Variables.Clone(), learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise)
+	stampBefore := mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey]
 	a := mergeLearned(mock, st, binds)
 	return a, len(a) > 0 || !reflect.DeepEqual(vars, mock.Spec.Variables.Clone()) ||
-		!reflect.DeepEqual(noise, learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise))
+		!reflect.DeepEqual(noise, learn.MergeReqBodyNoise(nil, mock.Spec.ReqBodyNoise)) ||
+		mock.Spec.Metadata[models.AutoLearnedNoiseMetaKey] != stampBefore
 }
 
 func (ys *MockYaml) persistLearned(ctx context.Context, testSetID string, mockStates map[string]models.MockState) (map[string][]string, error) {

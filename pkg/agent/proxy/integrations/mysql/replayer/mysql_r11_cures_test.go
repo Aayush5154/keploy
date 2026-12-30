@@ -4510,20 +4510,13 @@ func TestMySQL_R22_MarkedRow_2139_ShortIDAndMarkedHost(t *testing.T) {
 				})
 				dc.Database = "shop"
 				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-				if state == "gap" {
-					// In a pause (gap): repeating multi-distinct hosts across
-					// pauses (5 hosts x 54 each) refuse a learned mark under
-					// Step 2 pause rules.
-					if err != nil || ok || resp != nil {
-						t.Fatalf("%s: id=77 with learned-marked repeating host worker-1 and live worker-2 MUST refuse in pause, got ok=%v resp=%v err=%v miss=%s", state, ok, resp, err, miss)
-					}
-				} else {
-					// With test T4 open (0 own worker_jobs recordings, background
-					// id=77 matched by learned-marked host): open-test Step 2
-					// rule restores the original serving expectation (own-77).
-					if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
-						t.Fatalf("%s: id=77 with learned-marked host in open T4 MUST answer own-77 under open-test Step 2, got ok=%v resp=%v err=%v miss=%s", state, ok, resp, err, miss)
-					}
+				// Per INBOX 13:48 #3 + 13:55 #3 (LMP:1299, [vmone] YES 11:21):
+				// both in a pause (gap) and in an open test with 0 own recordings
+				// of this shape (T4), repeating multi-distinct hosts across pauses
+				// (5 hosts x 54 each) refuse a learned mark (v3.13.23 also refuses
+				// unmarked worker-1 -> worker-2).
+				if err != nil || ok || resp != nil {
+					t.Fatalf("%s: id=77 with learned-marked repeating host worker-1 and live worker-2 MUST refuse, got ok=%v resp=%v err=%v miss=%s", state, ok, resp, err, miss)
 				}
 
 				// User-marked host (keploy.yml / console noise) MUST still answer
@@ -4906,18 +4899,13 @@ func TestMySQL_R23_B2_RowB_MarkedUUIDSiblingAnswers(t *testing.T) {
 			})
 			dc.Database = "shop"
 			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
-			if state == "gap" {
-				// In a pause (gap): bare UUID repeats across two windows (pause 4
-				// + closed test T1), so pause Step 2 refuses.
-				if err != nil || ok || resp != nil {
-					t.Fatalf("%s: (77, uuid-2, %s) MUST refuse in pause because uuid-2 repeats in pause 4 and T1; got ok=%v resp=%v err=%v miss=%s", state, callDay, ok, resp, err, miss)
-				}
-			} else {
-				// With test T4 open: bare UUID against bare UUID is exempt under
-				// the open-test rule, restoring the original serving expectation.
-				if err != nil || !ok || resp == nil || firstRowString(resp) != "own-77" {
-					t.Fatalf("%s: (77, uuid-2, %s) MUST answer own-77 with test open; got ok=%v resp=%v err=%v miss=%s", state, callDay, ok, resp, err, miss)
-				}
+			// Per INBOX 13:48 #3 + 13:55 #3 + 13:59 #1 (LMP:1299, [vmone] YES 11:21):
+			// uuid-2 repeats across two windows (pause 4 + closed test T1), so
+			// both in a pause (gap) and in an open test with 0 own recordings
+			// (T4), the learned mark MUST refuse (v3.13.23 also refuses
+			// swapping uuid1 -> uuid2).
+			if err != nil || ok || resp != nil {
+				t.Fatalf("%s: (77, uuid-2, %s) MUST refuse because uuid-2 repeats in pause 4 and T1; got ok=%v resp=%v err=%v miss=%s", state, callDay, ok, resp, err, miss)
 			}
 		})
 	}

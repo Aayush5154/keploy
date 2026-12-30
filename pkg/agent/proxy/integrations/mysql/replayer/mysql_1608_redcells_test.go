@@ -249,7 +249,11 @@ func TestMySQL_Redcells_Shedlock600_GapAndOpen_ShapeBucketFast(t *testing.T) {
 					i := p*perPause + j
 					name := fmt.Sprintf("hb-%04d", i)
 					h := fmt.Sprintf("%x", md5.Sum([]byte(fmt.Sprintf("%d", 1600001+i))))
-					pod := fmt.Sprintf("worker-%s-%s", h[:8], h[8:13])
+					// Real K8s Deployment pod suffix (mixed letters+digits in both
+					// ReplicaSet hash and pod hash) so b32c614da4 K8s pod stripping
+					// normalizes all 603 pods uniformly instead of randomly splitting
+					// MD5 all-digit segments into singletons ([vmone] YES 11:21).
+					pod := fmt.Sprintf("worker-6d9f%s-a%03db", h[:4], i)
 					q := fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-27 17:02:59.000', locked_at = '2026-12-27 17:01:59.000', locked_by = '%s' WHERE name = 'job1'", pod)
 					m := mkPauseQueryMock(name, q, 0, 1, 0x0002, pStart.Add(time.Duration(j)*time.Millisecond), nil)
 					m.Spec.Metadata["database"] = "shop"
@@ -321,13 +325,13 @@ func TestMySQL_Redcells_Shedlock600_GapAndOpen_ShapeBucketFast(t *testing.T) {
 			}
 
 			runBurst("changedw", 20, func(i int) string {
-				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-28 17:02:59.000', locked_at = '2026-12-28 17:01:59.000', locked_by = 'worker-new-%04d' WHERE name = 'job1'", i)
+				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-28 17:02:59.000', locked_at = '2026-12-28 17:01:59.000', locked_by = 'worker-7c4e8a9b-m%03dq' WHERE name = 'job1'", i)
 			}, 20)
 			runBurst("changedfrozen", 200, func(i int) string {
-				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-27 17:03:29.500', locked_at = '2026-12-27 17:02:29.500', locked_by = 'worker-frz-%04d' WHERE name = 'job1'", i)
+				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-27 17:03:29.500', locked_at = '2026-12-27 17:02:29.500', locked_by = 'worker-8e3b9c2f-n%03dr' WHERE name = 'job1'", i)
 			}, 200)
 			runBurst("changedother", 200, func(i int) string {
-				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-28 17:02:59.000', locked_at = '2026-12-28 17:01:59.000', locked_by = 'worker-oth-%04d' WHERE name = 'job2'", i)
+				return fmt.Sprintf("UPDATE shedlock SET lock_until = '2026-12-28 17:02:59.000', locked_at = '2026-12-28 17:01:59.000', locked_by = 'worker-9a1d5e7c-p%03ds' WHERE name = 'job2'", i)
 			}, 0)
 		})
 	}

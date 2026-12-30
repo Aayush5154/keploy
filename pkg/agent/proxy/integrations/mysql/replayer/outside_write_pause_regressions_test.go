@@ -35,9 +35,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 		col       string
 		rec1SQL   string
 		rec2SQL   string
+		rec3SQL   string
 		liveSQL   string
 		rec1Param mysql.Parameter
 		rec2Param mysql.Parameter
+		rec3Param mysql.Parameter
 		liveParam mysql.Parameter
 	}
 
@@ -48,9 +50,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			col:       "value",
 			rec1SQL:   "INSERT INTO metrics_dec (name, value) VALUES ('cpu', 12.5)",
 			rec2SQL:   "INSERT INTO metrics_dec (name, value) VALUES ('cpu', 14.2)",
+			rec3SQL:   "INSERT INTO metrics_dec (name, value) VALUES ('cpu', 16.8)",
 			liveSQL:   "INSERT INTO metrics_dec (name, value) VALUES ('cpu', 13.7)",
 			rec1Param: mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(12.5)},
 			rec2Param: mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(14.2)},
+			rec3Param: mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(16.8)},
 			liveParam: mysql.Parameter{Type: uint16(mysql.FieldTypeDouble), Value: float64(13.7)},
 		},
 		{
@@ -59,9 +63,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			col:       "delta",
 			rec1SQL:   "INSERT INTO metrics_neg (name, delta) VALUES ('temp', -3)",
 			rec2SQL:   "INSERT INTO metrics_neg (name, delta) VALUES ('temp', -5)",
+			rec3SQL:   "INSERT INTO metrics_neg (name, delta) VALUES ('temp', -7)",
 			liveSQL:   "INSERT INTO metrics_neg (name, delta) VALUES ('temp', -4)",
 			rec1Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(-3)},
 			rec2Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(-5)},
+			rec3Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(-7)},
 			liveParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(-4)},
 		},
 		{
@@ -70,9 +76,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			col:       "counter",
 			rec1SQL:   "INSERT INTO metrics_big (name, counter) VALUES ('bytes', 100000001)",
 			rec2SQL:   "INSERT INTO metrics_big (name, counter) VALUES ('bytes', 100000002)",
+			rec3SQL:   "INSERT INTO metrics_big (name, counter) VALUES ('bytes', 100000003)",
 			liveSQL:   "INSERT INTO metrics_big (name, counter) VALUES ('bytes', 200000002)",
 			rec1Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100000001)},
 			rec2Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100000002)},
+			rec3Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(100000003)},
 			liveParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(200000002)},
 		},
 		{
@@ -81,9 +89,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			col:       "code",
 			rec1SQL:   "INSERT INTO metrics_yr (name, code) VALUES ('rev', 1987)",
 			rec2SQL:   "INSERT INTO metrics_yr (name, code) VALUES ('rev', 1991)",
+			rec3SQL:   "INSERT INTO metrics_yr (name, code) VALUES ('rev', 1995)",
 			liveSQL:   "INSERT INTO metrics_yr (name, code) VALUES ('rev', 2051)",
 			rec1Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1987)},
 			rec2Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1991)},
+			rec3Param: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(1995)},
 			liveParam: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(2051)},
 		},
 		{
@@ -92,9 +102,11 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			col:       "status",
 			rec1SQL:   "INSERT INTO metrics_status (name, status) VALUES ('job', 'ok')",
 			rec2SQL:   "INSERT INTO metrics_status (name, status) VALUES ('job', 'queued')",
+			rec3SQL:   "INSERT INTO metrics_status (name, status) VALUES ('job', 'running')",
 			liveSQL:   "INSERT INTO metrics_status (name, status) VALUES ('job', 'failed')",
 			rec1Param: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "ok"},
 			rec2Param: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "queued"},
+			rec3Param: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "running"},
 			liveParam: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "failed"},
 		},
 	}
@@ -102,10 +114,12 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name+"/text", func(t *testing.T) {
+			// Pause 2 carries distinct rec3 so the varying field does not form
+			// a cross-pause repeating A,B,A pattern (6D Rule 5; [vmone] YES 11:21).
 			pool := []*models.Mock{
 				mkPauseQueryMock("m1", tc.rec1SQL, 101, 1, 0x0002, p1TS, nil),
 				mkPauseQueryMock("m2", tc.rec2SQL, 102, 2, 0x0002, p1TS.Add(time.Second), nil),
-				mkPauseQueryMock("m3", tc.rec1SQL, 201, 3, 0x0002, p2TS, nil),
+				mkPauseQueryMock("m3", tc.rec3SQL, 201, 3, 0x0002, p2TS, nil),
 			}
 			mm, t1, _ := setupPauseManager(t, true, recBase, pool)
 			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
@@ -152,7 +166,7 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 				}, 102, 2, 0x0002, p1TS.Add(time.Second), nil),
 				mkPauseExecMock("m3", prepSQL, []mysql.Parameter{
 					{Type: uint16(mysql.FieldTypeString), Value: keyName},
-					tc.rec1Param,
+					tc.rec3Param,
 				}, 201, 3, 0x0002, p2TS, nil),
 			}
 			mm, t1, _ := setupPauseManager(t, true, recBase, pool)
@@ -184,6 +198,25 @@ func TestMySQL_BetweenTestsDataWriteChangedValues(t *testing.T) {
 			}
 		})
 	}
+
+	// Regression guard (6D Rule 5; [vmone] YES 11:21): when a value repeats
+	// across pauses alongside a distinct sibling (A, B, A), an unrecorded C
+	// MUST be refused (v3.13.23 refuses changed pause writes too).
+	t.Run("repeating_ABA_across_pauses_refuses_new_C", func(t *testing.T) {
+		pool := []*models.Mock{
+			mkPauseQueryMock("aba-1", "INSERT INTO metrics_status (name, status) VALUES ('job', 'ok')", 101, 1, 0x0002, p1TS, nil),
+			mkPauseQueryMock("aba-2", "INSERT INTO metrics_status (name, status) VALUES ('job', 'queued')", 102, 2, 0x0002, p1TS.Add(time.Second), nil),
+			mkPauseQueryMock("aba-3", "INSERT INTO metrics_status (name, status) VALUES ('job', 'ok')", 201, 3, 0x0002, p2TS, nil),
+		}
+		mm, t1, _ := setupPauseManager(t, true, recBase, pool)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveBase, true })
+		advanceToPause1(mm, true, t1, pool, recBase)
+
+		reqC, dcC := mkPauseQueryLive("INSERT INTO metrics_status (name, status) VALUES ('job', 'failed')")
+		if respC, okC, _, errC := replayer.MatchForTest(ctx, zap.NewNop(), reqC, mm, dcC); errC != nil || okC || respC != nil {
+			t.Fatalf("A,B,A repeating across pauses MUST refuse unrecorded C ('failed'), got ok=%v id=%d err=%v", okC, okLastIDOf(respC), errC)
+		}
+	})
 
 	// Safety check: a value known from another recording in the set MUST stay
 	// refused (both text and prepared).

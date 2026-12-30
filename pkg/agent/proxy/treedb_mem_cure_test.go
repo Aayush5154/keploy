@@ -1324,9 +1324,10 @@ func TestTreeDbMemCure_F3_RandomParityWithRestageReclaimAndAbsentKind(t *testing
 			staged, _ := mm.GetPerTestMocksInWindow()
 			var inMk, outMk *models.Mock
 			for _, m := range staged {
-				if m.Name == inName {
+				switch m.Name {
+				case inName:
 					inMk = m
-				} else if m.Name == outName {
+				case outName:
 					outMk = m
 				}
 			}

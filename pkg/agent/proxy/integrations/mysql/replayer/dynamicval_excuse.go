@@ -3880,8 +3880,10 @@ func mysqlCandidateEqualAndDateStats(
 						(!isAutoLearnUUID36(rs) || !isAutoLearnUUID36(ls)) &&
 						!mysqlValueLooksLikeClockDateOrTime(ls) && !mysqlValueLooksLikeClockDateOrTime(rs) &&
 						!isMySQLMeasuredEqualLeaf(colName, ls) && !isMySQLMeasuredEqualLeaf(colName, rs) {
-						rsDec := autoLearnDisplayString(autoLearnDecodeWireString(rs))
-						lsDec := autoLearnDisplayString(autoLearnDecodeWireString(ls))
+						rsDec, lsDec := rs, ls
+						if pair, equal, _, bothDec := resolveMySQLWireStringPair(rs, ls); equal || bothDec {
+							rsDec, lsDec = pair.decRec, pair.decLive
+						}
 						if autoLearnHasWordDelimiter(strings.TrimSpace(rsDec)) || autoLearnHasWordDelimiter(strings.TrimSpace(lsDec)) {
 							overlapScorable = true
 						}

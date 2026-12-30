@@ -1613,3 +1613,141 @@ func TestMySQL_LearnedMark_AppMintedAndUserNoiseGuards(t *testing.T) {
 		}
 	})
 }
+
+// TestMySQL_Commit6C_FlagsBesideMaskedAndSpentTrueNeverTakesFalse verifies
+// Commit 6C flag rules in MySQL:
+//  1. Masked customer (masked value in recording, real value live) with
+//     gift_wrap changing true -> false is served.
+//  2. When both gift_wrap=true and gift_wrap=false are recorded with distinct
+//     answers beside a masked customer, each call gets its own answer and a
+//     spent true recording never takes false.
+func TestMySQL_Commit6C_FlagsBesideMaskedAndSpentTrueNeverTakesFalse(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	liveNow := t0.Add(2 * time.Minute)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+	}
+	const insOrderSQL = "INSERT INTO gift_orders (customer, gift_wrap) VALUES (?, ?)"
+
+	mkMaskedFlagMock := func(name, maskedCust, flag string, lid uint64, at time.Time, ord int64) *models.Mock {
+		m := mkBareOKExecWriteMock(name, insOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: maskedCust},
+			{Type: uint16(mysql.FieldTypeVarString), Value: flag},
+		}, at, ord)
+		m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = lid
+		m.Spec.Metadata["database"] = "shop"
+		m.Spec.Metadata["connID"] = "c1"
+		m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+		m.Spec.Metadata[models.PIIFieldsMetadataKey] = "email: mysql.customer"
+		m.Noise = []string{maskedCust}
+		m.Spec.ReqBodyNoise = map[string][]string{
+			"body.parameters.0.value": {},
+			"body.parameters.1.value": {},
+		}
+		m.TestModeInfo.Lifetime = models.LifetimePerTest
+		m.TestModeInfo.IsFiltered = true
+		return m
+	}
+
+	t.Run("gift_wrap_true_to_false_beside_masked_customer_served", func(t *testing.T) {
+		m1 := mkMaskedFlagMock("m-flag-true", "masked-cust-001@example.invalid", "true", 8101, windows[0].Start.Add(time.Second), 1)
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			visit(m1.Name, func() (*models.Mock, error) { return m1, nil })
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+		mm.ServeExactTest("T1", []*models.Mock{m1})
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		req, dc := mkMySQLExecLive(1, insOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@real-customer.example"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "false"},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+		if err != nil || !ok || resp == nil {
+			t.Fatalf("gift_wrap true->false beside masked customer: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+		if okp, _ := resp.Message.(*mysql.OKPacket); okp == nil || okp.LastInsertID != 8101 {
+			t.Fatalf("gift_wrap true->false: want LastInsertID=8101, got %+v", resp.Message)
+		}
+	})
+
+	t.Run("recorded_true_and_false_each_get_own_and_spent_true_never_takes_false", func(t *testing.T) {
+		mTrue := mkMaskedFlagMock("m-flag-t", "masked-cust-002@example.invalid", "true", 8201, windows[0].Start.Add(time.Second), 1)
+		mFalse := mkMaskedFlagMock("m-flag-f", "masked-cust-002@example.invalid", "false", 8202, windows[0].Start.Add(2*time.Second), 2)
+		all := []*models.Mock{mTrue, mFalse}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cm := m
+				if !visit(cm.Name, func() (*models.Mock, error) { return cm, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+		mm.ServeExactTest("T1", all)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// First call with true gets mTrue (8201).
+		r1, dc1 := mkMySQLExecLive(1, insOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "bob@real-customer.example"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "true"},
+		})
+		dc1.Database = "shop"
+		resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), r1, mm, dc1)
+		if err1 != nil || !ok1 || resp1 == nil {
+			t.Fatalf("first true call: want 8201, got ok=%v err=%v miss=%s", ok1, err1, miss1)
+		}
+		if okp, _ := resp1.Message.(*mysql.OKPacket); okp == nil || okp.LastInsertID != 8201 {
+			t.Fatalf("first true call: want LastInsertID=8201, got %+v", resp1.Message)
+		}
+
+		// Second call with true (now spent) MUST REFUSE -- never steal mFalse (8202).
+		r2, dc2 := mkMySQLExecLive(1, insOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "bob@real-customer.example"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "true"},
+		})
+		dc2.Database = "shop"
+		if resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), r2, mm, dc2); err2 != nil || ok2 || resp2 != nil {
+			var gotID uint64
+			if resp2 != nil {
+				if okp, _ := resp2.Message.(*mysql.OKPacket); okp != nil {
+					gotID = okp.LastInsertID
+				}
+			}
+			t.Fatalf("spent true MUST refuse (never take false 8202), got ok=%v id=%d err=%v", ok2, gotID, err2)
+		}
+
+		// Unused false call still gets its own mFalse (8202).
+		r3, dc3 := mkMySQLExecLive(1, insOrderSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "bob@real-customer.example"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "false"},
+		})
+		dc3.Database = "shop"
+		resp3, ok3, miss3, err3 := replayer.MatchForTest(ctx, zap.NewNop(), r3, mm, dc3)
+		if err3 != nil || !ok3 || resp3 == nil {
+			t.Fatalf("unused false call: want 8202, got ok=%v err=%v miss=%s", ok3, err3, miss3)
+		}
+		if okp, _ := resp3.Message.(*mysql.OKPacket); okp == nil || okp.LastInsertID != 8202 {
+			t.Fatalf("unused false call: want LastInsertID=8202, got %+v", resp3.Message)
+		}
+	})
+}

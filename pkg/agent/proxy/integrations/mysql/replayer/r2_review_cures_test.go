@@ -145,15 +145,15 @@ func mkR2QueryMock(name, sqlText string) *models.Mock {
 func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T) {
 	ctx := context.Background()
 	const execSQL = "INSERT INTO otp_log(user_id, phone_last4) VALUES (?, ?)"
-	const qOwnSQL = "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-own', '1234')"
-	const qOtherSQL = "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-other-test2', '5678')"
+	const qOwnSQL = "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-10001', '1234')"
+	const qOtherSQL = "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-20002', '5678')"
 
 	ownExec := mkR2ExecMock("own-exec-1", execSQL, []mysql.Parameter{
-		{Type: uint16(mysql.FieldTypeString), Value: "cust-own"},
+		{Type: uint16(mysql.FieldTypeString), Value: "cust-10001"},
 		{Type: uint16(mysql.FieldTypeString), Value: "1234"},
 	})
 	otherExec := mkR2ExecMock("other-test2-exec", execSQL, []mysql.Parameter{
-		{Type: uint16(mysql.FieldTypeString), Value: "cust-other-test2"},
+		{Type: uint16(mysql.FieldTypeString), Value: "cust-20002"},
 		{Type: uint16(mysql.FieldTypeString), Value: "5678"},
 	})
 	ownQuery := mkR2QueryMock("own-query-1", qOwnSQL)
@@ -166,7 +166,7 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 		return m == ownExec || m == ownQuery
 	}
 
-	// 1. Live exec with cust-other-test2 + NULL MUST refuse (not steal own-exec-1).
+	// 1. Live exec with cust-20002 + NULL MUST refuse (not steal own-exec-1).
 	liveForeignExec := mysql.Request{
 		PacketBundle: mysql.PacketBundle{
 			Header: &mysql.PacketInfo{Type: comStmtExecute},
@@ -174,29 +174,52 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 				NewParamsBindFlag: 1,
 				ParameterCount:    2,
 				Parameters: []mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeString), Value: "cust-other-test2"},
+					{Type: uint16(mysql.FieldTypeString), Value: "cust-20002"},
 					{Type: uint16(mysql.FieldTypeNULL), Value: nil},
 				},
 			},
 		},
 	}
 	if picked, notice := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveForeignExec); picked != nil || notice != nil {
-		t.Fatalf("exec with other test's un-staged cust-other-test2 must refuse, got picked=%v notice=%v", picked, notice)
+		t.Fatalf("exec with other test's un-staged cust-20002 must refuse, got picked=%v notice=%v", picked, notice)
 	}
 
-	// 2. Live query with cust-other-test2 + NULL MUST refuse (not steal own-query-1).
+	// 2. Live query with cust-20002 + NULL MUST refuse (not steal own-query-1).
 	liveForeignQ := mysql.Request{
 		PacketBundle: mysql.PacketBundle{
 			Header:  &mysql.PacketInfo{Type: comQuery},
-			Message: &mysql.QueryPacket{Command: 0x03, Query: "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-other-test2', NULL)"},
+			Message: &mysql.QueryPacket{Command: 0x03, Query: "INSERT INTO q_otp(user_id, phone_last4) VALUES ('cust-20002', NULL)"},
 		},
 	}
 	if picked, notice := pickMySQLMaskedOwnFallbackQuery(ctx, store, []*models.Mock{ownQuery}, nil, testsOwn, "", &liveForeignQ); picked != nil || notice != nil {
-		t.Fatalf("query with other test's un-staged cust-other-test2 must refuse, got picked=%v notice=%v", picked, notice)
+		t.Fatalf("query with other test's un-staged cust-20002 must refuse, got picked=%v notice=%v", picked, notice)
 	}
 
-	// 3. Brand-new unknown customer + derived value picks own recording AND returns
-	//    the notice without recording it pre-consume.
+	// 2b. Unmasked plain-word change ("shipped" vs "paid") MUST refuse
+	//     under Commit 6b's Case D ordinary-judge-first rule.
+	plainExec := mkR2ExecMock("own-plain-exec", execSQL, []mysql.Parameter{
+		{Type: uint16(mysql.FieldTypeString), Value: "paid"},
+		{Type: uint16(mysql.FieldTypeString), Value: "1234"},
+	})
+	livePlainWordExec := mysql.Request{
+		PacketBundle: mysql.PacketBundle{
+			Header: &mysql.PacketInfo{Type: comStmtExecute},
+			Message: &mysql.StmtExecutePacket{
+				NewParamsBindFlag: 1,
+				ParameterCount:    2,
+				Parameters: []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeString), Value: "shipped"},
+					{Type: uint16(mysql.FieldTypeString), Value: "8841"},
+				},
+			},
+		},
+	}
+	if picked, notice := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{plainExec}, nil, func(m *models.Mock) bool { return m == plainExec }, execSQL, 2, &livePlainWordExec); picked != nil || notice != nil {
+		t.Fatalf("plain-word change must refuse under Case D ordinary judge, got picked=%v notice=%v", picked, notice)
+	}
+
+	// 3. Brand-new unknown structured customer ID + derived value picks own
+	//    recording AND returns the notice without recording it pre-consume.
 	liveUnknownExec := mysql.Request{
 		PacketBundle: mysql.PacketBundle{
 			Header: &mysql.PacketInfo{Type: comStmtExecute},
@@ -204,7 +227,7 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 				NewParamsBindFlag: 1,
 				ParameterCount:    2,
 				Parameters: []mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeString), Value: "cust-brand-new"},
+					{Type: uint16(mysql.FieldTypeString), Value: "cust-99999"},
 					{Type: uint16(mysql.FieldTypeString), Value: "8841"},
 				},
 			},
@@ -212,7 +235,7 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 	}
 	picked, notice := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveUnknownExec)
 	if picked != ownExec || notice == nil {
-		t.Fatalf("expected own-exec-1 + deferred notice for brand-new customer, got picked=%v notice=%v", picked, notice)
+		t.Fatalf("expected own-exec-1 + deferred notice for brand-new customer ID, got picked=%v notice=%v", picked, notice)
 	}
 	store.mu.Lock()
 	preConsumeNotices := len(store.notices)
@@ -226,17 +249,17 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 	}
 	// Repeat call before restage must hit caches with 0 extra walks.
 	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveUnknownExec); p != ownExec {
-		t.Fatalf("repeat brand-new customer call must still pick own-exec-1, got %v", p)
+		t.Fatalf("repeat brand-new customer ID call must still pick own-exec-1, got %v", p)
 	}
 	if hitsRepeat := store.rangeHits.Load(); hitsRepeat != hitsBeforeRestage {
 		t.Fatalf("repeat call before restage must add 0 RangeAllRecordedSetRequestsOnly walks, got %d -> %d", hitsBeforeRestage, hitsRepeat)
 	}
 
-	// 4. Restage to set 2: cust-other-test2 is gone and cust-set2-only is present.
-	//    WhenRestaged must invalidate set 1's cached hashes so cust-set2-only
-	//    refuses and cust-other-test2 is no longer blocked by stale set-1 hashes.
+	// 4. Restage to set 2: cust-20002 is gone and cust-30003 is present.
+	//    WhenRestaged must invalidate set 1's cached hashes so cust-30003
+	//    refuses and cust-20002 is no longer blocked by stale set-1 hashes.
 	set2OtherExec := mkR2ExecMock("set2-other-exec", execSQL, []mysql.Parameter{
-		{Type: uint16(mysql.FieldTypeString), Value: "cust-set2-only"},
+		{Type: uint16(mysql.FieldTypeString), Value: "cust-30003"},
 		{Type: uint16(mysql.FieldTypeString), Value: "9999"},
 	})
 	store.restage([]*models.Mock{ownExec, set2OtherExec})
@@ -248,17 +271,17 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 				NewParamsBindFlag: 1,
 				ParameterCount:    2,
 				Parameters: []mysql.Parameter{
-					{Type: uint16(mysql.FieldTypeString), Value: "cust-set2-only"},
+					{Type: uint16(mysql.FieldTypeString), Value: "cust-30003"},
 					{Type: uint16(mysql.FieldTypeNULL), Value: nil},
 				},
 			},
 		},
 	}
 	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveSet2Foreign); p != nil {
-		t.Fatalf("restaged set-2 cust-set2-only must refuse, got %v", p.Name)
+		t.Fatalf("restaged set-2 cust-30003 must refuse, got %v", p.Name)
 	}
 	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveForeignExec); p != ownExec {
-		t.Fatalf("after restage, removed set-1 cust-other-test2 must not stay blocked by stale cache, got %v", p)
+		t.Fatalf("after restage, removed set-1 cust-20002 must not stay blocked by stale cache, got %v", p)
 	}
 	hitsAfterRestage := store.rangeHits.Load()
 	if hitsAfterRestage <= hitsBeforeRestage || hitsAfterRestage > hitsBeforeRestage+2 {

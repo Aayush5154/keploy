@@ -522,8 +522,8 @@ func ClaimMySQLOutsideChangedForTest(db integrations.MockMemDb, mockName string)
 }
 
 // LearnedMarkOpenIdxParityForTest runs filterLearnedNoise on cand using BOTH
-// the cached pre-warmed openIdx path and a fresh uncached Rule 5 lookup,
-// returning whether openIdx was prewarmed and both filtered key sets.
+// the cached openIdx path and a fresh uncached Rule 5 lookup, returning whether
+// openIdx was cached and both filtered key sets.
 func LearnedMarkOpenIdxParityForTest(
 	db integrations.MockMemDb,
 	req mysql.Request,
@@ -533,20 +533,23 @@ func LearnedMarkOpenIdxParityForTest(
 	cand *models.Mock,
 	allMocks []*models.Mock,
 	learned map[string][]string,
-) (prewarmed bool, cached map[string][]string, uncached map[string][]string) {
+) (cachedOK bool, cached map[string][]string, uncached map[string][]string) {
 	cachedCtx := newMySQLLearnedMarkContext(db, req, "", liveStmtQuery, liveParams, dc, nil)
 	if cachedCtx == nil {
 		return false, nil, nil
 	}
-	prewarmed = cachedCtx.openIdx != nil && cachedCtx.openIdx.rule5Prewarmed
+	cachedOK = cachedCtx.openIdx != nil && len(cachedCtx.openIdx.mocks) > 0
 	uncachedRule5 := integrations.NewLearnedMarkRule5Lookup(
 		db, models.MySQL, allMocks, extractMySQLClearEntriesFromMock, cachedCtx.fakes, nil,
 	)
+	if ep, _ := req.Message.(*mysql.StmtExecutePacket); ep != nil {
+		uncachedRule5.SetLiveEntries(extractMySQLExecClearEntries(ep, liveParams))
+	} else if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+		uncachedRule5.SetLiveEntries(extractMySQLQueryClearEntries(sqlStatementIdentity(qp.Query)))
+	}
 	var uncachedOpenIdx *mysqlLearnedMarkOpenShapeIdx
 	if cachedCtx.openIdx != nil {
 		cp := *cachedCtx.openIdx
-		cp.rule5 = uncachedRule5
-		cp.rule5Prewarmed = false
 		uncachedOpenIdx = &cp
 	}
 	uncachedCtx := &mysqlLearnedMarkContext{
@@ -561,7 +564,7 @@ func LearnedMarkOpenIdxParityForTest(
 		rule5:         uncachedRule5,
 		openIdx:       uncachedOpenIdx,
 	}
-	return prewarmed, cachedCtx.filterLearnedNoise(cand, learned), uncachedCtx.filterLearnedNoise(cand, learned)
+	return cachedOK, cachedCtx.filterLearnedNoise(cand, learned), uncachedCtx.filterLearnedNoise(cand, learned)
 }
 
 // MySQLRecBodyDecodeCountForTest returns the cumulative number of recorded

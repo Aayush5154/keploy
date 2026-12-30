@@ -32,8 +32,6 @@ type mysqlLearnedMarkOpenShapeIdx struct {
 	fieldsByMock   map[*models.Mock]map[string][]string
 	maskedNCByMock map[*models.Mock]*util.NoiseChecker
 	byFieldVal     map[string]map[string][]*models.Mock
-	rule5          *integrations.LearnedMarkRule5Lookup
-	rule5Prewarmed bool
 }
 
 type mysqlLearnedMarkOpenCacheKey struct {
@@ -187,32 +185,30 @@ func newMySQLLearnedMarkContext(
 	liveByField := mysqlClearEntriesByField(liveEntries)
 	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
 	openIdx := getOrBuildMySQLLearnedMarkOpenIdx(mockDb, reqType, liveSQL, fakes)
-	var rule5 *integrations.LearnedMarkRule5Lookup
-	if openIdx != nil && openIdx.rule5Prewarmed {
-		rule5 = openIdx.rule5
-	} else {
-		rootDb := unwrapMySQLRootMockDb(mockDb)
-		if rootDb == nil {
-			rootDb = mockDb
+	rule5Db := mockDb
+	if _, ok := rule5Db.(integrations.RecordedSetRanger); !ok {
+		if rootDb := unwrapMySQLRootMockDb(mockDb); rootDb != nil {
+			rule5Db = rootDb
 		}
-		var fallbackMocks []*models.Mock
-		if openIdx != nil && len(openIdx.mocks) > 0 {
-			fallbackMocks = openIdx.mocks
-		} else if _, hasGen := integrations.RecordedSetGenOf(rootDb); !hasGen {
-			if f, err := rootDb.GetPerTestMocksInWindow(); err == nil {
-				fallbackMocks = append(fallbackMocks, f...)
-			}
-			if st, err := rootDb.GetStartupMocks(); err == nil {
-				fallbackMocks = append(fallbackMocks, st...)
-			}
-			if ss, err := rootDb.GetSessionScopedMocks(); err == nil {
-				fallbackMocks = append(fallbackMocks, ss...)
-			}
-		}
-		rule5 = integrations.NewLearnedMarkRule5Lookup(
-			rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, nil,
-		)
 	}
+	var fallbackMocks []*models.Mock
+	if openIdx != nil && len(openIdx.mocks) > 0 {
+		fallbackMocks = openIdx.mocks
+	} else if _, hasGen := integrations.RecordedSetGenOf(rule5Db); !hasGen {
+		if f, err := rule5Db.GetPerTestMocksInWindow(); err == nil {
+			fallbackMocks = append(fallbackMocks, f...)
+		}
+		if st, err := rule5Db.GetStartupMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, st...)
+		}
+		if ss, err := rule5Db.GetSessionScopedMocks(); err == nil {
+			fallbackMocks = append(fallbackMocks, ss...)
+		}
+	}
+	rule5 := integrations.NewLearnedMarkRule5Lookup(
+		rule5Db, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, nil,
+	)
+	rule5.SetLiveEntries(liveEntries)
 	return &mysqlLearnedMarkContext{
 		mockDb:        mockDb,
 		req:           req,
@@ -242,22 +238,9 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 	mockDb integrations.MockMemDb,
 	reqType string,
 	liveSQL string,
-	fakes *mocknoise.DeliveredFakes,
+	_ *mocknoise.DeliveredFakes,
 ) *mysqlLearnedMarkOpenShapeIdx {
 	allOpen := mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL)
-	rule5Db := mockDb
-	if rule5Db == nil {
-		rule5Db = unwrapMySQLRootMockDb(mockDb)
-	} else if _, ok := rule5Db.(integrations.RecordedSetRanger); !ok {
-		if rootDb := unwrapMySQLRootMockDb(mockDb); rootDb != nil {
-			rule5Db = rootDb
-		}
-	}
-	// Shared single reader: extractMySQLClearEntriesFromMock (same reader
-	// passed by masked_shape_fallback_mysql.go).
-	rule5 := integrations.NewLearnedMarkRule5Lookup(
-		rule5Db, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
-	)
 	fieldsByMock := make(map[*models.Mock]map[string][]string, len(allOpen))
 	maskedNCByMock := make(map[*models.Mock]*util.NoiseChecker, len(allOpen))
 	byFieldVal := make(map[string]map[string][]*models.Mock, 8)
@@ -290,32 +273,11 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 			}
 		}
 	}
-	// Pre-warm rule5 BEFORE publishing idx to concurrent callers so rule5's
-	// in-memory summary map is initialized once and never lazily mutated across
-	// goroutines. Callers still invoke rule5.RefusesField directly per value
-	// pair so value-dependent rules (Rule 6 structured IDs, Step 1 origin
-	// checks, and exemptions) always match the uncached lookup identically.
-	var sampleMock *models.Mock
-	for _, m := range allOpen {
-		if m != nil && len(fieldsByMock[m]) > 0 {
-			sampleMock = m
-			break
-		}
-	}
-	rule5Prewarmed := false
-	if sampleMock != nil {
-		rule5Prewarmed = true
-		for field := range byFieldVal {
-			_ = rule5.RefusesField(sampleMock, field, "__r5a__", "__r5b__")
-		}
-	}
 	return &mysqlLearnedMarkOpenShapeIdx{
 		mocks:          allOpen,
 		fieldsByMock:   fieldsByMock,
 		maskedNCByMock: maskedNCByMock,
 		byFieldVal:     byFieldVal,
-		rule5:          rule5,
-		rule5Prewarmed: rule5Prewarmed,
 	}
 }
 
@@ -1113,6 +1075,9 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 	rule5 := integrations.NewLearnedMarkRule5Lookup(
 		rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, isMaskedPlace,
 	)
+	if liveVal != "" {
+		rule5.SetLiveEntries([]integrations.ClearIDEntry{{Field: field, Value: liveVal}})
+	}
 	return rule5.RefusesField(m, field, recVal, liveVal)
 }
 

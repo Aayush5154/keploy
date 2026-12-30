@@ -280,7 +280,22 @@ func extractMaskedExecPairs(expMsg, actMsg *mysql.StmtExecutePacket, expectedQue
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
 // back to the first unused recording in recorded order. noteMySQLMaskedServe
 // emits the single per-set Info notice for masked serves.
-func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand, fallbackResp *mysql.Response, fallbackMock *models.Mock, liveSQL string) (*mysql.Response, *models.Mock) {
+func pickMaskedQueryCand(mockDb integrations.MockMemDb, msGate *mysqlMayServeGate, cands []maskedQueryCand, fallbackResp *mysql.Response, fallbackMock *models.Mock, liveSQL string) (*mysql.Response, *models.Mock) {
+	if msGate != nil {
+		if fallbackMock != nil && !msGate.Allow(fallbackMock) {
+			fallbackMock = nil
+			fallbackResp = nil
+		}
+		if len(cands) > 0 {
+			filtered := make([]maskedQueryCand, 0, len(cands))
+			for _, c := range cands {
+				if msGate.Allow(c.mock) {
+					filtered = append(filtered, c)
+				}
+			}
+			cands = filtered
+		}
+	}
 	if len(cands) == 0 {
 		return fallbackResp, fallbackMock
 	}
@@ -317,7 +332,16 @@ func pickMaskedQueryCand(mockDb integrations.MockMemDb, cands []maskedQueryCand,
 // test (highest knownMatches, ties broken by recorded order), otherwise falls
 // back to the first unused recording in recorded order. noteMySQLMaskedServe
 // emits the single per-set Info notice.
-func pickMaskedExecCand(mockDb integrations.MockMemDb, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int) (*mysql.Response, *models.Mock) {
+func pickMaskedExecCand(mockDb integrations.MockMemDb, msGate *mysqlMayServeGate, cands []maskedExecCand, actMsg *mysql.StmtExecutePacket, liveExec liveExecStatement, liveStatementParams int) (*mysql.Response, *models.Mock) {
+	if msGate != nil && len(cands) > 0 {
+		filtered := make([]maskedExecCand, 0, len(cands))
+		for _, c := range cands {
+			if msGate.Allow(c.mock) {
+				filtered = append(filtered, c)
+			}
+		}
+		cands = filtered
+	}
 	if len(cands) == 0 {
 		return nil, nil
 	}

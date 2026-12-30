@@ -2059,6 +2059,11 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 	reqType := req.Header.Type
 	baseOpts := newMySQLDynamicValBaseOpts(nil, mockDb)
 	baseOpts.AppZone = mysqlAppZoneOf(ctx)
+	var userBodyNoise map[string][]string
+	if gate != nil {
+		userBodyNoise = gate.userBodyNoise
+	}
+	msGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, userBodyNoise, cands)
 
 	fnames := extractSQLValueFieldNames(liveSQL)
 	var liveShape *queryShape
@@ -2334,6 +2339,9 @@ func pickMySQLOutsideChangedWriteMockWithEval(
 			}
 
 			if !matchedStmt {
+				continue
+			}
+			if !msGate.Allow(m) {
 				continue
 			}
 			if best == nil ||

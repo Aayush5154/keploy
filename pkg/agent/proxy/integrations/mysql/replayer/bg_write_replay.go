@@ -1780,6 +1780,15 @@ func pickMySQLInTestBackgroundWrite(
 		mysqlNoticeIfRenamedServed(logger, mockDb, chosen, decodeCtx)
 	}
 
+	var bgUserBodyNoise map[string][]string
+	if gate != nil {
+		bgUserBodyNoise = gate.userBodyNoise
+	}
+	bgAllShape := make([]*models.Mock, 0, len(outside)+len(ownSameShape))
+	bgAllShape = append(bgAllShape, outside...)
+	bgAllShape = append(bgAllShape, ownSameShape...)
+	msGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, bgUserBodyNoise, bgAllShape)
+
 	// Order 1: Open test's own unused recording of this shape (must also carry
 	// the same receipt-equal answer). Always try own-test recordings before the
 	// outside UUID repetition/in-list guard.
@@ -1791,6 +1800,9 @@ func pickMySQLInTestBackgroundWrite(
 			if mysqlWriteAnswersEqualIgnoringReceipt(ref, m) {
 				hm, err := ensureMySQLMockHydrated(m)
 				if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
+					continue
+				}
+				if !msGate.Allow(hm) {
 					continue
 				}
 				emitNotice(hm)
@@ -1827,15 +1839,26 @@ func pickMySQLInTestBackgroundWrite(
 	}
 
 	// Order 2 & 3: Unused recording of no test first (in recorded order), then
-	// the used recording of no test that was used longest ago (LRU).
+	// the used recording of no test that was used longest ago (LRU). Filter
+	// through the single Commit 6D MayServe gate before taking idx.mu or
+	// updating usedSeq so rejected candidates consume nothing.
+	allowedOutside := make([]*models.Mock, 0, len(outside))
+	for _, m := range outside {
+		if msGate.Allow(m) {
+			allowedOutside = append(allowedOutside, m)
+		}
+	}
+	if len(allowedOutside) == 0 {
+		return nil, false
+	}
 	idx.mu.Lock()
 	if idx.usedSeq == nil {
-		idx.usedSeq = make(map[string]uint64, len(outside))
+		idx.usedSeq = make(map[string]uint64, len(allowedOutside))
 	}
 	var unusedPick *models.Mock
 	var lruPick *models.Mock
 	lruSeq := ^uint64(0)
-	for _, m := range outside {
+	for _, m := range allowedOutside {
 		seq, tracked := idx.usedSeq[m.Name]
 		used := tracked || isMySQLMockServedInReplay(mockDb, m.Name) || isMySQLOutsideUsedByEitherLedger(mockDb, m.Name)
 		if !used {

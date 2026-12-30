@@ -318,6 +318,7 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 					mm := newBaseManager(t, all, true)
 					mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
 					mm.ServeExactTest("T2", t2Mocks)
+					gateBefore := replayer.MySQLMayServeGateCallsForTest()
 
 					// Call 1: unrecorded C MUST REFUSE.
 					cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
@@ -359,6 +360,9 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 						if !isOK || okp == nil || okp.LastInsertID != step.wantID {
 							t.Fatalf("custuuid %s (%s): want LastInsertID=%d, got %#v", step.label, step.val, step.wantID, resp.Message)
 						}
+					}
+					if gateDelta := replayer.MySQLMayServeGateCallsForTest() - gateBefore; gateDelta < 4 {
+						t.Fatalf("custuuid %s/%s: expected runtime MayServe gateCalls >= 4, got %d", tag, sh, gateDelta)
 					}
 				})
 			}
@@ -528,6 +532,7 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 							}
 
 							// Call 1: unrecorded customer C MUST BE REFUSED.
+							gateBefore := replayer.MySQLMayServeGateCallsForTest()
 							cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
 								{Type: uint16(mysql.FieldTypeVarString), Value: valC},
 								{Type: uint16(mysql.FieldTypeVarString), Value: mMode.liveSib},
@@ -573,6 +578,9 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 								if !isOK || okp == nil || okp.LastInsertID != step.wantID {
 									t.Fatalf("door=%s %s (%s): want LastInsertID=%d, got %#v", door, step.label, step.val, step.wantID, resp.Message)
 								}
+							}
+							if gateDelta := replayer.MySQLMayServeGateCallsForTest() - gateBefore; gateDelta < 4 {
+								t.Fatalf("door=%s %s: expected runtime MayServe gateCalls >= 4, got %d", door, subName, gateDelta)
 							}
 						})
 					}

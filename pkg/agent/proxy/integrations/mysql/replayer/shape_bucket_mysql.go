@@ -3504,6 +3504,9 @@ func mysqlRunShapeBucketQuery(
 						}
 					}
 				}
+				if !newMySQLMayServeGate(mockDb, req, liveSQL, liveParams, userBodyNoise, nil).Allow(m) {
+					return integrations.ShapeBucketClaimSkipCaller, nil
+				}
 				picked = m
 				if pickLatestPresent {
 					return integrations.ShapeBucketClaimSkipCaller, nil

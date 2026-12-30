@@ -11,6 +11,7 @@ import (
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
@@ -977,7 +978,7 @@ func isMySQLSoleWriteIdentityField(colName string) bool {
 	if colName == "" {
 		return false
 	}
-	if isMySQLIdentityFieldName(colName) || dynamicval.IsCredentialFieldName(colName) {
+	if isMySQLIdentityFieldName(colName) || dynamicval.IsCredentialFieldName(colName) || mocknoise.IsWHOField(colName) {
 		return true
 	}
 	s := strings.ToLower(strings.TrimSpace(colName))

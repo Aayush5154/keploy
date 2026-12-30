@@ -102,14 +102,34 @@ func mysqlRequestPlaceIsMaskedWithCol(m *models.Mock, field, colName, recVal str
 			return true
 		}
 	}
-	if strings.HasPrefix(field, "param.") {
-		idx := strings.TrimPrefix(field, "param.")
-		if rpm.IsPlaceMasked("body.parameters."+idx+".value", recVal) ||
-			rpm.IsPlaceMasked("parameters."+idx+".value", recVal) {
+	var paramIdx, litIdx string
+	switch {
+	case strings.HasPrefix(field, "param."):
+		paramIdx = strings.TrimPrefix(field, "param.")
+	case strings.HasPrefix(field, "body.parameters."):
+		rest := strings.TrimPrefix(field, "body.parameters.")
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			paramIdx = rest[:dot]
+		} else {
+			paramIdx = rest
+		}
+	case strings.HasPrefix(field, "lit."):
+		litIdx = strings.TrimPrefix(field, "lit.")
+	case strings.HasPrefix(field, "body.query.literals."):
+		rest := strings.TrimPrefix(field, "body.query.literals.")
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			litIdx = rest[:dot]
+		} else {
+			litIdx = rest
+		}
+	}
+	if paramIdx != "" {
+		if rpm.IsPlaceMasked("body.parameters."+paramIdx+".value", recVal) ||
+			rpm.IsPlaceMasked("parameters."+paramIdx+".value", recVal) {
 			return true
 		}
 		if colName == "" {
-			if n, err := strconv.Atoi(idx); err == nil && n >= 0 {
+			if n, err := strconv.Atoi(paramIdx); err == nil && n >= 0 {
 				if sqlText := mysqlMockSQLText(m); sqlText != "" {
 					fnames := extractSQLValueFieldNames(sqlText)
 					if n < len(fnames.paramCols) && fnames.paramCols[n] != "" {
@@ -121,14 +141,13 @@ func mysqlRequestPlaceIsMaskedWithCol(m *models.Mock, field, colName, recVal str
 				}
 			}
 		}
-	} else if strings.HasPrefix(field, "lit.") {
-		idx := strings.TrimPrefix(field, "lit.")
-		if rpm.IsPlaceMasked("body.query.literals."+idx, recVal) ||
-			rpm.IsPlaceMasked("query.literals."+idx, recVal) {
+	} else if litIdx != "" {
+		if rpm.IsPlaceMasked("body.query.literals."+litIdx, recVal) ||
+			rpm.IsPlaceMasked("query.literals."+litIdx, recVal) {
 			return true
 		}
 		if colName == "" {
-			if n, err := strconv.Atoi(idx); err == nil && n >= 0 {
+			if n, err := strconv.Atoi(litIdx); err == nil && n >= 0 {
 				if sqlText := mysqlMockSQLText(m); sqlText != "" {
 					fnames := extractSQLValueFieldNames(sqlText)
 					if n < len(fnames.litCols) && fnames.litCols[n] != "" {
@@ -509,8 +528,9 @@ func mysqlAllOpenTestRecordingsSameShape(
 }
 
 // mysqlNoiseKeyToClearField maps a MySQL ReqBodyNoise / userBodyNoise path to
-// the ClearIDEntry field name emitted by extractMySQLClearEntriesFromMock
-// ("param.<N>" for COM_STMT_EXECUTE, "lit.<N>" for COM_QUERY).
+// the canonical ClearIDEntry field name emitted by
+// extractMySQLClearEntriesFromMock ("body.parameters.<N>.value" for
+// COM_STMT_EXECUTE, "body.query.literals.<N>" for COM_QUERY).
 func mysqlNoiseKeyToClearField(reqType, key string) (string, bool) {
 	k := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(key)), "body.")
 	switch reqType {
@@ -533,7 +553,7 @@ func mysqlNoiseKeyToClearField(reqType, key string) (string, bool) {
 		if tail != "" && tail != "value" && !strings.HasPrefix(tail, "value.") {
 			return "", false
 		}
-		return fmt.Sprintf("param.%d", idx), true
+		return fmt.Sprintf("body.parameters.%d.value", idx), true
 	case comQuery:
 		if !strings.HasPrefix(k, "query.literals.") {
 			return "", false
@@ -547,7 +567,7 @@ func mysqlNoiseKeyToClearField(reqType, key string) (string, bool) {
 		if err != nil || idx < 0 {
 			return "", false
 		}
-		return fmt.Sprintf("lit.%d", idx), true
+		return fmt.Sprintf("body.query.literals.%d", idx), true
 	default:
 		return "", false
 	}
@@ -587,15 +607,41 @@ func mysqlUserNoiseCoversClearField(userBodyNoise map[string][]string, reqType, 
 	if len(userBodyNoise) == 0 || clearField == "" {
 		return false
 	}
-	if reqType == comStmtExecute && strings.HasPrefix(clearField, "param.") {
-		idx := strings.TrimPrefix(clearField, "param.")
-		return mysqlUserNoiseCoversKey(userBodyNoise, "parameters."+idx+".value") ||
-			mysqlUserNoiseCoversKey(userBodyNoise, "parameters."+idx)
+	if reqType == comStmtExecute {
+		var idx string
+		switch {
+		case strings.HasPrefix(clearField, "param."):
+			idx = strings.TrimPrefix(clearField, "param.")
+		case strings.HasPrefix(clearField, "body.parameters."):
+			rest := strings.TrimPrefix(clearField, "body.parameters.")
+			if dot := strings.IndexByte(rest, '.'); dot > 0 {
+				idx = rest[:dot]
+			} else {
+				idx = rest
+			}
+		}
+		if idx != "" {
+			return mysqlUserNoiseCoversKey(userBodyNoise, "parameters."+idx+".value") ||
+				mysqlUserNoiseCoversKey(userBodyNoise, "parameters."+idx)
+		}
 	}
-	if reqType == comQuery && strings.HasPrefix(clearField, "lit.") {
-		idx := strings.TrimPrefix(clearField, "lit.")
-		return mysqlUserNoiseCoversKey(userBodyNoise, "query.literals."+idx) ||
-			mysqlUserNoiseCoversKey(userBodyNoise, "query")
+	if reqType == comQuery {
+		var idx string
+		switch {
+		case strings.HasPrefix(clearField, "lit."):
+			idx = strings.TrimPrefix(clearField, "lit.")
+		case strings.HasPrefix(clearField, "body.query.literals."):
+			rest := strings.TrimPrefix(clearField, "body.query.literals.")
+			if dot := strings.IndexByte(rest, '.'); dot > 0 {
+				idx = rest[:dot]
+			} else {
+				idx = rest
+			}
+		}
+		if idx != "" {
+			return mysqlUserNoiseCoversKey(userBodyNoise, "query.literals."+idx) ||
+				mysqlUserNoiseCoversKey(userBodyNoise, "query")
+		}
 	}
 	return false
 }
@@ -799,6 +845,24 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 			}
 			if c.rule5.RefusesField(m, field, recSample, lv) {
 				return true
+			}
+			// Step 1 short-word inbound check on the resolved SQL column name:
+			// LearnedMarkRule5Lookup receives positional field keys
+			// ("body.parameters.<N>.value" / "body.query.literals.<N>"), so
+			// short inbound tokens (<6 chars) indexed under the SQL column name
+			// (e.g. region="ap") are checked here as well so Step 1 stays
+			// active even on stamped auto-learned marks.
+			if !integrations.IsOutsideTest(c.mockDb) && c.liveSQL != "" {
+				if inKS, unread := integrations.InboundOriginOf(c.mockDb); unread {
+					return true
+				} else if inKS != nil {
+					fnames := extractSQLValueFieldNames(c.liveSQL)
+					if colName, _ := resolveMySQLDynamicField(field, fnames, nil); colName != "" {
+						if inKS.HasInboundFieldValue(colName, lv) || (recSample != "" && inKS.HasInboundFieldValue(colName, recSample)) {
+							return true
+						}
+					}
+				}
 			}
 		}
 		if len(liveVals) == 0 && recSample != "" {
@@ -1009,6 +1073,9 @@ func (c *mysqlLearnedMarkContext) blocksUnmarkedUnclearPath(
 		mysqlRequestPlaceIsMasked(m, field, recVal) {
 		return false
 	}
+	if isMySQLWHOPrefixedIDValue(recVal) || isMySQLWHOPrefixedIDValue(liveVal) {
+		return true
+	}
 	return c.rule5.RefusesField(m, field, recVal, liveVal)
 }
 
@@ -1030,10 +1097,10 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 		return false
 	}
 	reqType := comStmtExecute
-	field := fmt.Sprintf("param.%d", slotIdx)
+	field := fmt.Sprintf("body.parameters.%d.value", slotIdx)
 	if isQuery {
 		reqType = comQuery
-		field = fmt.Sprintf("lit.%d", slotIdx)
+		field = fmt.Sprintf("body.query.literals.%d", slotIdx)
 	}
 	if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
 		return false
@@ -1093,10 +1160,10 @@ func mysqlOutsideSlotMarkedAllowed(
 	userBodyNoise map[string][]string,
 ) bool {
 	reqType := comStmtExecute
-	field := fmt.Sprintf("param.%d", slotIdx)
+	field := fmt.Sprintf("body.parameters.%d.value", slotIdx)
 	if isQuery {
 		reqType = comQuery
-		field = fmt.Sprintf("lit.%d", slotIdx)
+		field = fmt.Sprintf("body.query.literals.%d", slotIdx)
 	}
 	if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
 		return true

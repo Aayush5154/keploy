@@ -25,7 +25,6 @@ import (
 	mysqlutils "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/utils"
 	_ "go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/vitesslog" // vitesslog must load before any vitess code logs: see that package.
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mysql/wire"
-	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/schemanoise"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/lru"
 	"go.keploy.io/server/v3/pkg/models"
@@ -1626,6 +1625,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	outsideFilterReadPicked := false
 	openTestOutsidePauseRefused := false
 	skipAutoLearnNoise := false
+	var autoLearnedDrift map[string][]string
 	var maskedOwnFallbackNotice *models.UncertainAnswerNotice
 	var outsideWriteExecNoiseCands []*models.Mock
 	var outsideUsedShapeCands []*models.Mock
@@ -6608,6 +6608,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// answered exact own recording runs BEFORE look-alikes so d1,d1,d2 returns
 	// 1,1,2 for reads and 1,refused,2 for writes without stealing a look-alike.
 	queryLiteralWriteRepeatRefused := false
+	var deferredDetectUnclearQuery *models.Mock
 	if req.Header.Type == sCOM_QUERY && !queryMatched && !openTestOutsidePauseRefused && (matchedMock == nil || (matchedQueryUsedMask && noiseQueryFallbackMock != nil)) && (sameStatementOnly || (strictExact && outside && !outsideWriteStrict)) && !opts.exactOnly && len(queryLiteralCands) > 0 {
 		prevMaskedMock, prevMaskedResp := matchedMock, matchedResp
 		matchedMock, matchedResp = nil, nil
@@ -6822,12 +6823,20 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					if len(excCands) > 0 {
-						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
-							matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
-							if outside {
-								outsideChangedPicked = true
-								if pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
-									noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
+						detectOpenQ := !outside && noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() && !integrations.LearnEnded(mockDb)
+						if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.literalVerdicts, literalsLeftOut, excCands, excOwn, sqlText, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil &&
+							(!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
+							if detectOpenQ && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly && len(pick.mock.Spec.ReqBodyNoise) == 0 && len(userBodyNoise) == 0 {
+								if !mysqlDetectUnclearIsScalarWHO(gate, pick.mock, pick.unclearPath, sqlText) {
+									deferredDetectUnclearQuery = pick.mock
+								}
+							} else {
+								matchedResp, matchedMock, queryMatched = &pick.mock.Spec.MySQLResponses[0], pick.mock, true
+								if outside {
+									outsideChangedPicked = true
+									if pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
+										noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
+									}
 								}
 							}
 						}
@@ -7104,15 +7113,30 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			}
 		}
 	}
-	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && !queryLiteralWriteRepeatRefused && sameStatementOnly && !opts.exactOnly && len(queryLiteralCands) > 0 && opts.probed == nil &&
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedQueryRefused && !queryLiteralWriteRepeatRefused && !opts.exactOnly && len(queryLiteralCands) > 0 && opts.probed == nil &&
 		noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() {
-		hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
-		if hasOpenTest && !integrations.LearnEnded(mockDb) {
+		hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive) && sameStatementOnly
+		learnScope := mocknoise.ScopeBeforeFirstTest
+		if hasOpenTest {
+			learnScope = mocknoise.ScopeOpenTest
+		} else if outside && !isMockReplay && hasCurPause && curPauseSched != nil && curPauseIdx > 0 {
+			learnScope = mocknoise.ScopePresentPause
+		}
+		if learnScope != mocknoise.ScopeBeforeFirstTest && !integrations.LearnEnded(mockDb) {
 			orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, queryLiteralCands, decodeCtx), bound)
-			if learnedMock := pickAutoLearnMySQLMock(ctx, logger, mockDb, gate, hasOpenTest, literalsLeftOut, orderedCands, testsOwn, recordedInATestsWindow, liveStatement, req, decodeCtx, statementQuery, isKnownRecordedCall()); learnedMock != nil {
-				matchedResp, matchedMock, queryMatched = &learnedMock.Spec.MySQLResponses[0], learnedMock, true
+			if res := pickAutoLearnMySQLDecision(ctx, logger, mockDb, gate, learnScope, curPauseSched, curPauseIdx, literalsLeftOut, orderedCands, testsOwn, liveStatement, req, decodeCtx, statementQuery); res.mock != nil {
+				matchedResp, matchedMock, queryMatched = &res.mock.Spec.MySQLResponses[0], res.mock, true
+				if res.answerWithoutLearning {
+					skipAutoLearnNoise = true
+				} else {
+					autoLearnedDrift = res.drift
+				}
 			}
 		}
+	}
+	if req.Header.Type == sCOM_QUERY && !queryMatched && matchedMock == nil && deferredDetectUnclearQuery != nil {
+		matchedResp, matchedMock, queryMatched = &deferredDetectUnclearQuery.Spec.MySQLResponses[0], deferredDetectUnclearQuery, true
+		skipAutoLearnNoise = true
 	}
 	if req.Header.Type == sCOM_STMT_PREP && !queryMatched && matchedMock == nil && (sameStatementOnly || (strictExact && outside)) && !opts.exactOnly && len(prepDynTableCands) > 0 {
 		writeRepeatRefused := false
@@ -7731,6 +7755,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					// 1,2 while d1,d1,d2 returns 1,1,2 for reads and 1,refused,2 for
 					// writes without stealing an unused look-alike.
 					writeRepeatRefused := false
+					var deferredDetectUnclearExec *models.Mock
 					hasUnusedOwnNoiseExec := deferNoiseExecFallback && fallbacks.windowPick() != nil
 					var deferredExecSpentResp *mysql.Response
 					if opts.probed == nil && opts.checkSpentExactOwn != nil {
@@ -7904,10 +7929,18 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 									}
 								}
 								if len(excCands) > 0 {
-									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil && (!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
-										matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
-										if outside && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
-											noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
+									detectOpenE := !outside && noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() && !integrations.LearnEnded(mockDb)
+									if pick := pickExcusedMySQLMockWithOpts(ctx, excLogger, mockDb, gate, &gate.driftVerdicts, nil, excCands, excOwn, liveStmtQuery, req, excAppOnly, opts.probed != nil || outside); pick.mock != nil &&
+										(!outside || pick.verdict == dynamicval.VerdictAppMinted || pick.measuredOnly || allowAppStartOrdinary) {
+										if detectOpenE && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly && len(pick.mock.Spec.ReqBodyNoise) == 0 && len(userBodyNoise) == 0 {
+											if !mysqlDetectUnclearIsScalarWHO(gate, pick.mock, pick.unclearPath, liveStmtQuery) {
+												deferredDetectUnclearExec = pick.mock
+											}
+										} else {
+											matchedResp, matchedMock = recordedResponse(pick.mock), pick.mock
+											if outside && pick.verdict != dynamicval.VerdictAppMinted && !pick.measuredOnly {
+												noteMySQLOutsideServe(logger, mockDb, pick.mock.Name)
+											}
 										}
 									}
 								}
@@ -8103,13 +8136,36 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 					}
 					hasOpenTest := !outside && !integrations.OutsideTestView(mockDb) && (exactServing || windowActive)
-					if hasOpenTest && !integrations.LearnEnded(mockDb) && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && !writeRepeatRefused && opts.probed == nil &&
+					learnScope := mocknoise.ScopeBeforeFirstTest
+					if hasOpenTest {
+						learnScope = mocknoise.ScopeOpenTest
+					} else if outside && !isMockReplay && hasCurPause && curPauseSched != nil && curPauseIdx > 0 {
+						learnScope = mocknoise.ScopePresentPause
+					}
+					if learnScope != mocknoise.ScopeBeforeFirstTest && !integrations.LearnEnded(mockDb) && matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && !writeRepeatRefused && opts.probed == nil &&
 						noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() &&
-						len(execDriftCands) > 0 {
-						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, execDriftCands, decodeCtx), bound)
-						if learnedMock := pickAutoLearnMySQLMock(ctx, logger, mockDb, gate, hasOpenTest, nil, orderedCands, testsOwn, recordedInATestsWindow, liveStmtQuery, req, decodeCtx, statementQuery, isKnownRecordedCall()); learnedMock != nil {
-							matchedResp, matchedMock = recordedResponse(learnedMock), learnedMock
+						(len(execDriftCands) > 0 || (learnScope == mocknoise.ScopePresentPause && (len(outsideWriteExecNoiseCands) > 0 || len(outsideUsedShapeCands) > 0))) {
+						learnPool := execDriftCands
+						if learnScope == mocknoise.ScopePresentPause && (len(outsideWriteExecNoiseCands) > 0 || len(outsideUsedShapeCands) > 0) {
+							merged := make([]*models.Mock, 0, len(execDriftCands)+len(outsideWriteExecNoiseCands)+len(outsideUsedShapeCands))
+							merged = append(merged, execDriftCands...)
+							merged = append(merged, outsideWriteExecNoiseCands...)
+							merged = append(merged, outsideUsedShapeCands...)
+							learnPool = merged
 						}
+						orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, learnPool, decodeCtx), bound)
+						if res := pickAutoLearnMySQLDecision(ctx, logger, mockDb, gate, learnScope, curPauseSched, curPauseIdx, nil, orderedCands, testsOwn, liveStmtQuery, req, decodeCtx, statementQuery); res.mock != nil {
+							matchedResp, matchedMock = recordedResponse(res.mock), res.mock
+							if res.answerWithoutLearning {
+								skipAutoLearnNoise = true
+							} else {
+								autoLearnedDrift = res.drift
+							}
+						}
+					}
+					if matchedMock == nil && deferredDetectUnclearExec != nil {
+						matchedResp, matchedMock = recordedResponse(deferredDetectUnclearExec), deferredDetectUnclearExec
+						skipAutoLearnNoise = true
 					}
 				}
 				if matchedMock == nil {
@@ -8121,6 +8177,30 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				// A miss: its report reads the gate's diagnostics as the walk
 				// gave them.
 				fallbacks.diagnose()
+			}
+			if matchedMock == nil && outside && !isMockReplay && hasCurPause && curPauseSched != nil && curPauseIdx > 0 &&
+				!integrations.LearnEnded(mockDb) && !deferredMaskedExecRefused && opts.probed == nil &&
+				noiseEngine != nil && noiseEngine.DetectionEnabled() && !noiseEngine.StrictEnabled() {
+				pauseLearnPool := make([]*models.Mock, 0, len(fallbacks.list)+len(outsideWriteExecNoiseCands)+len(outsideUsedShapeCands))
+				for i := range fallbacks.list {
+					e := &fallbacks.list[i]
+					if !e.definitive && e.queryExact && e.mock != nil {
+						pauseLearnPool = append(pauseLearnPool, e.mock)
+					}
+				}
+				pauseLearnPool = append(pauseLearnPool, outsideWriteExecNoiseCands...)
+				pauseLearnPool = append(pauseLearnPool, outsideUsedShapeCands...)
+				if len(pauseLearnPool) > 0 {
+					orderedCands := orderMySQLCandsByBoundTx(orderMySQLCandsByOwnAuth(mockDb, pauseLearnPool, decodeCtx), bound)
+					if res := pickAutoLearnMySQLDecision(ctx, logger, mockDb, gate, mocknoise.ScopePresentPause, curPauseSched, curPauseIdx, nil, orderedCands, testsOwn, liveStmtQuery, req, decodeCtx, statementQuery); res.mock != nil {
+						matchedResp, matchedMock = recordedResponse(res.mock), res.mock
+						if res.answerWithoutLearning {
+							skipAutoLearnNoise = true
+						} else {
+							autoLearnedDrift = res.drift
+						}
+					}
+				}
 			}
 		}
 	}
@@ -8192,13 +8272,20 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		return nil, false, miss, nil
 	}
 
-	if matchedMock != nil && !msGate.Allow(matchedMock) {
-		if outsideWriteClaimed {
-			unclaimMySQLOutsideChangedMock(mockDb, matchedMock.Name)
-			outsideWriteClaimed = false
+	if matchedMock != nil {
+		gateMock := matchedMock
+		if len(autoLearnedDrift) > 0 {
+			gateMock = mocknoise.CloneWithLearnedNoise(matchedMock, autoLearnedDrift)
 		}
-		matchedMock = nil
-		matchedResp = nil
+		if !msGate.Allow(gateMock) {
+			if outsideWriteClaimed {
+				unclaimMySQLOutsideChangedMock(mockDb, matchedMock.Name)
+				outsideWriteClaimed = false
+			}
+			matchedMock = nil
+			matchedResp = nil
+			autoLearnedDrift = nil
+		}
 	}
 
 	if opts.probed != nil {
@@ -8815,7 +8902,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 	// (utility commands). The learn is carried out on fresh copies inside
 	// updateMock, never on the shared pooled mock.
 	var detectedNoise map[string][]string
-	if !skipAutoLearnNoise && noiseEngine.DetectionEnabled() && gate.hasLiveBody() && !integrations.LearnEnded(mockDb) {
+	if len(autoLearnedDrift) > 0 && !skipAutoLearnNoise {
+		detectedNoise = autoLearnedDrift
+	} else if !mysqlExactMatching(mockDb) && !skipAutoLearnNoise && noiseEngine.DetectionEnabled() && gate.hasLiveBody() && !integrations.LearnEnded(mockDb) {
 		if body, ok := gate.bodyFor(matchedMock); ok && len(body) <= defaultAutoLearnMaxRequestBodyBytes {
 			// The recording as strict compares it (strictGate.recordedBody),
 			// so what is learned is what a strict replay then excuses.
@@ -8872,7 +8961,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			markMySQLOutsideChangedUsed(mockDb, matchedMock.Name)
 		}
 		if !isMockReplay && matchedMock != nil && matchedMock.Name != "" {
-			if !mysqlCommandIsWrite(req, decodeCtx) && !outsideWriteClaimed && !mysqlOutsideAuthDiffers(mockDb, matchedMock, decodeCtx) {
+			if len(detectedNoise) > 0 {
+				if dbUsed := integrations.ServingIn(ctx, mockDb); dbUsed != nil {
+					_ = dbUsed.MarkMockAsUsed(*mocknoise.CloneWithLearnedNoise(matchedMock, detectedNoise))
+				}
+			} else if !mysqlCommandIsWrite(req, decodeCtx) && !outsideWriteClaimed && !mysqlOutsideAuthDiffers(mockDb, matchedMock, decodeCtx) {
 				if len(mysqlWinKeys) > 0 {
 					admitCopy := *matchedMock
 					_ = integrations.AdmitWindowMock(mockDb, &admitCopy)
@@ -10289,12 +10382,9 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 		return false
 	}
 	mockDb = integrations.ServingIn(ctx, mockDb)
-	updatedMock := *matchedMock
+	updatedMock := *mocknoise.CloneWithLearnedNoise(matchedMock, detectedNoise)
 	updatedMock.TestModeInfo.IsFiltered = false
 	updatedMock.TestModeInfo.SortOrder = pkg.GetNextSortNum()
-	if len(detectedNoise) > 0 {
-		updatedMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(updatedMock.Spec.ReqBodyNoise, detectedNoise)
-	}
 
 	lifetime := updatedMock.TestModeInfo.Lifetime
 	rawConfig := false
@@ -10316,10 +10406,7 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 		if !integrations.ExactServing(mockDb) && outsideCache == nil && !integrations.IsOutsideTest(mockDb) {
 			return false
 		}
-		used := *matchedMock
-		if len(detectedNoise) > 0 {
-			used.Spec.ReqBodyNoise = schemanoise.MergeLearned(used.Spec.ReqBodyNoise, detectedNoise)
-		}
+		used := *mocknoise.CloneWithLearnedNoise(matchedMock, detectedNoise)
 		return mockDb.MarkMockAsUsed(used)
 	}
 
@@ -10357,10 +10444,7 @@ func updateMockWithOutside(ctx context.Context, logger *zap.Logger, matchedMock 
 	// delete-key mock keeps the original (unmutated) TestModeInfo but
 	// carries the detected noise on a fresh ReqBodyNoise map — this is how
 	// the noise gets reported on the consumed per-test mock (mirrors HTTP).
-	deleteMock := *matchedMock
-	if len(detectedNoise) > 0 {
-		deleteMock.Spec.ReqBodyNoise = schemanoise.MergeLearned(deleteMock.Spec.ReqBodyNoise, detectedNoise)
-	}
+	deleteMock := *mocknoise.CloneWithLearnedNoise(matchedMock, detectedNoise)
 	// Once taken out it is in no later read of the pool: a miss of the
 	// test redacts what it redacted all the same (answeredPlaces). It is
 	// noted before it is taken out, so a miss whose pool read no longer

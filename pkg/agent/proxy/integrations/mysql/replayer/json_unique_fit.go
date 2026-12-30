@@ -2330,6 +2330,42 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 		return noiseAllowed
 	}
 
+	gateNoiseAllowsPath := func(path string) bool {
+		if gateNoiseAllowsMock() {
+			return true
+		}
+		if leafEval == nil || mock == nil || path == "" {
+			return false
+		}
+		// When a candidate combines an unmarked app-minted field (such as a
+		// bare UUID) with a wildcard noise-marked field (such as a stamped
+		// auto-learned plain word), gateNoiseAllowsMock() rejects the whole
+		// body because the unmarked UUID is not in ReqBodyNoise. Permit this
+		// specific path if user/mock/shape noise explicitly covers it as a
+		// wildcard and learned-mark rules do not block it.
+		if mysqlUserNoiseCoversKey(g.userBodyNoise, path) && !autoLearnPathHasRegexGuard(g.userBodyNoise, path) {
+			return true
+		}
+		hasWildcardMark := func(nm map[string][]string) bool {
+			if len(nm) == 0 {
+				return false
+			}
+			for _, candKey := range []string{path, strings.TrimPrefix(path, "body.")} {
+				if pats, ok := nm[candKey]; ok && len(pats) == 0 {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasWildcardMark(mock.Spec.ReqBodyNoise) && !hasWildcardMark(g.shapeNoise()) {
+			return false
+		}
+		if lctx := g.getLearnedMarkCtx(); lctx != nil && lctx.blocksMarkedPath(mock, g.shapeNoise(), path) {
+			return false
+		}
+		return true
+	}
+
 	evalDriftPath := func(path string, deferHeavy bool) (bool, bool) {
 		if ctx != nil && ctx.Err() != nil {
 			return false, false
@@ -2584,7 +2620,7 @@ func (g *strictGate) allowsExcusedDriftVerdict(ctx context.Context, mock *models
 
 	checkVerdict:
 		if fv == dynamicval.VerdictDifferent {
-			if gateNoiseAllowsMock() {
+			if gateNoiseAllowsPath(path) {
 				tracker.noteNonMeasured()
 				fv, fr = dynamicval.VerdictUnclear, "noise_mark"
 			} else {

@@ -481,7 +481,7 @@ func extractMySQLExecClearEntries(pkt *mysql.StmtExecutePacket, liveStatementPar
 	for i, p := range params {
 		if s, ok := mysqlClearParamToString(p.Value); ok && s != "" {
 			out = append(out, integrations.ClearIDEntry{
-				Field: fmt.Sprintf("param.%d", i),
+				Field: fmt.Sprintf("body.parameters.%d.value", i),
 				Value: s,
 			})
 		}
@@ -806,7 +806,7 @@ func extractMySQLQueryClearEntries(query string) []integrations.ClearIDEntry {
 			val := b.String()
 			if val != "" {
 				out = append(out, integrations.ClearIDEntry{
-					Field: fmt.Sprintf("lit.%d", idx),
+					Field: fmt.Sprintf("body.query.literals.%d", idx),
 					Value: val,
 				})
 			}
@@ -823,7 +823,7 @@ func extractMySQLQueryClearEntries(query string) []integrations.ClearIDEntry {
 				continue
 			}
 			out = append(out, integrations.ClearIDEntry{
-				Field: fmt.Sprintf("lit.%d", idx),
+				Field: fmt.Sprintf("body.query.literals.%d", idx),
 				Value: query[i:j],
 			})
 			idx++
@@ -964,7 +964,7 @@ func mysqlNoisePickHasEarlierMaskedOwnMock(
 					if k < len(fnames.paramCols) {
 						colName = fnames.paramCols[k]
 					}
-					if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("param.%d", k), colName, rs, ls) {
+					if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("body.parameters.%d.value", k), colName, rs, ls) {
 						allDiffsMaskedOrFake = false
 						break
 					}
@@ -999,7 +999,7 @@ func mysqlNoisePickHasEarlierMaskedOwnMock(
 				}
 				recLit := unquoteSQLLiteral(recShape.literals[k])
 				liveLit := unquoteSQLLiteral(liveShape.literals[k])
-				if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("lit.%d", k), colName, recLit, liveLit) {
+				if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("body.query.literals.%d", k), colName, recLit, liveLit) {
 					allDiffsMaskedOrFake = false
 					break
 				}

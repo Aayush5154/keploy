@@ -73,8 +73,19 @@ func (g *mysqlMayServeGate) isUserNoisePlace(field string) bool {
 	if g == nil || len(g.userBodyNoise) == 0 || g.req.Header == nil || field == "" {
 		return false
 	}
+	if mysqlUserNoiseCoversKey(g.userBodyNoise, field) {
+		return true
+	}
 	reqType := g.req.Header.Type
 	baseField := mysqlMayServeBaseSlotField(field)
+	if mysqlUserNoiseCoversKey(g.userBodyNoise, baseField) {
+		return true
+	}
+	if clearField, ok := mysqlNoiseKeyToClearField(reqType, baseField); ok {
+		if mysqlUserNoiseCoversClearField(g.userBodyNoise, reqType, clearField) {
+			return true
+		}
+	}
 	if mysqlUserNoiseCoversClearField(g.userBodyNoise, reqType, baseField) {
 		return true
 	}
@@ -180,6 +191,20 @@ func mysqlMayServeRequestByteEqual(req mysql.Request, liveSQL string, liveStatem
 }
 
 func mysqlMayServeBaseSlotField(field string) string {
+	if strings.HasPrefix(field, "body.parameters.") {
+		rest := field[len("body.parameters."):]
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			return "body.parameters." + rest[:dot] + ".value"
+		}
+		return field
+	}
+	if strings.HasPrefix(field, "body.query.literals.") {
+		rest := field[len("body.query.literals."):]
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			return "body.query.literals." + rest[:dot]
+		}
+		return field
+	}
 	for _, prefix := range []string{"param.", "lit."} {
 		if strings.HasPrefix(field, prefix) {
 			rest := field[len(prefix):]
@@ -282,11 +307,11 @@ func alignMySQLReorderedEntries(req mysql.Request, liveSQL string, liveEntries [
 	case comStmtExecute:
 		liveCols = liveNames.paramCols
 		recCols = recNames.paramCols
-		prefix = "param."
+		prefix = "body.parameters."
 	case comQuery:
 		liveCols = liveNames.litCols
 		recCols = recNames.litCols
-		prefix = "lit."
+		prefix = "body.query.literals."
 	default:
 		return nil
 	}
@@ -385,38 +410,42 @@ func extractMySQLMayServeEntriesFromMock(m *models.Mock) []integrations.ClearIDE
 	return expandMySQLMayServeEntries(raw)
 }
 
+func mysqlClearFieldToNoiseField(field string) string {
+	if rest, ok := strings.CutPrefix(field, "param."); ok {
+		if dot := strings.IndexByte(rest, '.'); dot > 0 {
+			return "body.parameters." + rest[:dot] + ".value" + rest[dot:]
+		}
+		return "body.parameters." + rest + ".value"
+	}
+	if rest, ok := strings.CutPrefix(field, "lit."); ok {
+		return "body.query.literals." + rest
+	}
+	return field
+}
+
 func expandMySQLMayServeEntries(raw []integrations.ClearIDEntry) []integrations.ClearIDEntry {
 	if len(raw) == 0 {
 		return nil
 	}
-	hasJSON := false
-	for _, e := range raw {
-		if isJSONContainerString(e.Value) {
-			hasJSON = true
-			break
-		}
-	}
-	if !hasJSON {
-		return raw
-	}
-	out := make([]integrations.ClearIDEntry, 0, len(raw)*2)
+	out := make([]integrations.ClearIDEntry, 0, len(raw))
 	for _, e := range raw {
 		if e.Field == "" || e.Value == "" {
 			continue
 		}
+		nf := mysqlClearFieldToNoiseField(e.Field)
 		if isJSONContainerString(e.Value) {
 			var doc any
 			dec := json.NewDecoder(strings.NewReader(e.Value))
 			dec.UseNumber()
 			if err := dec.Decode(&doc); err == nil {
 				before := len(out)
-				out = appendMySQLMayServeJSONLeaves(out, e.Field, doc, 0)
+				out = appendMySQLMayServeJSONLeaves(out, nf, doc, 0)
 				if len(out) > before {
 					continue
 				}
 			}
 		}
-		out = append(out, e)
+		out = append(out, integrations.ClearIDEntry{Field: nf, Value: e.Value})
 	}
 	return out
 }

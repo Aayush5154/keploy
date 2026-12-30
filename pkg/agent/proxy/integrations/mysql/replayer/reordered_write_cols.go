@@ -1417,6 +1417,12 @@ func pickReorderedMySQLWriteMockWithStop(
 					}
 				}
 				if fv == dynamicval.VerdictUnclear {
+					if fr != "noise_mark" && gate != nil && k < len(recCanon.litPerm) {
+						recLitPath := "body.query.literals." + strconv.Itoa(recCanon.litPerm[k])
+						if lctx := gate.getLearnedMarkCtx(); lctx != nil && lctx.blocksUnmarkedUnclearPath(m, recLitPath, rv, lv) {
+							return false, dynamicval.VerdictDifferent, "", "", false, false
+						}
+					}
 					if isMySQLStructuralUnclearReason(fr) {
 						tracker.noteNonMeasured()
 					}
@@ -1597,6 +1603,16 @@ func pickReorderedMySQLWriteMockWithStop(
 					}
 				}
 				if fv == dynamicval.VerdictUnclear {
+					if fr != "noise_mark" && gate != nil && k < len(recCanon.paramPerm) {
+						recParamPath := "body.parameters." + strconv.Itoa(recCanon.paramPerm[k]) + ".value"
+						if rTxt, rOK := rawMySQLParamScalarText(rp.Value); rOK {
+							if lTxt, lOK := rawMySQLParamScalarText(lp.Value); lOK {
+								if lctx := gate.getLearnedMarkCtx(); lctx != nil && lctx.blocksUnmarkedUnclearPath(m, recParamPath, rTxt, lTxt) {
+									return false, dynamicval.VerdictDifferent, "", "", false, false
+								}
+							}
+						}
+					}
 					if isMySQLStructuralUnclearReason(fr) {
 						tracker.noteNonMeasured()
 					}

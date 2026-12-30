@@ -1557,37 +1557,41 @@ func TestMySQLAutoLearn_RedactedPlaceholderAndSkippedBodyRefused(t *testing.T) {
 
 	t.Run("cross_statement_short_values_not_vetoed_same_statement_vetoed", func(t *testing.T) {
 		type tcCase struct {
-			name    string
-			q1      string
-			q2      string
-			rec1    mysql.Parameter
-			rec2    mysql.Parameter
-			liveVal mysql.Parameter
+			name               string
+			q1                 string
+			q2                 string
+			rec1               mysql.Parameter
+			rec2               mysql.Parameter
+			liveVal            mysql.Parameter
+			sameStmtMustRefuse bool
 		}
 		cases := []tcCase{
 			{
-				name:    "short_number_other_table",
-				q1:      "INSERT INTO shortnum_w(order_no, city) VALUES (?, ?)",
-				q2:      "INSERT INTO shortnum2_w(order_no, city) VALUES (?, ?)",
-				rec1:    mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8307)},
-				rec2:    mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8411)},
-				liveVal: mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8411)},
+				name:               "short_number_other_table",
+				q1:                 "INSERT INTO shortnum_w(order_no, city) VALUES (?, ?)",
+				q2:                 "INSERT INTO shortnum2_w(order_no, city) VALUES (?, ?)",
+				rec1:               mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8307)},
+				rec2:               mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8411)},
+				liveVal:            mysql.Parameter{Type: uint16(mysql.FieldTypeLongLong), Value: int64(8411)},
+				sameStmtMustRefuse: true,
 			},
 			{
-				name:    "short_city_other_table",
-				q1:      "INSERT INTO shortcity_w(place, city) VALUES (?, ?)",
-				q2:      "INSERT INTO shortcity2_w(place, city) VALUES (?, ?)",
-				rec1:    mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Goa"},
-				rec2:    mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Leh"},
-				liveVal: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Leh"},
+				name:               "short_city_other_table",
+				q1:                 "INSERT INTO shortcity_w(place, city) VALUES (?, ?)",
+				q2:                 "INSERT INTO shortcity2_w(place, city) VALUES (?, ?)",
+				rec1:               mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Goa"},
+				rec2:               mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Leh"},
+				liveVal:            mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "Leh"},
+				sameStmtMustRefuse: false,
 			},
 			{
-				name:    "short_word_other_table",
-				q1:      "INSERT INTO shortword_w(tier, city) VALUES (?, ?)",
-				q2:      "INSERT INTO shortword2_w(tier, city) VALUES (?, ?)",
-				rec1:    mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "vip"},
-				rec2:    mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "reg"},
-				liveVal: mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "reg"},
+				name:               "short_word_other_table",
+				q1:                 "INSERT INTO shortword_w(tier, city) VALUES (?, ?)",
+				q2:                 "INSERT INTO shortword2_w(tier, city) VALUES (?, ?)",
+				rec1:               mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "vip"},
+				rec2:               mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "reg"},
+				liveVal:            mysql.Parameter{Type: uint16(mysql.FieldTypeString), Value: "reg"},
+				sameStmtMustRefuse: false,
 			},
 		}
 		for _, tc := range cases {
@@ -1629,8 +1633,14 @@ func TestMySQLAutoLearn_RedactedPlaceholderAndSkippedBodyRefused(t *testing.T) {
 				if errSame != nil {
 					t.Fatalf("%s same-stmt returned unexpected err: %v", tc.name, errSame)
 				}
-				if okSame || len(mSame1.Noise) > 0 {
-					t.Fatalf("%s: short value recorded in same statement must be REFUSED (ok=%v noise=%v)", tc.name, okSame, mSame1.Noise)
+				if tc.sameStmtMustRefuse {
+					if okSame || len(mSame1.Noise) > 0 {
+						t.Fatalf("%s: short ID/number recorded in same statement must be REFUSED (ok=%v noise=%v)", tc.name, okSame, mSame1.Noise)
+					}
+				} else {
+					if !okSame {
+						t.Fatalf("%s: open-test plain word recorded in another test of same statement must learn via shared EvaluateLearnGuard (ok=%v)", tc.name, okSame)
+					}
 				}
 			})
 		}
@@ -2932,7 +2942,9 @@ func TestMySQLAutoLearn_TieOverlapOversizedSkipAnd512KiB(t *testing.T) {
 			t.Fatalf("small number in another statement must be learned, not vetoed (ok=%v err=%v miss=%s)", ok, err, miss)
 		}
 
-		// 3) Cross-index JSON list element on the SAME statement must stay VETOED via collapsed ".*" path.
+		// 3) Cross-index JSON list: open-test plain words learn via shared
+		// EvaluateLearnGuard, while an ID-shaped cross-index element on the
+		// SAME statement stays VETOED via collapsed ".*" path.
 		const qJSON = "INSERT INTO tag_batches(payload) VALUES (?)"
 		mJSONOther := mkAutoLearnExecMockWithAuth("m-json-other", qJSON, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["alpha","beta"]}`},
@@ -2944,8 +2956,23 @@ func TestMySQLAutoLearn_TieOverlapOversizedSkipAnd512KiB(t *testing.T) {
 		req3, dctx3 := mkAutoLearnExecLiveWithAuth(4, qJSON, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["beta","delta"]}`},
 		}, "shop", "root")
-		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, detectEng); err != nil || ok {
-			t.Fatalf("cross-index JSON list element recorded in another mock of same statement must be VETOED (ok=%v err=%v)", ok, err)
+		if _, ok, miss, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3, mm3, dctx3, detectEng); err != nil || !ok {
+			t.Fatalf("open-test plain-word JSON list element must learn via shared EvaluateLearnGuard (ok=%v err=%v miss=%s)", ok, err, miss)
+		}
+
+		// ID-shaped cross-index JSON list element on the SAME statement MUST stay VETOED via collapsed ".*" path.
+		mJSONIDOther := mkAutoLearnExecMockWithAuth("m-json-id-other", qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["item-101","item-202"]}`},
+		}, 5, t0.Add(-time.Second), "shop", "root")
+		mJSONIDTarget := mkAutoLearnExecMockWithAuth("m-json-id-target", qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["item-303","item-404"]}`},
+		}, 5, t0, "shop", "root")
+		mm3ID := makeFilledExactMySQLManager(t, "tc-json-list-id-cross-index", []*models.Mock{mJSONIDOther, mJSONIDTarget}, []*models.Mock{mJSONIDTarget}, winStart, winEnd)
+		req3ID, dctx3ID := mkAutoLearnExecLiveWithAuth(5, qJSON, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeString), Value: `{"tags":["item-202","item-404"]}`},
+		}, "shop", "root")
+		if _, ok, _, err := replayer.MatchWithEngineForTest(context.Background(), zap.NewNop(), req3ID, mm3ID, dctx3ID, detectEng); err != nil || ok {
+			t.Fatalf("cross-index ID JSON list element recorded in another mock of same statement must be VETOED (ok=%v err=%v)", ok, err)
 		}
 	})
 }

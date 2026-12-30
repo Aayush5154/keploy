@@ -392,12 +392,13 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 	// share the built *keyPart between them so neither phase/rest nor lazy
 	// byName is ever duplicated.
 	if ix == kindIndex && ki.singleKind != "" {
-		if key == "" {
+		switch key {
+		case "":
 			if existing := ps.lists[ki.singleKind]; existing != nil {
 				ps.lists[""] = existing
 				return
 			}
-		} else if key == ki.singleKind {
+		case ki.singleKind:
 			if existing := ps.lists[""]; existing != nil {
 				ps.lists[key] = existing
 				return
@@ -433,9 +434,10 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 	}
 	ps.lists[key] = p
 	if ix == kindIndex && ki.singleKind != "" {
-		if key == "" {
+		switch key {
+		case "":
 			ps.lists[ki.singleKind] = p
-		} else if key == ki.singleKind {
+		case ki.singleKind:
 			ps.lists[""] = p
 		}
 	}

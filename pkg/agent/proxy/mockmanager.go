@@ -7479,7 +7479,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 		defer m.treesMu.Unlock()
 		// A kind that LEAVES the pool must be bumped too: `touched` is built from
 		// the incoming slice only, so a kind present before and absent now keeps
-		// its old revision — and a consumer caching by that revision never learns
+		// its old revision -- and a consumer caching by that revision never learns
 		// its mocks are gone and keeps serving them.
 		for k := range m.filteredByKind {
 			b.touched[k] = struct{}{}

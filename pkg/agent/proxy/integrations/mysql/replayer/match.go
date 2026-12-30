@@ -5542,6 +5542,12 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 						}
 						if !opts.exactOnly && !isAhead(mock) && (!sameStatementOnly || !ev.rejectedMask) && (queryExact || c > 0) {
 							fallbacks.add(mock, c, queryExact)
+							if (outside || opts.outsideSecondLook) && !outsideWriteStrict &&
+								queryExact && models.MockHasPIIMaskedValues(mock) &&
+								mysqlMarkedExecFitsUnmarkedParamsAndClock(ctx, mockDb, mock, req, userBodyNoise) &&
+								(!giantMySQL || len(outsideExecMaskedCands) < 64) {
+								outsideExecMaskedCands = append(outsideExecMaskedCands, mock)
+							}
 						} else if !opts.exactOnly && !isAhead(mock) && sameStatementOnly && ev.rejectedMask && queryExact && !outside &&
 							integrations.DeliveredPIIMaskedFakes(mockDb) != nil {
 							if len(maskedExecOwnFallbackCands) < maxUniqueFitCandidates || testsOwn(mock) {
@@ -6869,6 +6875,11 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 				}
 			}
+			if bestNoiseMock != nil &&
+				!outside &&
+				mysqlNoisePickHasEarlierMaskedOwnMock(mockDb, bestNoiseMock, queryLiteralCands, testsOwn, req, liveStatement, -1, userBodyNoise) {
+				bestNoiseMock = nil
+			}
 			if bestNoiseMock != nil {
 				matchedResp, matchedMock, queryMatched = &bestNoiseMock.Spec.MySQLResponses[0], bestNoiseMock, true
 			}
@@ -7921,11 +7932,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					if matchedMock == nil && !openTestOutsidePauseRefused && !deferredMaskedExecRefused && deferNoiseExecFallback && !writeRepeatRefused && !blockNoiseForKnownExec {
 						if fb := fallbacks.windowPick(); fb != nil {
 							if fb = rankExecNoiseTier(true, fb); fb != nil {
-								matchedResp, matchedMock = recordedResponse(fb), fb
+								if outside || !mysqlNoisePickHasEarlierMaskedOwnMock(mockDb, fb, execDriftCands, testsOwn, req, liveStmtQuery, liveStatementParams, userBodyNoise) {
+									matchedResp, matchedMock = recordedResponse(fb), fb
+								}
 							}
 						} else if fb := fallbacks.anyPick(); fb != nil {
 							if fb = rankExecNoiseTier(false, fb); fb != nil {
-								matchedResp, matchedMock = recordedResponse(fb), fb
+								if outside || !mysqlNoisePickHasEarlierMaskedOwnMock(mockDb, fb, execDriftCands, testsOwn, req, liveStmtQuery, liveStatementParams, userBodyNoise) {
+									matchedResp, matchedMock = recordedResponse(fb), fb
+								}
 							}
 						} else if !outside || !mysqlCommandIsWrite(req, decodeCtx) {
 							if fb := fallbacks.scorePick(); fb != nil {

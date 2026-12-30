@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/util"
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
@@ -134,6 +135,9 @@ func addMySQLMockClearIDHashes(m *models.Mock, hashes map[[16]byte]struct{}, cap
 }
 
 func buildMySQLMaskedClearIDHashes(ctx context.Context, mockDb integrations.MockMemDb, capLimit int) (map[[16]byte]struct{}, bool) {
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil {
+		mockDb = root
+	}
 	hashes := make(map[[16]byte]struct{}, 128)
 	cleanBuild := true
 	visit := func(_ string, load func() (*models.Mock, error)) bool {
@@ -206,6 +210,9 @@ func buildMySQLMaskedClearIDHashes(ctx context.Context, mockDb integrations.Mock
 func getOrBuildMySQLMaskedClearIDHashes(ctx context.Context, mockDb integrations.MockMemDb) (map[[16]byte]struct{}, bool) {
 	if mockDb == nil {
 		return nil, false
+	}
+	if root := unwrapMySQLRootMockDb(mockDb); root != nil {
+		mockDb = root
 	}
 	curKey, curOK := mysqlKnownSetKey(mockDb)
 	var st *mysqlMaskedClearIDState
@@ -831,4 +838,176 @@ func extractMySQLQueryClearEntries(query string) []integrations.ClearIDEntry {
 		}
 	}
 	return out
+}
+
+func mysqlMockPrecedesInOrder(a, b *models.Mock) bool {
+	if a == nil || b == nil || a == b {
+		return false
+	}
+	if a.TestModeInfo.SortOrder > 0 && b.TestModeInfo.SortOrder > 0 &&
+		a.TestModeInfo.SortOrder != b.TestModeInfo.SortOrder {
+		return a.TestModeInfo.SortOrder < b.TestModeInfo.SortOrder
+	}
+	if !a.Spec.ReqTimestampMock.Equal(b.Spec.ReqTimestampMock) {
+		return a.Spec.ReqTimestampMock.Before(b.Spec.ReqTimestampMock)
+	}
+	return a.Name < b.Name
+}
+
+// mysqlNoisePickHasEarlierMaskedOwnMock reports whether an open-test own mock
+// fb chosen via auto-learned ReqBodyNoise should step aside to Case D
+// (pickMySQLMaskedOwnFallback*) because an earlier unused own same-shape mock
+// in cands precedes fb in recorded order and differs from live only on masked
+// or delivered-fake-derived places (for example, auto-learned ReqBodyNoise
+// recorded on derived last4 only on the final recording #5, leaving #1..#4
+// unmarked).
+func mysqlNoisePickHasEarlierMaskedOwnMock(
+	mockDb integrations.MockMemDb,
+	fb *models.Mock,
+	cands []*models.Mock,
+	testsOwn func(*models.Mock) bool,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	userBodyNoise map[string][]string,
+) bool {
+	if mockDb == nil || fb == nil || len(cands) == 0 || req.Header == nil || integrations.IsOutsideTest(mockDb) {
+		return false
+	}
+	if testsOwn != nil && !testsOwn(fb) {
+		return false
+	}
+	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
+	if fakes == nil || !fakes.HasAny() {
+		return false
+	}
+	reqType := req.Header.Type
+	if reqType != comStmtExecute && reqType != comQuery {
+		return false
+	}
+	fnames := extractSQLValueFieldNames(liveSQL)
+	var liveExec *mysql.StmtExecutePacket
+	var liveParams []mysql.Parameter
+	var liveShape *queryShape
+	if reqType == comStmtExecute {
+		liveExec, _ = req.Message.(*mysql.StmtExecutePacket)
+		if liveExec == nil {
+			return false
+		}
+		liveParams = executeOwnParameters(liveExec, liveStatementParams)
+	} else {
+		liveShape = extractQueryShape(liveSQL)
+		if liveShape == nil || !liveShape.ok {
+			return false
+		}
+	}
+	slotMaskedOrDerived := func(m *models.Mock, mockNC *util.NoiseChecker, field, colName, recVal, liveVal string) bool {
+		if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
+			return false
+		}
+		if liveVal != "" && (fakes.ContainsLiveFake(liveVal) || fakes.IsDerivedFromLiveFake(liveVal)) {
+			return true
+		}
+		if mockNC != nil {
+			if recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
+				return true
+			}
+			if liveVal != "" && (mockNC.IsNoisy(liveVal) || mockNC.IsNoisyWithin(liveVal)) {
+				return true
+			}
+		}
+		return mysqlRequestPlaceIsMaskedWithCol(m, field, colName, recVal)
+	}
+	for _, cand := range cands {
+		if cand == nil || cand == fb || len(cand.Spec.MySQLRequests) == 0 {
+			continue
+		}
+		if testsOwn != nil && !testsOwn(cand) {
+			continue
+		}
+		if integrations.IsOutsideEveryTestRecording(mockDb, cand) || integrations.MappedToOtherTest(mockDb, cand.Name) {
+			continue
+		}
+		if isMySQLMockServedInReplay(mockDb, cand.Name) {
+			continue
+		}
+		if !mysqlMockPrecedesInOrder(cand, fb) {
+			continue
+		}
+		candNC := mysqlMaskedNoiseChecker(cand)
+		allDiffsMaskedOrFake := true
+		sawDiff := false
+		if reqType == comStmtExecute {
+			var expExec *mysql.StmtExecutePacket
+			for j := range cand.Spec.MySQLRequests {
+				if ep, ok := cand.Spec.MySQLRequests[j].Message.(*mysql.StmtExecutePacket); ok && ep != nil {
+					expExec = ep
+					break
+				}
+			}
+			if expExec == nil {
+				continue
+			}
+			recParams := expExec.Parameters[:recordedAttributesFrom(expExec, liveExec, true, len(liveParams))]
+			if len(recParams) != len(liveParams) {
+				continue
+			}
+			for k := range liveParams {
+				rs, rOK := rawMySQLParamScalarText(recParams[k].Value)
+				ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
+				if rOK && lOK {
+					if rs == ls {
+						continue
+					}
+					sawDiff = true
+					colName := ""
+					if k < len(fnames.paramCols) {
+						colName = fnames.paramCols[k]
+					}
+					if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("param.%d", k), colName, rs, ls) {
+						allDiffsMaskedOrFake = false
+						break
+					}
+				} else if !paramValueEqual(recParams[k].Value, liveParams[k].Value, nil) {
+					allDiffsMaskedOrFake = false
+					break
+				}
+			}
+		} else {
+			var expQ *mysql.QueryPacket
+			for j := range cand.Spec.MySQLRequests {
+				if qp, ok := cand.Spec.MySQLRequests[j].Message.(*mysql.QueryPacket); ok && qp != nil && qp.Query != "" {
+					expQ = qp
+					break
+				}
+			}
+			if expQ == nil {
+				continue
+			}
+			recShape := extractQueryShape(sqlStatementIdentity(expQ.Query))
+			if recShape == nil || !recShape.ok || len(recShape.literals) != len(liveShape.literals) {
+				continue
+			}
+			for k := range liveShape.literals {
+				if recShape.literals[k] == liveShape.literals[k] {
+					continue
+				}
+				sawDiff = true
+				colName := ""
+				if k < len(fnames.litCols) {
+					colName = fnames.litCols[k]
+				}
+				recLit := unquoteSQLLiteral(recShape.literals[k])
+				liveLit := unquoteSQLLiteral(liveShape.literals[k])
+				if !slotMaskedOrDerived(cand, candNC, fmt.Sprintf("lit.%d", k), colName, recLit, liveLit) {
+					allDiffsMaskedOrFake = false
+					break
+				}
+			}
+		}
+		if sawDiff && allDiffsMaskedOrFake {
+			return true
+		}
+	}
+	return false
 }

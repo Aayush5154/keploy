@@ -220,6 +220,15 @@ func mysqlMockSlotMarkedNoiseWithVal(m *models.Mock, isQuery bool, slotIdx int, 
 			return true
 		}
 	}
+	if recVal != "" {
+		field := fmt.Sprintf("param.%d", slotIdx)
+		if isQuery {
+			field = fmt.Sprintf("lit.%d", slotIdx)
+		}
+		if mysqlRequestPlaceIsMasked(m, field, recVal) {
+			return true
+		}
+	}
 	return false
 }
 

@@ -131,7 +131,9 @@ func TestMySQLProxyDispatch_AutoLearnThroughWithNoiseEngine(t *testing.T) {
 			}
 			return nil
 		})
+		mm.SetMocksWithWindow(own, []*models.Mock{hs}, models.BaseTime, winEnd)
 		mm.SetMocksWithWindow(own, []*models.Mock{hs}, winStart, winEnd)
+		mm.SeedRecordedWindows([]models.TestWindow{{TestCase: "tc-proxy-learn", Start: winStart, End: winEnd}})
 		mm.ServeExactTest("tc-proxy-learn", own)
 		ks := dynamicval.NewKnownSet()
 		ks.Freeze()

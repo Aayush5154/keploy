@@ -491,26 +491,30 @@ func autoLearnDetectedPathHoldsIdentityJSON(gate *strictGate, matchedMock *model
 		if !ok {
 			return false
 		}
-		v = autoLearnDecodeWireString(v)
-		raw, isStr := v.(string)
-		if !isStr {
-			return false
+		for _, candVal := range mysqlWireStringReadings(v) {
+			raw, isStr := candVal.(string)
+			if !isStr {
+				continue
+			}
+			trimmed := strings.TrimSpace(raw)
+			if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+				continue
+			}
+			dec := json.NewDecoder(strings.NewReader(trimmed))
+			dec.UseNumber()
+			var parsed any
+			if err := dec.Decode(&parsed); err != nil {
+				continue
+			}
+			colName, _ := resolveMySQLDynamicField(logicalPath, fnames, nil)
+			if isMySQLIdentityFieldName(colName) {
+				return true
+			}
+			if jsonContainsMySQLIdentityKey(parsed, isMySQLIdentityEntityName(colName), colName, 0) {
+				return true
+			}
 		}
-		trimmed := strings.TrimSpace(raw)
-		if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
-			return false
-		}
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		dec.UseNumber()
-		var parsed any
-		if err := dec.Decode(&parsed); err != nil {
-			return false
-		}
-		colName, _ := resolveMySQLDynamicField(logicalPath, fnames, nil)
-		if isMySQLIdentityFieldName(colName) {
-			return true
-		}
-		return jsonContainsMySQLIdentityKey(parsed, isMySQLIdentityEntityName(colName), colName, 0)
+		return false
 	}
 	if liveMap, ok := gate.liveBodyMapFor(matchedMock); ok && checkMap(liveMap) {
 		return true
@@ -605,9 +609,18 @@ func (g *strictGate) allowsOutsideIdentityJSONAppMinted(ctx context.Context, moc
 		if !rOK || !lOK {
 			return false
 		}
-		recStr, rIsStr := autoLearnDecodeWireString(rv).(string)
-		liveStr, lIsStr := autoLearnDecodeWireString(lv).(string)
+		recRaw, rIsStr := rv.(string)
+		liveRaw, lIsStr := lv.(string)
 		if !rIsStr || !lIsStr {
+			return false
+		}
+		pair, equal, oneSideOnly, _ := resolveMySQLWireStringPair(recRaw, liveRaw)
+		if equal {
+			checked++
+			continue
+		}
+		recStr, liveStr := pair.decRec, pair.decLive
+		if oneSideOnly && (!isJSONContainerString(recStr) || !isJSONContainerString(liveStr)) {
 			return false
 		}
 		var recJSON, liveJSON any
@@ -1161,19 +1174,6 @@ func autoLearnNormalizeNumberKey(s string) (string, bool) {
 	return "", false
 }
 
-// autoLearnDecodeWireString decodes a MySQL COM_STMT_EXECUTE parameter that the
-// wire decoder stored as canonical base64 because it contained non-ASCII UTF-8
-// bytes back into its UTF-8 text before JSON parsing, identity checks, and
-// known-value lookups. Pure-ASCII strings and non-UTF8 binary blobs stay as is.
-func autoLearnDecodeWireString(v any) any {
-	if s, ok := v.(string); ok {
-		if dec, decOK := decodeStoredNonASCIIUTF8Base64(s); decOK {
-			return dec
-		}
-	}
-	return v
-}
-
 // autoLearnScalarKeys returns canonical comparison keys for a scalar value so
 // text-protocol values (e.g. "4242") and binary-protocol integers (int64(4242))
 // match identically.
@@ -1395,13 +1395,14 @@ func indexAutoLearnMockResponses(idx *mysqlAutoLearnKnownIndex, m *models.Mock, 
 		}
 		switch s := val.(type) {
 		case string:
-			raw := s
-			if dec, ok := decodeStoredNonASCIIUTF8Base64(s); ok {
+			readings := mysqlWireStringReadings(s)
+			if len(readings) > 1 {
+				dec, _ := readings[1].(string)
 				if !indexAutoLearnJSONText(idx, dec, mockKey, respOrd, budget) {
 					return false
 				}
 				// Also index raw base64 form without charging budget twice.
-				for _, k := range autoLearnScalarKeys(raw) {
+				for _, k := range autoLearnScalarKeys(s) {
 					idx.recordRespVal(k, mockKey, respOrd)
 				}
 				return true
@@ -1666,14 +1667,15 @@ func buildMySQLAutoLearnIndex(ctx context.Context, db integrations.MockMemDb) (i
 		sk := autoLearnStmtKey(comStmtExecute, stmtID)
 		for i, p := range params {
 			path := "body.parameters." + strconv.Itoa(i) + ".value"
-			val := autoLearnDecodeWireString(p.Value)
-			for _, k := range autoLearnScalarKeys(val) {
-				out.recordStmtVal(sk, path, k, mockKey)
-			}
-			if s, ok := val.(string); ok {
-				indexAutoLearnParamJSON(out, sk, path, s, mockKey)
-			} else if b, ok := val.([]byte); ok && len(b) > 0 && len(b) <= 65536 {
-				indexAutoLearnParamJSON(out, sk, path, string(b), mockKey)
+			for _, val := range mysqlWireStringReadings(p.Value) {
+				for _, k := range autoLearnScalarKeys(val) {
+					out.recordStmtVal(sk, path, k, mockKey)
+				}
+				if s, ok := val.(string); ok {
+					indexAutoLearnParamJSON(out, sk, path, s, mockKey)
+				} else if b, ok := val.([]byte); ok && len(b) > 0 && len(b) <= 65536 {
+					indexAutoLearnParamJSON(out, sk, path, string(b), mockKey)
+				}
 			}
 		}
 	}
@@ -2167,8 +2169,11 @@ func autoLearnSameFieldOverlapScore(gate *strictGate, cand *models.Mock, diffPat
 		if !rf || !lf {
 			continue
 		}
-		recStr := autoLearnDisplayString(autoLearnDecodeWireString(rv))
-		liveStr := autoLearnDisplayString(autoLearnDecodeWireString(lv))
+		recStr := autoLearnDisplayString(rv)
+		liveStr := autoLearnDisplayString(lv)
+		if pair, equal, _, bothDec := resolveMySQLWireStringPair(recStr, liveStr); equal || bothDec {
+			recStr, liveStr = pair.decRec, pair.decLive
+		}
 		if !isMySQLMeasuredEqualLeaf("", recStr) && !isMySQLMeasuredEqualLeaf("", liveStr) {
 			total += autoLearnPairOverlapScore(recStr, liveStr)
 		}

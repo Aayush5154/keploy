@@ -1366,6 +1366,90 @@ func decodeStoredNonASCIIUTF8Base64(s string) (string, bool) {
 	return decoded, true
 }
 
+// mysqlWireStringPair holds the raw and optional base64-decoded UTF-8 readings
+// of a recorded/live MySQL wire string pair.
+type mysqlWireStringPair struct {
+	rawRec, rawLive string
+	decRec, decLive string
+	rDec, lDec      bool
+}
+
+// resolveMySQLWireStringPair is the single dual-reading classifier shared by
+// all MySQL replay and auto-learn paths for wire parameters that may carry
+// canonical standard base64 for non-ASCII UTF-8 bytes:
+//   - Rule (a): equal in either reading (raw or decoded) => equal=true.
+//   - Rule (b): not equal and decoded on ONLY one side => oneSideOnly=true
+//     (must be refused as different on scalar matching; plain words like "zado"
+//     that happen to be valid base64 of printable UTF-8 bytes can never match
+//     "shipped").
+//   - Rule (b): not equal and decoded on BOTH sides => bothDecoded=true
+//     (caller must judge BOTH raw and decoded readings and refuse as soon as
+//     either reading says different).
+//   - Decoded on NEITHER side => raw reading only.
+func resolveMySQLWireStringPair(rec, live string) (pair mysqlWireStringPair, equal bool, oneSideOnly bool, bothDecoded bool) {
+	pair.rawRec = rec
+	pair.rawLive = live
+	if rec == live {
+		pair.decRec = rec
+		pair.decLive = live
+		return pair, true, false, false
+	}
+	pair.decRec, pair.rDec = decodeStoredNonASCIIUTF8Base64(rec)
+	pair.decLive, pair.lDec = decodeStoredNonASCIIUTF8Base64(live)
+	if (pair.rDec || pair.lDec) && pair.decRec == pair.decLive {
+		return pair, true, false, false
+	}
+	if pair.rDec != pair.lDec {
+		return pair, false, true, false
+	}
+	if pair.rDec && pair.lDec {
+		return pair, false, false, true
+	}
+	return pair, false, false, false
+}
+
+// mysqlWireStringReadings returns the raw value plus its optional decoded
+// non-ASCII UTF-8 reading (when v is a canonical standard base64 string of
+// printable non-ASCII UTF-8 bytes). Indexing and fail-closed guard callers
+// inspect every returned reading so neither the raw ASCII word nor the decoded
+// UTF-8 text is ever dropped.
+func mysqlWireStringReadings(v any) []any {
+	if s, ok := v.(string); ok {
+		if dec, decOK := decodeStoredNonASCIIUTF8Base64(s); decOK {
+			return []any{s, dec}
+		}
+	}
+	return []any{v}
+}
+
+// isMySQLUnpaddedAlnumCode reports whether s is an unpadded ASCII alphanumeric
+// code containing both letters and digits and zero base64 punctuation (+, /, =).
+// When oneSideOnly holds because a random code like "1KI6" or "IE9TYNKL"
+// happens to decode as printable non-ASCII UTF-8 while its live sibling code
+// ("7QX2" or "QW4HZ7MB") does not, both raw sides satisfy this check and are
+// judged raw via leafEval rather than refused as mismatched UTF-8 base64.
+// Plain words ("zado", "shipped", "Berlin") have no digits and padded base64
+// UTF-8 strings carry '=' so they never satisfy this check.
+func isMySQLUnpaddedAlnumCode(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	hasLetter := false
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			hasLetter = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		default:
+			return false
+		}
+	}
+	return hasLetter && hasDigit
+}
+
 func evaluateUTF8StringPair(ctx context.Context, path, rs, ls string, allowJSON, allowUnorderedArrays bool, leafEval mysqlLeafEvaluator) (dynamicval.Verdict, string) {
 	return evaluateUTF8StringPairWithCache(ctx, path, rs, ls, allowJSON, allowUnorderedArrays, leafEval, nil, nil)
 }
@@ -1394,52 +1478,60 @@ func evaluateUTF8StringPairWithCache(
 			}
 		}
 	}
-	// Point 26 / M1: decode stored base64 non-ASCII UTF-8 strings back into
-	// text independently on each side BEFORE the JSON check, value judge, and
-	// known-value lookup.
-	rDec := false
-	lDec := false
-	if dec, ok := decodeStoredNonASCIIUTF8Base64(rs); ok {
-		rs = dec
-		rDec = true
-	}
-	if dec, ok := decodeStoredNonASCIIUTF8Base64(ls); ok {
-		ls = dec
-		lDec = true
-	}
-	if rs == ls {
+	// Dual-reading rule for stored base64 non-ASCII UTF-8 wire parameters:
+	//   a. Equal in either reading (raw or decoded) => equal, served.
+	//   b. Not equal => decoded on only one side is different; when both sides
+	//      decode, refuse as soon as either reading returns VerdictDifferent.
+	pair, equal, oneSideOnly, bothDecoded := resolveMySQLWireStringPair(rs, ls)
+	if equal {
 		return dynamicval.VerdictAppMinted, ""
 	}
 	if allowJSON {
-		rJSON := isJSONContainerString(rs)
-		lJSON := isJSONContainerString(ls)
+		rJSON := isJSONContainerString(pair.decRec)
+		lJSON := isJSONContainerString(pair.decLive)
 		if rJSON && lJSON {
 			var getR, getL func() (any, bool)
-			if decodeRec != nil && !rDec {
-				getR = func() (any, bool) { return decodeRec(rs) }
+			if decodeRec != nil && !pair.rDec {
+				getR = func() (any, bool) { return decodeRec(pair.decRec) }
 			}
-			if decodeLive != nil && !lDec {
-				getL = func() (any, bool) { return decodeLive(ls) }
+			if decodeLive != nil && !pair.lDec {
+				getL = func() (any, bool) { return decodeLive(pair.decLive) }
 			}
-			return sameJSONStringValueVerdictCached(ctx, rs, ls, allowUnorderedArrays, leafEval, getR, getL)
+			var rParsedOK, lParsedOK bool
+			if getR != nil {
+				_, rParsedOK = getR()
+			} else {
+				_, rParsedOK = decodeStrictJSONContainer(pair.decRec)
+			}
+			if getL != nil {
+				_, lParsedOK = getL()
+			} else {
+				_, lParsedOK = decodeStrictJSONContainer(pair.decLive)
+			}
+			if rParsedOK && lParsedOK {
+				return sameJSONStringValueVerdictCached(ctx, pair.decRec, pair.decLive, allowUnorderedArrays, leafEval, getR, getL)
+			}
+			if rParsedOK != lParsedOK {
+				return dynamicval.VerdictDifferent, "json_vs_plain_text"
+			}
 		}
 		if rJSON != lJSON {
 			if rJSON {
 				var ok bool
-				if decodeRec != nil && !rDec {
-					_, ok = decodeRec(rs)
+				if decodeRec != nil && !pair.rDec {
+					_, ok = decodeRec(pair.decRec)
 				} else {
-					_, ok = decodeStrictJSONContainer(rs)
+					_, ok = decodeStrictJSONContainer(pair.decRec)
 				}
 				if ok {
 					return dynamicval.VerdictDifferent, "json_vs_plain_text"
 				}
 			} else {
 				var ok bool
-				if decodeLive != nil && !lDec {
-					_, ok = decodeLive(ls)
+				if decodeLive != nil && !pair.lDec {
+					_, ok = decodeLive(pair.decLive)
 				} else {
-					_, ok = decodeStrictJSONContainer(ls)
+					_, ok = decodeStrictJSONContainer(pair.decLive)
 				}
 				if ok {
 					return dynamicval.VerdictDifferent, "json_vs_plain_text"
@@ -1447,10 +1539,33 @@ func evaluateUTF8StringPairWithCache(
 			}
 		}
 	}
-	if leafEval != nil {
-		return leafEval(path, rs, ls)
+	if oneSideOnly {
+		if leafEval != nil && isMySQLUnpaddedAlnumCode(pair.rawRec) && isMySQLUnpaddedAlnumCode(pair.rawLive) {
+			return leafEval(path, pair.rawRec, pair.rawLive)
+		}
+		return dynamicval.VerdictDifferent, "base64_utf8_one_side_only"
 	}
-	return dynamicval.VerdictDifferent, "value_diff"
+	if leafEval == nil {
+		return dynamicval.VerdictDifferent, "value_diff"
+	}
+	if bothDecoded {
+		decV, decR := leafEval(path, pair.decRec, pair.decLive)
+		if decV == dynamicval.VerdictDifferent {
+			return decV, decR
+		}
+		rawV, rawR := leafEval(path, pair.rawRec, pair.rawLive)
+		if rawV == dynamicval.VerdictDifferent {
+			return rawV, rawR
+		}
+		if decV == dynamicval.VerdictAppMinted || rawV == dynamicval.VerdictAppMinted {
+			return dynamicval.VerdictAppMinted, ""
+		}
+		if decR != "" {
+			return decV, decR
+		}
+		return rawV, rawR
+	}
+	return leafEval(path, pair.rawRec, pair.rawLive)
 }
 
 // hasSQLInKeyword performs a cheap case-insensitive check for an IN (...)

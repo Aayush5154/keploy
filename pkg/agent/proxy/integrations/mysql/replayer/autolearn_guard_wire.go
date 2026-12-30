@@ -229,16 +229,36 @@ func pickAutoLearnMySQLDecision(
 				default:
 					pPath = "body.parameters." + strconv.Itoa(i) + ".value"
 				}
-				rDisp := autoLearnDisplayString(autoLearnDecodeWireString(expParams[i].Value))
-				lDisp := autoLearnDisplayString(autoLearnDecodeWireString(actParams[i].Value))
-				if rDisp != "" {
-					otherVals[pPath] = rDisp
+				rRaw := autoLearnDisplayString(expParams[i].Value)
+				lRaw := autoLearnDisplayString(actParams[i].Value)
+				pair, pairEq, pairOneSide, pairBothDec := resolveMySQLWireStringPair(rRaw, lRaw)
+				rDisp, lDisp := rRaw, lRaw
+				if pairEq || pairBothDec {
+					rDisp, lDisp = pair.decRec, pair.decLive
 				}
-				if !autoLearnParamValuesEqual(expParams[i].Value, actParams[i].Value) {
+				if rRaw != "" {
+					otherVals[pPath] = rRaw
+				}
+				if !pairEq && !autoLearnParamValuesEqual(expParams[i].Value, actParams[i].Value) {
 					hasDiff = true
 					fastPaths = append(fastPaths, pPath)
-					if !isExemptDiff(cand, pPath, rDisp, lDisp) {
-						allDiffsExempt = false
+					switch {
+					case pairOneSide:
+						if isMySQLUnpaddedAlnumCode(pair.rawRec) && isMySQLUnpaddedAlnumCode(pair.rawLive) {
+							if !isExemptDiff(cand, pPath, pair.rawRec, pair.rawLive) {
+								allDiffsExempt = false
+							}
+						} else {
+							allDiffsExempt = false
+						}
+					case pairBothDec:
+						if !isExemptDiff(cand, pPath, pair.decRec, pair.decLive) || !isExemptDiff(cand, pPath, pair.rawRec, pair.rawLive) {
+							allDiffsExempt = false
+						}
+					default:
+						if !isExemptDiff(cand, pPath, rDisp, lDisp) {
+							allDiffsExempt = false
+						}
 					}
 				}
 				if ek == autoLearnParamBytes {
@@ -256,18 +276,25 @@ func pickAutoLearnMySQLDecision(
 					es, _ := expParams[i].Value.(string)
 					as, _ := actParams[i].Value.(string)
 					if es != as {
-						esDec, esB64 := decodeStoredNonASCIIUTF8Base64(es)
-						asDec, asB64 := decodeStoredNonASCIIUTF8Base64(as)
+						sPair, sEq, sOneSide, _ := resolveMySQLWireStringPair(es, as)
+						if sEq {
+							continue
+						}
+						useDec := !sOneSide || (isJSONContainerString(sPair.decRec) && isJSONContainerString(sPair.decLive))
+						esCheck, asCheck := sPair.rawRec, sPair.rawLive
 						recCachePath := "parameters." + strconv.Itoa(i) + ".value"
-						if esB64 {
-							recCachePath += "#utf8"
-						}
 						liveCachePath := "parameters." + strconv.Itoa(i) + ".value"
-						if asB64 {
-							liveCachePath += "#utf8"
+						if useDec {
+							esCheck, asCheck = sPair.decRec, sPair.decLive
+							if sPair.rDec {
+								recCachePath += "#utf8"
+							}
+							if sPair.lDec {
+								liveCachePath += "#utf8"
+							}
 						}
-						ej, eOK := gate.cachedRecJSON(cand, recCachePath, esDec)
-						aj, aOK := gate.cachedLiveJSON(liveCachePath, asDec)
+						ej, eOK := gate.cachedRecJSON(cand, recCachePath, esCheck)
+						aj, aOK := gate.cachedLiveJSON(liveCachePath, asCheck)
 						if eOK != aOK || (eOK && !jsonContainersSameSchema(ej, aj)) {
 							return true, false, nil, false, nil
 						}
@@ -539,8 +566,8 @@ func pickAutoLearnMySQLDecision(
 			if !found {
 				return nil, false
 			}
-			v = autoLearnDecodeWireString(v)
-			out[p] = autoLearnDisplayString(v)
+			readings := mysqlWireStringReadings(v)
+			out[p] = autoLearnDisplayString(readings[len(readings)-1])
 		}
 		return out, true
 	}
@@ -809,43 +836,65 @@ func mysqlAutoLearnPostGuardRefuses(
 		if !found {
 			return true
 		}
-		v = autoLearnDecodeWireString(v)
+		liveReadings := mysqlWireStringReadings(v)
+		v = liveReadings[len(liveReadings)-1]
 		colName, _ := resolveMySQLDynamicField(logicalPath, fnames, attrNames)
-		lsv := autoLearnDisplayString(v)
-		if isAutoLearnRedactedPlaceholder(lsv) {
-			return true
+		for _, lr := range liveReadings {
+			if sv := autoLearnDisplayString(lr); sv != "" && (isAutoLearnRedactedPlaceholder(sv) || isMySQLWHOPrefixedIDValue(sv)) {
+				return true
+			}
 		}
 		var rv any
+		var recReadings []any
 		var rFound bool
 		if recMap != nil {
 			rv, _, rFound = unwrapAutoLearnTypedEnvelope(recMap, dotted)
 			if rFound {
-				rv = autoLearnDecodeWireString(rv)
-				if rsv := autoLearnDisplayString(rv); isAutoLearnRedactedPlaceholder(rsv) {
+				recReadings = mysqlWireStringReadings(rv)
+				for _, rr := range recReadings {
+					if rsv := autoLearnDisplayString(rr); rsv != "" && (isAutoLearnRedactedPlaceholder(rsv) || isMySQLWHOPrefixedIDValue(rsv)) {
+						return true
+					}
+				}
+				rv = recReadings[len(recReadings)-1]
+			}
+		}
+		if inboundIdx != nil {
+			for _, lr := range liveReadings {
+				if sv := autoLearnDisplayString(lr); sv != "" && ((colName != "" && inboundIdx.HasInboundFieldValue(colName, sv)) || inboundIdx.HasAnyInboundFieldValue(sv)) {
+					return true
+				}
+			}
+			for _, rr := range recReadings {
+				if rsv := autoLearnDisplayString(rr); rsv != "" && ((colName != "" && inboundIdx.HasInboundFieldValue(colName, rsv)) || inboundIdx.HasAnyInboundFieldValue(rsv)) {
 					return true
 				}
 			}
 		}
-		if inboundIdx != nil {
-			if (colName != "" && inboundIdx.HasInboundFieldValue(colName, lsv)) || inboundIdx.HasAnyInboundFieldValue(lsv) {
-				return true
-			}
-			if rFound {
-				if rsv := autoLearnDisplayString(rv); rsv != "" && ((colName != "" && inboundIdx.HasInboundFieldValue(colName, rsv)) || inboundIdx.HasAnyInboundFieldValue(rsv)) {
+		if len(liveReadings) > 1 || len(recReadings) > 1 {
+			for _, rVal := range append(append([]any(nil), liveReadings...), recReadings...) {
+				sv := autoLearnDisplayString(rVal)
+				if sv == "" {
+					continue
+				}
+				if dvOpts.IsKnownValueAt != nil && dvOpts.IsKnownValueAt(sv, chosen.Spec.ReqTimestampMock) {
+					return true
+				} else if dvOpts.IsKnownValue != nil && dvOpts.IsKnownValue(sv) {
 					return true
 				}
 			}
 		}
 		if idx != nil {
-			if idx.isKnownInEarlierResponse(autoLearnScalarKeys(v), chosenKey, chosenReqOrd) {
-				return true
+			for _, lr := range liveReadings {
+				if idx.isKnownInEarlierResponse(autoLearnScalarKeys(lr), chosenKey, chosenReqOrd) {
+					return true
+				}
 			}
-			if rFound && idx.isKnownInEarlierResponse(autoLearnScalarKeys(rv), chosenKey, chosenReqOrd) {
-				return true
+			for _, rr := range recReadings {
+				if idx.isKnownInEarlierResponse(autoLearnScalarKeys(rr), chosenKey, chosenReqOrd) {
+					return true
+				}
 			}
-		}
-		if isMySQLWHOPrefixedIDValue(lsv) {
-			return true
 		}
 		if rFound {
 			if rsv := autoLearnDisplayString(rv); isMySQLWHOPrefixedIDValue(rsv) {
@@ -954,9 +1003,10 @@ func mysqlDetectUnclearIsScalarWHO(gate *strictGate, mock *models.Mock, unclearP
 	if liveMap, ok := gate.liveBodyMapFor(mock); ok && liveMap != nil {
 		dotted := strings.TrimPrefix(unclearPath, "body.")
 		if v, _, found := unwrapAutoLearnTypedEnvelope(liveMap, dotted); found {
-			v = autoLearnDecodeWireString(v)
-			if s := unquoteSQLLiteral(autoLearnDisplayString(v)); isJSONContainerString(s) {
-				return false
+			for _, lr := range mysqlWireStringReadings(v) {
+				if s := unquoteSQLLiteral(autoLearnDisplayString(lr)); isJSONContainerString(s) {
+					return false
+				}
 			}
 		}
 	}

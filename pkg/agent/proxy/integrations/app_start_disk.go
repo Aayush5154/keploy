@@ -1,9 +1,13 @@
 package integrations
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,6 +195,33 @@ type AppStartDiskLookup struct {
 	// When empty, or when MatchKey is non-nil, miss memoization is disabled.
 	RequestKey string
 
+	// IndexKey optionally supplies the live request's exact-match lookup key
+	// in the same key space as CandidateKey. When empty and CandidateKey is
+	// set, RequestKey is used as the lookup key.
+	IndexKey string
+
+	// IndexScope optionally namespaces the per-set exact-key index when two
+	// callers share the same Kind (for example HTTP/1.1 vs SQS on models.HTTP)
+	// with different CandidateKey extractors.
+	IndexScope string
+
+	// CandidateKey optionally extracts a canonical exact-match key string from
+	// a decoded candidate recording in the same key space as IndexKey (or
+	// RequestKey when IndexKey is empty). Returning ("", false) places the
+	// recording in a small unindexed tail so it is still visited and never
+	// swallowed.
+	//
+	// When CandidateKey is set (and MatchKey is nil), FindExactAppStartDiskMock
+	// builds a single-flight, WhenRestaged-released compact index of
+	// (keyHash -> []name) ONCE per (set, kind, scope, candidatePC, keys)
+	// without keeping any decoded *models.Mock values in memory. Subsequent
+	// calls with novel keys miss in O(1) with zero disk decodes, and hits
+	// decode only the matching candidate names in recorded order before
+	// verifying full equality via Equal. Pass a package-level function for
+	// CandidateKey (or set a distinct IndexScope when capturing caller-specific
+	// state) so the index key stays deterministic across calls.
+	CandidateKey func(candidate *models.Mock) (string, bool)
+
 	// MatchKey is an optional cheap pre-decode check called with each
 	// candidate's recording name BEFORE decoding the recording from disk.
 	// Returning false skips decoding that candidate. Because MatchKey may vary
@@ -232,9 +263,306 @@ type AppStartDiskLookup struct {
 const (
 	maxAppStartMissMemoEntries    = 8192
 	maxUnkeyedAppStartDiskDecodes = 1024
+	maxAppStartExactIndexEntries  = 65536
 )
 
 type appStartDiskMissSlot struct{}
+type appStartExactIndexSlot struct{}
+
+// appStartExactHash is a 128-bit SHA-256 prefix of a canonical exact key.
+type appStartExactHash [2]uint64
+
+func hashAppStartExactKey(key string) appStartExactHash {
+	sum := sha256.Sum256([]byte(key))
+	return appStartExactHash{
+		binary.LittleEndian.Uint64(sum[0:8]),
+		binary.LittleEndian.Uint64(sum[8:16]),
+	}
+}
+
+type appStartExactIndexKey struct {
+	gen         appStartDiskGenKey
+	kind        models.Kind
+	scope       string
+	candidatePC uintptr
+	lookupKeys  string
+}
+
+type appStartExactIndex struct {
+	byHash    map[appStartExactHash][]string
+	unindexed []string
+	total     int
+}
+
+type appStartExactBuildFlight struct {
+	done        chan struct{}
+	idx         *appStartExactIndex
+	ok          bool
+	notAtStart  bool
+	storeClosed bool
+	err         error
+}
+
+type appStartExactIndexCache struct {
+	mu           sync.Mutex
+	gen          appStartDiskGenKey
+	indexes      map[appStartExactIndexKey]*appStartExactIndex
+	inflight     map[appStartExactIndexKey]*appStartExactBuildFlight
+	totalEntries int
+}
+
+func canonicalAppStartLookupKeys(keys []string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	if len(keys) == 1 {
+		return keys[0]
+	}
+	cp := make([]string, len(keys))
+	copy(cp, keys)
+	sort.Strings(cp)
+	var b strings.Builder
+	for i, k := range cp {
+		if i > 0 && k == cp[i-1] {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(0)
+		}
+		b.WriteString(k)
+	}
+	return b.String()
+}
+
+func (c *appStartExactIndexCache) invalidate(root MockMemDb) bool {
+	cur, ok := appStartDiskSetGen(root)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !ok || cur.gen == 0 || !KeptGeneration(cur.gen) || cur != c.gen {
+		c.gen = appStartDiskGenKey{}
+		c.indexes = nil
+		c.totalEntries = 0
+		return true
+	}
+	return len(c.indexes) == 0
+}
+
+func (c *appStartExactIndexCache) arm(root MockMemDb) {
+	var inArm atomic.Bool
+	inArm.Store(true)
+	WhenRestaged(root, appStartExactIndexSlot{}, func() {
+		if !c.invalidate(root) && !inArm.Load() {
+			c.arm(root)
+		}
+	})
+	inArm.Store(false)
+	c.invalidate(root)
+}
+
+func (c *appStartExactIndexCache) getOrBuild(
+	root MockMemDb,
+	db MockMemDb,
+	setGen appStartDiskGenKey,
+	opts AppStartDiskLookup,
+	lookupKeys []string,
+) (idx *appStartExactIndex, ok bool, notAtStart bool, storeClosed bool, err error) {
+	idxKey := appStartExactIndexKey{
+		gen:         setGen,
+		kind:        opts.Kind,
+		scope:       opts.IndexScope,
+		candidatePC: reflect.ValueOf(opts.CandidateKey).Pointer(),
+		lookupKeys:  canonicalAppStartLookupKeys(lookupKeys),
+	}
+
+	c.mu.Lock()
+	if c.gen == setGen && c.indexes != nil {
+		if hit, exists := c.indexes[idxKey]; exists {
+			c.mu.Unlock()
+			return hit, true, false, false, nil
+		}
+	}
+	if c.inflight != nil {
+		if fl, exists := c.inflight[idxKey]; exists {
+			c.mu.Unlock()
+			<-fl.done
+			return fl.idx, fl.ok, fl.notAtStart, fl.storeClosed, fl.err
+		}
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[appStartExactIndexKey]*appStartExactBuildFlight)
+	}
+	fl := &appStartExactBuildFlight{done: make(chan struct{})}
+	c.inflight[idxKey] = fl
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.inflight, idxKey)
+		c.mu.Unlock()
+		close(fl.done)
+	}()
+
+	built, complete, bNotAtStart, bStoreClosed, bErr := buildAppStartExactIndex(db, opts, lookupKeys)
+	fl.notAtStart = bNotAtStart
+	fl.storeClosed = bStoreClosed
+	fl.err = bErr
+	if bNotAtStart || bStoreClosed || bErr != nil || !complete || built == nil {
+		return nil, false, bNotAtStart, bStoreClosed, bErr
+	}
+
+	// Re-verify generation before publishing so a concurrent restage never
+	// attaches or serves an index built from a previous set generation.
+	if curGen, okGen := appStartDiskSetGen(db); !okGen || curGen != setGen || !KeptGeneration(curGen.gen) {
+		return nil, false, false, false, nil
+	}
+
+	c.mu.Lock()
+	if c.gen != setGen {
+		c.gen = setGen
+		c.indexes = make(map[appStartExactIndexKey]*appStartExactIndex)
+		c.totalEntries = 0
+	}
+	if c.indexes == nil {
+		c.indexes = make(map[appStartExactIndexKey]*appStartExactIndex)
+	}
+	if c.totalEntries+built.total > maxAppStartExactIndexEntries {
+		clear(c.indexes)
+		c.totalEntries = 0
+	}
+	if built.total <= maxAppStartExactIndexEntries {
+		c.indexes[idxKey] = built
+		c.totalEntries += built.total
+	}
+	c.mu.Unlock()
+	c.arm(root)
+
+	fl.idx = built
+	fl.ok = true
+	return built, true, false, false, nil
+}
+
+func buildAppStartExactIndex(
+	db MockMemDb,
+	opts AppStartDiskLookup,
+	lookupKeys []string,
+) (idx *appStartExactIndex, complete bool, notAtStart bool, storeClosed bool, err error) {
+	byHash := make(map[appStartExactHash][]string)
+	var unindexed []string
+	seen := make(map[string]struct{})
+	total := 0
+	hasAnonymous := false
+	capped := false
+	unkeyedMode := false
+	unkeyedDecodes := 0
+	unkeyedCapped := false
+	var readErr error
+
+	buildVisit := func(name string, load func() (*models.Mock, error)) bool {
+		if name == "" {
+			hasAnonymous = true
+			return false
+		}
+		if _, dup := seen[name]; dup {
+			return true
+		}
+		seen[name] = struct{}{}
+		if unkeyedMode {
+			if unkeyedDecodes >= maxUnkeyedAppStartDiskDecodes {
+				unkeyedCapped = true
+				return false
+			}
+			unkeyedDecodes++
+		}
+		mk, lerr := load()
+		if lerr != nil {
+			if isAppStartStoreClosedErr(lerr) {
+				storeClosed = true
+				return false
+			}
+			readErr = fmt.Errorf("app-start disk lookup %s (%s): %w", opts.Kind, name, lerr)
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.String("mock", name),
+					zap.Error(lerr))
+			}
+			return false
+		}
+		if mk == nil || mk.Kind != opts.Kind {
+			return true
+		}
+		total++
+		if total > maxAppStartExactIndexEntries {
+			capped = true
+			return false
+		}
+		if ck, okCK := opts.CandidateKey(mk); okCK && ck != "" {
+			h := hashAppStartExactKey(ck)
+			byHash[h] = append(byHash[h], name)
+		} else {
+			unindexed = append(unindexed, name)
+		}
+		return true
+	}
+
+	usedIndex := false
+	whole := false
+	if len(lookupKeys) > 0 {
+		var rerr error
+		usedIndex, rerr = RangeAppStartByKeys(db, opts.Kind, lookupKeys, buildVisit)
+		if errors.Is(rerr, ErrNotAtAppStart) {
+			return nil, false, true, false, nil
+		}
+		if storeClosed || isAppStartStoreClosedErr(rerr) {
+			return nil, false, false, true, nil
+		}
+		if readErr != nil {
+			return nil, false, false, false, readErr
+		}
+		if rerr != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start keyed disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.Error(rerr))
+			}
+			return nil, false, false, false, rerr
+		}
+		whole = usedIndex
+	}
+	if !usedIndex && !hasAnonymous && !capped && !storeClosed && readErr == nil {
+		// Discard any partial state from an incomplete RangeAppStartByKeys walk
+		// before building from RangeRecordedSetForAppStart.
+		byHash = make(map[appStartExactHash][]string)
+		unindexed = nil
+		seen = make(map[string]struct{})
+		total = 0
+		unkeyedMode = models.HasRequestKeys(opts.Kind)
+		var rerr error
+		whole, rerr = RangeRecordedSetForAppStart(db, opts.Kind, buildVisit)
+		if storeClosed || isAppStartStoreClosedErr(rerr) {
+			return nil, false, false, true, nil
+		}
+		if readErr != nil {
+			return nil, false, false, false, readErr
+		}
+		if rerr != nil {
+			if opts.Logger != nil {
+				opts.Logger.Warn("app-start disk lookup hit a read error",
+					zap.String("kind", string(opts.Kind)),
+					zap.Error(rerr))
+			}
+			return nil, false, false, false, rerr
+		}
+	}
+	if !whole || unkeyedCapped || hasAnonymous || capped {
+		return nil, false, false, false, nil
+	}
+	return &appStartExactIndex{
+		byHash:    byHash,
+		unindexed: unindexed,
+		total:     total,
+	}, true, false, false, nil
+}
 
 type appStartDiskGenKey struct {
 	src uint8
@@ -445,6 +773,67 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 		}
 	}
 
+	var lookupKeys []string
+	for _, k := range opts.Keys {
+		if k != "" {
+			lookupKeys = append(lookupKeys, k)
+		}
+	}
+	if len(lookupKeys) == 0 && models.HasRequestKeys(opts.Kind) {
+		lookupKeys = []string{KeylessRequestKey}
+	}
+
+	// Single-flight compact exact-key index fast path: when CandidateKey is
+	// provided (and no dynamic MatchKey filter is active), build a compact
+	// (keyHash -> []name) index ONCE per (set, kind, scope, candidatePC, keys)
+	// without keeping any decoded *models.Mock in memory. Novel live keys miss
+	// in O(1) with zero disk decodes; hits filter visit to matched names before
+	// decoding so answers and recorded order remain 100% identical.
+	var indexedOnlyName string
+	var indexedAllowed map[string]struct{}
+	indexedFilterActive := false
+	liveIndexKey := opts.IndexKey
+	if liveIndexKey == "" {
+		liveIndexKey = opts.RequestKey
+	}
+	if opts.CandidateKey != nil && opts.MatchKey == nil && liveIndexKey != "" &&
+		root != nil && hasSetGen && setGen.gen != 0 {
+		if v, okKeep := Keep(root, appStartExactIndexSlot{}, func() any { return &appStartExactIndexCache{} }); okKeep {
+			if idxCache, okCast := v.(*appStartExactIndexCache); okCast && idxCache != nil {
+				exactIdx, okIdx, notAtStart, idxClosed, idxErr := idxCache.getOrBuild(root, db, setGen, opts, lookupKeys)
+				if notAtStart || idxClosed {
+					return nil, nil
+				}
+				if idxErr != nil {
+					return nil, idxErr
+				}
+				if okIdx && exactIdx != nil {
+					bucket := exactIdx.byHash[hashAppStartExactKey(liveIndexKey)]
+					matchCount := len(bucket) + len(exactIdx.unindexed)
+					if matchCount == 0 {
+						return nil, nil
+					}
+					indexedFilterActive = true
+					if matchCount == 1 {
+						if len(bucket) == 1 {
+							indexedOnlyName = bucket[0]
+						} else {
+							indexedOnlyName = exactIdx.unindexed[0]
+						}
+					} else {
+						indexedAllowed = make(map[string]struct{}, matchCount)
+						for _, n := range bucket {
+							indexedAllowed[n] = struct{}{}
+						}
+						for _, n := range exactIdx.unindexed {
+							indexedAllowed[n] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	var skippedLiveClaim bool
 	defer func() {
 		if skippedLiveClaim {
@@ -502,6 +891,15 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 
 	visit := func(name string, load func() (*models.Mock, error)) bool {
 		if name != "" {
+			if indexedFilterActive {
+				if indexedOnlyName != "" {
+					if name != indexedOnlyName {
+						return true
+					}
+				} else if _, okAllowed := indexedAllowed[name]; !okAllowed {
+					return true
+				}
+			}
 			if opts.MatchKey != nil && !opts.MatchKey(name) {
 				return true
 			}
@@ -591,16 +989,6 @@ func FindExactAppStartDiskMock(db MockMemDb, opts AppStartDiskLookup) (*models.M
 			lastUsed = mk
 		}
 		return true
-	}
-
-	var lookupKeys []string
-	for _, k := range opts.Keys {
-		if k != "" {
-			lookupKeys = append(lookupKeys, k)
-		}
-	}
-	if len(lookupKeys) == 0 && models.HasRequestKeys(opts.Kind) {
-		lookupKeys = []string{KeylessRequestKey}
 	}
 
 	usedIndex := false

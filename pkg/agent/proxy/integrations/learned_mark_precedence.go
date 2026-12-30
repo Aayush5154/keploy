@@ -315,7 +315,7 @@ func NewLearnedMarkRule5Lookup(
 		isMaskedPlace:   isMaskedPlace,
 		now:             AppClockNow(db, time.Now()),
 		mockReplay:      MockReplaySession(db),
-		clockPin:        dynamicValClockZonePin(db),
+		clockPin:        dynamicValClockZonePin(db).Clone(),
 		openTest:        db != nil && !outside,
 		outsideTest:     outside,
 		beforeFirstTest: outside && safeBeforeFirstTest(db),
@@ -495,6 +495,8 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 	if !l.step1OptsBuilt {
 		l.step1OptsBuilt = true
 		opts := DynamicValOptions(l.db, recordedAt)
+		opts.ClockZonePin = opts.ClockZonePin.Clone()
+		opts.ClockZonePinReadOnly = true
 		if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
 			if inIdx, unread := InboundOriginOf(l.db); !unread && inIdx != nil {
 				opts.IsKnownValue = inIdx.FromOutside
@@ -809,10 +811,11 @@ func isExemptBeforeStep1(
 			return true
 		}
 		opts := dynamicval.Options{
-			RecordedAt:   recordedAt,
-			Now:          now,
-			MockReplay:   mockReplay,
-			ClockZonePin: clockPin,
+			RecordedAt:           recordedAt,
+			Now:                  now,
+			MockReplay:           mockReplay,
+			ClockZonePin:         clockPin.Clone(),
+			ClockZonePinReadOnly: true,
 		}
 		if dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
 			return true
@@ -1152,6 +1155,8 @@ func filterByLearnedMarkPrecedence(
 			baseDVOptsBuilt = true
 			if db != nil {
 				baseDVOpts = DynamicValOptions(db, mockRecordedTime(m))
+				baseDVOpts.ClockZonePin = baseDVOpts.ClockZonePin.Clone()
+				baseDVOpts.ClockZonePinReadOnly = true
 			} else {
 				baseDVOpts = dynamicval.Options{
 					Now:        AppClockNow(db, time.Now()),
@@ -1597,10 +1602,11 @@ func isRule6RestExempt(
 	}
 	if recRest != "" && liveRest != "" && !mockReplay {
 		opts := dynamicval.Options{
-			RecordedAt:   recordedAt,
-			Now:          now,
-			MockReplay:   mockReplay,
-			ClockZonePin: clockPin,
+			RecordedAt:           recordedAt,
+			Now:                  now,
+			MockReplay:           mockReplay,
+			ClockZonePin:         clockPin.Clone(),
+			ClockZonePinReadOnly: true,
 		}
 		if dynamicval.DiffersOnlyByDate(recRest, liveRest, opts) {
 			return true

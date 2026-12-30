@@ -12,8 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/dynamicval"
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations/mocknoise"
@@ -276,7 +279,7 @@ func selectOwnMaskedShapeFallback(
 	if len(compoundRefusedFields) > 0 {
 		nowClock = AppClockNow(db, time.Now())
 		mockReplay = MockReplaySession(db)
-		clockPin = dynamicValClockZonePin(db)
+		clockPin = dynamicValClockZonePin(db).Clone()
 	}
 
 	var judgeFallback *models.Mock
@@ -750,7 +753,7 @@ type maskedKindCacheKey struct {
 
 type maskedShapeRepeatCache struct {
 	mu     sync.Mutex
-	hooked bool
+	gen    uint64
 	byKind map[maskedKindCacheKey]*maskedKindRepeatState
 }
 
@@ -764,23 +767,32 @@ type maskedKindRepeatState struct {
 	visitedNames map[maskedValueHash]struct{}
 }
 
-func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
+func (c *maskedShapeRepeatCache) invalidateIfStale(db MockMemDb) bool {
+	curGen, genOK := maskedFallbackSetGen(db)
 	c.mu.Lock()
-	if c.hooked {
-		c.mu.Unlock()
-		return
-	}
-	c.hooked = true
-	c.mu.Unlock()
-	WhenRestaged(db, maskedShapeRepeatCacheSlot{}, func() {
-		c.mu.Lock()
+	defer c.mu.Unlock()
+	if !genOK || curGen == 0 || (c.gen != 0 && curGen != c.gen) {
 		c.byKind = nil
-		c.hooked = false
-		c.mu.Unlock()
-	})
+		c.gen = 0
+		return true
+	}
+	return len(c.byKind) == 0
 }
 
-func (c *maskedShapeRepeatCache) kindState(kind models.Kind, extractClearIDs func(*models.Mock) []ClearIDEntry) (*maskedKindRepeatState, bool) {
+func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
+	target := unwrapRootMockMemDb(db)
+	var inArm atomic.Bool
+	inArm.Store(true)
+	WhenRestaged(target, maskedShapeRepeatCacheSlot{}, func() {
+		if !c.invalidateIfStale(target) && !inArm.Load() {
+			c.armWhenRestaged(target)
+		}
+	})
+	inArm.Store(false)
+	c.invalidateIfStale(target)
+}
+
+func (c *maskedShapeRepeatCache) kindState(curGen uint64, kind models.Kind, extractClearIDs func(*models.Mock) []ClearIDEntry) (*maskedKindRepeatState, bool) {
 	var pc uintptr
 	if extractClearIDs != nil {
 		pc = reflect.ValueOf(extractClearIDs).Pointer()
@@ -788,7 +800,10 @@ func (c *maskedShapeRepeatCache) kindState(kind models.Kind, extractClearIDs fun
 	key := maskedKindCacheKey{kind: kind, extractorPC: pc}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.byKind == nil {
+	if c.gen != curGen {
+		c.gen = curGen
+		c.byKind = make(map[maskedKindCacheKey]*maskedKindRepeatState, 4)
+	} else if c.byKind == nil {
 		c.byKind = make(map[maskedKindCacheKey]*maskedKindRepeatState, 4)
 	}
 	ks := c.byKind[key]
@@ -853,7 +868,7 @@ func getOrBuildWholeShapeRepeatSummaries(
 	if !ok || cache == nil {
 		return nil, nil, true
 	}
-	ks, okSlot := cache.kindState(kind, extractClearIDs)
+	ks, okSlot := cache.kindState(curGen, kind, extractClearIDs)
 	if !okSlot {
 		return nil, nil, true
 	}
@@ -1510,7 +1525,7 @@ func hasRefusedUnrecordedClearValue(
 	var checkFields map[string]struct{}
 	nowClock := AppClockNow(db, time.Now())
 	mockReplay := MockReplaySession(db)
-	clockPin := dynamicValClockZonePin(db)
+	clockPin := dynamicValClockZonePin(db).Clone()
 
 	ensureOwnSamples := func() {
 		if ownSampleVals != nil {
@@ -1951,10 +1966,11 @@ func isMaskedClockOrMeasuredDiff(
 		return false
 	}
 	opts := dynamicval.Options{
-		RecordedAt:   recordedAt,
-		Now:          now,
-		MockReplay:   mockReplay,
-		ClockZonePin: clockPin,
+		RecordedAt:           recordedAt,
+		Now:                  now,
+		MockReplay:           mockReplay,
+		ClockZonePin:         clockPin.Clone(),
+		ClockZonePinReadOnly: true,
 	}
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
 	return verdict != dynamicval.VerdictDifferent &&
@@ -2587,6 +2603,10 @@ func extractGenericOrWireDiscriminator(m *models.Mock, entries []ClearIDEntry) (
 					wireTag = "resp:" + respCmd
 				} else if tdsSkel := extractTDSSQLSkeleton(dec); tdsSkel != "" {
 					wireTag = "tds:" + tdsSkel
+				} else if isPrintableUTF8GenericText(dec) {
+					if txtTag := extractGenericTextShapeTag(string(dec)); txtTag != "" {
+						wireTag = "txt:" + txtTag
+					}
 				}
 			}
 		} else {
@@ -2707,6 +2727,25 @@ func decodeTDSUTF16LE(b []byte) string {
 	return string(utf16.Decode(u))
 }
 
+func isPrintableUTF8GenericText(dec []byte) bool {
+	if len(dec) == 0 || !utf8.Valid(dec) {
+		return false
+	}
+	hasNonSpace := false
+	for _, r := range string(dec) {
+		if r == '\t' || r == '\n' || r == '\r' {
+			continue
+		}
+		if !unicode.IsPrint(r) {
+			return false
+		}
+		if !unicode.IsSpace(r) {
+			hasNonSpace = true
+		}
+	}
+	return hasNonSpace
+}
+
 func extractGenericTextShapeTag(data string) string {
 	trimmed := strings.TrimSpace(data)
 	if trimmed == "" {
@@ -2715,13 +2754,29 @@ func extractGenericTextShapeTag(data string) string {
 	if trimmed[0] == '{' || trimmed[0] == '[' {
 		return "json"
 	}
+	// Protocols such as Aerospike may store base64-encoded JSON in Message.Data
+	// under a protocol-specific Type (e.g. "aerospike-frame") rather than
+	// "base64". Decode single-token base64 JSON so distinct recordings share
+	// the "json" shape instead of splitting on each base64 payload prefix.
+	if !strings.ContainsAny(trimmed, " \t\r\n") && len(trimmed) >= 4 {
+		if dec, ok := decodeBase64PayloadBytes(trimmed); ok && len(dec) > 0 {
+			decTrimmed := strings.TrimSpace(string(dec))
+			if len(decTrimmed) > 0 && (decTrimmed[0] == '{' || decTrimmed[0] == '[') && json.Valid([]byte(decTrimmed)) {
+				return "json"
+			}
+		}
+	}
 	// Keep leading static command tokens (e.g. "WRITE sms" before JSON tail or
 	// arguments) so different text commands never mix.
 	fields := strings.Fields(trimmed)
 	if len(fields) == 0 {
 		return ""
 	}
-	if len(fields) >= 2 && !strings.HasPrefix(fields[1], "{") && !strings.HasPrefix(fields[1], "[") && !isLikelyDynamicHTTPPathSegment(fields[1]) {
+	if len(fields) >= 2 &&
+		!strings.HasPrefix(fields[1], "{") &&
+		!strings.HasPrefix(fields[1], "[") &&
+		!strings.Contains(fields[1], "=") &&
+		!isLikelyDynamicHTTPPathSegment(fields[1]) {
 		return fields[0] + " " + fields[1]
 	}
 	return fields[0]

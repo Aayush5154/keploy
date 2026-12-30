@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
@@ -2254,6 +2255,150 @@ func TestSelectOwnMaskedShapeFallback_SameTestAppIDPairCountedOnce(t *testing.T)
 		lk := func(field, val string) bool { return field == "req_id" && (val == "cust-a" || val == "cust-b") }
 		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, []ClearIDEntry{{Field: "req_id", Value: "cust-c"}}, open, lk, extract); ok || got != nil {
 			t.Fatalf("open test with [cust-a,cust-a,cust-b] and earlier cust-a must refuse cust-c, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+func TestGenericBase64TextShape_RefusesFieldAndNeverMixesBinary(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	mkGenMock := func(name string, kind models.Kind, typ string, raw string, encodeB64 bool, ts time.Time) *models.Mock {
+		data := raw
+		if encodeB64 {
+			data = base64.StdEncoding.EncodeToString([]byte(raw))
+		}
+		return &models.Mock{
+			Kind: kind,
+			Name: name,
+			Spec: models.MockSpec{
+				ReqTimestampMock: ts,
+				GenericRequests: []models.Payload{
+					{
+						Origin: models.FromClient,
+						Message: []models.OutputBinary{
+							{Type: typ, Data: data},
+						},
+					},
+				},
+				GenericResponses: []models.Payload{
+					{
+						Origin: models.FromServer,
+						Message: []models.OutputBinary{
+							{Type: typ, Data: data},
+						},
+					},
+				},
+			},
+		}
+	}
+	extractCust := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericRequests[0].Message) == 0 {
+			return nil
+		}
+		msg := m.Spec.GenericRequests[0].Message[0]
+		s := msg.Data
+		if msg.Type == "base64" || msg.Type == "aerospike-frame" {
+			dec, err := base64.StdEncoding.DecodeString(msg.Data)
+			if err != nil {
+				return nil
+			}
+			s = string(dec)
+		}
+		for _, cand := range []string{"cust-a", "cust-b", "cust-c"} {
+			for i := 0; i+len(cand) <= len(s); i++ {
+				if s[i:i+len(cand)] == cand {
+					return []ClearIDEntry{{Field: "customer", Value: cand}}
+				}
+			}
+		}
+		return nil
+	}
+
+	mkDB := func(gen uint64, m0, m1a, m1b, m2 *models.Mock) (MockMemDb, []*models.Mock) {
+		w0 := models.TestWindow{TestCase: "tc-0", Start: t0.Add(-time.Second), End: t0.Add(5 * time.Second)}
+		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(9 * time.Second), End: t0.Add(20 * time.Second)}
+		open := []*models.Mock{m1a, m1b, m2}
+		all := []*models.Mock{m0, m1a, m1b, m2}
+		return &windowOwnedRecordedSetStore{
+			recordedSetTestStore: &recordedSetTestStore{
+				setGen:     gen,
+				allMocks:   all,
+				owned:      open,
+				ownMock:    map[string]bool{m1a.Name: true, m1b.Name: true, m2.Name: true},
+				rangeWhole: true,
+			},
+			ownerByMock: map[string]models.TestWindow{
+				m0.Name:  w0,
+				m1a.Name: w1,
+				m1b.Name: w1,
+				m2.Name:  w1,
+			},
+		}, all
+	}
+
+	t.Run("base64_json_refuses_never_recorded_customer", func(t *testing.T) {
+		m0 := mkGenMock("g-json-0", models.GENERIC, "base64", `{"customer":"cust-a","phone":"555-0001"}`, true, t0)
+		m1a := mkGenMock("g-json-1a", models.GENERIC, "base64", `{"customer":"cust-a","phone":"555-0100"}`, true, t0.Add(10*time.Second))
+		m1b := mkGenMock("g-json-1b", models.GENERIC, "base64", `{"customer":"cust-a","phone":"555-0101"}`, true, t0.Add(11*time.Second))
+		m2 := mkGenMock("g-json-2", models.GENERIC, "base64", `{"customer":"cust-b","phone":"555-0200"}`, true, t0.Add(12*time.Second))
+		db, all := mkDB(101, m0, m1a, m1b, m2)
+		r5 := NewLearnedMarkRule5Lookup(db, models.GENERIC, all, extractCust, nil, nil)
+		if !r5.RefusesField(m2, "customer", "cust-b", "cust-c") {
+			t.Fatalf("base64-encoded Generic JSON must share shape and refuse never-recorded customer cust-c")
+		}
+		if r5.RefusesField(m2, "customer", "cust-b", "cust-b") {
+			t.Fatalf("equal recorded customer cust-b must not be refused")
+		}
+	})
+
+	t.Run("base64_and_string_kv_text_share_shape_across_customers", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			typ       string
+			encodeB64 bool
+			gen       uint64
+		}{
+			{"base64", "base64", true, 102},
+			{"string", "string", false, 103},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m0 := mkGenMock("g-txt-0", models.GENERIC, tc.typ, "NOTIFY customer=cust-a phone=555-0001\n", tc.encodeB64, t0)
+				m1a := mkGenMock("g-txt-1a", models.GENERIC, tc.typ, "NOTIFY customer=cust-a phone=555-0100\n", tc.encodeB64, t0.Add(10*time.Second))
+				m1b := mkGenMock("g-txt-1b", models.GENERIC, tc.typ, "NOTIFY customer=cust-a phone=555-0101\n", tc.encodeB64, t0.Add(11*time.Second))
+				m2 := mkGenMock("g-txt-2", models.GENERIC, tc.typ, "NOTIFY customer=cust-b phone=555-0200\n", tc.encodeB64, t0.Add(12*time.Second))
+				db, all := mkDB(tc.gen, m0, m1a, m1b, m2)
+				r5 := NewLearnedMarkRule5Lookup(db, models.GENERIC, all, extractCust, nil, nil)
+				if !r5.RefusesField(m2, "customer", "cust-b", "cust-c") {
+					t.Fatalf("%s key=value Generic text must share shape and refuse never-recorded customer cust-c", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("aerospike_frame_base64_json_shares_shape", func(t *testing.T) {
+		m0 := mkGenMock("as-0", models.GENERIC, "aerospike-frame", `{"op":"get","customer":"cust-a","seq":0}`, true, t0)
+		m1a := mkGenMock("as-1a", models.GENERIC, "aerospike-frame", `{"op":"get","customer":"cust-a","seq":1}`, true, t0.Add(10*time.Second))
+		m1b := mkGenMock("as-1b", models.GENERIC, "aerospike-frame", `{"op":"get","customer":"cust-a","seq":2}`, true, t0.Add(11*time.Second))
+		m2 := mkGenMock("as-2", models.GENERIC, "aerospike-frame", `{"op":"get","customer":"cust-b","seq":3}`, true, t0.Add(12*time.Second))
+		db, all := mkDB(104, m0, m1a, m1b, m2)
+		r5 := NewLearnedMarkRule5Lookup(db, models.GENERIC, all, extractCust, nil, nil)
+		if !r5.RefusesField(m2, "customer", "cust-b", "cust-c") {
+			t.Fatalf("aerospike-frame base64 JSON must share shape and refuse never-recorded customer cust-c")
+		}
+	})
+
+	t.Run("distinct_static_second_verb_stays_distinct_and_binary_stays_unmixed", func(t *testing.T) {
+		mSMS := mkGenMock("g-sms", models.GENERIC, "base64", `WRITE sms {"customer":"cust-a"}`, true, t0)
+		mEmail := mkGenMock("g-email", models.GENERIC, "base64", `WRITE email {"customer":"cust-b"}`, true, t0.Add(time.Second))
+		shSMS, okSMS := extractGenericOrWireDiscriminator(mSMS, extractCust(mSMS))
+		shEmail, okEmail := extractGenericOrWireDiscriminator(mEmail, extractCust(mEmail))
+		if !okSMS || !okEmail || shSMS == shEmail {
+			t.Fatalf("distinct verbs must keep distinct shapes: sms=(%q,%v) email=(%q,%v)", shSMS, okSMS, shEmail, okEmail)
+		}
+
+		// Opaque binary payload with NUL/control bytes must remain unmixed.
+		mBin := mkGenMock("g-bin", models.GENERIC, "base64", "\x00\x01\x02\x03cust-a", true, t0)
+		if shBin, okBin := extractGenericOrWireDiscriminator(mBin, nil); okBin || shBin != "" {
+			t.Fatalf("opaque binary Generic payload must stay unmixed, got (%q, %v)", shBin, okBin)
 		}
 	})
 }

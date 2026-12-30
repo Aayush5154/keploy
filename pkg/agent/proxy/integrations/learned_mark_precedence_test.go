@@ -950,3 +950,66 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 		}
 	})
 }
+
+// TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin verifies
+// that speculative candidate evaluation in isMaskedClockOrMeasuredDiff,
+// IsLearnedMarkRule5Exempt, isExemptBeforeStep1, isRule6RestExempt, and
+// LearnedMarkRule5Lookup.RefusesField uses a read-only clone of ClockZonePin
+// and never mutates an unpinned (or already-pinned) per-set ClockZonePin.
+func TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin(t *testing.T) {
+	recAt := time.Date(2026, 12, 24, 10, 17, 2, 0, time.UTC)
+	now := time.Date(2026, 12, 26, 10, 17, 4, 0, time.UTC)
+	recVal := "2026-12-24 09:17:02"
+	liveVal := "2026-12-26 10:17:04"
+
+	pin := dynamicval.NewClockZonePin()
+	_ = isMaskedClockOrMeasuredDiff("created_at", recVal, liveVal, recAt, now, false, pin)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("isMaskedClockOrMeasuredDiff must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+	}
+
+	_ = IsLearnedMarkRule5Exempt("created_at", recVal, liveVal, nil, nil, recAt, now, false, pin)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("IsLearnedMarkRule5Exempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+	}
+
+	_ = isExemptBeforeStep1("created_at", recVal, liveVal, recAt, now, false, pin)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("isExemptBeforeStep1 must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+	}
+
+	_ = isRule6RestExempt("created_at", recVal, liveVal, nil, nil, recAt, now, false, pin)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("isRule6RestExempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+	}
+
+	cand := &models.Mock{
+		Name: "clock-cand-1",
+		Kind: models.MySQL,
+		Spec: models.MockSpec{
+			ReqTimestampMock: recAt,
+		},
+	}
+	l := &LearnedMarkRule5Lookup{
+		kind:     models.MySQL,
+		now:      now,
+		clockPin: pin.Clone(),
+		openTest: true,
+	}
+	_ = l.RefusesField(cand, "created_at", recVal, liveVal)
+	if z1, z2, pinned := pin.Pair(); pinned {
+		t.Fatalf("RefusesField must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+	}
+
+	// An already-pinned ClockZonePin must remain honored and unmodified.
+	pinnedOnly := dynamicval.NewClockZonePin()
+	if !pinnedOnly.TryPin(-4, 0) {
+		t.Fatalf("failed to seed ClockZonePin(-4, 0)")
+	}
+	if !isMaskedClockOrMeasuredDiff("created_at", recVal, liveVal, recAt, now, false, pinnedOnly) {
+		t.Fatalf("expected pinned ClockZonePin(-4, 0) to still match shifted naive timestamp")
+	}
+	if z1, z2, pinned := pinnedOnly.Pair(); !pinned || z1 != -4 || z2 != 0 {
+		t.Fatalf("already-pinned ClockZonePin must stay (-4, 0), got (%d, %d, pinned=%v)", z1, z2, pinned)
+	}
+}

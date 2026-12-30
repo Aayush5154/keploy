@@ -742,6 +742,7 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			m.Spec.Metadata[models.PIIFieldsMetadataKey] = "phone: body.parameters.1.value, phone: mysql.param.1"
 			m.Spec.ReqBodyNoise = map[string][]string{
 				"body.parameters.1.value": {},
+				"body.parameters.2.value": {}, // learned mark on clear customer -> must still be judged by MayServe, NOT exempted by param.1 PII mask
 			}
 			m.TestModeInfo.Lifetime = models.LifetimePerTest
 			m.TestModeInfo.IsFiltered = perTest
@@ -777,6 +778,39 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 
 		// Call 1: unrecorded customer C at parameters.2 MUST BE REFUSED even
 		// though neighbouring parameters.1 is PII-masked.
+		// First check MayServe directly (and via doorOutsideChangedWrite) so
+		// mocknoise/masked.go:739 collapsing param.1/param.2 or
+		// body.parameters.1.value/body.parameters.2.value is caught even when
+		// MySQL's own pre-MayServe learned-mark check is not on the path.
+		if integrations.MayServe(integrations.MayServeConfig{
+			DB:   mm,
+			Kind: models.MySQL,
+			Extract: func(m *models.Mock) []integrations.ClearIDEntry {
+				if m == nil || len(m.Spec.MySQLRequests) == 0 {
+					return nil
+				}
+				ep, _ := m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+				if ep == nil {
+					return nil
+				}
+				out := make([]integrations.ClearIDEntry, 0, len(ep.Parameters))
+				for i, p := range ep.Parameters {
+					if s, ok := p.Value.(string); ok && s != "" {
+						out = append(out, integrations.ClearIDEntry{
+							Field: fmt.Sprintf("body.parameters.%d.value", i),
+							Value: s,
+						})
+					}
+				}
+				return out
+			},
+		}, t2Mocks[1], []integrations.ClearIDEntry{
+			{Field: "body.parameters.0.value", Value: reqIDFor(100)},
+			{Field: "body.parameters.1.value", Value: "8517"},
+			{Field: "body.parameters.2.value", Value: valC},
+		}) {
+			t.Fatalf("MayServe neighbor_pos body.parameters.1.value masked -> body.parameters.2.value customer C (%s): want REFUSED (false), got SERVED (true)", valC)
+		}
 		cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
 			{Type: uint16(mysql.FieldTypeVarString), Value: "8517"},

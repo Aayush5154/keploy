@@ -1109,6 +1109,8 @@ func decideMySQLOutsidePauseMock(
 			*sharedEval = slEval
 		}
 	}
+	msGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, slEval.userBodyNoise, cands)
+	mayServeRejected := false
 
 	var baseOpts dynamicval.Options
 	baseOptsReady := false
@@ -1945,6 +1947,23 @@ func decideMySQLOutsidePauseMock(
 				}
 			}
 		}
+		if !msGate.Allow(m) {
+			mayServeRejected = true
+			nonFitCands = append(nonFitCands, mysqlOutsidePauseCand{
+				mock:             m,
+				pin:              cOpts.ClockZonePin,
+				authRank:         mysqlOwnAuthRankWithMulti(mockDb, m, decodeCtx, true, true),
+				slotVals:         candSlotVals,
+				slotValid:        candSlotValid,
+				slotExempt:       candSlotExempt,
+				slotUnclearDif:   candSlotUnclearDif,
+				slotRowKeyDif:    candSlotRowKeyDif,
+				slotMode:         candSlotMode,
+				fits:             false,
+				knownValRejected: true,
+			})
+			continue
+		}
 		matched = append(matched, mysqlOutsidePauseCand{
 			mock:           m,
 			pin:            cOpts.ClockZonePin,
@@ -1961,6 +1980,9 @@ func decideMySQLOutsidePauseMock(
 	}
 
 	if len(matched) == 0 {
+		if mayServeRejected {
+			return nil, refusedOutcome
+		}
 		if inOpenTest && len(nonFitCands) > 0 {
 			shapeKey := mysqlOutsidePauseShapeKey(reqType, liveDB, liveNorm, "")
 			pauseReq := integrations.OutsideChangedCallRequest[mysqlOutsidePauseCand]{
@@ -2000,7 +2022,7 @@ func decideMySQLOutsidePauseMock(
 		if !inOpenTest && isWrite && len(nonFitCands) > 0 && (gate == nil || gate.engine == nil || !gate.engine.StrictEnabled()) {
 			eligible := make([]mysqlOutsidePauseCand, 0, len(nonFitCands))
 			for i := range nonFitCands {
-				if !nonFitCands[i].rowKeyMismatch && !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) {
+				if !nonFitCands[i].knownValRejected && !nonFitCands[i].rowKeyMismatch && !mysqlMockIsPlainOKNoData(nonFitCands[i].mock) && msGate.Allow(nonFitCands[i].mock) {
 					eligible = append(eligible, nonFitCands[i])
 				}
 			}

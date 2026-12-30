@@ -6292,6 +6292,20 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		return queryNoTestExact
 	}
+	var msGateSQL string
+	msGateParams := -1
+	if req.Header != nil && req.Header.Type == sCOM_STMT_EXEC {
+		msGateSQL = liveStmtQuery
+		msGateParams = liveStatementParams
+	} else {
+		msGateSQL = liveStatement
+	}
+	var msUserBodyNoise map[string][]string
+	if gate != nil {
+		msUserBodyNoise = gate.userBodyNoise
+	}
+	msGate := newMySQLMayServeGate(mockDb, req, msGateSQL, msGateParams, msUserBodyNoise, nil)
+
 	if req.Header.Type == sCOM_QUERY && !queryMatched && queryExactMock != nil {
 		// An open test's explicitly marked own recording outranks another
 		// test's exact recording, but NEVER steals an exact recording that
@@ -6526,7 +6540,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			if testsOwn(matchedMock) {
 				cands = orderSliceByOwnAuth(mockDb, cands, func(c maskedQueryCand) *models.Mock { return c.mock }, decodeCtx)
 				fbResp, fbMock = cands[0].resp, cands[0].mock
-				matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
+				matchedResp, matchedMock = pickMaskedQueryCand(mockDb, msGate, cands, fbResp, fbMock, liveSQL)
 			} else if outside && !windowActive && !live.isDML {
 				mocks := make([]*models.Mock, 0, len(cands))
 				for _, c := range cands {
@@ -6536,7 +6550,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					matchedResp, matchedMock = &picked.Spec.MySQLResponses[0], picked
 				}
 			} else {
-				matchedResp, matchedMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
+				matchedResp, matchedMock = pickMaskedQueryCand(mockDb, msGate, cands, fbResp, fbMock, liveSQL)
 			}
 		}
 	}
@@ -6687,7 +6701,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					if fbMock == nil {
 						fbResp, fbMock = cands[0].resp, cands[0].mock
 					}
-					fbResp, fbMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
+					fbResp, fbMock = pickMaskedQueryCand(mockDb, msGate, cands, fbResp, fbMock, liveSQL)
 				} else if len(cands) == 1 && fbMock == nil {
 					fbResp, fbMock = cands[0].resp, cands[0].mock
 				}
@@ -7031,7 +7045,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 				if fbMock == nil {
 					fbResp, fbMock = cands[0].resp, cands[0].mock
 				}
-				fbResp, fbMock = pickMaskedQueryCand(mockDb, cands, fbResp, fbMock, liveSQL)
+				fbResp, fbMock = pickMaskedQueryCand(mockDb, msGate, cands, fbResp, fbMock, liveSQL)
 			} else if len(cands) == 1 && fbMock == nil {
 				fbResp, fbMock = cands[0].resp, cands[0].mock
 			}
@@ -7429,7 +7443,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 			// known pair from this test and otherwise serve first unused in
 			// recorded order with one per-set notice.
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-			chosenResp, chosenMock = pickMaskedExecCand(mockDb, orderSliceByOwnAuth(mockDb, maskedExecOwnCands, func(c maskedExecCand) *models.Mock { return c.mock }, decodeCtx), actMsg, liveExec, liveStatementParams)
+			chosenResp, chosenMock = pickMaskedExecCand(mockDb, msGate, orderSliceByOwnAuth(mockDb, maskedExecOwnCands, func(c maskedExecCand) *models.Mock { return c.mock }, decodeCtx), actMsg, liveExec, liveStatementParams)
 			inWindow = chosenMock != nil
 			matchedExecUsedMask = chosenMock != nil
 		}
@@ -7517,7 +7531,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		}
 		if chosenMock == nil && !openTestOutsidePauseRefused && len(deferredOpenOutExecCands) == 0 && !blockNoiseForKnownExec && sameStatementOnly && len(maskedExecOwnCands) == 0 && len(maskedExecPoolCands) >= 1 {
 			actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-			chosenResp, chosenMock = pickMaskedExecCand(mockDb, maskedExecPoolCands, actMsg, liveExec, liveStatementParams)
+			chosenResp, chosenMock = pickMaskedExecCand(mockDb, msGate, maskedExecPoolCands, actMsg, liveExec, liveStatementParams)
 			matchedExecUsedMask = chosenMock != nil
 		}
 		if chosenMock == nil && outsideWriteStrict && !opts.exactOnly && !blockNoiseForKnownExec {
@@ -7783,7 +7797,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 							if len(cands) >= 1 {
 								actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-								if candResp, candMock := pickMaskedExecCand(mockDb, cands, actMsg, liveExec, liveStatementParams); candMock != nil {
+								if candResp, candMock := pickMaskedExecCand(mockDb, msGate, cands, actMsg, liveExec, liveStatementParams); candMock != nil {
 									if !isDeferredWrite || claimMySQLOutsideChangedMock(mockDb, candMock.Name) {
 										matchedResp, matchedMock = candResp, candMock
 										matchedExecUsedMask = true
@@ -8038,7 +8052,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 							}
 							if len(cands) >= 1 {
 								actMsg, _ := req.Message.(*mysql.StmtExecutePacket)
-								if candResp, candMock := pickMaskedExecCand(mockDb, cands, actMsg, liveExec, liveStatementParams); candMock != nil {
+								if candResp, candMock := pickMaskedExecCand(mockDb, msGate, cands, actMsg, liveExec, liveStatementParams); candMock != nil {
 									if !isDeferredWrite || claimMySQLOutsideChangedMock(mockDb, candMock.Name) {
 										matchedResp, matchedMock = candResp, candMock
 										matchedExecUsedMask = true
@@ -8166,6 +8180,15 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		return nil, false, miss, nil
 	}
 
+	if matchedMock != nil && !msGate.Allow(matchedMock) {
+		if outsideWriteClaimed {
+			unclaimMySQLOutsideChangedMock(mockDb, matchedMock.Name)
+			outsideWriteClaimed = false
+		}
+		matchedMock = nil
+		matchedResp = nil
+	}
+
 	if opts.probed != nil {
 		if matchedResp != nil {
 			*opts.probed = matchedMock
@@ -8183,7 +8206,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if req.Header.Type == sCOM_STMT_EXEC {
 			reclaimSQL = liveStmtQuery
 		}
-		if rm := tryReclaimMySQLStolenOwnWrite(ctx, logger, mockDb, gate, req, reclaimSQL, liveStatementParams, decodeCtx); rm != nil {
+		if rm := tryReclaimMySQLStolenOwnWrite(ctx, logger, mockDb, gate, req, reclaimSQL, liveStatementParams, decodeCtx); rm != nil && msGate.Allow(rm) {
 			if outsideWriteClaimed && matchedMock != nil {
 				unclaimMySQLOutsideChangedMock(mockDb, matchedMock.Name)
 				outsideWriteClaimed = false

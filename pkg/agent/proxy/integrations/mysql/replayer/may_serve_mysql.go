@@ -1,0 +1,286 @@
+package replayer
+
+import (
+	"encoding/json"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/models/mysql"
+)
+
+// mysqlMayServeGateCalls counts every non-byte-equal candidate evaluation that
+// passes through the single final Commit 6D MayServe choke point in
+// mysql/replayer (INBOX 13:18 #1).
+var mysqlMayServeGateCalls atomic.Int64
+
+// MySQLMayServeGateCallsForTest exposes the runtime MayServe choke-point call
+// counter for door tests.
+func MySQLMayServeGateCallsForTest() int64 {
+	return mysqlMayServeGateCalls.Load()
+}
+
+// mysqlMayServeGate is the single per-call Commit 6D MayServe choke point for
+// mysql/replayer. All non-byte-equal serve doors ask Allow(candidate) before
+// claiming or serving a recording; false leaves candidate unconsumed so the
+// caller continues to the next candidate and refuses only when none remain.
+type mysqlMayServeGate struct {
+	mockDb              integrations.MockMemDb
+	req                 mysql.Request
+	liveSQL             string
+	liveStatementParams int
+	userBodyNoise       map[string][]string
+	shapeMocks          []*models.Mock
+
+	liveReady   bool
+	liveEntries []integrations.ClearIDEntry
+	lookup      *integrations.LearnedMarkRule5Lookup
+}
+
+func newMySQLMayServeGate(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	liveSQL string,
+	liveStatementParams int,
+	userBodyNoise map[string][]string,
+	shapeMocks []*models.Mock,
+) *mysqlMayServeGate {
+	return &mysqlMayServeGate{
+		mockDb:              mockDb,
+		req:                 req,
+		liveSQL:             liveSQL,
+		liveStatementParams: liveStatementParams,
+		userBodyNoise:       userBodyNoise,
+		shapeMocks:          shapeMocks,
+	}
+}
+
+func (g *mysqlMayServeGate) ensureLiveEntries() []integrations.ClearIDEntry {
+	if g == nil {
+		return nil
+	}
+	if !g.liveReady {
+		g.liveReady = true
+		g.liveEntries = extractMySQLMayServeEntries(g.req, g.liveSQL, g.liveStatementParams)
+	}
+	return g.liveEntries
+}
+
+func (g *mysqlMayServeGate) isUserNoisePlace(field string) bool {
+	if g == nil || len(g.userBodyNoise) == 0 || g.req.Header == nil || field == "" {
+		return false
+	}
+	reqType := g.req.Header.Type
+	baseField := mysqlMayServeBaseSlotField(field)
+	if mysqlUserNoiseCoversClearField(g.userBodyNoise, reqType, baseField) {
+		return true
+	}
+	if baseField != field && mysqlUserNoiseCoversClearField(g.userBodyNoise, reqType, field) {
+		return true
+	}
+	return false
+}
+
+// Allow reports whether candidate may be served for this live call under the
+// shared Commit 6D MayServe gate. Exact byte-equal matches fast-exit true with
+// zero lookup cost. Non-byte-equal candidates always increment the runtime gate
+// counter and consult LearnedMarkRule5Lookup.MayServe without consuming
+// candidate.
+func (g *mysqlMayServeGate) Allow(candidate *models.Mock) bool {
+	if g == nil || candidate == nil || g.req.Header == nil {
+		return true
+	}
+	if g.req.Header.Type != comQuery && g.req.Header.Type != comStmtExecute {
+		return true
+	}
+	liveEntries := g.ensureLiveEntries()
+	if len(liveEntries) == 0 {
+		return true
+	}
+	candEntries := extractMySQLMayServeEntriesFromMock(candidate)
+	if mysqlMayServeEntriesEqual(candEntries, liveEntries) {
+		return true
+	}
+	mysqlMayServeGateCalls.Add(1)
+	if g.lookup == nil {
+		var userNoiseFn func(string) bool
+		if len(g.userBodyNoise) > 0 {
+			userNoiseFn = g.isUserNoisePlace
+		}
+		g.lookup = integrations.NewLearnedMarkRule5Lookup(
+			g.mockDb,
+			models.MySQL,
+			g.shapeMocks,
+			extractMySQLMayServeEntriesFromMock,
+			integrations.DeliveredPIIMaskedFakes(g.mockDb),
+			userNoiseFn,
+		)
+	}
+	return g.lookup.MayServe(candidate, liveEntries)
+}
+
+func mysqlMayServeBaseSlotField(field string) string {
+	for _, prefix := range []string{"param.", "lit."} {
+		if strings.HasPrefix(field, prefix) {
+			rest := field[len(prefix):]
+			if dot := strings.IndexByte(rest, '.'); dot > 0 {
+				return field[:len(prefix)+dot]
+			}
+			return field
+		}
+	}
+	return field
+}
+
+func mysqlMayServeEntriesEqual(a, b []integrations.ClearIDEntry) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	allExact := true
+	for i := range a {
+		if a[i] != b[i] {
+			allExact = false
+			break
+		}
+	}
+	if allExact {
+		return true
+	}
+	counts := make(map[integrations.ClearIDEntry]int, len(a))
+	for _, e := range a {
+		counts[e]++
+	}
+	for _, e := range b {
+		n := counts[e]
+		if n <= 0 {
+			return false
+		}
+		if n == 1 {
+			delete(counts, e)
+		} else {
+			counts[e] = n - 1
+		}
+	}
+	return len(counts) == 0
+}
+
+func extractMySQLMayServeEntries(req mysql.Request, liveSQL string, liveStatementParams int) []integrations.ClearIDEntry {
+	if req.Header == nil {
+		return nil
+	}
+	var raw []integrations.ClearIDEntry
+	switch req.Header.Type {
+	case comStmtExecute:
+		pkt, _ := req.Message.(*mysql.StmtExecutePacket)
+		if pkt == nil {
+			return nil
+		}
+		nParams := liveStatementParams
+		if nParams < 0 && liveSQL != "" {
+			if c := countSQLPlaceholders(sqlStatementIdentity(liveSQL)); c > 0 {
+				nParams = c
+			}
+		}
+		raw = extractMySQLExecClearEntries(pkt, nParams)
+	case comQuery:
+		q := liveSQL
+		if q == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				q = qp.Query
+			}
+		}
+		if q == "" {
+			return nil
+		}
+		raw = extractMySQLQueryClearEntries(sqlStatementIdentity(q))
+	default:
+		return nil
+	}
+	return expandMySQLMayServeEntries(raw)
+}
+
+// extractMySQLMayServeEntriesFromMock is a package-level extractor passed to
+// Commit 6D MayServe / LearnedMarkRule5Lookup so openOwnShapesCache hits O(1)
+// across calls by stable function PC.
+func extractMySQLMayServeEntriesFromMock(m *models.Mock) []integrations.ClearIDEntry {
+	raw := extractMySQLClearEntriesFromMock(m)
+	return expandMySQLMayServeEntries(raw)
+}
+
+func expandMySQLMayServeEntries(raw []integrations.ClearIDEntry) []integrations.ClearIDEntry {
+	if len(raw) == 0 {
+		return nil
+	}
+	hasJSON := false
+	for _, e := range raw {
+		if isJSONContainerString(e.Value) {
+			hasJSON = true
+			break
+		}
+	}
+	if !hasJSON {
+		return raw
+	}
+	out := make([]integrations.ClearIDEntry, 0, len(raw)*2)
+	for _, e := range raw {
+		if e.Field == "" || e.Value == "" {
+			continue
+		}
+		if isJSONContainerString(e.Value) {
+			var doc any
+			dec := json.NewDecoder(strings.NewReader(e.Value))
+			dec.UseNumber()
+			if err := dec.Decode(&doc); err == nil {
+				before := len(out)
+				out = appendMySQLMayServeJSONLeaves(out, e.Field, doc, 0)
+				if len(out) > before {
+					continue
+				}
+			}
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func appendMySQLMayServeJSONLeaves(out []integrations.ClearIDEntry, prefix string, v any, depth int) []integrations.ClearIDEntry {
+	if depth > 12 || len(out) >= 256 || v == nil {
+		return out
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		if len(x) == 0 {
+			return out
+		}
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			child := prefix + "." + k
+			out = appendMySQLMayServeJSONLeaves(out, child, x[k], depth+1)
+		}
+	case []any:
+		// Omit array index so MayServe's 1-to-1 multiset list cancellation
+		// pairs reordered/superset list items uniformly across list_objects
+		// and list_strings shapes.
+		for _, elem := range x {
+			out = appendMySQLMayServeJSONLeaves(out, prefix, elem, depth+1)
+		}
+	case string:
+		if s := strings.TrimSpace(x); s != "" {
+			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: s})
+		}
+	case json.Number:
+		if s := strings.TrimSpace(x.String()); s != "" {
+			out = append(out, integrations.ClearIDEntry{Field: prefix, Value: s})
+		}
+	case bool:
+		out = append(out, integrations.ClearIDEntry{Field: prefix, Value: strconv.FormatBool(x)})
+	}
+	return out
+}

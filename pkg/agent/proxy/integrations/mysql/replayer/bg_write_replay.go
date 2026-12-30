@@ -970,7 +970,7 @@ func (idx *mysqlBgWriteIndex) pickOneOutsideMockForShape(
 		if picked == nil {
 			// Chosen lruName was not eligible after load; fall back to the
 			// full shape path instead of falsely refusing.
-			usedIdx = false
+			return nil, false
 		}
 	}
 	if picked == nil && lruMock != nil {

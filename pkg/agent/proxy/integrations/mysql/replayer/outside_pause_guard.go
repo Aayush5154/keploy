@@ -208,7 +208,7 @@ func mysqlCanonicalBinaryRS(rs *mysql.BinaryProtocolResultSet) mysqlCanonicalRS 
 
 // mysqlMockSlotMarkedNoiseWithVal reports whether slot slotIdx on mock m is
 // marked as noise via either field-path ReqBodyNoise or value-regex Mock.Noise.
-func mysqlMockSlotMarkedNoiseWithVal(m *models.Mock, isQuery bool, slotIdx int, recVal, _ string) bool {
+func mysqlMockSlotMarkedNoiseWithVal(m *models.Mock, isQuery bool, slotIdx int, recVal, liveVal string) bool {
 	if m == nil {
 		return false
 	}
@@ -226,6 +226,30 @@ func mysqlMockSlotMarkedNoiseWithVal(m *models.Mock, isQuery bool, slotIdx int, 
 			field = fmt.Sprintf("lit.%d", slotIdx)
 		}
 		if mysqlRequestPlaceIsMasked(m, field, recVal) {
+			if liveVal != "" && liveVal != recVal && models.MockHasPIIMaskedValues(m) && !mysqlPlaceRedactsSlot(placesOf(m), isQuery, slotIdx) {
+				mm := mocknoise.NewMaskedValueMatcher(m)
+				if mm == nil {
+					return false
+				}
+				fieldPath := field
+				if sqlText := mysqlMockSQLText(m); sqlText != "" {
+					fnames := extractSQLValueFieldNames(sqlText)
+					cols := fnames.paramCols
+					if isQuery {
+						cols = fnames.litCols
+					}
+					if slotIdx >= 0 && slotIdx < len(cols) && cols[slotIdx] != "" {
+						fieldPath = cols[slotIdx]
+					}
+				}
+				if mm.Match(fieldPath, recVal, liveVal).Matched {
+					return true
+				}
+				if fieldPath != field && mm.Match("mysql."+fieldPath, recVal, liveVal).Matched {
+					return true
+				}
+				return false
+			}
 			return true
 		}
 	}

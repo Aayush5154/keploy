@@ -335,3 +335,117 @@ func TestMySQL_StartID_12CallersReadAndBareWrite(t *testing.T) {
 		})
 	}
 }
+
+// TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped verifies that
+// appStartProbeCap never truncates multi-tenant app-start reads whose changing
+// slot holds a nested JSON payload or composite tenant+UUID string (50 tenants,
+// querying tenant #45 beyond the 16-entry probe cap).
+func TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	liveNow := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Minute), End: t0.Add(11 * time.Minute)},
+	}
+
+	setupStartMemDiskEnv := func(t *testing.T, mocks []*models.Mock, wins []models.TestWindow, base, now time.Time) *proxy.MockManager {
+		t.Helper()
+		poolNames := make([]string, 0, len(mocks))
+		for _, m := range mocks {
+			poolNames = append(poolNames, m.Name)
+		}
+		disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 16<<20)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(32 << 20)
+		disk.SetSortByReqTime()
+		disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+		for _, m := range mocks {
+			if err := disk.Add(m); err != nil {
+				t.Fatalf("disk.Add %s: %v", m.Name, err)
+			}
+		}
+		if err := disk.Flush(); err != nil {
+			t.Fatalf("disk.Flush: %v", err)
+		}
+		disk.Finalize()
+		pw, err := proxy.NewExactPoolWindow(disk, 16<<20, poolNames, false, base, zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewExactPoolWindow: %v", err)
+		}
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return now, true })
+		mm.SeedRecordedWindows(wins)
+		mm.SetExactPoolWindow(pw)
+		mm.SetRecordedAll(disk.RangeAll)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetAppStartRecordingSource(disk.RangeKeys)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.StageExactBackground("")
+		mm.SetMocksWithWindow(nil, mocks, models.BaseTime, now)
+		mm.ServeExactPool("p0", poolNames)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+		return mm
+	}
+
+	const nTenants = 50
+	t.Run("nested_json_50_tenants", func(t *testing.T) {
+		const sqlText = "SELECT cfg FROM start_json_tenants WHERE payload = ?"
+		mocks := make([]*models.Mock, 0, nTenants)
+		for i := 0; i < nTenants; i++ {
+			recUUID := fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1)
+			payload := fmt.Sprintf(`{"filter":{"tenant":"t-%03d"},"req":"%s"}`, i, recUUID)
+			m := mkCountedSelectExecMock(fmt.Sprintf("sj-%03d", i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: payload},
+			}, fmt.Sprintf("row-t-%03d", i), t0.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			mocks = append(mocks, m)
+		}
+		mm := setupStartMemDiskEnv(t, mocks, windows, t0, liveNow)
+		livePayload := `{"filter":{"tenant":"t-045"},"req":"99999999-9999-4999-8999-000000000045"}`
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: livePayload},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, replayer.StrictEngineForTest())
+		if err != nil || !ok || resp == nil || firstRowString(resp) != "row-t-045" {
+			t.Fatalf("nested JSON tenant #45 at app start: want row-t-045, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+		}
+	})
+
+	t.Run("composite_tenant_uuid_50_tenants", func(t *testing.T) {
+		const sqlText = "SELECT cfg FROM start_comp_tenants WHERE tag = ?"
+		mocks := make([]*models.Mock, 0, nTenants)
+		for i := 0; i < nTenants; i++ {
+			recUUID := fmt.Sprintf("33333333-3333-4333-8333-%012d", i+1)
+			tag := fmt.Sprintf("t-%03d:%s", i, recUUID)
+			m := mkCountedSelectExecMock(fmt.Sprintf("sc-%03d", i), sqlText, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
+			}, fmt.Sprintf("row-t-%03d", i), t0.Add(time.Duration(i)*time.Millisecond), int64(i+1))
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			mocks = append(mocks, m)
+		}
+		mm := setupStartMemDiskEnv(t, mocks, windows, t0, liveNow)
+		liveTag := "t-045:88888888-8888-4888-8888-000000000045"
+		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: liveTag},
+		})
+		dc.Database = "shop"
+		resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, replayer.StrictEngineForTest())
+		if err != nil || !ok || resp == nil || firstRowString(resp) != "row-t-045" {
+			t.Fatalf("composite tenant #45 at app start: want row-t-045, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
+		}
+	})
+}

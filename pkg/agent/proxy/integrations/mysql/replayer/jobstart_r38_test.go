@@ -727,5 +727,71 @@ func TestMySQL_BareOKWrite_DifferingAffectedRows(t *testing.T) {
 				t.Fatalf("pause 4 want [0] (1 call), got %v", gotP4)
 			}
 		})
+
+		// Subtest 7: Resident RAM own-pause recordings (3, 2, 0) stay in the
+		// RAM snapshot with isMySQLOutsideMockUsed==true after being consumed;
+		// calls 4 & 5 must keep repeating the own pause's LAST receipt (0),
+		// never regressing to the first used receipt (3).
+		t.Run("own_pause_resident_used_repeats_last_zero_"+mode, func(t *testing.T) {
+			const sqlRes = "DELETE FROM resident_batch_q WHERE status = 'old' LIMIT 100"
+			p1 := windows[0].End.Add(2 * time.Second)
+			mocks := []*models.Mock{
+				mkDelMock("res-p1-1", isExec, sqlRes, 3, p1, 1, false),
+				mkDelMock("res-p1-2", isExec, sqlRes, 2, p1.Add(10*time.Millisecond), 2, false),
+				mkDelMock("res-p1-3", isExec, sqlRes, 0, p1.Add(20*time.Millisecond), 3, false),
+			}
+			poolNames := []string{"res-p1-1", "res-p1-2", "res-p1-3"}
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range mocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+			pw, err := proxy.NewExactPoolWindow(disk, 4<<20, poolNames, false, t0, zap.NewNop())
+			if err != nil {
+				t.Fatalf("NewExactPoolWindow: %v", err)
+			}
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetExactPoolWindow(pw)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetAppStartRecordingSource(disk.RangeKeys)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.StageExactBackground("")
+			mm.SetMocksWithWindow(nil, mocks, models.BaseTime, t0.Add(time.Hour))
+			mm.ServeExactTest("T1", nil)
+			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ServeExactPool("p1", poolNames)
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			want := []uint64{3, 2, 0, 0, 0}
+			for i, w := range want {
+				req, dc := mkLiveDel(isExec, sqlRes)
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("call %d: want aff=%d, got ok=%v err=%v miss=%s", i+1, w, ok, err, miss)
+				}
+				if got := affectedOf(t, resp); got != w {
+					t.Fatalf("call %d: want aff=%d, got %d", i+1, w, got)
+				}
+			}
+		})
 	}
 }

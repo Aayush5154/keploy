@@ -255,6 +255,7 @@ func selectOwnMaskedShapeFallback(
 			hints = append(hints, shapeHintMocks...)
 		}
 		rule5 = NewLearnedMarkRule5Lookup(db, kind, hints, extractClearIDs, fakes, nil)
+		rule5.SetLiveEntries(liveClearIDs)
 		return rule5
 	}
 
@@ -301,7 +302,11 @@ func selectOwnMaskedShapeFallback(
 		}
 		var recEntries []ClearIDEntry
 		if needRecEntries {
-			recEntries = extractClearIDs(cand)
+			if rule5Built && rule5 != nil {
+				recEntries = rule5.extractCached(cand)
+			} else {
+				recEntries = extractClearIDs(cand)
+			}
 		}
 		// When a store is present, skip any candidate for which RefusesField
 		// refuses a live unrecorded value (e.g. two own recordings with
@@ -354,6 +359,13 @@ type earliestValEntry struct {
 	ts int64
 }
 
+// pauseValEntry stores one distinct value hash observed across pause/test
+// buckets along with whether it appeared in 2+ distinct buckets (zero pointers).
+type pauseValEntry struct {
+	h     maskedValueHash
+	multi bool
+}
+
 // maskedFieldSummary is the compact, immutable per-field summary retained in
 // the per-(store, setGen, kind) whole-shape cache after the single set-wide
 // scan finishes and temporary hash maps are discarded.
@@ -365,6 +377,7 @@ type maskedFieldSummary struct {
 	earliestSorted     []earliestValEntry
 	earliestIncomplete bool
 	pauseShouldRefuse  bool
+	pauseVals          []pauseValEntry
 }
 
 func (s maskedFieldSummary) lookupEarliestNano(h maskedValueHash) (int64, bool) {
@@ -518,13 +531,18 @@ type earliestValTrackerEntry struct {
 	multi bool
 }
 
+type bucketValTrackerEntry struct {
+	firstBucket int64
+	multi       bool
+}
+
 type maskedFieldRepeatTracker struct {
 	raw                   maskedFieldSimpleCounts
 	overflow              bool
 	hasRecordedPiece      bool
 	earliestByVal         map[maskedValueHash]earliestValTrackerEntry
 	earliestIncomplete    bool
-	firstBucketByVal      map[maskedValueHash]int64
+	bucketByVal           map[maskedValueHash]bucketValTrackerEntry
 	crossBucketMulti      bool
 	crossBucketRepeat     bool
 	crossBucketIncomplete bool
@@ -652,36 +670,29 @@ func (t *maskedFieldRepeatTracker) observeBucket(bucketID int64, k maskedValueHa
 	if bucketID == 0 || t.crossBucketIncomplete {
 		return
 	}
-	if t.crossBucketMulti && t.crossBucketRepeat {
-		return
+	if t.bucketByVal == nil {
+		t.bucketByVal = make(map[maskedValueHash]bucketValTrackerEntry, 4)
 	}
-	if t.firstBucketByVal == nil {
-		t.firstBucketByVal = make(map[maskedValueHash]int64, 4)
-	}
-	if prevBucket, seen := t.firstBucketByVal[k]; seen {
-		if prevBucket != bucketID {
+	if prev, seen := t.bucketByVal[k]; seen {
+		if !prev.multi && prev.firstBucket != bucketID {
+			prev.multi = true
+			t.bucketByVal[k] = prev
 			t.crossBucketRepeat = true
-			if t.crossBucketMulti {
-				t.firstBucketByVal = nil
-			}
 		}
 		return
 	}
-	if len(t.firstBucketByVal) >= maxMaskedFallbackFieldDistinct {
+	if len(t.bucketByVal) >= maxMaskedFallbackFieldDistinct {
 		t.crossBucketIncomplete = true
-		t.firstBucketByVal = nil
+		t.bucketByVal = nil
 		return
 	}
-	t.firstBucketByVal[k] = bucketID
-	if len(t.firstBucketByVal) >= 2 {
+	t.bucketByVal[k] = bucketValTrackerEntry{firstBucket: bucketID}
+	if len(t.bucketByVal) >= 2 {
 		t.crossBucketMulti = true
-		if t.crossBucketRepeat {
-			t.firstBucketByVal = nil
-		}
 	}
 }
 
-func (t *maskedFieldRepeatTracker) buildCompactEarliestAndPauseRefuse() ([]earliestValEntry, bool, bool) {
+func (t *maskedFieldRepeatTracker) buildCompactEarliestAndPauseRefuse() ([]earliestValEntry, bool, bool, []pauseValEntry) {
 	var earliest []earliestValEntry
 	earliestInc := t.earliestIncomplete
 	if !earliestInc && len(t.earliestByVal) > 0 {
@@ -701,14 +712,21 @@ func (t *maskedFieldRepeatTracker) buildCompactEarliestAndPauseRefuse() ([]earli
 		}
 	}
 	pauseRefuse := !t.crossBucketIncomplete && t.crossBucketMulti && t.crossBucketRepeat
-	return earliest, earliestInc, pauseRefuse
+	var pauseVals []pauseValEntry
+	if pauseRefuse && len(t.bucketByVal) > 0 {
+		pauseVals = make([]pauseValEntry, 0, len(t.bucketByVal))
+		for h, ent := range t.bucketByVal {
+			pauseVals = append(pauseVals, pauseValEntry{h: h, multi: ent.multi})
+		}
+	}
+	return earliest, earliestInc, pauseRefuse, pauseVals
 }
 
 func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 	if t.overflow || t.raw.overflow {
 		return maskedFieldSummary{incomplete: true, earliestIncomplete: true}
 	}
-	earliest, earliestInc, pauseRefuse := t.buildCompactEarliestAndPauseRefuse()
+	earliest, earliestInc, pauseRefuse, pauseVals := t.buildCompactEarliestAndPauseRefuse()
 	var out maskedFieldSummary
 	if t.hasNonAppValue {
 		out = t.raw.summary()
@@ -733,6 +751,7 @@ func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 					earliestSorted:     earliest,
 					earliestIncomplete: earliestInc,
 					pauseShouldRefuse:  pauseRefuse,
+					pauseVals:          pauseVals,
 				}
 			}
 			if agg.distinct != nil {
@@ -750,6 +769,7 @@ func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 		out.earliestSorted = earliest
 		out.earliestIncomplete = earliestInc
 		out.pauseShouldRefuse = pauseRefuse
+		out.pauseVals = pauseVals
 	} else {
 		out.earliestIncomplete = true
 	}
@@ -1467,42 +1487,97 @@ func hasRefusedUnrecordedClearValue(
 	if db != nil {
 		// Fast skip when every unrecorded entry is a derived delivered fake so
 		// we do not even build ownValsByField or LearnedMarkRule5Lookup.
-		anyNonDerived := false
+		var unrecFields map[string]struct{}
 		for _, e := range unrecorded {
-			if !fakes.IsDerivedFromLiveFake(e.Value) {
-				anyNonDerived = true
-				break
+			if e.Field == "" || fakes.IsDerivedFromLiveFake(e.Value) {
+				continue
 			}
+			if unrecFields == nil {
+				unrecFields = make(map[string]struct{}, len(unrecorded))
+			}
+			unrecFields[e.Field] = struct{}{}
 		}
-		if !anyNonDerived {
+		if len(unrecFields) == 0 {
+			return false
+		}
+		rule5 := getRule5()
+		if rule5 == nil {
 			return false
 		}
 		type ownCandVal struct {
 			mock *models.Mock
 			val  string
 		}
-		ownValsByField := make(map[string][]ownCandVal, 8)
-		seenFields := make(map[string]struct{}, 8)
+		ownValsByField := make(map[string][]ownCandVal, len(unrecFields))
+		var seenMulti map[string]struct{}
 		for _, m := range validOwn {
-			ents := extractClearIDs(m)
-			clear(seenFields)
+			ents := rule5.extractCached(m)
+			if len(ents) == 0 {
+				continue
+			}
+			// Fast path: collect only fields present in unrecFields. Avoid heap
+			// allocations when a field appears once in ents (single-value field);
+			// fall back to full multiset removal only when a field appears twice.
+			hasDupUnrec := false
+			for i, re := range ents {
+				if re.Field == "" || re.Value == "" {
+					continue
+				}
+				if _, want := unrecFields[re.Field]; !want {
+					continue
+				}
+				for j := i + 1; j < len(ents); j++ {
+					if ents[j].Field == re.Field && ents[j].Value != "" {
+						hasDupUnrec = true
+						break
+					}
+				}
+				if hasDupUnrec {
+					break
+				}
+			}
+			if !hasDupUnrec {
+				for _, re := range ents {
+					if re.Field == "" || re.Value == "" {
+						continue
+					}
+					if _, want := unrecFields[re.Field]; !want {
+						continue
+					}
+					matchedLive := false
+					for _, le := range liveNonFake {
+						if le.Field == re.Field && le.Value == re.Value {
+							matchedLive = true
+							break
+						}
+					}
+					if !matchedLive {
+						ownValsByField[re.Field] = append(ownValsByField[re.Field], ownCandVal{mock: m, val: re.Value})
+					}
+				}
+				continue
+			}
+			if seenMulti == nil {
+				seenMulti = make(map[string]struct{}, len(unrecFields))
+			} else {
+				clear(seenMulti)
+			}
 			for _, re := range ents {
 				if re.Field == "" || re.Value == "" {
 					continue
 				}
-				if _, done := seenFields[re.Field]; done {
+				if _, want := unrecFields[re.Field]; !want {
 					continue
 				}
-				seenFields[re.Field] = struct{}{}
+				if _, done := seenMulti[re.Field]; done {
+					continue
+				}
+				seenMulti[re.Field] = struct{}{}
 				rem, _ := unmatchedRecordedValuesForField(ents, re.Field, liveNonFake)
 				for _, rv := range rem {
 					ownValsByField[re.Field] = append(ownValsByField[re.Field], ownCandVal{mock: m, val: rv})
 				}
 			}
-		}
-		rule5 := getRule5()
-		if rule5 == nil {
-			return false
 		}
 		for _, e := range unrecorded {
 			if fakes.IsDerivedFromLiveFake(e.Value) {
@@ -1536,16 +1611,20 @@ func hasRefusedUnrecordedClearValue(
 			anyJudgeAllowed := false
 			anyRule5Refused := false
 			judgeRefusedCount := 0
+			judgeAllDifferent := true
 			for _, c := range cands {
-				if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
-					if v == dynamicval.VerdictAppMinted {
-						anyJudgeAllowed = true
-						break
+				if judgeAllDifferent {
+					if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
+						if v == dynamicval.VerdictAppMinted {
+							anyJudgeAllowed = true
+							break
+						}
+						if v == dynamicval.VerdictDifferent {
+							judgeRefusedCount++
+							continue
+						}
 					}
-					if v == dynamicval.VerdictDifferent {
-						judgeRefusedCount++
-						continue
-					}
+					judgeAllDifferent = false
 				}
 				refused, s1Match := rule5.refusesFieldDetailed(c.mock, e.Field, c.val, e.Value)
 				if s1Match {
@@ -1554,6 +1633,14 @@ func hasRefusedUnrecordedClearValue(
 				}
 				if refused {
 					anyRule5Refused = true
+				}
+			}
+			if !anyStep1Match && !anyJudgeAllowed && anyRule5Refused && !judgeAllDifferent {
+				for _, c := range cands {
+					if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided && v == dynamicval.VerdictAppMinted {
+						anyJudgeAllowed = true
+						break
+					}
 				}
 			}
 			if judgeRefusedCount == len(cands) || (!anyStep1Match && !anyJudgeAllowed && anyRule5Refused) {
@@ -2015,6 +2102,9 @@ func isMaskedClockOrMeasuredDiff(
 		MockReplay:           mockReplay,
 		ClockZonePin:         clockPin.Clone(),
 		ClockZonePinReadOnly: true,
+	}
+	if dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
+		return true
 	}
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
 	return verdict != dynamicval.VerdictDifferent &&
@@ -2970,8 +3060,9 @@ func isCaseDPlaceMasked(rule5 *LearnedMarkRule5Lookup, cand *models.Mock, field,
 //   - Before the first test: never refuses by itself (returns VerdictUnclear, false).
 //   - Masked place, learned mark, or delivered/derived fake: skipped (VerdictUnclear, false).
 //   - VerdictAppMinted: allowed (VerdictAppMinted, true).
-//   - VerdictDifferent: refused ONLY when neither side is a plain number; plain
-//     numbers fall through to Steps 1 & 2 (VerdictUnclear, false).
+//   - VerdictDifferent: refused ONLY when neither side is a plain number and
+//     the pair is not a boolean flag (true/false); plain numbers and boolean
+//     flags fall through to Steps 1 & 2 (VerdictUnclear, false).
 //   - VerdictUnclear: Steps 1 & 2 as today (VerdictUnclear, false).
 func caseDOrdinaryJudgeVerdict(
 	rule5 *LearnedMarkRule5Lookup,
@@ -2992,7 +3083,7 @@ func caseDOrdinaryJudgeVerdict(
 		return dynamicval.VerdictUnclear, false
 	}
 	opts := rule5.ensureBaseDVOpts(mockRecordedTime(cand))
-	if opts.IndexIncomplete {
+	if rule5.inboundUnread {
 		return dynamicval.VerdictUnclear, false
 	}
 	// Preserve Step 1 inbound-counterpart matches (including weak plain-word
@@ -3008,7 +3099,8 @@ func caseDOrdinaryJudgeVerdict(
 	case dynamicval.VerdictAppMinted:
 		return dynamicval.VerdictAppMinted, true
 	case dynamicval.VerdictDifferent:
-		if isCaseDPlainNumber(recVal) || isCaseDPlainNumber(liveVal) {
+		if isCaseDPlainNumber(recVal) || isCaseDPlainNumber(liveVal) ||
+			(isLearnedMarkFlag(recVal) && isLearnedMarkFlag(liveVal)) {
 			return dynamicval.VerdictUnclear, false
 		}
 		return dynamicval.VerdictDifferent, true

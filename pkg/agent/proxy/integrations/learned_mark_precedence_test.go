@@ -1060,6 +1060,18 @@ func TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin(t *testing
 	}
 }
 
+type unreadInboundTestStore struct {
+	MockMemDb
+	inbound *dynamicval.KnownSet
+	unread  bool
+}
+
+func (s *unreadInboundTestStore) InboundOrigin() (*dynamicval.KnownSet, bool) {
+	return s.inbound, s.unread
+}
+
+func (s *unreadInboundTestStore) IsOutsideTest() bool { return false }
+
 func TestCommit6C_ExportedClassifyNoMarksAndIncompleteGuards(t *testing.T) {
 	// 1. MongoDB findAndModify with 1 recording and a marked 13-digit epoch-ms field:
 	// exported ClassifyLearnedMarkMatchDetailed without marks (Rule 2 search) MUST
@@ -1133,25 +1145,26 @@ func TestCommit6C_ExportedClassifyNoMarksAndIncompleteGuards(t *testing.T) {
 		}
 	})
 
-	// 3. Step 1 origin must NOT decide/refuse when opts.IndexIncomplete is true (unread inbound request).
+	// 3. Step 1 origin and Case D must NOT decide/refuse when inbound request was unread (incomplete).
 	t.Run("step1_index_incomplete_never_refuses", func(t *testing.T) {
-		cand := &models.Mock{Name: "inc-1", Kind: models.HTTP}
-		l := &LearnedMarkRule5Lookup{
-			openTest:       true,
-			step1OptsBuilt: true,
-			step1BaseOpts: dynamicval.Options{
-				IndexIncomplete: true,
-				IsKnownValue:    func(v string) bool { return v == "cust-a" },
-			},
+		inIdx := dynamicval.NewKnownSet()
+		inIdx.AddInbound("cust-a")
+		inIdx.Freeze()
+		db := &unreadInboundTestStore{
+			inbound: inIdx,
+			unread:  true,
 		}
+		cand := &models.Mock{Name: "inc-1", Kind: models.HTTP}
+		ext := func(*models.Mock) []ClearIDEntry { return []ClearIDEntry{{Field: "customer", Value: "cust-a"}} }
+		l := NewLearnedMarkRule5Lookup(db, models.HTTP, []*models.Mock{cand}, ext, nil, nil)
 		if refuses, decided := l.evalStep1Origin("customer", "cust-a", "cust-z", false, "", "", time.Time{}); refuses || decided {
-			t.Fatalf("evalStep1Origin with IndexIncomplete=true = (%v, %v), want (false, false)", refuses, decided)
+			t.Fatalf("evalStep1Origin with unread inbound = (%v, %v), want (false, false)", refuses, decided)
 		}
 		if l.RefusesField(cand, "customer", "cust-a", "cust-z") {
-			t.Fatalf("RefusesField with IndexIncomplete=true must not refuse")
+			t.Fatalf("RefusesField with unread inbound must not refuse")
 		}
 		if v, decided := caseDOrdinaryJudgeVerdict(l, nil, cand, "customer", "own-m", "fresh-m"); decided || v != dynamicval.VerdictUnclear {
-			t.Fatalf("caseDOrdinaryJudgeVerdict with IndexIncomplete=true = (%v, %v), want (VerdictUnclear, false)", v, decided)
+			t.Fatalf("caseDOrdinaryJudgeVerdict with unread inbound = (%v, %v), want (VerdictUnclear, false)", v, decided)
 		}
 	})
 

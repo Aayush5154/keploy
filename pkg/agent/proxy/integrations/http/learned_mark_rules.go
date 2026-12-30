@@ -50,6 +50,7 @@ func (h *HTTP) newHTTPLearnedMarkContext(
 	rule5 := integrations.NewLearnedMarkRule5Lookup(
 		db, models.HTTP, allOpen, extractHTTPClearValuesFromMock, fakes, isUserExcused,
 	)
+	rule5.SetLiveEntries(liveEntries)
 	return &httpLearnedMarkContext{
 		ctx:         ctx,
 		db:          db,

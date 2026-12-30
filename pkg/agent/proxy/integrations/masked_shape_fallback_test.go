@@ -1091,6 +1091,19 @@ type recordedSetTestStore struct {
 	windowEnd   time.Time
 	outside     bool
 	inbound     *dynamicval.KnownSet
+	sched       *models.WindowSchedule
+	appNow      time.Time
+}
+
+func (s *recordedSetTestStore) RecordedWindowSchedule() *models.WindowSchedule {
+	return s.sched
+}
+
+func (s *recordedSetTestStore) AppClockNow(real time.Time) (time.Time, bool) {
+	if !s.appNow.IsZero() {
+		return s.appNow, true
+	}
+	return real, false
 }
 
 func (s *recordedSetTestStore) CurrentTestWindow() (time.Time, time.Time) {
@@ -2801,10 +2814,13 @@ func TestCaseDOrdinaryJudge_ListFieldsEqualRemovalAndAllRemainingDifferent(t *te
 		}
 	})
 
-	// 2. Weekday beside unchanged status: ["Wednesday","confirmed"] -> ["Saturday","confirmed"] served.
+	// 2. Weekday beside unchanged status: ["Wednesday","confirmed"] -> ["Saturday","confirmed"] served
+	// when replayed on Saturday (3 days after the Wednesday recording).
 	t.Run("weekday_and_status_same_served", func(t *testing.T) {
 		m := mkListMock("wk-1", []string{"Wednesday", "confirmed"}, nil, nil)
+		m.Spec.ReqTimestampMock = time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) // Wednesday
 		db, isRec := makeDB(302, m)
+		db.appNow = time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC) // Saturday
 		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
 			db,
 			[]ClearIDEntry{
@@ -2887,6 +2903,631 @@ func TestCaseDOrdinaryJudge_ListFieldsEqualRemovalAndAllRemainingDifferent(t *te
 		)
 		if ok || got != nil {
 			t.Fatalf("[own-m,own-n] -> [fresh-m] must be refused, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+func TestStep2Lists_ExcludeLiveValuesInSameField_OpenTestAndPause(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	mkMock := func(name string, tags []string, status string, seq int, at time.Time, marks map[string][]string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1:8097/mandrill/send",
+					Header: map[string]string{"X-Seq": fmt.Sprintf("%d", seq)},
+					Body:   strings.Join(tags, "|") + ";status=" + status + ";last4=9999",
+				},
+				ReqBodyNoise: marks,
+			},
+		}
+	}
+	extract := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		parts := strings.Split(m.Spec.HTTPReq.Body, ";")
+		var out []ClearIDEntry
+		for _, tag := range strings.Split(parts[0], "|") {
+			if tag != "" {
+				out = append(out, ClearIDEntry{Field: "body.tags", Value: tag})
+			}
+		}
+		if len(parts) > 1 && strings.HasPrefix(parts[1], "status=") {
+			if sv := strings.TrimPrefix(parts[1], "status="); sv != "" {
+				out = append(out, ClearIDEntry{Field: "body.status", Value: sv})
+			}
+		}
+		out = append(out, ClearIDEntry{Field: "body.last4", Value: "9999"})
+		return out
+	}
+
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("555-0199-4321")
+
+	tagMark := map[string][]string{"body.tags": {}}
+
+	// Build a WindowSchedule with 4 tests (t1..t4) separated by pauses so both
+	// open-test and pause Step 2 paths exercise real buckets and timestamps.
+	w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)}
+	w2 := models.TestWindow{TestCase: "tc-2", Start: t0.Add(30 * time.Second), End: t0.Add(40 * time.Second)}
+	w3 := models.TestWindow{TestCase: "tc-3", Start: t0.Add(50 * time.Second), End: t0.Add(60 * time.Second)}
+	w4 := models.TestWindow{TestCase: "tc-4", Start: t0.Add(70 * time.Second), End: t0.Add(80 * time.Second)}
+	sched := models.NewWindowSchedule([]models.TestWindow{w1, w2, w3, w4})
+
+	makeOpenDB := func(gen uint64, all, own []*models.Mock, openStart time.Time) (*windowOwnedRecordedSetStore, func(string, string) bool) {
+		ownMap := make(map[string]bool, len(own))
+		ownerByMock := make(map[string]models.TestWindow, len(all))
+		recSet := make(map[string]bool)
+		for _, m := range own {
+			ownMap[m.Name] = true
+			ownerByMock[m.Name] = w3
+		}
+		for _, m := range all {
+			if !ownMap[m.Name] {
+				ownerByMock[m.Name] = w1
+			}
+			for _, e := range extract(m) {
+				recSet[e.Field+"="+e.Value] = true
+			}
+		}
+		base := &recordedSetTestStore{
+			fakes:       df,
+			setGen:      gen,
+			allMocks:    all,
+			owned:       own,
+			ownMock:     ownMap,
+			usedMock:    map[string]bool{},
+			rangeWhole:  true,
+			windowStart: openStart,
+			sched:       sched,
+		}
+		db := &windowOwnedRecordedSetStore{recordedSetTestStore: base, ownerByMock: ownerByMock}
+		return db, func(f, v string) bool { return recSet[f+"="+v] }
+	}
+
+	makePauseDB := func(gen uint64, all []*models.Mock) *recordedSetTestStore {
+		outMap := make(map[string]bool, len(all))
+		for _, m := range all {
+			outMap[m.Name] = true
+		}
+		return &recordedSetTestStore{
+			fakes:       df,
+			setGen:      gen,
+			allMocks:    all,
+			outside:     true,
+			outsideMock: outMap,
+			usedMock:    map[string]bool{},
+			rangeWhole:  true,
+			sched:       sched,
+		}
+	}
+
+	// Row 1: [cust-A, vip], [cust-B, vip], both customers repeat and stand earlier,
+	// live [cust-C, vip] -> refused (open test AND pause).
+	t.Run("open_test/cust_A_B_vip_repeat_earlier_live_cust_C_vip_refused", func(t *testing.T) {
+		eA := mkMock("e-a", []string{"cust-A", "vip"}, "ok", 1, w1.Start.Add(time.Second), tagMark)
+		eB := mkMock("e-b", []string{"cust-B", "vip"}, "ok", 2, w1.Start.Add(2*time.Second), tagMark)
+		oA1 := mkMock("o-a1", []string{"cust-A", "vip"}, "ok", 3, w3.Start.Add(time.Second), tagMark)
+		oA2 := mkMock("o-a2", []string{"cust-A", "vip"}, "ok", 4, w3.Start.Add(2*time.Second), tagMark)
+		oB1 := mkMock("o-b1", []string{"cust-B", "vip"}, "ok", 5, w3.Start.Add(3*time.Second), tagMark)
+		oB2 := mkMock("o-b2", []string{"cust-B", "vip"}, "ok", 6, w3.Start.Add(4*time.Second), tagMark)
+		all := []*models.Mock{eA, eB, oA1, oA2, oB1, oB2}
+		own := []*models.Mock{oA1, oA2, oB1, oB2}
+		db, isRec := makeOpenDB(501, all, own, w3.Start)
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live, own, isRec, extract); ok || got != nil {
+			t.Fatalf("open test [cust-C,vip] must be refused, got (%v, %v)", got, ok)
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(oA1, "body.tags", "cust-A", "cust-C") {
+			t.Fatalf("open test Step 2 RefusesField(cust-A -> cust-C) = false, want true")
+		}
+	})
+
+	t.Run("pause/cust_A_B_vip_repeat_earlier_live_cust_C_vip_refused", func(t *testing.T) {
+		p1 := mkMock("p1", []string{"cust-A", "vip"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		p2 := mkMock("p2", []string{"cust-B", "vip"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		p3 := mkMock("p3", []string{"cust-A", "vip"}, "ok", 3, t0.Add(42*time.Second), tagMark)
+		p4 := mkMock("p4", []string{"cust-B", "vip"}, "ok", 4, t0.Add(62*time.Second), tagMark)
+		all := []*models.Mock{p1, p2, p3, p4}
+		db := makePauseDB(502, all)
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(p1, "body.tags", "cust-A", "cust-C") {
+			t.Fatalf("pause Step 2 RefusesField([cust-C,vip]) = false, want true")
+		}
+	})
+
+	// Row 2: [cust-A, cust-B], [cust-A, cust-D], B and D repeat and stand earlier,
+	// live [cust-A, cust-C] -> refused (open test AND pause).
+	t.Run("open_test/cust_A_B_and_A_D_repeat_earlier_live_cust_A_C_refused", func(t *testing.T) {
+		eB := mkMock("e-b", []string{"cust-A", "cust-B"}, "ok", 1, w1.Start.Add(time.Second), tagMark)
+		eD := mkMock("e-d", []string{"cust-A", "cust-D"}, "ok", 2, w1.Start.Add(2*time.Second), tagMark)
+		oB1 := mkMock("o-b1", []string{"cust-A", "cust-B"}, "ok", 3, w3.Start.Add(time.Second), tagMark)
+		oB2 := mkMock("o-b2", []string{"cust-A", "cust-B"}, "ok", 4, w3.Start.Add(2*time.Second), tagMark)
+		oD1 := mkMock("o-d1", []string{"cust-A", "cust-D"}, "ok", 5, w3.Start.Add(3*time.Second), tagMark)
+		oD2 := mkMock("o-d2", []string{"cust-A", "cust-D"}, "ok", 6, w3.Start.Add(4*time.Second), tagMark)
+		all := []*models.Mock{eB, eD, oB1, oB2, oD1, oD2}
+		own := []*models.Mock{oB1, oB2, oD1, oD2}
+		db, isRec := makeOpenDB(503, all, own, w3.Start)
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, live, own, isRec, extract); ok || got != nil {
+			t.Fatalf("open test [cust-A,cust-C] must be refused, got (%v, %v)", got, ok)
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(oB1, "body.tags", "cust-B", "cust-C") {
+			t.Fatalf("open test Step 2 RefusesField(cust-B -> cust-C) = false, want true")
+		}
+	})
+
+	t.Run("pause/cust_A_B_and_A_D_repeat_earlier_live_cust_A_C_refused", func(t *testing.T) {
+		p1 := mkMock("p1", []string{"cust-A", "cust-B"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		p2 := mkMock("p2", []string{"cust-A", "cust-D"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		p3 := mkMock("p3", []string{"cust-A", "cust-B"}, "ok", 3, t0.Add(42*time.Second), tagMark)
+		p4 := mkMock("p4", []string{"cust-A", "cust-D"}, "ok", 4, t0.Add(62*time.Second), tagMark)
+		all := []*models.Mock{p1, p2, p3, p4}
+		db := makePauseDB(504, all)
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(p1, "body.tags", "cust-B", "cust-C") {
+			t.Fatalf("pause Step 2 RefusesField([cust-A,cust-C]) = false, want true")
+		}
+	})
+
+	// Row 3: [cust-A, vip] and [cust-B, vip] recorded, live [cust-B, vip] ->
+	// B's own recording, never A's (open test AND pause).
+	t.Run("open_test/cust_A_vip_and_cust_B_vip_live_cust_B_vip_serves_B_never_A", func(t *testing.T) {
+		mA := mkMock("rec-A", []string{"cust-A", "vip"}, "ok", 1, w3.Start.Add(time.Second), tagMark)
+		mB := mkMock("rec-B", []string{"cust-B", "vip"}, "ok", 2, w3.Start.Add(2*time.Second), tagMark)
+		own := []*models.Mock{mA, mB}
+		db, isRec := makeOpenDB(505, own, own, w3.Start)
+		liveB := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-B"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveB, own, isRec, extract)
+		if !ok || got != mB {
+			t.Fatalf("open test live [cust-B,vip] got (%v, %v), want rec-B", got, ok)
+		}
+		got2, ok2 := SelectByLearnedMarkPrecedenceWithRule5(db, liveB, own, own, df, extract, nil, nil, nil)
+		if !ok2 || got2 != mB {
+			t.Fatalf("open test learned-mark live [cust-B,vip] got (%v, %v), want rec-B", got2, ok2)
+		}
+	})
+
+	t.Run("pause/cust_A_vip_and_cust_B_vip_live_cust_B_vip_serves_B_never_A", func(t *testing.T) {
+		mA := mkMock("p-rec-A", []string{"cust-A", "vip"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		mB := mkMock("p-rec-B", []string{"cust-B", "vip"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		all := []*models.Mock{mA, mB}
+		db := makePauseDB(506, all)
+		liveB := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-B"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveB, all, all, df, extract, nil, nil, nil)
+		if !ok || got != mB {
+			t.Fatalf("pause learned-mark live [cust-B,vip] got (%v, %v), want p-rec-B", got, ok)
+		}
+	})
+
+	// Row 4: Same value in ANOTHER field (status: "vip" beside body.tags)
+	// drops NOTHING from body.tags (open test AND pause).
+	t.Run("open_test/same_value_in_other_field_drops_nothing", func(t *testing.T) {
+		e1 := mkMock("e1", []string{"item-1", "vip"}, "vip", 1, w1.Start.Add(time.Second), tagMark)
+		o1 := mkMock("o1", []string{"item-2", "vip"}, "vip", 2, w3.Start.Add(time.Second), tagMark)
+		o2 := mkMock("o2", []string{"item-3", "vip"}, "vip", 3, w3.Start.Add(2*time.Second), tagMark)
+		all := []*models.Mock{e1, o1, o2}
+		own := []*models.Mock{o1, o2}
+		db, _ := makeOpenDB(507, all, own, w3.Start)
+		// Live carries "vip" ONLY in body.status (NOT in body.tags!).
+		// Because "vip" is in another field, it MUST NOT be dropped from body.tags;
+		// body.tags still has 2+ distinct values with "vip" repeating and standing earlier -> refused.
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "item-9"},
+			{Field: "body.tags", Value: "regular"},
+			{Field: "body.status", Value: "vip"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(o1, "body.tags", "item-2", "item-9") {
+			t.Fatalf("open test: status=vip must NOT drop vip from body.tags (expected refusal)")
+		}
+	})
+
+	t.Run("pause/same_value_in_other_field_drops_nothing", func(t *testing.T) {
+		p1 := mkMock("p1", []string{"item-1", "vip"}, "vip", 1, t0.Add(1*time.Second), tagMark)
+		p2 := mkMock("p2", []string{"item-2", "vip"}, "vip", 2, t0.Add(22*time.Second), tagMark)
+		all := []*models.Mock{p1, p2}
+		db := makePauseDB(508, all)
+		live := []ClearIDEntry{
+			{Field: "body.tags", Value: "item-9"},
+			{Field: "body.tags", Value: "regular"},
+			{Field: "body.status", Value: "vip"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(live)
+		if !rule5.RefusesField(p1, "body.tags", "item-1", "item-9") {
+			t.Fatalf("pause: status=vip must NOT drop vip from body.tags (expected refusal)")
+		}
+	})
+
+	// Row 5: Served -- [order-1600, order-paid] written twice in one test (plus earlier [order-1300, order-paid])
+	// -> live [order-5712, order-paid] twice served in recorded order;
+	// and [Tuesday, confirmed] written twice (plus earlier [Monday, confirmed]) -> live [Friday, confirmed] served.
+	t.Run("open_test/order_paid_twice_and_weekday_confirmed_served", func(t *testing.T) {
+		eOrd := mkMock("e-ord", []string{"order-1300", "order-paid"}, "ok", 1, w1.Start.Add(time.Second), nil)
+		oOrd1 := mkMock("o-ord-1", []string{"order-1600", "order-paid"}, "ok", 2, w3.Start.Add(time.Second), nil)
+		oOrd2 := mkMock("o-ord-2", []string{"order-1600", "order-paid"}, "ok", 3, w3.Start.Add(2*time.Second), nil)
+		allOrd := []*models.Mock{eOrd, oOrd1, oOrd2}
+		ownOrd := []*models.Mock{oOrd1, oOrd2}
+		dbOrd, isRecOrd := makeOpenDB(509, allOrd, ownOrd, w3.Start)
+		liveOrd := []ClearIDEntry{
+			{Field: "body.tags", Value: "order-5712"},
+			{Field: "body.tags", Value: "order-paid"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		got1, ok1 := SelectOwnMaskedShapeFallbackWithLookup(dbOrd, liveOrd, ownOrd, isRecOrd, extract)
+		if !ok1 || got1 != oOrd1 {
+			t.Fatalf("open test order-paid call 1 got (%v, %v), want o-ord-1", got1, ok1)
+		}
+		dbOrd.usedMock[got1.Name] = true
+		got2, ok2 := SelectOwnMaskedShapeFallbackWithLookup(dbOrd, liveOrd, ownOrd, isRecOrd, extract)
+		if !ok2 || got2 != oOrd2 {
+			t.Fatalf("open test order-paid call 2 got (%v, %v), want o-ord-2", got2, ok2)
+		}
+
+		tTue := time.Date(2026, 12, 22, 6, 0, 0, 0, time.UTC) // Tuesday
+		eDay := mkMock("e-day", []string{"Monday", "confirmed"}, "ok", 1, tTue.Add(-24*time.Hour), nil)
+		oDay1 := mkMock("o-day-1", []string{"Tuesday", "confirmed"}, "ok", 2, tTue.Add(time.Second), nil)
+		oDay2 := mkMock("o-day-2", []string{"Tuesday", "confirmed"}, "ok", 3, tTue.Add(2*time.Second), nil)
+		allDay := []*models.Mock{eDay, oDay1, oDay2}
+		ownDay := []*models.Mock{oDay1, oDay2}
+		dbDay, isRecDay := makeOpenDB(510, allDay, ownDay, tTue)
+		dbDay.appNow = time.Date(2026, 12, 25, 6, 0, 0, 0, time.UTC) // Friday
+		liveDay := []ClearIDEntry{
+			{Field: "body.tags", Value: "Friday"},
+			{Field: "body.tags", Value: "confirmed"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		gotD1, okD1 := SelectOwnMaskedShapeFallbackWithLookup(dbDay, liveDay, ownDay, isRecDay, extract)
+		if !okD1 || gotD1 != oDay1 {
+			t.Fatalf("open test weekday [Friday,confirmed] call 1 got (%v, %v), want o-day-1", gotD1, okD1)
+		}
+		dbDay.usedMock[gotD1.Name] = true
+		gotD2, okD2 := SelectOwnMaskedShapeFallbackWithLookup(dbDay, liveDay, ownDay, isRecDay, extract)
+		if !okD2 || gotD2 != oDay2 {
+			t.Fatalf("open test weekday [Friday,confirmed] call 2 got (%v, %v), want o-day-2", gotD2, okD2)
+		}
+	})
+
+	t.Run("pause/order_paid_and_weekday_confirmed_served", func(t *testing.T) {
+		pOrd1 := mkMock("p-ord-1", []string{"order-1300", "order-paid"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		pOrd2 := mkMock("p-ord-2", []string{"order-1600", "order-paid"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		allOrd := []*models.Mock{pOrd1, pOrd2}
+		dbOrd := makePauseDB(511, allOrd)
+		liveOrd := []ClearIDEntry{
+			{Field: "body.tags", Value: "order-5712"},
+			{Field: "body.tags", Value: "order-paid"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5Ord := NewLearnedMarkRule5Lookup(dbOrd, models.HTTP, allOrd, extract, df, nil)
+		rule5Ord.SetLiveEntries(liveOrd)
+		if rule5Ord.RefusesField(pOrd2, "body.tags", "order-1600", "order-5712") {
+			t.Fatalf("pause [order-5712,order-paid] must NOT be refused by Step 2")
+		}
+
+		pDay1 := mkMock("p-day-1", []string{"Monday", "confirmed"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		pDay2 := mkMock("p-day-2", []string{"Tuesday", "confirmed"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		allDay := []*models.Mock{pDay1, pDay2}
+		dbDay := makePauseDB(512, allDay)
+		liveDay := []ClearIDEntry{
+			{Field: "body.tags", Value: "Friday"},
+			{Field: "body.tags", Value: "confirmed"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5Day := NewLearnedMarkRule5Lookup(dbDay, models.HTTP, allDay, extract, df, nil)
+		rule5Day.SetLiveEntries(liveDay)
+		if rule5Day.RefusesField(pDay2, "body.tags", "Tuesday", "Friday") {
+			t.Fatalf("pause [Friday,confirmed] must NOT be refused by Step 2")
+		}
+	})
+
+	// Row 6 (per-candidate live intersect cand): single field A, A, B (A also earlier),
+	// live A, A, A -> 3rd A must NEVER get B (open test AND pause).
+	t.Run("open_test/single_field_AAB_third_A_never_takes_B", func(t *testing.T) {
+		eA := mkMock("e-a", []string{"cust-A"}, "ok", 1, w1.Start.Add(time.Second), tagMark)
+		oA1 := mkMock("o-a1", []string{"cust-A"}, "ok", 2, w3.Start.Add(time.Second), tagMark)
+		oA2 := mkMock("o-a2", []string{"cust-A"}, "ok", 3, w3.Start.Add(2*time.Second), tagMark)
+		oB := mkMock("o-b", []string{"cust-B"}, "ok", 4, w3.Start.Add(3*time.Second), tagMark)
+		all := []*models.Mock{eA, oA1, oA2, oB}
+		own := []*models.Mock{oA1, oA2, oB}
+		db, _ := makeOpenDB(513, all, own, w3.Start)
+		liveA := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(liveA)
+		if !rule5.RefusesField(oB, "body.tags", "cust-B", "cust-A") {
+			t.Fatalf("open test single-field A,A,B: 3rd A must be refused on candidate B")
+		}
+		// Full selection after A1 and A2 are spent: unused = [oB], allSet = own.
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveA, []*models.Mock{oB}, all, df, extract, nil, nil, nil); ok || got != nil {
+			t.Fatalf("open test single-field A,A,B: 3rd A stole B (%v, %v)", got, ok)
+		}
+	})
+
+	t.Run("pause/single_field_AB_two_pauses_extra_A_never_takes_B", func(t *testing.T) {
+		pA1 := mkMock("p-a1", []string{"cust-A"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		pB1 := mkMock("p-b1", []string{"cust-B"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		pA2 := mkMock("p-a2", []string{"cust-A"}, "ok", 3, t0.Add(42*time.Second), tagMark)
+		pB2 := mkMock("p-b2", []string{"cust-B"}, "ok", 4, t0.Add(62*time.Second), tagMark)
+		all := []*models.Mock{pA1, pB1, pA2, pB2}
+		db := makePauseDB(514, all)
+		liveA := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(liveA)
+		if !rule5.RefusesField(pB1, "body.tags", "cust-B", "cust-A") {
+			t.Fatalf("pause single-field A,B in two pauses: extra A must be refused on candidate B")
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveA, []*models.Mock{pB1, pB2}, all, df, extract, nil, nil, nil); ok || got != nil {
+			t.Fatalf("pause single-field extra A stole B (%v, %v)", got, ok)
+		}
+	})
+
+	// Row 7 (per-candidate live intersect cand on lists): [cust-A, cust-B] twice,
+	// [cust-A, cust-D] once, 3rd call [cust-A, cust-B] -> NEVER gets [cust-A, cust-D]
+	// (open test AND pause).
+	t.Run("open_test/list_AB_twice_AD_once_third_AB_never_takes_AD", func(t *testing.T) {
+		eAB := mkMock("e-ab", []string{"cust-A", "cust-B"}, "ok", 1, w1.Start.Add(time.Second), tagMark)
+		oAB1 := mkMock("o-ab1", []string{"cust-A", "cust-B"}, "ok", 2, w3.Start.Add(time.Second), tagMark)
+		oAB2 := mkMock("o-ab2", []string{"cust-A", "cust-B"}, "ok", 3, w3.Start.Add(2*time.Second), tagMark)
+		oAD := mkMock("o-ad", []string{"cust-A", "cust-D"}, "ok", 4, w3.Start.Add(3*time.Second), tagMark)
+		all := []*models.Mock{eAB, oAB1, oAB2, oAD}
+		own := []*models.Mock{oAB1, oAB2, oAD}
+		db, _ := makeOpenDB(515, all, own, w3.Start)
+		liveAB := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "cust-B"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(liveAB)
+		if !rule5.RefusesField(oAD, "body.tags", "cust-D", "cust-B") {
+			t.Fatalf("open test [cust-A,cust-B] twice + [cust-A,cust-D] once: 3rd [cust-A,cust-B] must refuse candidate o-ad")
+		}
+	})
+
+	t.Run("pause/list_AB_twice_AD_once_third_AB_never_takes_AD", func(t *testing.T) {
+		pAB1 := mkMock("p-ab1", []string{"cust-A", "cust-B"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		pAB2 := mkMock("p-ab2", []string{"cust-A", "cust-B"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		pAD := mkMock("p-ad", []string{"cust-A", "cust-D"}, "ok", 3, t0.Add(42*time.Second), tagMark)
+		all := []*models.Mock{pAB1, pAB2, pAD}
+		db := makePauseDB(516, all)
+		liveAB := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "cust-B"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(liveAB)
+		if !rule5.RefusesField(pAD, "body.tags", "cust-D", "cust-B") {
+			t.Fatalf("pause [cust-A,cust-B] twice + [cust-A,cust-D] once: 3rd [cust-A,cust-B] must refuse candidate p-ad")
+		}
+	})
+
+	// Row 8 (cand \ live non-empty guard): longer live list ["cust-A","vip","cust-C"]
+	// against candidate ["cust-A","vip"] (with both customers twice and earlier) ->
+	// cand \ live is empty, so nothing is dropped -> REFUSED (open test AND pause).
+	t.Run("open_test/longer_live_list_subset_candidate_refused", func(t *testing.T) {
+		eA := mkMock("e-a", []string{"cust-A", "vip"}, "ok", 1, w1.Start.Add(time.Second), tagMark)
+		eB := mkMock("e-b", []string{"cust-B", "vip"}, "ok", 2, w1.Start.Add(2*time.Second), tagMark)
+		oA1 := mkMock("o-a1", []string{"cust-A", "vip"}, "ok", 3, w3.Start.Add(time.Second), tagMark)
+		oA2 := mkMock("o-a2", []string{"cust-A", "vip"}, "ok", 4, w3.Start.Add(2*time.Second), tagMark)
+		oB1 := mkMock("o-b1", []string{"cust-B", "vip"}, "ok", 5, w3.Start.Add(3*time.Second), tagMark)
+		oB2 := mkMock("o-b2", []string{"cust-B", "vip"}, "ok", 6, w3.Start.Add(4*time.Second), tagMark)
+		all := []*models.Mock{eA, eB, oA1, oA2, oB1, oB2}
+		own := []*models.Mock{oA1, oA2, oB1, oB2}
+		db, isRec := makeOpenDB(517, all, own, w3.Start)
+		liveLonger := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveLonger, []*models.Mock{oA1, oA2}, isRec, extract); ok || got != nil {
+			t.Fatalf("open test longer live [cust-A,vip,cust-C] must NOT wipe out [cust-A,vip], got (%v, %v)", got, ok)
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, own, extract, df, nil)
+		rule5.SetLiveEntries(liveLonger)
+		if !rule5.RefusesField(oA1, "body.tags", "", "cust-C") {
+			t.Fatalf("open test Step 2 RefusesField on subset candidate o-a1 = false, want true")
+		}
+	})
+
+	t.Run("pause/longer_live_list_subset_candidate_refused", func(t *testing.T) {
+		p1 := mkMock("p1", []string{"cust-A", "vip"}, "ok", 1, t0.Add(1*time.Second), tagMark)
+		p2 := mkMock("p2", []string{"cust-B", "vip"}, "ok", 2, t0.Add(22*time.Second), tagMark)
+		p3 := mkMock("p3", []string{"cust-A", "vip"}, "ok", 3, t0.Add(42*time.Second), tagMark)
+		p4 := mkMock("p4", []string{"cust-B", "vip"}, "ok", 4, t0.Add(62*time.Second), tagMark)
+		all := []*models.Mock{p1, p2, p3, p4}
+		db := makePauseDB(518, all)
+		liveLonger := []ClearIDEntry{
+			{Field: "body.tags", Value: "cust-A"},
+			{Field: "body.tags", Value: "vip"},
+			{Field: "body.tags", Value: "cust-C"},
+			{Field: "body.status", Value: "ok"},
+			{Field: "body.last4", Value: "4321"},
+		}
+		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, df, nil)
+		rule5.SetLiveEntries(liveLonger)
+		if !rule5.RefusesField(p1, "body.tags", "", "cust-C") {
+			t.Fatalf("pause Step 2 RefusesField on subset candidate p1 = false, want true")
+		}
+	})
+}
+
+func TestCaseDAndLearnedMarks_FlagsExemptAndSpentTrueNeverTakesFalse(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	mkFlag := func(name, giftWrap, respBody string, at time.Time, marks map[string][]string) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: at,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1:8097/checkout",
+					Body:   "gift_wrap=" + giftWrap + ";last4=9999",
+				},
+				HTTPResp:     &models.HTTPResp{StatusCode: 200, Body: respBody},
+				ReqBodyNoise: marks,
+			},
+		}
+	}
+	extractFlag := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		parts := strings.Split(m.Spec.HTTPReq.Body, ";")
+		gw := strings.TrimPrefix(parts[0], "gift_wrap=")
+		return []ClearIDEntry{
+			{Field: "body.gift_wrap", Value: gw},
+			{Field: "body.last4", Value: "9999"},
+		}
+	}
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("555-0199-4321")
+
+	// 1. gift_wrap true -> false beside a masked field (false never recorded) -> served!
+	t.Run("case_d_gift_wrap_true_to_false_beside_masked_field_served", func(t *testing.T) {
+		mTrue := mkFlag("gw-true", "true", `{"ok":true}`, t0, nil)
+		db := &recordedSetTestStore{
+			fakes: df, setGen: 701, allMocks: []*models.Mock{mTrue}, owned: []*models.Mock{mTrue},
+			ownMock: map[string]bool{mTrue.Name: true}, usedMock: map[string]bool{}, rangeWhole: true,
+		}
+		isRec := func(field, val string) bool { return field == "body.gift_wrap" && val == "true" }
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			db,
+			[]ClearIDEntry{{Field: "body.gift_wrap", Value: "false"}, {Field: "body.last4", Value: "4321"}},
+			[]*models.Mock{mTrue}, isRec, extractFlag,
+		)
+		if !ok || got != mTrue {
+			t.Fatalf("Case D gift_wrap true->false beside masked field must be served, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 2. true and false both recorded with different answers: each call gets its own,
+	// and once true is spent, a second true NEVER takes false (Case D open test).
+	t.Run("case_d_both_recorded_each_gets_own_and_spent_true_never_takes_false", func(t *testing.T) {
+		mTrue := mkFlag("gw-true", "true", `{"wrapped":true}`, t0, nil)
+		mFalse := mkFlag("gw-false", "false", `{"wrapped":false}`, t0.Add(time.Second), nil)
+		own := []*models.Mock{mTrue, mFalse}
+		db := &recordedSetTestStore{
+			fakes: df, setGen: 702, allMocks: own, owned: own,
+			ownMock: map[string]bool{mTrue.Name: true, mFalse.Name: true}, usedMock: map[string]bool{}, rangeWhole: true,
+		}
+		isRec := func(field, val string) bool {
+			return field == "body.gift_wrap" && (val == "true" || val == "false")
+		}
+		liveTrue := []ClearIDEntry{{Field: "body.gift_wrap", Value: "true"}, {Field: "body.last4", Value: "4321"}}
+		liveFalse := []ClearIDEntry{{Field: "body.gift_wrap", Value: "false"}, {Field: "body.last4", Value: "4321"}}
+
+		gotT, okT := SelectOwnMaskedShapeFallbackWithLookup(db, liveTrue, own, isRec, extractFlag)
+		if !okT || gotT != mTrue || gotT.Spec.HTTPResp.Body != `{"wrapped":true}` {
+			t.Fatalf("live true got (%v, %v), want gw-true", gotT, okT)
+		}
+		db.usedMock[mTrue.Name] = true
+
+		// Spent true MUST NEVER take unused false!
+		if gotExtra, okExtra := SelectOwnMaskedShapeFallbackWithLookup(db, liveTrue, []*models.Mock{mFalse}, isRec, extractFlag); okExtra || gotExtra != nil {
+			t.Fatalf("Case D: spent true must NEVER take false, got (%v, %v)", gotExtra, okExtra)
+		}
+
+		// Live false still gets its own gw-false.
+		gotF, okF := SelectOwnMaskedShapeFallbackWithLookup(db, liveFalse, []*models.Mock{mFalse}, isRec, extractFlag)
+		if !okF || gotF != mFalse || gotF.Spec.HTTPResp.Body != `{"wrapped":false}` {
+			t.Fatalf("live false got (%v, %v), want gw-false", gotF, okF)
+		}
+	})
+
+	// 3. Learned marks: spent true NEVER takes marked false (open test AND pause).
+	t.Run("learned_marks_spent_true_never_takes_false_open_test_and_pause", func(t *testing.T) {
+		marks := map[string][]string{"body.gift_wrap": {}}
+		w1 := models.TestWindow{TestCase: "tc-1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)}
+		sched := models.NewWindowSchedule([]models.TestWindow{w1})
+
+		// Open test
+		mTrueOpen := mkFlag("open-true", "true", `{"wrapped":true}`, w1.Start.Add(time.Second), marks)
+		mFalseOpen := mkFlag("open-false", "false", `{"wrapped":false}`, w1.Start.Add(2*time.Second), marks)
+		allOpen := []*models.Mock{mTrueOpen, mFalseOpen}
+		dbOpen := &recordedSetTestStore{
+			fakes: df, setGen: 703, allMocks: allOpen, owned: allOpen,
+			ownMock:  map[string]bool{mTrueOpen.Name: true, mFalseOpen.Name: true},
+			usedMock: map[string]bool{mTrueOpen.Name: true}, rangeWhole: true, windowStart: w1.Start, sched: sched,
+		}
+		liveTrue := []ClearIDEntry{{Field: "body.gift_wrap", Value: "true"}, {Field: "body.last4", Value: "4321"}}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(dbOpen, liveTrue, []*models.Mock{mFalseOpen}, allOpen, df, extractFlag, nil, nil, nil); ok || got != nil {
+			t.Fatalf("open test learned marks: spent true must NEVER take marked false, got (%v, %v)", got, ok)
+		}
+
+		// Pause
+		mTruePause := mkFlag("pause-true", "true", `{"wrapped":true}`, t0.Add(time.Second), marks)
+		mFalsePause := mkFlag("pause-false", "false", `{"wrapped":false}`, t0.Add(25*time.Second), marks)
+		allPause := []*models.Mock{mTruePause, mFalsePause}
+		dbPause := &recordedSetTestStore{
+			fakes: df, setGen: 704, allMocks: allPause, outside: true,
+			outsideMock: map[string]bool{mTruePause.Name: true, mFalsePause.Name: true},
+			usedMock:    map[string]bool{mTruePause.Name: true}, rangeWhole: true, sched: sched,
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(dbPause, liveTrue, []*models.Mock{mFalsePause}, allPause, df, extractFlag, nil, nil, nil); ok || got != nil {
+			t.Fatalf("pause learned marks: spent true must NEVER take marked false, got (%v, %v)", got, ok)
 		}
 	})
 }

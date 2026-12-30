@@ -112,16 +112,28 @@ func TestMySQLExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *t
 	ks := dynamicval.NewKnownSet()
 	ks.Freeze()
 
-	// Window OFF (all eager in RAM).
+	// Window OFF (all eager in RAM) with identical background/startup seeding.
+	// Note: MySQL is NOT StartupDeclarable (models.StartupDeclarable == false),
+	// so startupOwned must remain false on BOTH Window OFF and Window ON.
 	eagerMocks := make([]*models.Mock, 0, len(allMocks))
+	bgRecs := make([]models.BackgroundRecording, 0, numStart)
 	for _, m := range allMocks {
-		eagerMocks = append(eagerMocks, m.DeepCopy())
+		cp := m.DeepCopy()
+		eagerMocks = append(eagerMocks, cp)
+		if m.Spec.ReqTimestampMock.Before(w1Start) {
+			bgRecs = append(bgRecs, models.BackgroundRecording{
+				Mock:    cp,
+				Startup: models.StartupDeclarable(cp),
+			})
+		}
 	}
 	memMM := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(memMM.Close)
 	memMM.SetExactMatching(true)
 	memMM.SeedStartupCutoff(w1Start)
 	memMM.SeedRecordedWindows(windows)
+	memMM.SeedBackgroundRecordingsWithStartupOwned(bgRecs, nil)
+	memMM.SetExplicitWorkerStartupMocks(startupNames)
 	memMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range eagerMocks {
 			if !visit(m.Name, func() (*models.Mock, error) { return m, nil }) {
@@ -132,6 +144,7 @@ func TestMySQLExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *t
 	})
 	memMM.SetMocksWithWindow(nil, eagerMocks, models.BaseTime, w2End.Add(time.Hour))
 	memMM.SetInboundOrigin(ks, false)
+	memMM.ServeExactBackground(models.RecordedWithS12Routing, startupNames, nil)
 	memMM.ServeExactPool(models.PoolKeyNone, poolNames)
 
 	// Window ON (ExactPoolWindow with preCutoffOffHeap=true).
@@ -162,12 +175,15 @@ func TestMySQLExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *t
 	diskMM.SeedStartupCutoff(w1Start)
 	diskMM.SeedRecordedWindows(windows)
 	diskMM.SetExactPoolWindow(pw)
-	diskMM.SeedStartupOwnedNames(startupNames)
+	// MySQL is non-declarable -> omittedStartup is nil (matches Window OFF).
+	diskMM.SeedBackgroundRecordingsWithStartupOwned(nil, nil)
+	diskMM.SetExplicitWorkerStartupMocks(startupNames)
 	diskMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		return disk.RangeAll(visit)
 	})
 	diskMM.SetMocksWithWindow(nil, nil, models.BaseTime, w2End.Add(time.Hour))
 	diskMM.SetInboundOrigin(ks, false)
+	diskMM.ServeExactBackground(models.RecordedWithS12Routing, startupNames, nil)
 	diskMM.ServeExactPool(models.PoolKeyNone, poolNames)
 
 	if !diskMM.WindowKindActive(models.MySQL) {
@@ -213,11 +229,16 @@ func TestMySQLExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *t
 		{label: "never_recorded_miss", sql: "SELECT v FROM items WHERE customer = 'never-cust-99999'", wantOK: false},
 	})
 
-	// State 2: Open test t1.
+	// State 2: Open test t1 -- own mock answers identically; disk-only
+	// non-declarable MySQL startup mocks and pause mocks match Window OFF
+	// identically (both answers and miss reasons).
 	memMM.ServeExactTest("t1", []*models.Mock{own1.DeepCopy()})
 	diskMM.ServeExactTest("t1", []*models.Mock{own1.DeepCopy()})
 	assertParity("open_test_1", []sqlCase{
 		{label: "own_t1_hit", sql: "SELECT v FROM orders WHERE ord = 'ord-t1'", wantOK: true, wantPayload: "payload-own-t1"},
+		{label: "boot_small_in_open_test", sql: "SELECT v FROM boot_tbl_17 WHERE k = 'b-17'", wantOK: true, wantPayload: "payload-boot-small-17"},
+		{label: "boot_giant_in_open_test", sql: "SELECT v FROM items WHERE customer = 'boot-cust-02100'", wantOK: true, wantPayload: "payload-boot-giant-02100"},
+		{label: "gap1_small_in_open_test", sql: "SELECT v FROM gap1_tbl_22 WHERE k = 'g-22'", wantOK: false},
 		{label: "never_recorded_open_miss", sql: "SELECT v FROM items WHERE customer = 'never-open-99999'", wantOK: false},
 	})
 

@@ -4850,6 +4850,13 @@ type RecordingSource func(kind models.Kind, keys []string, visit func(name strin
 // decoding non-resident per-test entries or scanning large resident trees.
 type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
 
+// AppStartDiskMetaSource is the metadata-aware counterpart to
+// AppStartDiskSource: it lets RangeAppStartByKeys include off-heap
+// LifetimePerTest entries when ExactPoolWindow holds kind off-heap and filter
+// out later-pause entries from compact in-memory metadata (skipMeta) BEFORE
+// any disk decode.
+type AppStartDiskMetaSource func(kind models.Kind, keys []string, includeOffHeapPerTest bool, isResident func(string) bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error
+
 // recordingSource is the manager's RecordingSource for the current staging:
 // src as handed by SetRecordingSource (for miss diagnosis), appStartSrc as
 // handed by SetAppStartRecordingSource (for app-start keyed disk lookup on
@@ -4858,16 +4865,18 @@ type AppStartDiskSource func(kind models.Kind, keys []string, isResident func(st
 // on-disk stores), and staged / stagedDisk / stagedAllOnDisk as installed
 // atomically under swapMu by installRecordedOfKindLocked / syncRecordedSources.
 type recordingSource struct {
-	mu                sync.Mutex
-	src               RecordingSource
-	appStartSrc       RecordingSource
-	appStartDiskSrc   AppStartDiskSource
-	appStartAllOnDisk bool
-	staged            RecordingSource
-	stagedDisk        AppStartDiskSource
-	stagedAllOnDisk   bool
-	resIdx            *appStartResidentCache
-	diskKeyCache      *appStartDiskKeyCache
+	mu                  sync.Mutex
+	src                 RecordingSource
+	appStartSrc         RecordingSource
+	appStartDiskSrc     AppStartDiskSource
+	appStartDiskMetaSrc AppStartDiskMetaSource
+	appStartAllOnDisk   bool
+	staged              RecordingSource
+	stagedDisk          AppStartDiskSource
+	stagedDiskMeta      AppStartDiskMetaSource
+	stagedAllOnDisk     bool
+	resIdx              *appStartResidentCache
+	diskKeyCache        *appStartDiskKeyCache
 }
 
 func (r *recordingSource) pendingStagedLocked() RecordingSource {
@@ -4895,6 +4904,7 @@ func (m *MockManager) SetAppStartRecordingSource(src RecordingSource) {
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.appStartSrc = src
 	m.exact.recorded.appStartDiskSrc = nil
+	m.exact.recorded.appStartDiskMetaSrc = nil
 	m.exact.recorded.appStartAllOnDisk = false
 }
 
@@ -4910,6 +4920,19 @@ func (m *MockManager) SetAppStartDiskSource(src AppStartDiskSource, allStagedOnD
 	defer m.exact.recorded.mu.Unlock()
 	m.exact.recorded.appStartDiskSrc = src
 	m.exact.recorded.appStartAllOnDisk = src != nil && allStagedOnDisk
+}
+
+// SetAppStartDiskMetaSource installs the metadata-aware app-start keyed disk
+// source so RangeAppStartByKeys can visit off-heap ExactPoolWindow start
+// recordings and filter out post-cutoff later-pause recordings in compact
+// metadata BEFORE any disk decode.
+func (m *MockManager) SetAppStartDiskMetaSource(src AppStartDiskMetaSource, allStagedOnDisk bool) {
+	m.exact.recorded.mu.Lock()
+	defer m.exact.recorded.mu.Unlock()
+	m.exact.recorded.appStartDiskMetaSrc = src
+	if src != nil && allStagedOnDisk {
+		m.exact.recorded.appStartAllOnDisk = true
+	}
 }
 
 // rangeRecorded visits what the recording source holds of kind under keys
@@ -8031,6 +8054,14 @@ func (v *exactView) isReusableWorker(name string) bool {
 //     delivery (CanServeCuratedAsSession).
 //
 // Any other mock fails closed to one-shot worker spending.
+func (v *exactView) isReusableWorkerRule(name string) bool {
+	if v == nil || name == "" || len(v.reusableWorkerRules) == 0 {
+		return false
+	}
+	_, ok := v.reusableWorkerRules[name]
+	return ok
+}
+
 func (v *exactView) isReusableWorkerMock(mk *models.Mock) bool {
 	if mk == nil || models.IsMessageDelivery(mk) {
 		return false

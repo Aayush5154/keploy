@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"hash/fnv"
 	"net/http"
 	"sort"
@@ -20,7 +21,11 @@ const (
 	httpWindowExactPrefix     = "P\x00"
 	httpWindowCoarsePrefix    = "I\x00"
 	httpWindowExactBodyPrefix = "B\x00"
+	httpWindowFieldPrefix     = "F\x00"
 	httpWindowMaxBodyKeyBytes = 64 << 10
+	httpWindowMaxFieldKeys    = 8
+	httpWindowMinFieldValLen  = 6
+	httpWindowMaxFieldValLen  = 128
 
 	httpMetaMaxHosts       = 512
 	httpMetaMaxCohorts     = 4096
@@ -1715,6 +1720,85 @@ func splitHTTPWindowKeys(keys []string) (exactKey, coarseKey, bodyKey string) {
 // and coarse idKey(method, path) from lax_keyed.go (grouping dynamic ID
 // segments like /orders/123 and /orders/456 together while keeping exact-path
 // cohorts small even when a coarse dynamic template exceeds 4,096 mocks).
+func httpWindowIsDateLike(v string) bool {
+	if len(v) == 10 && v[4] == '-' && v[7] == '-' {
+		for _, i := range []int{0, 1, 2, 3, 5, 6, 8, 9} {
+			if v[i] < '0' || v[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	if len(v) >= 19 {
+		if _, ok := matchWindowISOTimestampAt(v, 0); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// httpWindowJSONFieldKeys extracts up to httpWindowMaxFieldKeys identifying
+// scalar JSON field keys ("F\x00<exactKey>\x00<field>\x00<value>") from a JSON
+// object body (up to depth 2), skipping dates/timestamps and trivial short
+// values. These keys are indexed at DiskMocks.Add time in compactKeyIndex (zero
+// Go pointers) so giant cohorts (such as 3,300+ start recordings sharing one
+// route where request_id changes and customer stays recorded) resolve in ~1
+// disk load instead of streaming the full cohort.
+func httpWindowJSONFieldKeys(exactKey string, body []byte) []string {
+	if exactKey == "" || len(body) == 0 || len(body) > httpWindowMaxBodyKeyBytes {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil || len(doc) == 0 {
+		return nil
+	}
+	var out []string
+	var walk func(prefix string, obj map[string]any, depth int)
+	walk = func(prefix string, obj map[string]any, depth int) {
+		if depth > 2 || len(out) >= httpWindowMaxFieldKeys {
+			return
+		}
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if len(out) >= httpWindowMaxFieldKeys {
+				return
+			}
+			full := k
+			if prefix != "" {
+				full = prefix + "." + k
+			}
+			switch v := obj[k].(type) {
+			case string:
+				sv := strings.TrimSpace(v)
+				if len(sv) >= httpWindowMinFieldValLen && len(sv) <= httpWindowMaxFieldValLen && !httpWindowIsDateLike(sv) {
+					out = append(out, httpWindowFieldPrefix+exactKey+"\x00"+full+"\x00"+sv)
+				}
+			case json.Number:
+				sv := v.String()
+				if len(sv) >= httpWindowMinFieldValLen && len(sv) <= httpWindowMaxFieldValLen {
+					out = append(out, httpWindowFieldPrefix+exactKey+"\x00"+full+"\x00"+sv)
+				}
+			case map[string]any:
+				if depth < 2 {
+					walk(full, v, depth+1)
+				}
+			}
+		}
+	}
+	walk("", doc, 1)
+	return out
+}
+
 func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, protoFlags uint8) {
 	if m == nil || m.Spec.HTTPReq == nil {
 		return nil, true, 0
@@ -1729,7 +1813,13 @@ func extractHTTPWindowKeys(m *models.Mock) (windowKeys []string, pinned bool, pr
 	if !ok {
 		return nil, true, 0
 	}
-	return httpWindowKeysForWithBody(method, path, m.Spec.HTTPReq.Body), false, 0
+	keys := httpWindowKeysForWithBody(method, path, m.Spec.HTTPReq.Body)
+	if len(m.Spec.HTTPReq.Body) > 0 && len(keys) > 0 {
+		if fkeys := httpWindowJSONFieldKeys(keys[0], []byte(m.Spec.HTTPReq.Body)); len(fkeys) > 0 {
+			keys = append(keys, fkeys...)
+		}
+	}
+	return keys, false, 0
 }
 
 // ensureHTTPWindowCohort guarantees that every off-heap unfiltered HTTP/1 mock

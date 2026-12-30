@@ -427,8 +427,15 @@ func (a *Agent) stageForExactServing(ctx context.Context) (bool, error) {
 	}
 	a.clearConcurrentMocks()
 	a.clearLastOwnedMocks()
-	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, nonPoolBackgroundNames(params.BackgroundMocks, names), params.StartupMocks)
-	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames, nil); err != nil {
+	nonPoolBg := nonPoolBackgroundNames(nonStartupBackgroundNames(params.BackgroundMocks, params.StartupMocks), names)
+	pinnedNames := exactStagePinnedNames(nil, params.WorkerRuleMocks, nonPoolBg)
+	pinnedInfo := exactPinnedBreakdown{
+		stagePath:   "stage_for_exact_serving",
+		workerRules: len(params.WorkerRuleMocks),
+		background:  len(nonPoolBg),
+		startup:     len(params.StartupMocks),
+	}
+	if err := a.stageMocksWithMode(ctx, params, names, nil, true, pinnedNames, pinnedInfo, nil); err != nil {
 		return false, fmt.Errorf("stage the recording's mocks: %w", err)
 	}
 	if err := a.readUnstagedFromDisk(); err != nil {
@@ -852,19 +859,28 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		a.clearLastOwnedMocks()
 		workerNames := entryNames(ex.Worker)
 		nonOptBg := nonOptionalBackgroundNames(params.BackgroundMocks, ex.Worker)
-		optBg := optionalWorkerNameSet(ex.Worker)
+		optBg := lazyWorkerNameSet(ex.Worker)
 		// Required pins (required workers, worker-rule mocks, and non-startup
 		// non-lazy background mocks) always stay pinned. Plain StartupMocks
 		// are appended inside loadExactStagePoolPinned ONLY when
 		// !preCutoffOffHeap so large startup bands (> unfilteredResidentLimit)
 		// stay lazily off-heap on ExactPoolWindow instead of triggering
 		// pinned_names_overflow.
+		reqWorkers := requiredWorkerNames(ex.Worker)
+		nonLazyBg := nonLazyPoolBackgroundNames(nonStartupBackgroundNames(nonOptBg, params.StartupMocks), ex.Worker, ex.Pool)
 		pinnedNames := exactStagePinnedNames(
-			requiredWorkerNames(ex.Worker),
+			reqWorkers,
 			params.WorkerRuleMocks,
-			nonLazyPoolBackgroundNames(nonStartupBackgroundNames(nonOptBg, params.StartupMocks), ex.Worker, ex.Pool),
+			nonLazyBg,
 		)
-		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames, optBg); err != nil {
+		pinnedInfo := exactPinnedBreakdown{
+			stagePath:       "serve_keploy_test_exactly",
+			requiredWorkers: len(reqWorkers),
+			workerRules:     len(params.WorkerRuleMocks),
+			background:      len(nonLazyBg),
+			startup:         len(params.StartupMocks),
+		}
+		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames, pinnedInfo, optBg); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
 		}
 		// A test's own are staged only as it opens: what reads them before
@@ -1312,6 +1328,22 @@ func nonOptionalBackgroundNames(bg []string, worker []models.MockEntry) []string
 	return out
 }
 
+// lazyWorkerNameSet returns the set of worker mock names that stay lazy on
+// ExactPoolWindow (optional promoted gap entries and placed between-test gap
+// entries where Place != ""), or nil when none are present.
+func lazyWorkerNameSet(worker []models.MockEntry) map[string]struct{} {
+	var lazy map[string]struct{}
+	for _, e := range worker {
+		if e.Name != "" && (e.Optional || e.Place != "") {
+			if lazy == nil {
+				lazy = make(map[string]struct{}, len(worker))
+			}
+			lazy[e.Name] = struct{}{}
+		}
+	}
+	return lazy
+}
+
 // optionalWorkerNameSet returns the set of optional promoted gap worker mock
 // names in worker, or nil when none are marked Optional.
 func optionalWorkerNameSet(worker []models.MockEntry) map[string]struct{} {
@@ -1369,7 +1401,9 @@ func filterBackgroundNamesForExactPoolWindow(
 	allBg []string,
 	optionalBg map[string]struct{},
 	startup []string,
+	workerRules []string,
 	preCutoffOffHeap bool,
+	cutoff time.Time,
 	limit int,
 	disk, unfDisk *proxyPkg.DiskMocks,
 	residentFiltered, residentUnfiltered []*models.Mock,
@@ -1386,6 +1420,20 @@ func filterBackgroundNamesForExactPoolWindow(
 			}
 		}
 	}
+	var workerRuleSet map[string]struct{}
+	if len(workerRules) > 0 {
+		workerRuleSet = make(map[string]struct{}, len(workerRules))
+		for _, n := range workerRules {
+			if n != "" {
+				workerRuleSet[n] = struct{}{}
+			}
+		}
+	}
+	var cutoffNano int64
+	hasCutoff := preCutoffOffHeap && !cutoff.IsZero()
+	if hasCutoff {
+		cutoffNano = cutoff.UnixNano()
+	}
 	var resKind map[string]models.Kind
 	if len(residentFiltered) > 0 || len(residentUnfiltered) > 0 {
 		resKind = make(map[string]models.Kind, len(residentFiltered)+len(residentUnfiltered))
@@ -1399,27 +1447,37 @@ func filterBackgroundNamesForExactPoolWindow(
 			}
 		}
 	}
-	lookupKindAndPinned := func(name string) (models.Kind, bool) {
+	type bgMeta struct {
+		kind              models.Kind
+		pinned            bool
+		preCutoff         bool
+		startupDeclarable bool
+		store             *proxyPkg.DiskMocks
+	}
+	lookupMeta := func(name string) bgMeta {
 		if disk != nil {
 			if meta, ok, err := disk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
 				pinned := meta.Pinned || meta.ProtocolPhase || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex())
-				return meta.Kind, pinned
+				pre := hasCutoff && (meta.PlaceTsNano == 0 || meta.PlaceTsNano < cutoffNano)
+				return bgMeta{kind: meta.Kind, pinned: pinned, preCutoff: pre, startupDeclarable: meta.StartupDeclarable, store: disk}
 			}
 		}
 		if unfDisk != nil {
 			if meta, ok, err := unfDisk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
 				pinned := meta.Pinned || meta.ProtocolPhase || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !unfDisk.HasWindowKeyIndex())
-				return meta.Kind, pinned
+				pre := hasCutoff && (meta.PlaceTsNano == 0 || meta.PlaceTsNano < cutoffNano)
+				return bgMeta{kind: meta.Kind, pinned: pinned, preCutoff: pre, startupDeclarable: meta.StartupDeclarable, store: unfDisk}
 			}
 		}
 		if resKind != nil {
 			if k, ok := resKind[name]; ok {
-				return k, true
+				return bgMeta{kind: k, pinned: true}
 			}
 		}
-		return "", true
+		return bgMeta{pinned: true}
 	}
 
+	sessionCallsOn := models.SessionCallsDeclared()
 	initCap := len(allBg)
 	if initCap > limit {
 		initCap = limit
@@ -1437,21 +1495,56 @@ func filterBackgroundNamesForExactPoolWindow(
 		seen[name] = struct{}{}
 		out = append(out, name)
 	}
+	var sessionCallCheckByStore map[*proxyPkg.DiskMocks][]string
 	for _, n := range allBg {
 		if n == "" {
 			continue
 		}
-		_, isOpt := optionalBg[n]
-		_, isStart := startupSet[n]
-		if !isOpt && !isStart {
+		if _, isRule := workerRuleSet[n]; isRule {
 			add(n)
 			continue
 		}
-		k, pinned := lookupKindAndPinned(n)
-		if k == "" || !proxyPkg.ExactPoolKeyPagedKind(k) || pinned {
+		_, isOpt := optionalBg[n]
+		_, isStart := startupSet[n]
+		bm := lookupMeta(n)
+		eligibleOffHeap := isOpt || isStart || bm.preCutoff
+		if !eligibleOffHeap || bm.kind == "" || !proxyPkg.ExactPoolKeyPagedKind(bm.kind) || bm.pinned {
 			add(n)
-		} else if isStart {
+			continue
+		}
+		// Only plain startup: recordings whose kind/shape is StartupDeclarable
+		// and not served as a declared sessionCall become startupOwned in open
+		// tests (matching backgroundRecordingsOf's Startup bit). Never mark
+		// unlisted derived pre-cutoff worker entries as startupOwned.
+		if isStart && bm.startupDeclarable {
+			if sessionCallsOn && bm.store != nil {
+				if sessionCallCheckByStore == nil {
+					sessionCallCheckByStore = make(map[*proxyPkg.DiskMocks][]string, 2)
+				}
+				sessionCallCheckByStore[bm.store] = append(sessionCallCheckByStore[bm.store], n)
+				continue
+			}
 			omittedStartup = append(omittedStartup, n)
+		}
+	}
+	if len(sessionCallCheckByStore) > 0 {
+		for st, names := range sessionCallCheckByStore {
+			mks, err := st.LoadByNames(names)
+			if err != nil {
+				omittedStartup = append(omittedStartup, names...)
+				continue
+			}
+			servedAsSession := make(map[string]struct{}, len(mks))
+			for _, mk := range mks {
+				if mk != nil && mk.ServedAsSessionCall() {
+					servedAsSession[mk.Name] = struct{}{}
+				}
+			}
+			for _, n := range names {
+				if _, skip := servedAsSession[n]; !skip {
+					omittedStartup = append(omittedStartup, n)
+				}
+			}
 		}
 	}
 	if !preCutoffOffHeap {
@@ -1569,35 +1662,84 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 // background, worker-rules), bounded protocol-phase entries, and bounded
 // window-pinned entries of window-evictable kinds (such as HTTP variables,
 // learned URLs, OpenAtStop, ExpectContinueRefused, SQS, and MySQL handshakes).
-func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models.MockFilterParams, exactPinnedNames, alsoLoad []string, preCutoffOffHeap bool) ([]*models.Mock, string, error) {
-	// Never silently discard required pins (required workers, worker-rules,
-	// non-startup background mocks, and -- when !preCutoffOffHeap -- plain
-	// StartupMocks): if they exceed the residency limit, fall back to eager
-	// staging cleanly with an explicit reason. When preCutoffOffHeap is true
-	// (> unfilteredResidentLimit pre-cutoff startup mocks), plain StartupMocks
-	// of key-paged kinds stay off-heap on ExactPoolWindow while truly required
-	// pins stay pinned and non-key-paged kinds still load eagerly below.
-	effectivePinned := exactPinnedNames
-	if !preCutoffOffHeap && len(params.StartupMocks) > 0 {
-		effectivePinned = exactStagePinnedNames(exactPinnedNames, params.StartupMocks)
+// exactPinnedBreakdown records the per-source counts contributing to
+// exactPinnedNames so eager-staging fallback logs identify which list
+// caused any pinned_names_overflow or protocol_phase_overflow without guessing.
+type exactPinnedBreakdown struct {
+	stagePath       string
+	requiredWorkers int
+	workerRules     int
+	background      int
+	startup         int
+}
+
+func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models.MockFilterParams, exactPinnedNames, alsoLoad []string, preCutoffOffHeap bool) ([]*models.Mock, string, int, int, error) {
+	// Never silently discard required pins (post-cutoff required workers,
+	// worker-rules, non-startup background mocks, and -- when !preCutoffOffHeap --
+	// plain StartupMocks): if they exceed the residency limit, fall back to
+	// eager staging cleanly with an explicit reason. When preCutoffOffHeap is
+	// true (> unfilteredResidentLimit pre-cutoff startup mocks), pre-cutoff
+	// recordings of key-paged kinds keep their names required in ex.Worker and
+	// poolNames while only their decoded bodies stay off-heap on ExactPoolWindow
+	// (decided by on-disk timestamp/lifetime, whether listed in StartupMocks,
+	// derived in Exact.Worker with Place=="", or unlisted), while explicit
+	// WorkerRuleMocks, post-cutoff required workers, protocol-phase,
+	// window-pinned/keyless, and non-key-paged mocks stay eagerly pinned.
+	cutoff, hasCutoff := stagingStartupCutoff(params)
+	var effectivePinned []string
+	if preCutoffOffHeap && hasCutoff {
+		cutoffNano := cutoff.UnixNano()
+		var workerRuleSet map[string]struct{}
+		if len(params.WorkerRuleMocks) > 0 {
+			workerRuleSet = make(map[string]struct{}, len(params.WorkerRuleMocks))
+			for _, n := range params.WorkerRuleMocks {
+				if n != "" {
+					workerRuleSet[n] = struct{}{}
+				}
+			}
+		}
+		effectivePinned = make([]string, 0, len(exactPinnedNames))
+		for _, n := range exactPinnedNames {
+			if n == "" {
+				continue
+			}
+			if _, isRule := workerRuleSet[n]; isRule {
+				effectivePinned = append(effectivePinned, n)
+				continue
+			}
+			meta, ok, metaErr := disk.LookupEntryMetaByName(n)
+			if metaErr != nil {
+				return nil, "", 0, 0, metaErr
+			}
+			if !ok || meta.Kind == "" || !proxyPkg.ExactPoolKeyPagedKind(meta.Kind) ||
+				meta.Pinned || meta.ProtocolPhase ||
+				(proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex()) ||
+				(meta.PlaceTsNano != 0 && meta.PlaceTsNano >= cutoffNano) {
+				effectivePinned = append(effectivePinned, n)
+			}
+		}
+	} else {
+		effectivePinned = exactPinnedNames
+		if !preCutoffOffHeap && len(params.StartupMocks) > 0 {
+			effectivePinned = exactStagePinnedNames(exactPinnedNames, params.StartupMocks)
+		}
 	}
 	if len(effectivePinned) > unfilteredResidentLimit {
-		return nil, "pinned_names_overflow", nil
+		return nil, "pinned_names_overflow", len(effectivePinned), 0, nil
 	}
 	var loaded []*models.Mock
-	cutoff, hasCutoff := stagingStartupCutoff(params)
 	if hasCutoff {
 		if !preCutoffOffHeap {
 			startup, err := disk.LoadBefore(cutoff)
 			if err != nil {
-				return nil, "", err
+				return nil, "", len(effectivePinned), 0, err
 			}
 			loaded = append(loaded, startup...)
 		}
 		if models.StagedAtStagingRegistered() {
 			staged, err := disk.LoadStaged(cutoff, params.BeforeTime)
 			if err != nil {
-				return nil, "", err
+				return nil, "", len(effectivePinned), 0, err
 			}
 			loaded = append(loaded, staged...)
 		}
@@ -1638,11 +1780,11 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 		}
 		return true
 	}); err != nil {
-		return nil, "", err
+		return nil, "", len(effectivePinned), 0, err
 	}
 	// Never silently drop protocol-phase mocks (handshakes/auth/prepares).
 	if protoOverflow {
-		return nil, "protocol_phase_overflow", nil
+		return nil, "protocol_phase_overflow", len(effectivePinned), len(protoNames) + 1, nil
 	}
 	for _, n := range protoNames {
 		addWant(n)
@@ -1650,7 +1792,7 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 	if len(want) > 0 {
 		named, err := disk.LoadByNames(want)
 		if err != nil {
-			return nil, "", err
+			return nil, "", len(effectivePinned), len(protoNames), err
 		}
 		for _, m := range named {
 			if m != nil && m.Name != "" {
@@ -1665,10 +1807,10 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 	// handshakes, SQS, etc.).
 	evictablePinned, overflow, err := disk.LoadPinnedForKindsWithIdx(proxyPkg.ExactPoolWindowKeyKind, unfilteredResidentLimit)
 	if err != nil {
-		return nil, "", err
+		return nil, "", len(effectivePinned), len(protoNames), err
 	}
 	if overflow {
-		return nil, "window_pinned_overflow", nil
+		return nil, "window_pinned_overflow", len(effectivePinned), len(protoNames), nil
 	}
 	for _, im := range evictablePinned {
 		if im.Mock == nil {
@@ -1687,10 +1829,10 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 	// eagerly; fall back to eager staging on > 1,024 overflow.
 	keylessPinned, kOverflow, err := disk.LoadKeylessForKindsWithIdx(integrations.ExactPoolRequestKeyKind, unfilteredResidentLimit)
 	if err != nil {
-		return nil, "", err
+		return nil, "", len(effectivePinned), len(protoNames), err
 	}
 	if kOverflow {
-		return nil, "keyless_pinned_overflow", nil
+		return nil, "keyless_pinned_overflow", len(effectivePinned), len(protoNames), nil
 	}
 	for _, im := range keylessPinned {
 		if im.Mock == nil {
@@ -1750,7 +1892,7 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 			return preCutoffOffHeap && (placeTsNano == 0 || placeTsNano < cutoffNano)
 		})
 		if kerr != nil {
-			return nil, "", kerr
+			return nil, "", len(effectivePinned), len(protoNames), kerr
 		}
 		for _, im := range kindMocks {
 			if im.Mock == nil {
@@ -1765,7 +1907,7 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 			loaded = append(loaded, im.Mock)
 		}
 	}
-	return loaded, "", nil
+	return loaded, "", len(effectivePinned), len(protoNames), nil
 }
 
 // loadExactStageUnfiltered reads from unfDisk only what exact serving stages
@@ -3384,6 +3526,153 @@ func (a *Agent) diskRecordedOfKindPinned() func(kind models.Kind, visit func(nam
 			}
 		}
 		return true, nil
+	}
+}
+
+func (a *Agent) appStartDiskMetaSource() (proxyPkg.AppStartDiskMetaSource, bool) {
+	v, ok := a.clientMocks.Load(uint64(0))
+	if !ok {
+		return nil, false
+	}
+	s, ok := v.(*ClientMockStorage)
+	if !ok || s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	disk := s.diskMocks
+	unf := s.unfilteredDisk
+	var resident []*models.Mock
+	if n := len(s.filtered) + len(s.unfiltered); n > 0 {
+		resident = make([]*models.Mock, 0, n)
+		resident = append(resident, s.filtered...)
+		resident = append(resident, s.unfiltered...)
+	}
+	allOnDisk := (disk != nil || unf != nil) && len(resident) == 0
+	s.mu.RUnlock()
+	if disk == nil && unf == nil && len(resident) == 0 {
+		return nil, false
+	}
+	if disk == nil && len(resident) == 0 {
+		return func(kind models.Kind, keys []string, includeOffHeapPerTest bool, isResident func(string) bool, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return unf.RangeKeysAppStartFiltered(kind, keys, true, includeOffHeapPerTest, isResident, skipMeta, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+				return visit(name, load)
+			})
+		}, allOnDisk
+	}
+	if unf == nil && len(resident) == 0 {
+		return func(kind models.Kind, keys []string, includeOffHeapPerTest bool, isResident func(string) bool, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+			return disk.RangeKeysAppStartFiltered(kind, keys, false, includeOffHeapPerTest, isResident, skipMeta, func(name string, _ int64, load func() (*models.Mock, error)) bool {
+				return visit(name, load)
+			})
+		}, allOnDisk
+	}
+	var resOnce sync.Once
+	var resIdx map[models.Kind]map[string][]*models.Mock
+	return func(kind models.Kind, keys []string, includeOffHeapPerTest bool, isResident func(string) bool, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) error {
+		type entry struct {
+			name      string
+			reqTsNano int64
+			load      func() (*models.Mock, error)
+		}
+		var merged []entry
+		seen := make(map[string]struct{})
+		collect := func(d *proxyPkg.DiskMocks, includeSession bool) error {
+			if d == nil {
+				return nil
+			}
+			return d.RangeKeysAppStartFiltered(kind, keys, includeSession, includeOffHeapPerTest, isResident, skipMeta, func(name string, reqTsNano int64, load func() (*models.Mock, error)) bool {
+				if name != "" {
+					if _, dup := seen[name]; dup {
+						return true
+					}
+					seen[name] = struct{}{}
+				}
+				merged = append(merged, entry{name: name, reqTsNano: reqTsNano, load: load})
+				return true
+			})
+		}
+		if err := collect(unf, true); err != nil {
+			return err
+		}
+		if err := collect(disk, false); err != nil {
+			return err
+		}
+		if len(resident) > 0 {
+			resOnce.Do(func() { resIdx = buildAgentResidentKeyIndex(resident) })
+			if byKey := resIdx[kind]; len(byKey) > 0 {
+				for _, k := range keys {
+					if k == "" {
+						continue
+					}
+					for _, mk := range byKey[k] {
+						if mk == nil {
+							continue
+						}
+						if mk.Name != "" {
+							if _, dup := seen[mk.Name]; dup {
+								continue
+							}
+							seen[mk.Name] = struct{}{}
+						}
+						cur := mk
+						merged = append(merged, entry{
+							name:      cur.Name,
+							reqTsNano: cur.Spec.ReqTimestampMock.UnixNano(),
+							load:      func() (*models.Mock, error) { return cur, nil },
+						})
+					}
+				}
+			}
+		}
+		if len(merged) > 1 {
+			sort.SliceStable(merged, func(i, j int) bool {
+				return merged[i].reqTsNano < merged[j].reqTsNano
+			})
+		}
+		for _, e := range merged {
+			if !visit(e.name, e.load) {
+				break
+			}
+		}
+		return nil
+	}, allOnDisk
+}
+
+func (a *Agent) diskRecordedOfKindFiltered() proxyPkg.RecordedOfKindFilteredSource {
+	disks := a.stagedDisks()
+	if len(disks) == 0 {
+		return nil
+	}
+	if len(disks) == 1 {
+		return disks[0].RangeKindFiltered
+	}
+	return func(kind models.Kind, requestsOnly bool, skipMeta func(proxyPkg.OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error) {
+		seen := make(map[string]struct{})
+		stopped := false
+		skippedAny := false
+		for _, d := range disks {
+			if stopped {
+				break
+			}
+			sk, err := d.RangeKindFiltered(kind, requestsOnly, skipMeta, func(name string, load func() (*models.Mock, error)) bool {
+				if _, dup := seen[name]; dup {
+					return true
+				}
+				seen[name] = struct{}{}
+				if !visit(name, load) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+			if sk {
+				skippedAny = true
+			}
+			if err != nil {
+				return skippedAny, err
+			}
+		}
+		return skippedAny, nil
 	}
 }
 

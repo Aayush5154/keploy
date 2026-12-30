@@ -3061,10 +3061,10 @@ func (a *Agent) OpenTestCase(ctx context.Context, params models.MockFilterParams
 // whatever params' own load reads (mocksForParams). With open, the staging
 // opens a test, whose variables begin with it (OpenTestCase).
 func (a *Agent) stageMocks(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening) (retErr error) {
-	return a.stageMocksWithMode(ctx, params, alsoLoad, open, false, nil, nil)
+	return a.stageMocksWithMode(ctx, params, alsoLoad, open, false, nil, exactPinnedBreakdown{}, nil)
 }
 
-func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening, exactUnfilteredSubset bool, exactPinnedNames []string, exactOptionalBg map[string]struct{}) (retErr error) {
+func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilterParams, alsoLoad []string, open *opening, exactUnfilteredSubset bool, exactPinnedNames []string, exactPinned exactPinnedBreakdown, exactOptionalBg map[string]struct{}) (retErr error) {
 	stageStart := time.Now()
 	var activeStorage *ClientMockStorage
 	if v, ok := a.clientMocks.Load(uint64(0)); ok {
@@ -3101,7 +3101,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 	allowRetainStartup := windowed && canRetainStartupProxy && perTestLoadMode(params) == loadModeStrictWindow &&
 		!params.AfterTime.Equal(models.BaseTime) && !params.AfterTime.IsZero() && !params.BeforeTime.IsZero()
 
-	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
+	filteredMocks, unfilteredMocks, plan, err := a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset, exactPinnedNames, exactPinned, exactOptionalBg, alsoLoad...)
 	if err != nil {
 		return err
 	}
@@ -3209,7 +3209,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactPinned, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3240,7 +3240,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactPinned, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3273,7 +3273,7 @@ func (a *Agent) stageMocksWithMode(ctx context.Context, params models.MockFilter
 				activeStorage.metrics.recordFallbackInvalidated()
 			}
 			a.invalidateStagedUnfiltered()
-			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactOptionalBg, alsoLoad...)
+			filteredMocks, unfilteredMocks, plan, err = a.mocksForParamsWithRetainAndMode(ctx, params, false, false, false, exactUnfilteredSubset, exactPinnedNames, exactPinned, exactOptionalBg, alsoLoad...)
 			if err != nil {
 				return err
 			}
@@ -3360,10 +3360,10 @@ func (a *Agent) mocksForParams(ctx context.Context, params models.MockFilterPara
 }
 
 func (a *Agent) mocksForParamsWithRetain(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup bool, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
-	return a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, false, nil, nil, alsoLoad...)
+	return a.mocksForParamsWithRetainAndMode(ctx, params, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, false, nil, exactPinnedBreakdown{}, nil, alsoLoad...)
 }
 
-func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset bool, exactPinnedNames []string, exactOptionalBg map[string]struct{}, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
+func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params models.MockFilterParams, allowRetainUnf, allowRetainMappingUnf, allowRetainStartup, exactUnfilteredSubset bool, exactPinnedNames []string, exactPinned exactPinnedBreakdown, exactOptionalBg map[string]struct{}, alsoLoad ...string) ([]*models.Mock, []*models.Mock, stageRetainPlan, error) {
 	// Seed the startup-init cutoff from the set's earliest RECORDED test before
 	// anything else touches the window. Without it the cutoff follows whichever
 	// test fires FIRST, so a --test-sets selection, an ignored test or the
@@ -3535,7 +3535,34 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 		if a.logger == nil {
 			return
 		}
-		affected := len(alsoLoad) + preCutoffCount
+		// Compute distinct affected recordings without double-counting pre-cutoff
+		// entries that already appear in alsoLoad (ex.Worker / ex.Pool).
+		affected := len(alsoLoad)
+		if preCutoffCount > 0 {
+			if disk != nil && !stageCutoff.IsZero() && len(alsoLoad) > 0 {
+				alsoSet := make(map[string]struct{}, len(alsoLoad))
+				for _, n := range alsoLoad {
+					if n != "" {
+						alsoSet[n] = struct{}{}
+					}
+				}
+				extraPre := 0
+				if err := disk.RangeTimes(func(name string, place time.Time, _ bool, _ string) bool {
+					if place.IsZero() || place.Before(stageCutoff) {
+						if _, seen := alsoSet[name]; !seen {
+							extraPre++
+						}
+					}
+					return true
+				}); err == nil {
+					affected = len(alsoSet) + extraPre
+				} else if preCutoffCount > affected {
+					affected = preCutoffCount
+				}
+			} else if preCutoffCount > affected {
+				affected = preCutoffCount
+			}
+		}
 		if disk != nil {
 			if total := disk.Len(); affected > total {
 				affected = total
@@ -3601,9 +3628,24 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	var err error
 	if useExactPoolWindow {
 		var fallbackReason string
-		originalFiltered, fallbackReason, err = a.loadExactStagePoolPinned(disk, params, exactPinnedNames, alsoLoad, preCutoffOffHeap)
+		var effectivePinnedCount, protoCount int
+		originalFiltered, fallbackReason, effectivePinnedCount, protoCount, err = a.loadExactStagePoolPinned(disk, params, exactPinnedNames, alsoLoad, preCutoffOffHeap)
 		if err == nil && fallbackReason != "" {
-			logExactPoolFallback(fallbackReason, zap.Int("pinned_names", len(exactPinnedNames)))
+			startupPinned := exactPinned.startup
+			if preCutoffOffHeap {
+				startupPinned = 0
+			}
+			logExactPoolFallback(fallbackReason,
+				zap.String("stage_path", exactPinned.stagePath),
+				zap.Int("pinned_names", effectivePinnedCount),
+				zap.Int("pinned_raw_total", len(exactPinnedNames)),
+				zap.Int("pinned_required_workers", exactPinned.requiredWorkers),
+				zap.Int("pinned_worker_rules", exactPinned.workerRules),
+				zap.Int("pinned_background", exactPinned.background),
+				zap.Int("pinned_startup", startupPinned),
+				zap.Int("pinned_startup_total", exactPinned.startup),
+				zap.Int("pinned_protocol_phase", protoCount),
+			)
 			useExactPoolWindow = false
 		}
 		if err == nil && useExactPoolWindow {
@@ -3642,7 +3684,9 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 				params.BackgroundMocks,
 				exactOptionalBg,
 				params.StartupMocks,
+				params.WorkerRuleMocks,
 				preCutoffOffHeap,
+				stageCutoff,
 				unfilteredResidentLimit,
 				disk,
 				unfDisk,

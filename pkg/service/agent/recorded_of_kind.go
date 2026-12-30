@@ -28,11 +28,24 @@ func (a *Agent) readKindFromDisk() {
 		src, allOnDisk := a.appStartDiskSource()
 		_ = ds.SetAppStartDiskSource(src, allOnDisk)
 	}
+	type appStartDiskMetaSourceSetter interface {
+		SetAppStartDiskMetaSource(src proxyPkg.AppStartDiskMetaSource, allStagedOnDisk bool) error
+	}
+	if dms, ok := a.Proxy.(appStartDiskMetaSourceSetter); ok {
+		src, allOnDisk := a.appStartDiskMetaSource()
+		_ = dms.SetAppStartDiskMetaSource(src, allOnDisk)
+	}
 	if rk, ok := a.Proxy.(coreAgent.RecordedOfKindSetter); ok {
 		_ = rk.SetRecordedOfKind(a.diskRecordedOfKind())
 	}
 	if rkr, ok := a.Proxy.(coreAgent.RecordedOfKindRequestsOnlySetter); ok {
 		_ = rkr.SetRecordedOfKindRequestsOnly(a.diskRecordedOfKindRequestsOnly())
+	}
+	type recordedOfKindFilteredSetter interface {
+		SetRecordedOfKindFiltered(src proxyPkg.RecordedOfKindFilteredSource) error
+	}
+	if rkf, ok := a.Proxy.(recordedOfKindFilteredSetter); ok {
+		_ = rkf.SetRecordedOfKindFiltered(a.diskRecordedOfKindFiltered())
 	}
 	type recordedOfKindPinnedSetter interface {
 		SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) error

@@ -4362,6 +4362,42 @@ func (h *HTTP) matchGiantLax(
 				skipExactBodyPass = true
 			}
 		}
+		// Narrow field-key fast probe for giant JSON cohorts at app start (e.g.
+		// 3,300+ start recordings sharing one route where request_id changes and
+		// customer stays recorded): probe the narrowest indexed scalar field key
+		// (1..64 entries in compactKeyIndex, 0 disk reads to find) so a recorded
+		// entity loads ~1 body instead of streaming the whole cohort. Preserve
+		// streamExactBody before streamLax unless skipExactBodyPass is already
+		// proven safe (zero per-mock noise/redaction), so masked-body cursors
+		// retain exact parity.
+		if bf, okBF := mockDb.(integrations.BeforeFirstTestChecker); okBF && bf.BeforeFirstTest() &&
+			!dynID && !openOnly && len(streamKeys) == 1 && streamKeys[0] == exactWinKey &&
+			len(input.body) > 0 && len(userBodyNoise) == 0 && !envrewrite.Active(ctx) && !redactOnGiant {
+			if fkeys := httpWindowJSONFieldKeys(exactWinKey, input.body); len(fkeys) > 0 {
+				if narrowKey, _, okNarrow := integrations.NarrowestWindowKey(mockDb, models.HTTP, fkeys, 64); okNarrow {
+					narrowKeys := []string{narrowKey}
+					if hostScopedGiant {
+						if !skipExactBodyPass {
+							if okM, sv, d1, rt, _, eErr := streamExactBody(narrowKeys, false, true, nil, nil); eErr != nil || rt || okM {
+								return okM, sv, d1, rt, eErr
+							}
+						}
+						if okM, sv, d2, rt, lErr := streamLax(narrowKeys, false, true, nil, nil); lErr != nil || rt || okM {
+							return okM, sv, d2, rt, lErr
+						}
+					} else {
+						if !skipExactBodyPass {
+							if okM, sv, d1, rt, _, eErr := streamExactBody(narrowKeys, false, false, nil, nil); eErr != nil || rt || okM {
+								return okM, sv, d1, rt, eErr
+							}
+						}
+						if okM, sv, d2, rt, lErr := streamLax(narrowKeys, false, false, nil, nil); lErr != nil || rt || okM {
+							return okM, sv, d2, rt, lErr
+						}
+					}
+				}
+			}
+		}
 		sawAnyEligible := false
 		var eligiblePtr *bool
 		if trackEmpty {

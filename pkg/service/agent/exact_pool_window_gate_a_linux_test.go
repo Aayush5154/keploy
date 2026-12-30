@@ -23,8 +23,8 @@ type gateAPoolWindowProxy struct {
 	*f2PoolWindowProxy
 }
 
-func (p *gateAPoolWindowProxy) SeedStartupOwnedNames(names []string) {
-	p.mm.SeedStartupOwnedNames(names)
+func (p *gateAPoolWindowProxy) SeedBackgroundRecordingsWithStartupOwned(recs []models.BackgroundRecording, extraStartup []string) {
+	p.mm.SeedBackgroundRecordingsWithStartupOwned(recs, extraStartup)
 }
 
 func newGateAPoolWindowProxy() *gateAPoolWindowProxy {
@@ -418,5 +418,284 @@ func TestExactPoolWindowGateA_FallbackLogsWarningOver5000AndDebugUnder5000(t *te
 		debugs := logs.FilterLevelExact(zapcore.DebugLevel).FilterMessage("exact pool window fell back to eager staging").All()
 		require.Len(t, debugs, 1)
 		require.Equal(t, "mock_window_disabled", debugs[0].ContextMap()["reason"])
+	})
+}
+
+// TestExactPoolWindowGateA_DerivedWorkerUnlistedListedKeployMockAndDeclarableParity
+// covers the pre-cutoff off-heap ExactPoolWindow invariants:
+//   - Derived pre-cutoff recordings in Exact.Worker (Place=="", Optional==false
+//     from models.DeriveWindowMappingsWith) stay off-heap on ExactPoolWindow
+//     whether 0, 1, or all 3,300 appear in StartupMocks, without dropping a
+//     single required worker name.
+//   - stageForExactServing (keploy mock path) also keeps 3,300 pre-cutoff
+//     startup mocks off-heap on ExactPoolWindow.
+//   - Startup-declarable parity: non-declarable HTTP (X-Amz-Target), MySQL,
+//     declared sessionCalls HTTP, and unlisted derived worker mocks never
+//     become startupOwned, while declarable plain HTTP StartupMocks do.
+//   - Fallback logs report exact per-list pinned breakdown and never double-
+//     count names appearing in both alsoLoad and pre_cutoff.
+func TestExactPoolWindowGateA_DerivedWorkerUnlistedListedKeployMockAndDeclarableParity(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: t0.Add(10 * time.Minute), End: t0.Add(10*time.Minute + 5*time.Second)},
+		{TestCase: "test-2", Start: t0.Add(20 * time.Minute), End: t0.Add(20*time.Minute + 5*time.Second)},
+	}
+	const (
+		numStart = 3300
+		numPause = 27000
+	)
+
+	buildDerivedSet := func() ([]*models.Mock, models.WindowMappings, []string) {
+		all := make([]*models.Mock, 0, numStart+numPause+2)
+		wmocks := make([]models.WindowedMock, 0, numStart+numPause+2)
+		startNames := make([]string, 0, numStart)
+		for i := 0; i < numStart; i++ {
+			name := fmt.Sprintf("drv-boot-%05d", i)
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			mk := makeGateAHTTPMock(name, "GET", fmt.Sprintf("/drv/boot/%d", i%32), "", ts)
+			all = append(all, mk)
+			wmocks = append(wmocks, models.WindowedMock{Name: name, Kind: models.HTTP, At: ts, Res: ts.Add(time.Millisecond), Place: ts, TestMock: true})
+			startNames = append(startNames, name)
+		}
+		for i := 0; i < numPause; i++ {
+			name := fmt.Sprintf("drv-pause-%05d", i)
+			ts := windows[0].End.Add(time.Second + time.Duration(i)*time.Microsecond)
+			mk := makeGateAHTTPMock(name, "GET", fmt.Sprintf("/drv/pause/%d", i%64), "", ts)
+			all = append(all, mk)
+			wmocks = append(wmocks, models.WindowedMock{Name: name, Kind: models.HTTP, At: ts, Res: ts.Add(time.Millisecond), Place: ts, TestMock: true})
+		}
+		own1 := makeGateAHTTPMock("drv-own-t1", "GET", "/drv/own/1", "", windows[0].Start.Add(time.Second))
+		all = append(all, own1)
+		wmocks = append(wmocks, models.WindowedMock{Name: own1.Name, Kind: models.HTTP, At: own1.Spec.ReqTimestampMock, Res: own1.Spec.ResTimestampMock, Place: own1.Spec.ReqTimestampMock, TestMock: true})
+		derived := models.DeriveWindowMappingsWith(windows, wmocks, models.DeriveOptions{OmitFormattedTimestamps: true})
+		return all, derived, startNames
+	}
+
+	for _, tc := range []struct {
+		name        string
+		startupList func(all []string) []string
+		wantOwned0  bool
+		wantOwned10 bool
+	}{
+		{name: "unlisted_zero_startup_list", startupList: func(_ []string) []string { return nil }, wantOwned0: false, wantOwned10: false},
+		{name: "one_of_3300_listed", startupList: func(all []string) []string { return all[:1] }, wantOwned0: true, wantOwned10: false},
+		{name: "complete_3300_listed", startupList: func(all []string) []string { return all }, wantOwned0: true, wantOwned10: true},
+	} {
+		t.Run("derived_worker_"+tc.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.DebugLevel)
+			a, _ := wireAgent(t, models.MODE_TEST)
+			a.logger = zap.New(core)
+			p := newGateAPoolWindowProxy()
+			a.Proxy = p
+
+			all, derived, startNames := buildDerivedSet()
+			// Sanity: DeriveWindowMappingsWith puts all 3,300 pre-cutoff mocks in
+			// derived.Worker with Place=="" and Optional==false.
+			prePlaceEmpty := 0
+			for _, e := range derived.Worker {
+				if e.Place == "" && !e.Optional {
+					prePlaceEmpty++
+				}
+			}
+			require.Equal(t, numStart, prePlaceEmpty)
+
+			disk := stageDiskMocksForGateA(t, ctx, a, all)
+			beforeLoads := disk.DiskLoads()
+
+			stList := tc.startupList(startNames)
+			bgList := make([]string, 0, len(derived.Worker))
+			for _, e := range derived.Worker {
+				bgList = append(bgList, e.Name)
+			}
+
+			require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+				AfterTime:              models.BaseTime,
+				BeforeTime:             windows[1].End.Add(time.Hour),
+				FirstRecordedTestStart: windows[0].Start,
+				RecordedWindows:        windows,
+				BackgroundMocks:        bgList,
+				StartupMocks:           stList,
+				StrictMockWindow:       true,
+				ExactStaging:           true,
+				Exact: &models.ExactServing{
+					Stage:  true,
+					Worker: derived.Worker,
+					Order:  []string{"test-1", "test-2"},
+				},
+			}))
+
+			require.NotNil(t, p.mm.ActiveExactPoolWindow(), "ExactPoolWindow must activate for derived pre-cutoff worker mocks (%s)", tc.name)
+			require.Empty(t, logs.FilterMessage("exact pool window fell back to eager staging").All())
+			require.Equal(t, int64(0), disk.DiskLoads()-beforeLoads, "derived pre-cutoff HTTP start mocks must not decode at staging")
+
+			call := integrations.NewCallRound(p.mm.StagingEpoch(), nil).InView(true, true)
+			require.Equal(t, tc.wantOwned0, p.mm.OwnsStartup(call, startNames[0]))
+			require.Equal(t, tc.wantOwned10, p.mm.OwnsStartup(call, startNames[10]))
+		})
+	}
+
+	t.Run("stage_for_exact_serving_keploy_mock_path_3300_start_offheap", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		a, _ := wireAgent(t, models.MODE_TEST)
+		a.logger = zap.New(core)
+		p := newGateAPoolWindowProxy()
+		a.Proxy = p
+
+		all := make([]*models.Mock, 0, numStart+numPause)
+		startNames := make([]string, 0, numStart)
+		poolNames := make([]string, 0, numStart+numPause)
+		for i := 0; i < numStart; i++ {
+			name := fmt.Sprintf("kmock-boot-%05d", i)
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			all = append(all, makeGateAHTTPMock(name, "GET", fmt.Sprintf("/km/boot/%d", i%32), "", ts))
+			startNames = append(startNames, name)
+			poolNames = append(poolNames, name)
+		}
+		for i := 0; i < numPause; i++ {
+			name := fmt.Sprintf("kmock-pause-%05d", i)
+			ts := windows[0].End.Add(time.Second + time.Duration(i)*time.Microsecond)
+			all = append(all, makeGateAHTTPMock(name, "GET", fmt.Sprintf("/km/pause/%d", i%64), "", ts))
+			poolNames = append(poolNames, name)
+		}
+		disk := stageDiskMocksForGateA(t, ctx, a, all)
+		beforeLoads := disk.DiskLoads()
+
+		a.provenMu.Lock()
+		a.proven.firstRecorded = windows[0].Start
+		a.proven.pool = map[string][]string{models.PoolKeyNone: poolNames}
+		a.proven.background = startNames
+		a.provenMu.Unlock()
+
+		staged, err := a.stageForExactServing(ctx)
+		require.NoError(t, err)
+		require.True(t, staged)
+		require.NotNil(t, p.mm.ActiveExactPoolWindow(), "stageForExactServing (keploy mock) must activate ExactPoolWindow for 3,300 startup mocks")
+		require.Empty(t, logs.FilterMessage("exact pool window fell back to eager staging").All())
+		require.Equal(t, int64(0), disk.DiskLoads()-beforeLoads)
+	})
+
+	t.Run("startup_declarable_and_session_calls_parity", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		a, _ := wireAgent(t, models.MODE_TEST)
+		a.logger = zap.New(core)
+		p := newGateAPoolWindowProxy()
+		a.Proxy = p
+
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+
+		all := make([]*models.Mock, 0, numStart+2)
+		startNames := make([]string, 0, numStart+2)
+		poolNames := make([]string, 0, numStart+2)
+		padBody := strings.Repeat("d", 6*1024)
+		for i := 0; i < numStart; i++ {
+			name := fmt.Sprintf("decl-http-%05d", i)
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			mk := makeGateAHTTPMock(name, "GET", fmt.Sprintf("/decl/plain/%d", i%32), padBody, ts)
+			all = append(all, mk)
+			startNames = append(startNames, name)
+			poolNames = append(poolNames, name)
+		}
+		// Non-declarable HTTP mock (X-Amz-Target header -> models.StartupDeclarable == false).
+		amz := makeGateAHTTPMock("decl-amz-nondecl", "POST", "/", `{"TableName":"t"}`, t0.Add(time.Second))
+		amz.Spec.HTTPReq.Header["X-Amz-Target"] = "DynamoDB_20120810.GetItem"
+		require.False(t, models.StartupDeclarable(amz))
+		all = append(all, amz)
+		startNames = append(startNames, amz.Name)
+		poolNames = append(poolNames, amz.Name)
+
+		// Declared sessionCalls HTTP mock -> ServedAsSessionCall == true -> must NOT be startupOwned.
+		sessCall := makeGateAHTTPMock("decl-session-call", "GET", "/v1/config", "", t0.Add(2*time.Second))
+		all = append(all, sessCall)
+		startNames = append(startNames, sessCall.Name)
+		poolNames = append(poolNames, sessCall.Name)
+
+		_ = stageDiskMocksForGateA(t, ctx, a, all)
+
+		t.Cleanup(func() { models.SetSessionCalls(nil) })
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:              models.BaseTime,
+			BeforeTime:             windows[1].End.Add(time.Hour),
+			FirstRecordedTestStart: windows[0].Start,
+			RecordedWindows:        windows,
+			BackgroundMocks:        startNames,
+			StartupMocks:           startNames,
+			SessionCalls: &models.DeclaredSessionCalls{
+				Rules: []models.SessionCallRule{{Method: "GET", Host: "127.0.0.1:8097", Path: "/v1/config"}},
+			},
+			StrictMockWindow: true,
+			ExactStaging:     true,
+			Exact: &models.ExactServing{
+				Stage:      true,
+				Pool:       poolNames,
+				Order:      []string{"test-1"},
+				Background: models.RecordedWithS12Routing,
+			},
+		}))
+		require.NotNil(t, p.mm.ActiveExactPoolWindow())
+		require.Empty(t, logs.FilterMessage("exact pool window fell back to eager staging").All())
+
+		call := integrations.NewCallRound(p.mm.StagingEpoch(), nil).InView(true, true)
+		require.True(t, p.mm.OwnsStartup(call, "decl-http-00000"), "plain declarable HTTP startup mock must be startupOwned")
+		require.False(t, p.mm.OwnsStartup(call, "decl-amz-nondecl"), "non-declarable X-Amz-Target startup mock must NOT be startupOwned")
+		require.False(t, p.mm.OwnsStartup(call, "decl-session-call"), "declared sessionCalls startup mock must NOT be startupOwned")
+	})
+
+	t.Run("fallback_log_includes_per_list_breakdown_and_no_double_count", func(t *testing.T) {
+		core, logs := observer.New(zapcore.DebugLevel)
+		a, _ := wireAgent(t, models.MODE_TEST)
+		a.logger = zap.New(core)
+		p := newGateAPoolWindowProxy()
+		a.Proxy = p
+
+		// 3,300 pre-cutoff mocks + 1,100 post-cutoff required workers = 4,400 total
+		// (<= 5,000 affected once double-counting is avoided), with 16 KiB bodies to
+		// exceed the 16 MiB decoded trigger.
+		const nPostReq = 1100
+		const nPre = 3300
+		all := make([]*models.Mock, 0, nPre+nPostReq)
+		workerEntries := make([]models.MockEntry, 0, nPre+nPostReq)
+		bigBody := strings.Repeat("x", 6*1024)
+		for i := 0; i < nPre; i++ {
+			name := fmt.Sprintf("fb-pre-%05d", i)
+			ts := t0.Add(time.Duration(i) * time.Millisecond)
+			all = append(all, makeGateAHTTPMock(name, "GET", fmt.Sprintf("/fb/pre/%d", i%16), bigBody, ts))
+			workerEntries = append(workerEntries, models.MockEntry{Name: name, Kind: string(models.HTTP)})
+		}
+		for i := 0; i < nPostReq; i++ {
+			name := fmt.Sprintf("fb-post-req-%04d", i)
+			ts := windows[0].End.Add(time.Second + time.Duration(i)*time.Millisecond)
+			all = append(all, makeGateAHTTPMock(name, "GET", fmt.Sprintf("/fb/post/%d", i%16), bigBody, ts))
+			workerEntries = append(workerEntries, models.MockEntry{Name: name, Kind: string(models.HTTP)})
+		}
+		_ = stageDiskMocksForGateA(t, ctx, a, all)
+
+		require.NoError(t, a.UpdateMockParams(ctx, models.MockFilterParams{
+			AfterTime:              models.BaseTime,
+			BeforeTime:             windows[1].End.Add(time.Hour),
+			FirstRecordedTestStart: windows[0].Start,
+			RecordedWindows:        windows,
+			StrictMockWindow:       true,
+			ExactStaging:           true,
+			Exact: &models.ExactServing{
+				Stage:  true,
+				Worker: workerEntries,
+				Order:  []string{"test-1"},
+			},
+		}))
+		require.Nil(t, p.mm.ActiveExactPoolWindow())
+		entries := logs.FilterMessage("exact pool window fell back to eager staging").All()
+		require.Len(t, entries, 1)
+		ctxMap := entries[0].ContextMap()
+		require.Equal(t, "pinned_names_overflow", ctxMap["reason"])
+		require.Equal(t, "serve_keploy_test_exactly", ctxMap["stage_path"])
+		// Distinct affected count is 4,400 (NOT 4,400 + 3,300 = 7,700 double-counted!).
+		require.EqualValues(t, nPre+nPostReq, ctxMap["affected"])
+		require.Equal(t, zapcore.DebugLevel, entries[0].Level, "4,400 distinct affected <= 5,000 must stay Debug, not Warn")
+		require.EqualValues(t, nPostReq, ctxMap["pinned_names"])
+		require.EqualValues(t, nPre+nPostReq, ctxMap["pinned_required_workers"])
+		require.EqualValues(t, 0, ctxMap["pinned_worker_rules"])
+		require.EqualValues(t, 0, ctxMap["pinned_background"])
+		require.EqualValues(t, 0, ctxMap["pinned_startup"])
 	})
 }

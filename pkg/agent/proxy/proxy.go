@@ -6131,10 +6131,13 @@ func (p *Proxy) SeedBackgroundRecordings(recs []models.BackgroundRecording) {
 	_ = p.stageOn("backgroundRecordings", func(m *MockManager) { m.SeedBackgroundRecordings(recs) })
 }
 
-// SeedStartupOwnedNames hands the underlying MockManager plain startup:
-// recording names kept off-heap on ExactPoolWindow (MockManager.SeedStartupOwnedNames).
-func (p *Proxy) SeedStartupOwnedNames(names []string) {
-	_ = p.stageOn("startupOwnedNames", func(m *MockManager) { m.SeedStartupOwnedNames(names) })
+// SeedBackgroundRecordingsWithStartupOwned atomically hands the underlying
+// MockManager both the set's background recordings and any off-heap declarable
+// plain startup: recording names (MockManager.SeedBackgroundRecordingsWithStartupOwned).
+func (p *Proxy) SeedBackgroundRecordingsWithStartupOwned(recs []models.BackgroundRecording, extraStartup []string) {
+	_ = p.stageOn("backgroundRecordingsWithStartupOwned", func(m *MockManager) {
+		m.SeedBackgroundRecordingsWithStartupOwned(recs, extraStartup)
+	})
 }
 
 // SeedRecordedWindows hands the underlying MockManager the recorded window of
@@ -7520,6 +7523,13 @@ func (p *Proxy) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, visit f
 	return p.stageOn("recordedOfKindRequestsOnly", func(m *MockManager) { m.SetRecordedOfKindRequestsOnly(src) })
 }
 
+// SetRecordedOfKindFiltered installs the metadata-filtered kind reader so
+// app-start RangeRecordedSet / RangeRecordedSetRequestsOnly walks skip
+// later-pause recordings in compact metadata before decoding from disk.
+func (p *Proxy) SetRecordedOfKindFiltered(src RecordedOfKindFilteredSource) error {
+	return p.stageOn("recordedOfKindFiltered", func(m *MockManager) { m.SetRecordedOfKindFiltered(src) })
+}
+
 // SetRecordedOfKindPinned installs the pinned-only kind reader on the proxy's
 // mock managers so callers needing only WindowKeyExtractor-pinned records
 // (such as MySQL connection handshakes and prepares) avoid decoding off-heap
@@ -7762,6 +7772,12 @@ func (p *Proxy) SetAppStartRecordingSource(src func(kind models.Kind, keys []str
 // SetAppStartDiskSource implements agent.AppStartDiskSourceSetter (exact.go).
 func (p *Proxy) SetAppStartDiskSource(src func(kind models.Kind, keys []string, isResident func(string) bool, visit func(name string, load func() (*models.Mock, error)) bool) error, allStagedOnDisk bool) error {
 	return p.stageOn("appStartDiskSource", func(m *MockManager) { m.SetAppStartDiskSource(src, allStagedOnDisk) })
+}
+
+// SetAppStartDiskMetaSource installs the metadata-aware app-start keyed disk
+// source on the proxy's mock managers.
+func (p *Proxy) SetAppStartDiskMetaSource(src AppStartDiskMetaSource, allStagedOnDisk bool) error {
+	return p.stageOn("appStartDiskMetaSource", func(m *MockManager) { m.SetAppStartDiskMetaSource(src, allStagedOnDisk) })
 }
 
 var (

@@ -34,10 +34,11 @@ const (
 )
 
 type diskKeyCandidate struct {
-	name        string
-	gIdx        int
-	e           diskEntry
-	origPerTest bool
+	name          string
+	gIdx          int
+	e             diskEntry
+	origPerTest   bool
+	protocolPhase bool
 }
 
 type diskKeyLookupKey struct {
@@ -372,10 +373,11 @@ func (d *DiskMocks) scanSingleKeyCandidates(kind models.Kind, key string) ([]dis
 						entryCE = latCE
 					}
 					cs = append(cs, diskKeyCandidate{
-						name:        name,
-						gIdx:        idxOut,
-						e:           de,
-						origPerTest: entryCE.origLifetime() == models.LifetimePerTest,
+						name:          name,
+						gIdx:          idxOut,
+						e:             de,
+						origPerTest:   entryCE.origLifetime() == models.LifetimePerTest,
+						protocolPhase: entryCE.flags&compactFlagProtocolPhase != 0,
 					})
 				}
 			}

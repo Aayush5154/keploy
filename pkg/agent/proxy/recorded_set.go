@@ -161,6 +161,36 @@ func (m *MockManager) rangeRecordedSetIn(v *exactView, kind models.Kind, visit f
 	return sourceOK && !skipped.Load(), err
 }
 
+// appStartSkipMetaFunc returns a compact-metadata predicate that skips
+// post-cutoff LifetimePerTest later-pause recordings BEFORE any disk decode
+// during app start (mirroring isLaterPauseAtCutoffWithAck). Returns nil when
+// not at app start, when no positive first-test cutoff exists (cutoff == 0),
+// or when declared sessionCalls are active.
+func (m *MockManager) appStartSkipMetaFunc(v *exactView) func(OffHeapEntryMeta) bool {
+	if v == nil || !v.atAppStart || v.startSchedule.Len() == 0 || models.SessionCallsDeclared() {
+		return nil
+	}
+	firstStartNano := v.startSchedule.Window(0).Start.UnixNano()
+	if firstStartNano <= 0 {
+		return nil
+	}
+	return func(meta OffHeapEntryMeta) bool {
+		if meta.OrigLifetime != models.LifetimePerTest || meta.ProtocolPhase || meta.AppStartExempt {
+			return false
+		}
+		if meta.ReqTsNano == 0 && meta.ResTsNano == 0 {
+			return false
+		}
+		if meta.PlaceTsNano < firstStartNano {
+			return false
+		}
+		if v.isReusableWorker(meta.Name) || v.isReusableWorkerRule(meta.Name) {
+			return false
+		}
+		return true
+	}
+}
+
 func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool, requestsOnly bool, skipped *atomic.Bool) (bool, error) {
 	if m.closed.Load() || !diskListsKind(kind) {
 		return false, nil
@@ -169,19 +199,24 @@ func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, vi
 		return v != nil && mk != nil && !v.isReusableWorkerMock(mk) && v.isLaterPauseAtAppStart(mk)
 	}
 	filterDisk := v != nil && v.atAppStart && v.startSchedule.Len() > 0
+	var skipMeta func(OffHeapEntryMeta) bool
+	if filterDisk {
+		skipMeta = m.appStartSkipMetaFunc(v)
+	}
 	m.swapMu.RLock()
 	m.exact.ofKind.mu.Lock()
 	src := m.exact.ofKind.staged
 	if requestsOnly && m.exact.ofKind.reqOnlyStaged != nil {
 		src = m.exact.ofKind.reqOnlyStaged
 	}
+	filteredSrc := m.exact.ofKind.filteredStaged
 	m.exact.ofKind.mu.Unlock()
 	var staged []*models.Mock
-	if src != nil {
+	if src != nil || filteredSrc != nil {
 		staged = m.stagedOfKind(kind)
 	}
 	m.swapMu.RUnlock()
-	if src == nil {
+	if src == nil && filteredSrc == nil {
 		return false, nil
 	}
 	seen := map[string]bool{}
@@ -195,7 +230,7 @@ func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, vi
 			return true, nil
 		}
 	}
-	err := src(kind, func(name string, load func() (*models.Mock, error)) bool {
+	visitDisk := func(name string, load func() (*models.Mock, error)) bool {
 		if seen[name] {
 			return true
 		}
@@ -217,7 +252,19 @@ func (m *MockManager) rangeRecordedSetTracked(v *exactView, kind models.Kind, vi
 			}
 		}
 		return visit(name, wrappedLoad)
-	})
+	}
+	if filteredSrc != nil && skipMeta != nil {
+		skippedAny, err := filteredSrc(kind, requestsOnly, skipMeta, visitDisk)
+		if skippedAny {
+			skipped.Store(true)
+		}
+		return err == nil, err
+	}
+	if src == nil {
+		_, err := filteredSrc(kind, requestsOnly, nil, visitDisk)
+		return err == nil, err
+	}
+	err := src(kind, visitDisk)
 	return err == nil, err
 }
 

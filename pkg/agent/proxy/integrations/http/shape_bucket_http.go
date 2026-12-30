@@ -1066,6 +1066,20 @@ func (h *HTTP) tryHTTPShapeBucketLookup(
 		return httpBucketFallback, nil, ""
 	}
 	exactMatch := provenswitch.On() && integrations.ExactServing(mockDb)
+	// At app start on a giant exact cohort (>4,096 recordings on one route),
+	// if a compact in-memory field key already narrows the call to 1..64
+	// recordings (0 disk reads), skip building a full 30k-recording
+	// ShapeBucketIndex on Call 0 and let matchGiantLax's NarrowestWindowKey
+	// path resolve the recorded entity directly in ~1 disk load.
+	if exactGiant && outsideTest && !exactMatch && len(input.body) > 0 && !httpSetMayHaveRedactedURL(mockDb) {
+		if bf, okBF := mockDb.(integrations.BeforeFirstTestChecker); okBF && bf.BeforeFirstTest() {
+			if fkeys := httpWindowJSONFieldKeys(exactWinKey, input.body); len(fkeys) > 0 {
+				if _, _, okNarrow := integrations.NarrowestWindowKey(mockDb, models.HTTP, fkeys, 64); okNarrow {
+					return httpBucketFallback, nil, ""
+				}
+			}
+		}
+	}
 	spec, ok := buildHTTPBucketLiveSpec(input, liveDest, exactWinKey, coarseWinKey, exactGiant, autoURLDynamic, exactMatch)
 	if !ok {
 		return httpBucketFallback, nil, ""

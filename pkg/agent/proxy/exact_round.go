@@ -2072,6 +2072,13 @@ func (h *heldScope) StreamWindowOffHeapCohort(kind models.Kind, keys []string, c
 	return h.streamWindowOffHeapCohortIn(h.readView(), kind, keys, chunkSize, visit)
 }
 
+// NarrowestWindowKey implements integrations.WindowNarrowKeyLookup on
+// heldScope, forwarding to the underlying MockManager's active ExactPoolWindow.
+func (h *heldScope) NarrowestWindowKey(kind models.Kind, keys []string, maxCount int) (string, int, bool) {
+	h.noteStartRead()
+	return h.MockManager.NarrowestWindowKey(kind, keys, maxCount)
+}
+
 // StreamWindowOffHeapCohortPartitioned implements
 // integrations.WindowOffHeapPartitionedStreamer against h.readView so
 // partitioned giant-cohort streaming matches the view the call reads.

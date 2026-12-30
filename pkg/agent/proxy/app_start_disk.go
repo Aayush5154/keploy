@@ -93,6 +93,7 @@ type appStartDiskKeyCacheKey struct {
 	keyCount        uint8
 	wantKeyless     bool
 	hasCutoff       bool
+	kindOffHeap     bool
 	startCutoffSec  int64
 	startCutoffNSec int32
 	rulesGen        uint64
@@ -696,6 +697,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 	m.exact.recorded.mu.Lock()
 	src := m.exact.recorded.staged
 	diskSrc := m.exact.recorded.stagedDisk
+	diskMetaSrc := m.exact.recorded.stagedDiskMeta
 	allOnDisk := m.exact.recorded.stagedAllOnDisk
 	m.exact.recorded.mu.Unlock()
 	epoch := m.stagingEpoch.Load()
@@ -706,7 +708,8 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 	}
 	var resIdx *appStartResidentKindIndex
 	var staged []*models.Mock
-	needResidentTail := (src != nil || diskSrc != nil) && !(diskSrc != nil && allOnDisk)
+	hasDiskSrc := diskMetaSrc != nil || diskSrc != nil
+	needResidentTail := (src != nil || hasDiskSrc) && (!hasDiskSrc || !allOnDisk)
 	if needResidentTail {
 		resIdx = m.lookupCachedResidentIndex(kind, epoch, setGen)
 		if resIdx == nil {
@@ -717,11 +720,20 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 	if v != nil && !v.atAppStart {
 		return false, integrations.ErrNotAtAppStart
 	}
-	if src == nil && diskSrc == nil {
+	if src == nil && !hasDiskSrc {
 		return false, nil
 	}
 	if m.closed.Load() || m.stagingEpoch.Load() != epoch || m.recordedSetGen.Load() != setGen {
 		return false, nil
+	}
+	pw := m.activeExactPoolWindow()
+	kindOffHeap := pw != nil && pw.KindActive(kind)
+	skipMeta := m.appStartSkipMetaFunc(v)
+	walkDiskSrc := func(isResFn func(string) bool, visitDisk func(name string, load func() (*models.Mock, error)) bool) error {
+		if diskMetaSrc != nil {
+			return diskMetaSrc(kind, keys, kindOffHeap, isResFn, skipMeta, visitDisk)
+		}
+		return diskSrc(kind, keys, isResFn, visitDisk)
 	}
 
 	lookupResident := func(name string) *models.Mock {
@@ -757,7 +769,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 	// pools), resolve matching keys directly through diskSrc and serve any
 	// already-resident copy in O(1) via outsideState.lookupStaged -- avoiding
 	// any full-tree stagedOfKind scan or resident key-index rebuild.
-	if diskSrc != nil && allOnDisk {
+	if hasDiskSrc && allOnDisk {
 		if st == nil || st.epoch != epoch {
 			return false, nil
 		}
@@ -773,6 +785,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 				kind:        kind,
 				keyCount:    uint8(len(cleanKeys)),
 				wantKeyless: wantKeyless,
+				kindOffHeap: kindOffHeap,
 				rulesGen:    models.MockRulesGeneration(),
 			}
 			copy(cacheKey.keys[:], cleanKeys)
@@ -868,7 +881,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 				}
 				return visit(entry.name, wrappedLoad)
 			}
-			err := diskSrc(kind, keys, isResFn, func(name string, load func() (*models.Mock, error)) bool {
+			err := walkDiskSrc(isResFn, func(name string, load func() (*models.Mock, error)) bool {
 				if name != "" {
 					if _, dup := seen[name]; dup {
 						return true
@@ -945,7 +958,7 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		}
 
 		seen := make(map[string]struct{})
-		err := diskSrc(kind, keys, isResFn, func(name string, load func() (*models.Mock, error)) bool {
+		err := walkDiskSrc(isResFn, func(name string, load func() (*models.Mock, error)) bool {
 			if name != "" {
 				if _, dup := seen[name]; dup {
 					return true
@@ -1057,8 +1070,8 @@ func (m *MockManager) rangeAppStartByKeysIn(v *exactView, kind models.Kind, keys
 		return true
 	}
 	var err error
-	if diskSrc != nil {
-		err = diskSrc(kind, keys, func(name string) bool {
+	if hasDiskSrc {
+		err = walkDiskSrc(func(name string) bool {
 			return stagedByName[name] != nil || lookupResident(name) != nil
 		}, visitEntry)
 	} else {
@@ -1101,14 +1114,41 @@ func (m *MockManager) appStartPreAdmit(v *exactView, st *outsideState, mk *model
 	if m.lookupLiveOutsideMock(mk) != nil || st.lookupStaged(mk.Name) != nil {
 		return true
 	}
-	if mk.TestModeInfo.Lifetime == models.LifetimePerTest {
-		return false
-	}
 	if v.holds(mk.Name) || v.spentIn(mk.Name) || v.spentOutsideIn(mk.Name, false) || m.bootConsumed(mk) {
 		return false
 	}
 	if _, replaced := v.sourcesReplaced[mk.Name]; replaced {
 		return false
+	}
+	if mk.TestModeInfo.Lifetime == models.LifetimePerTest {
+		pw := m.activeExactPoolWindow()
+		if pw == nil || pw.store == nil || !pw.KindActive(mk.Kind) || v.startSchedule.Len() == 0 {
+			return false
+		}
+		firstStartNano := v.startSchedule.Window(0).Start.UnixNano()
+		if firstStartNano <= 0 || !pw.hasPoolName(mk.Name) {
+			return false
+		}
+		var meta OffHeapEntryMeta
+		var ok bool
+		var err error
+		if mk.TestModeInfo.ID >= 0 {
+			meta, ok, err = pw.store.LookupEntryMetaAt(mk.TestModeInfo.ID)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+			meta, ok, err = pw.store.LookupEntryMetaByName(mk.Name)
+		}
+		if err != nil || !ok || meta.Name != mk.Name || (meta.Kind != "" && meta.Kind != mk.Kind) {
+			return false
+		}
+		if meta.PlaceTsNano <= 0 || meta.PlaceTsNano >= firstStartNano {
+			return false
+		}
+		if meta.ReqTsNano != 0 && mk.Spec.ReqTimestampMock.UnixNano() != meta.ReqTsNano {
+			return false
+		}
+		st.loadOrStoreAdmittedExistingDisk(mk.Name, mk)
+		return true
 	}
 	if w := m.activeUnfilteredWindow(); w != nil && w.store != nil {
 		var meta OffHeapEntryMeta

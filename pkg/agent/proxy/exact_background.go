@@ -287,6 +287,20 @@ func (m *MockManager) SetRecordedOfKindRequestsOnly(src func(kind models.Kind, v
 	m.exact.ofKind.reqOnlySrc = src
 }
 
+// RecordedOfKindFilteredSource ranges on-disk mocks of kind (full or
+// requests-only), applying skipMeta on compact in-memory metadata BEFORE any
+// disk decode and returning whether any entry was skipped.
+type RecordedOfKindFilteredSource func(kind models.Kind, requestsOnly bool, skipMeta func(OffHeapEntryMeta) bool, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
+
+// SetRecordedOfKindFiltered installs the metadata-filtered kind reader used
+// during app-start RangeRecordedSet / RangeRecordedSetRequestsOnly walks so
+// later-pause recordings are skipped without disk decoding.
+func (m *MockManager) SetRecordedOfKindFiltered(src RecordedOfKindFilteredSource) {
+	m.exact.ofKind.mu.Lock()
+	defer m.exact.ofKind.mu.Unlock()
+	m.exact.ofKind.filteredSrc = src
+}
+
 // SetRecordedOfKindPinned sets the opt-in pinned-only kind reader
 // (DiskMocks.RangePinnedKind) used by RangeRecordedSetPinned.
 func (m *MockManager) SetRecordedOfKindPinned(src func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)) {
@@ -339,6 +353,8 @@ type recordedOfKindSource struct {
 	staged           func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	reqOnlySrc       func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
 	reqOnlyStaged    func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) error
+	filteredSrc      RecordedOfKindFilteredSource
+	filteredStaged   RecordedOfKindFilteredSource
 	pinnedSrc        func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
 	pinnedStaged     func(kind models.Kind, visit func(name string, load func() (*models.Mock, error)) bool) (bool, error)
 	allSrc           func(visit func(name string, load func() (*models.Mock, error)) bool) error
@@ -360,6 +376,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = m.exact.ofKind.src
 	m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	m.exact.ofKind.filteredStaged = m.exact.ofKind.filteredSrc
 	m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
 	m.exact.ofKind.allStaged = m.exact.ofKind.allSrc
 	m.exact.ofKind.allReqOnlyStaged = m.exact.ofKind.allReqOnlySrc
@@ -368,6 +385,7 @@ func (m *MockManager) installRecordedOfKindLocked() {
 	m.exact.recorded.mu.Lock()
 	m.exact.recorded.staged = m.exact.recorded.pendingStagedLocked()
 	m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
+	m.exact.recorded.stagedDiskMeta = m.exact.recorded.appStartDiskMetaSrc
 	m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
 	m.exact.recorded.diskKeyCache = nil
 	m.exact.recorded.mu.Unlock()
@@ -384,6 +402,9 @@ func (m *MockManager) syncRecordedSources() {
 	}
 	if m.exact.ofKind.reqOnlyStaged == nil && m.exact.ofKind.reqOnlySrc != nil {
 		m.exact.ofKind.reqOnlyStaged = m.exact.ofKind.reqOnlySrc
+	}
+	if m.exact.ofKind.filteredStaged == nil && m.exact.ofKind.filteredSrc != nil {
+		m.exact.ofKind.filteredStaged = m.exact.ofKind.filteredSrc
 	}
 	if m.exact.ofKind.pinnedStaged == nil && m.exact.ofKind.pinnedSrc != nil {
 		m.exact.ofKind.pinnedStaged = m.exact.ofKind.pinnedSrc
@@ -407,6 +428,13 @@ func (m *MockManager) syncRecordedSources() {
 	if m.exact.recorded.stagedDisk == nil && m.exact.recorded.appStartDiskSrc != nil {
 		m.exact.recorded.stagedDisk = m.exact.recorded.appStartDiskSrc
 		m.exact.recorded.stagedAllOnDisk = m.exact.recorded.appStartAllOnDisk
+		m.exact.recorded.diskKeyCache = nil
+	}
+	if m.exact.recorded.stagedDiskMeta == nil && m.exact.recorded.appStartDiskMetaSrc != nil {
+		m.exact.recorded.stagedDiskMeta = m.exact.recorded.appStartDiskMetaSrc
+		if m.exact.recorded.appStartAllOnDisk {
+			m.exact.recorded.stagedAllOnDisk = true
+		}
 		m.exact.recorded.diskKeyCache = nil
 	}
 	m.exact.recorded.mu.Unlock()

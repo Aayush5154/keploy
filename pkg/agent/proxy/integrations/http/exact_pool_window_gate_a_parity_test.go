@@ -11,6 +11,7 @@ import (
 	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
 	httpparser "go.keploy.io/server/v3/pkg/agent/proxy/integrations/http"
 	"go.keploy.io/server/v3/pkg/models"
+	"go.keploy.io/server/v3/pkg/provenswitch"
 	"go.uber.org/zap"
 )
 
@@ -71,6 +72,7 @@ func mkGateAHTTPTestMock(name, method, rawURL, reqBody, respBody string, ts time
 //     between tests, and last pause.
 //   - Disk-only startup recordings never count as "never recorded" at any door.
 func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *testing.T) {
+	t.Setenv(provenswitch.Env, "1")
 	ctx := context.Background()
 	base := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
 	w1Start := base.Add(10 * time.Minute)
@@ -158,16 +160,27 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 		poolNames = append(poolNames, name)
 	}
 
-	// Build Window OFF (eager RAM) MockManager.
+	// Build Window OFF (eager RAM) MockManager with identical background/startup seeding.
 	eagerMocks := make([]*models.Mock, 0, len(allMocks))
+	bgRecs := make([]models.BackgroundRecording, 0, numStart)
 	for _, m := range allMocks {
-		eagerMocks = append(eagerMocks, m.DeepCopy())
+		cp := m.DeepCopy()
+		eagerMocks = append(eagerMocks, cp)
+		if m.Spec.ReqTimestampMock.Before(w1Start) {
+			bgRecs = append(bgRecs, models.BackgroundRecording{
+				Mock:    cp,
+				Startup: models.StartupDeclarable(cp),
+			})
+		}
 	}
 	memMM := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(memMM.Close)
+	memMM.ArmSetFence()
 	memMM.SetExactMatching(true)
 	memMM.SeedStartupCutoff(w1Start)
 	memMM.SeedRecordedWindows(windows)
+	memMM.SeedBackgroundRecordingsWithStartupOwned(bgRecs, nil)
+	memMM.SetExplicitWorkerStartupMocks(startupNames)
 	memMM.SetMocksWithWindow(nil, eagerMocks, models.BaseTime, w2End.Add(time.Hour))
 	memMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		for _, m := range eagerMocks {
@@ -177,6 +190,7 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 		}
 		return nil
 	})
+	memMM.ServeExactBackground(models.RecordedWithS12Routing, nil, nil)
 	memMM.ServeExactPool(models.PoolKeyNone, poolNames)
 
 	// Build Window ON (ExactPoolWindow with preCutoffOffHeap=true) MockManager.
@@ -203,15 +217,19 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 	}
 	diskMM := proxy.NewMockManager(nil, nil, zap.NewNop())
 	t.Cleanup(diskMM.Close)
+	diskMM.ArmSetFence()
 	diskMM.SetExactMatching(true)
 	diskMM.SeedStartupCutoff(w1Start)
 	diskMM.SeedRecordedWindows(windows)
 	diskMM.SetExactPoolWindow(pw)
-	diskMM.SeedStartupOwnedNames(startupNames)
+	// Off-heap declarable startup names seeded atomically (matching Window OFF).
+	diskMM.SeedBackgroundRecordingsWithStartupOwned(nil, startupNames)
+	diskMM.SetExplicitWorkerStartupMocks(startupNames)
 	diskMM.SetMocksWithWindow(nil, nil, models.BaseTime, w2End.Add(time.Hour))
 	diskMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
 		return disk.RangeAll(visit)
 	})
+	diskMM.ServeExactBackground(models.RecordedWithS12Routing, nil, nil)
 	diskMM.ServeExactPool(models.PoolKeyNone, poolNames)
 
 	if !diskMM.WindowKindActive(models.HTTP) {
@@ -228,18 +246,19 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 	}
 
 	type callCase struct {
-		label    string
-		url      string
-		body     string
-		wantOK   bool
-		wantBody string
+		label      string
+		url        string
+		body       string
+		wantOK     bool
+		wantBody   string
+		diskExists bool
 	}
 
 	assertParity := func(state string, cases []callCase) {
 		t.Helper()
 		for _, tc := range cases {
-			mOK, mMock, _, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", tc.url, hdrs, []byte(tc.body), memMM, memMM, nil, false, true)
-			dOK, dMock, _, _, dErr := httpparser.MatchForWindowTest(ctx, "POST", tc.url, hdrs, []byte(tc.body), diskMM, diskMM, nil, false, true)
+			mOK, mMock, mMiss, mRep, mErr := httpparser.MatchForWindowTest(ctx, "POST", tc.url, hdrs, []byte(tc.body), memMM, memMM, nil, false, true)
+			dOK, dMock, dMiss, dRep, dErr := httpparser.MatchForWindowTest(ctx, "POST", tc.url, hdrs, []byte(tc.body), diskMM, diskMM, nil, false, true)
 			if mErr != nil || dErr != nil {
 				t.Fatalf("[%s/%s] errors: mem=%v disk=%v", state, tc.label, mErr, dErr)
 			}
@@ -260,6 +279,28 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 						tc.wantBody,
 					)
 				}
+			} else {
+				// Miss classification must stay byte-identical between Window OFF and Window ON.
+				if mMiss != dMiss {
+					t.Fatalf("[%s/%s] miss reason mismatch: mem=%q disk=%q", state, tc.label, mMiss, dMiss)
+				}
+				if (mRep == nil) != (dRep == nil) {
+					t.Fatalf("[%s/%s] mismatch report nil skew: mem=%v disk=%v", state, tc.label, mRep, dRep)
+				}
+				if mRep != nil && dRep != nil {
+					if mRep.MatchPhase != dRep.MatchPhase || mRep.NextSteps != dRep.NextSteps ||
+						(mRep.ClosestMock != "") != (dRep.ClosestMock != "") ||
+						(tc.diskExists && mRep.ClosestMock != dRep.ClosestMock) {
+						t.Fatalf("[%s/%s] mismatch report diverged: mem={Closest:%q Phase:%q Next:%q} disk={Closest:%q Phase:%q Next:%q}",
+							state, tc.label,
+							mRep.ClosestMock, mRep.MatchPhase, mRep.NextSteps,
+							dRep.ClosestMock, dRep.MatchPhase, dRep.NextSteps,
+						)
+					}
+					if tc.diskExists && dRep.ClosestMock == "" && dMiss == "" {
+						t.Fatalf("[%s/%s] disk-only recording was misclassified as never-recorded: %+v", state, tc.label, dRep)
+					}
+				}
 			}
 		}
 	}
@@ -272,12 +313,16 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 		{label: "never_recorded_miss", url: "http://svc.internal/items", body: `{"customer":"never-cust-99999","op":"read"}`, wantOK: false},
 	})
 
-	// State 2: Open test-1 -- own mock answers identically, plain startup mock
-	// and never-recorded call refuse identically.
+	// State 2: Open test-1 -- own mock answers identically; disk-only startup
+	// and pause mocks refuse with identical miss classification (never counted
+	// as "never recorded") and never-recorded calls refuse identically.
 	memMM.ServeExactTest("test-1", []*models.Mock{own1.DeepCopy()})
 	diskMM.ServeExactTest("test-1", []*models.Mock{own1.DeepCopy()})
 	assertParity("open_test_1", []callCase{
 		{label: "own_t1_hit", url: "http://svc.internal/own/order", body: `{"order":"ord-t1"}`, wantOK: true, wantBody: `{"ans":"own-t1"}`},
+		{label: "boot_small_in_open_test", url: "http://svc.internal/boot/small/17", body: `{"kind":"boot-small","id":17}`, wantOK: false, diskExists: true},
+		{label: "boot_giant_in_open_test", url: "http://svc.internal/items", body: `{"customer":"boot-cust-02100","op":"read"}`, wantOK: false, diskExists: true},
+		{label: "gap1_small_in_open_test", url: "http://svc.internal/gap1/small/22", body: `{"kind":"gap1-small","id":22}`, wantOK: false, diskExists: true},
 		{label: "never_recorded_open_miss", url: "http://svc.internal/items", body: `{"customer":"never-open-99999","op":"read"}`, wantOK: false},
 	})
 
@@ -307,4 +352,128 @@ func TestHTTPExactPoolWindowGateA_3300Start_27000Pause_ByteIdenticalParity(t *te
 		{label: "last_giant_hit", url: "http://svc.internal/items", body: `{"customer":"last-cust-12345","op":"read"}`, wantOK: true, wantBody: `{"ans":"last-giant-12345"}`},
 		{label: "never_recorded_last_miss", url: "http://svc.internal/items", body: `{"customer":"never-last-99999","op":"read"}`, wantOK: false},
 	})
+}
+
+// TestHTTP_GateA_300StartCalls_BoundedDiskLoads verifies that 300 app-start
+// calls against a giant >30,000 HTTP/1.1 cohort (3,335 pre-cutoff start +
+// 26,692 post-cutoff pause recordings sharing POST /own/find, where each call
+// has a new request_id UUID and a recorded customer UUID) resolve via the
+// compact in-memory field key index with ~300 disk loads total (~1 per call),
+// NOT 300 x 3,335 or 300 x 30,027, and that an absent key skips all 26,692
+// later-pause recordings in metadata before decoding.
+func TestHTTP_GateA_300StartCalls_BoundedDiskLoads(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	w1Start := base.Add(10 * time.Minute)
+	w1End := w1Start.Add(10 * time.Second)
+	windows := []models.TestWindow{
+		{TestCase: "test-1", Start: w1Start, End: w1End},
+	}
+
+	const (
+		numStart = 3335
+		numPause = 26692
+		numCalls = 300
+	)
+
+	disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 1)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(32 << 20)
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+
+	poolNames := make([]string, 0, numStart+numPause)
+	startupNames := make([]string, 0, numStart)
+
+	mkFindMock := func(name, reqUUID, custUUID string, ts time.Time) *models.Mock {
+		body := fmt.Sprintf(`{"request_id":%q,"customer":%q,"filters":[{"field":"created_at","op":"gte","value":"2026-12-30"},{"field":"status","op":"eq","value":"open"}]}`, reqUUID, custUUID)
+		m := mkGateAHTTPTestMock(name, "POST", "http://127.0.0.1:8097/own/find", body, "own-"+custUUID, ts, true)
+		m.Spec.HTTPReq.Header["Host"] = "127.0.0.1:8097"
+		return m
+	}
+	for i := 0; i < numStart; i++ {
+		name := fmt.Sprintf("start-find-%05d", i)
+		reqUUID := fmt.Sprintf("11111111-1111-4111-8111-%012d", i)
+		custUUID := fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", i)
+		m := mkFindMock(name, reqUUID, custUUID, base.Add(time.Duration(i)*time.Millisecond))
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", name, err)
+		}
+		startupNames = append(startupNames, name)
+		poolNames = append(poolNames, name)
+	}
+	for i := 0; i < numPause; i++ {
+		name := fmt.Sprintf("pause-find-%05d", i)
+		reqUUID := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
+		custUUID := fmt.Sprintf("bbbbbbbb-bbbb-4bbb-8bbb-%012d", i)
+		m := mkFindMock(name, reqUUID, custUUID, w1End.Add(time.Second+time.Duration(i)*time.Microsecond))
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", name, err)
+		}
+		poolNames = append(poolNames, name)
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	pw, err := proxy.NewExactPoolWindow(disk, 32<<20, poolNames, true, w1Start, zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewExactPoolWindow: %v", err)
+	}
+	diskMM := proxy.NewMockManager(nil, nil, zap.NewNop())
+	t.Cleanup(diskMM.Close)
+	diskMM.SetExactMatching(true)
+	diskMM.SeedStartupCutoff(w1Start)
+	diskMM.SeedRecordedWindows(windows)
+	diskMM.SetExactPoolWindow(pw)
+	diskMM.SeedBackgroundRecordingsWithStartupOwned(nil, startupNames)
+	diskMM.SetExplicitWorkerStartupMocks(startupNames)
+	diskMM.SetMocksWithWindow(nil, nil, models.BaseTime, w1End.Add(time.Hour))
+	diskMM.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+		return disk.RangeAll(visit)
+	})
+	diskMM.ServeExactBackground(models.RecordedWithS12Routing, startupNames, nil)
+	diskMM.ServeExactPool(models.PoolKeyNone, poolNames)
+
+	hdrs := http.Header{
+		"Host":         {"127.0.0.1:8097"},
+		"Accept":       {"application/json"},
+		"Content-Type": {"application/json"},
+	}
+
+	beforeLoads := disk.DiskLoads()
+	for i := 0; i < numCalls; i++ {
+		idx := (i * 11) % numStart
+		custUUID := fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", idx)
+		newReqUUID := fmt.Sprintf("99999999-9999-4999-8999-%012d", i)
+		body := fmt.Sprintf(`{"request_id":%q,"customer":%q,"filters":[{"field":"created_at","op":"gte","value":"2026-12-30"},{"field":"status","op":"eq","value":"open"}]}`, newReqUUID, custUUID)
+		ok, mk, miss, _, mErr := httpparser.MatchForWindowTest(ctx, "POST", "http://127.0.0.1:8097/own/find", hdrs, []byte(body), diskMM, diskMM, nil, false, true)
+		if mErr != nil || !ok || mk == nil {
+			t.Fatalf("call %d (idx=%d): want match, got ok=%v miss=%q err=%v", i, idx, ok, miss, mErr)
+		}
+		wantBody := "own-" + custUUID
+		if mk.Spec.HTTPResp == nil || mk.Spec.HTTPResp.Body != wantBody {
+			t.Fatalf("call %d (idx=%d): got body %q, want %q", i, idx, mk.Spec.HTTPResp.Body, wantBody)
+		}
+	}
+	loads300 := disk.DiskLoads() - beforeLoads
+	t.Logf("HTTP_300_START_CALLS diskLoads=%d (numStart=%d numPause=%d)", loads300, numStart, numPause)
+	if loads300 > 650 {
+		t.Fatalf("300 HTTP start calls performed %d disk loads (want <= 650, <=2 per call even with 1B cache, never 300 x %d)", loads300, numStart)
+	}
+
+	// Verify pre-decode later-pause metadata skip: even if a completely novel
+	// customer misses all field keys, none of the 26,692 post-cutoff pause
+	// recordings are decoded from disk at app start.
+	missBefore := disk.DiskLoads()
+	missBody := `{"request_id":"88888888-8888-4888-8888-000000000001","customer":"cccccccc-cccc-4ccc-8ccc-000000000001","filters":[{"field":"created_at","op":"gte","value":"2026-12-30"},{"field":"status","op":"eq","value":"open"}]}`
+	_, _, _, _, _ = httpparser.MatchForWindowTest(ctx, "POST", "http://127.0.0.1:8097/own/find", hdrs, []byte(missBody), diskMM, diskMM, nil, false, true)
+	missLoads := disk.DiskLoads() - missBefore
+	t.Logf("HTTP_NEVER_START_CALL diskLoads=%d (max allowed <= %d, skipping %d pause mocks)", missLoads, 2*numStart+128, numPause)
+	if missLoads > 2*numStart+128 {
+		t.Fatalf("app-start miss decoded %d mocks (exceeds 2x %d start mocks; later-pause mocks were not skipped before decode)", missLoads, numStart)
+	}
 }

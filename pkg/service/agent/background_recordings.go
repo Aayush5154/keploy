@@ -91,14 +91,17 @@ func (a *Agent) seedBackgroundRecordingsWithOmittedStartup(params models.MockFil
 			zap.Int("background", len(params.BackgroundMocks)), zap.Int("windows", len(params.RecordedWindows)), zap.Error(err))
 		recs = nil
 	}
-	seeder.SeedBackgroundRecordings(recs)
-	if stSeeder, ok := a.Proxy.(interface{ SeedStartupOwnedNames([]string) }); ok {
+	if atomicSeeder, ok := a.Proxy.(interface {
+		SeedBackgroundRecordingsWithStartupOwned([]models.BackgroundRecording, []string)
+	}); ok {
+		var extraStartup []string
 		if provenswitch.ExactMatching() && len(omittedStartup) > 0 {
-			stSeeder.SeedStartupOwnedNames(omittedStartup)
-		} else {
-			stSeeder.SeedStartupOwnedNames(nil)
+			extraStartup = omittedStartup
 		}
+		atomicSeeder.SeedBackgroundRecordingsWithStartupOwned(recs, extraStartup)
+		return
 	}
+	seeder.SeedBackgroundRecordings(recs)
 }
 
 // derivedBackgroundRecordingsOf derives outside-window background recordings

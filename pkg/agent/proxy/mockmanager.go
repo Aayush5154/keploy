@@ -1275,9 +1275,11 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.recorded.mu.Lock()
 	m.exact.recorded.appStartSrc = nil
 	m.exact.recorded.appStartDiskSrc = nil
+	m.exact.recorded.appStartDiskMetaSrc = nil
 	m.exact.recorded.appStartAllOnDisk = false
 	m.exact.recorded.staged = nil
 	m.exact.recorded.stagedDisk = nil
+	m.exact.recorded.stagedDiskMeta = nil
 	m.exact.recorded.stagedAllOnDisk = false
 	m.exact.recorded.resIdx = nil
 	m.exact.recorded.diskKeyCache = nil
@@ -1285,6 +1287,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.SetRecordedBefore(nil)
 	m.SetRecordedOfKind(nil)
 	m.SetRecordedOfKindRequestsOnly(nil)
+	m.SetRecordedOfKindFiltered(nil)
 	m.SetRecordedOfKindPinned(nil)
 	m.SetRecordedAll(nil)
 	m.SetRecordedAllRequestsOnly(nil)
@@ -1292,6 +1295,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.exact.ofKind.mu.Lock()
 	m.exact.ofKind.staged = nil
 	m.exact.ofKind.reqOnlyStaged = nil
+	m.exact.ofKind.filteredStaged = nil
 	m.exact.ofKind.pinnedStaged = nil
 	m.exact.ofKind.allStaged = nil
 	m.exact.ofKind.allReqOnlyStaged = nil
@@ -6203,6 +6207,17 @@ func (m *MockManager) LoadWindowMockByName(kind models.Kind, name string) (*mode
 
 var _ integrations.WindowMockByNameLoader = (*MockManager)(nil)
 
+// NarrowestWindowKey implements integrations.WindowNarrowKeyLookup against the
+// active ExactPoolWindow's compact in-memory key index (zero body decodes).
+func (m *MockManager) NarrowestWindowKey(kind models.Kind, keys []string, maxCount int) (string, int, bool) {
+	if pw := m.activeExactPoolWindow(); pw != nil {
+		return pw.NarrowestWindowKey(kind, keys, maxCount)
+	}
+	return "", 0, false
+}
+
+var _ integrations.WindowNarrowKeyLookup = (*MockManager)(nil)
+
 // StreamWindowOffHeapCohortPartitioned implements
 // integrations.WindowOffHeapPartitionedStreamer so callers can stream
 // non-deferred off-heap mocks first, yield resident tiers in between, and then
@@ -9021,6 +9036,15 @@ func (m *MockManager) SeedRecordedWindows(ws []models.TestWindow) {
 // staging call installs its trees (see testWindows). Read-only: never served,
 // never consumed. nil or empty installs none.
 func (m *MockManager) SeedBackgroundRecordings(recs []models.BackgroundRecording) {
+	m.SeedBackgroundRecordingsWithStartupOwned(recs, nil)
+}
+
+// SeedBackgroundRecordingsWithStartupOwned atomically installs the set's
+// background recordings together with additional plain startup: recording
+// names whose decoded bodies stayed off-heap on ExactPoolWindow (so
+// exactView.startupOwned stays byte-identical in open tests with no torn
+// window for concurrent readers).
+func (m *MockManager) SeedBackgroundRecordingsWithStartupOwned(recs []models.BackgroundRecording, extraStartup []string) {
 	var byKind map[models.Kind][]models.BackgroundRecording
 	if len(recs) > 0 {
 		byKind = map[models.Kind][]models.BackgroundRecording{}
@@ -9035,25 +9059,10 @@ func (m *MockManager) SeedBackgroundRecordings(recs []models.BackgroundRecording
 			})
 		}
 	}
-	m.swapMu.Lock()
-	defer m.swapMu.Unlock()
-	if m.boundaryPending {
-		m.backgroundSeeded = byKind
-		return
-	}
-	m.installBackgroundLocked(byKind, nil, m.stagingEpoch.Load())
-}
-
-// SeedStartupOwnedNames records additional plain startup: recording names
-// whose decoded bodies stayed off-heap on ExactPoolWindow when
-// preCutoffOffHeap is active, so exactView.startupOwned stays byte-identical
-// in open tests without retaining thousands of decoded mocks in
-// MockManager.background.
-func (m *MockManager) SeedStartupOwnedNames(names []string) {
 	var extra map[string]bool
-	if len(names) > 0 {
-		extra = make(map[string]bool, len(names))
-		for _, n := range names {
+	if len(extraStartup) > 0 {
+		extra = make(map[string]bool, len(extraStartup))
+		for _, n := range extraStartup {
 			if n != "" {
 				extra[n] = true
 			}
@@ -9065,17 +9074,11 @@ func (m *MockManager) SeedStartupOwnedNames(names []string) {
 	m.swapMu.Lock()
 	defer m.swapMu.Unlock()
 	if m.boundaryPending {
+		m.backgroundSeeded = byKind
 		m.startupOwnedSeeded = extra
 		return
 	}
-	cur := m.background.Load()
-	var byKind map[models.Kind][]models.BackgroundRecording
-	from := m.stagingEpoch.Load()
-	if cur != nil {
-		byKind = cur.byKind
-		from = cur.from
-	}
-	m.installBackgroundLocked(byKind, extra, from)
+	m.installBackgroundLocked(byKind, extra, m.stagingEpoch.Load())
 }
 
 // SetExplicitWorkerStartupMocks records the mock names explicitly listed in

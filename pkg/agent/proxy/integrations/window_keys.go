@@ -381,6 +381,31 @@ func LoadWindowMockByName(db MockMemDb, kind models.Kind, name string) (*models.
 	return nil, false, nil
 }
 
+// WindowNarrowKeyLookup is an optional WindowBackstop capability that probes
+// candidate window keys against the compact in-memory key index (zero body
+// decodes) and returns the key with the fewest indexed entries within
+// [1, maxCount].
+type WindowNarrowKeyLookup interface {
+	NarrowestWindowKey(kind models.Kind, keys []string, maxCount int) (string, int, bool)
+}
+
+// NarrowestWindowKey probes keys against the active off-heap window's compact
+// in-memory key index (zero disk body reads) and returns the narrowest key
+// whose indexed entry count lies in [1, maxCount].
+func NarrowestWindowKey(db MockMemDb, kind models.Kind, keys []string, maxCount int) (string, int, bool) {
+	if len(keys) == 0 || maxCount <= 0 {
+		return "", 0, false
+	}
+	wb := unwrapWindowBackstop(db)
+	if wb == nil {
+		return "", 0, false
+	}
+	if nl, ok := wb.(WindowNarrowKeyLookup); ok {
+		return nl.NarrowestWindowKey(kind, keys, maxCount)
+	}
+	return "", 0, false
+}
+
 // WindowOffHeapPartitionedStreamer is an optional extension of WindowBackstop
 // implemented by MockManager to stream a deferred giant cohort in two
 // single-decode phases: first off-heap mocks whose name does not satisfy

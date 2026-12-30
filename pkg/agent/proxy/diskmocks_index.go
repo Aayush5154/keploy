@@ -40,6 +40,14 @@ const (
 	// 1=Session, 2=Connection) at zero extra byte cost per entry.
 	compactFlagLifetimeShift       = 6
 	compactFlagLifetimeMask  uint8 = 0x3 << compactFlagLifetimeShift
+	// Bit 5 of compactEntry.protoFlags marks recordings exempt from
+	// app-start later-pause hiding (OpenAtStop faults, data-free SQS acks,
+	// StagedAtStaging, CarryOver) at zero extra bytes per entry.
+	compactProtoFlagAppStartExempt uint8 = 1 << 5
+	// Bit 6 of compactEntry.protoFlags marks recordings for which
+	// models.StartupDeclarable(m) is true (computed at DiskMocks.Add time,
+	// 0 extra bytes per entry).
+	compactProtoFlagStartupDeclarable uint8 = 1 << 6
 	// Bit 7 of compactEntry.protoFlags marks recordings excluded from
 	// ColdCacheReadPool (protocol-phase, undelivered, message delivery, async).
 	compactProtoFlagColdExcluded uint8 = 1 << 7
@@ -361,9 +369,15 @@ func (c *compactDiskIndex) add(m *models.Mock, e diskEntry, meta compactAddMeta)
 		name = name[:65535]
 	}
 	addSeq := uint32(c.totalCount)
-	protoFlags := meta.protoFlags &^ compactProtoFlagColdExcluded
+	protoFlags := meta.protoFlags &^ (compactProtoFlagColdExcluded | compactProtoFlagStartupDeclarable | compactProtoFlagAppStartExempt)
 	if e.coldExcluded {
 		protoFlags |= compactProtoFlagColdExcluded
+	}
+	if e.startupDeclarable || models.StartupDeclarable(m) {
+		protoFlags |= compactProtoFlagStartupDeclarable
+	}
+	if e.appStartExempt {
+		protoFlags |= compactProtoFlagAppStartExempt
 	}
 	ce := compactEntry{
 		reqTsNano:   e.reqTsNano,

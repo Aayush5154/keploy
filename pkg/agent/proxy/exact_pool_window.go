@@ -1376,6 +1376,49 @@ func (w *ExactPoolWindow) StreamOffHeapCohort(m *MockManager, kind models.Kind, 
 	return w.StreamOffHeapCohortIn(m, m.activeReadView(), kind, keys, chunkSize, visit)
 }
 
+// hasPoolName reports whether name belongs to this ExactPoolWindow's pool set.
+func (w *ExactPoolWindow) hasPoolName(name string) bool {
+	if w == nil || name == "" {
+		return false
+	}
+	_, ok := w.poolNames[name]
+	return ok
+}
+
+// NarrowestWindowKey probes keys against the compact in-memory window key
+// index (zero body decodes) and returns the key with the fewest indexed
+// entries within [1, maxCount], or ("", 0, false) when none qualify.
+func (w *ExactPoolWindow) NarrowestWindowKey(kind models.Kind, keys []string, maxCount int) (string, int, bool) {
+	if w == nil || w.store == nil || len(keys) == 0 || maxCount <= 0 || !ExactPoolWindowKeyKind(kind) {
+		return "", 0, false
+	}
+	if !w.KindActive(kind) {
+		return "", 0, false
+	}
+	bestKey := ""
+	bestCount := maxCount + 1
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		sum, err := w.store.WindowKeySummary(k)
+		if err != nil || sum.TotalCount <= 0 || sum.TotalCount > maxCount {
+			continue
+		}
+		if sum.TotalCount < bestCount {
+			bestKey = k
+			bestCount = sum.TotalCount
+			if bestCount == 1 {
+				break
+			}
+		}
+	}
+	if bestKey == "" {
+		return "", 0, false
+	}
+	return bestKey, bestCount, true
+}
+
 // StreamOffHeapCohortIn streams off-heap outside-pool mocks visible in v (the
 // call's read view) for deferred giant cohorts in bounded chunks without
 // inserting them into m.startup.
@@ -1517,6 +1560,15 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 		return deferred, setGen, pubGen, false, nil
 	}
 
+	preSkipLaterPause := v.atAppStart && v.startSchedule.Len() > 0 && !models.SessionCallsDeclared()
+	var firstStartNano int64
+	if preSkipLaterPause {
+		firstStartNano = v.startSchedule.Window(0).Start.UnixNano()
+		if firstStartNano == 0 {
+			preSkipLaterPause = false
+		}
+	}
+
 	var batch []uint32
 	for _, g := range offIdxs {
 		if !w.isActiveFor(m) || m.setGen.Load() != setGen || w.publishGen.Load() != pubGen {
@@ -1530,6 +1582,14 @@ func (w *ExactPoolWindow) streamOffHeapCohortPrimaryIn(
 			continue
 		}
 		if v.test != "" && !visibleInOpenTest(v, meta.Name) {
+			continue
+		}
+		if preSkipLaterPause &&
+			meta.OrigLifetime == models.LifetimePerTest &&
+			!meta.ProtocolPhase && !meta.AppStartExempt &&
+			(meta.ReqTsNano != 0 || meta.ResTsNano != 0) &&
+			meta.PlaceTsNano >= firstStartNano &&
+			!v.isReusableWorker(meta.Name) && !v.isReusableWorkerRule(meta.Name) {
 			continue
 		}
 		if startupHasName(m, meta.Name) {

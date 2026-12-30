@@ -8222,9 +8222,10 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 				unf = newTreeDbUnindexed(customComparator)
 				m.unfilteredByKind[newK] = unf
 			}
-			if unf.backing == globalTree {
+			switch unf.backing {
+			case globalTree:
 				updatedNewKind = updatedGlobal
-			} else if unf.backing == nil {
+			case nil:
 				updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
 			}
 
@@ -8480,9 +8481,10 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	m.treesMu.Lock()
 	var deletedKind bool
 	if flt := m.filteredByKind[k]; flt != nil {
-		if flt.backing == globalTree {
+		switch flt.backing {
+		case globalTree:
 			deletedKind = deletedGlobal
-		} else if flt.backing == nil {
+		case nil:
 			deletedKind = flt.deleteMock(mock.TestModeInfo, mock)
 		}
 	}
@@ -8685,9 +8687,10 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 	m.treesMu.Lock()
 	var deletedKind bool
 	if unf := m.unfilteredByKind[k]; unf != nil {
-		if unf.backing == globalTree {
+		switch unf.backing {
+		case globalTree:
 			deletedKind = deletedGlobal
-		} else if unf.backing == nil {
+		case nil:
 			deletedKind = unf.deleteMock(mock.TestModeInfo, mock)
 		}
 	}

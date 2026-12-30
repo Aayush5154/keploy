@@ -43,6 +43,81 @@ func makeValidStdLegacyToken(rng *rand.Rand, keyID string, payloadLen int) strin
 	return "ENC:" + keyID + ":" + b64
 }
 
+func refIsTokenKeyIDByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+func refIsTokenTypeTag(tag string) bool {
+	switch tag {
+	case "string", "number", "boolean", "null":
+		return true
+	}
+	return false
+}
+
+func refIsTokenPayloadByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=' || c == '_' || c == '-'
+}
+
+// refFindEncTokenRuns mirrors enterprise/pkg/secret/enc_tokens.go
+// findEncTokenRuns independently of production matchRawEncTokenEnd so parity
+// tests never compare the production scanner against itself.
+func refFindEncTokenRuns(s string) [][2]int {
+	const prefix = "ENC:"
+	var runs [][2]int
+	for i := 0; i < len(s); {
+		k := strings.Index(s[i:], prefix)
+		if k < 0 {
+			break
+		}
+		start := i + k
+		p := start + len(prefix)
+		j := p
+		for j < len(s) && refIsTokenKeyIDByte(s[j]) {
+			j++
+		}
+		if j == p || j >= len(s) || s[j] != ':' {
+			i = p
+			continue
+		}
+		end := -1
+		if refIsTokenTypeTag(s[p:j]) {
+			kStart := j + 1
+			kEnd := kStart
+			for kEnd < len(s) && refIsTokenKeyIDByte(s[kEnd]) {
+				kEnd++
+			}
+			if kEnd > kStart && kEnd < len(s) && s[kEnd] == ':' {
+				pStart := kEnd + 1
+				pEnd := pStart
+				for pEnd < len(s) && refIsTokenPayloadByte(s[pEnd]) {
+					pEnd++
+				}
+				if pEnd > pStart {
+					end = pEnd
+				}
+			}
+		}
+		if end < 0 {
+			pStart := j + 1
+			pEnd := pStart
+			for pEnd < len(s) && refIsTokenPayloadByte(s[pEnd]) {
+				pEnd++
+			}
+			if pEnd > pStart {
+				end = pEnd
+			}
+		}
+		if end < 0 {
+			i = p
+			continue
+		}
+		runs = append(runs, [2]int{start, end})
+		i = end
+	}
+	return runs
+}
+
 func isValidRefEncToken(s string) bool {
 	if !strings.HasPrefix(s, "ENC:") {
 		return false
@@ -51,7 +126,7 @@ func isValidRefEncToken(s string) bool {
 	parts := strings.SplitN(rest, ":", 3)
 	var b64 string
 	switch {
-	case len(parts) == 3 && isEncTypeTagBytes([]byte(parts[0])):
+	case len(parts) == 3 && refIsTokenTypeTag(parts[0]):
 		b64 = parts[2]
 	case len(parts) >= 2:
 		b64 = parts[1]
@@ -79,19 +154,8 @@ func collectReferenceTokens(m *Mock) map[string]struct{} {
 		}
 	}
 	addText := func(s string) {
-		b := []byte(s)
-		for i := 0; i < len(b); {
-			idx := strings.Index(s[i:], "ENC:")
-			if idx < 0 {
-				break
-			}
-			start := i + idx
-			if end, ok := matchRawEncTokenEnd(b, start); ok {
-				addExact(s[start:end])
-				i = end
-			} else {
-				i = start + 4
-			}
+		for _, r := range refFindEncTokenRuns(s) {
+			addExact(s[r[0]:r[1]])
 		}
 	}
 	var walkJSON func(v interface{})
@@ -350,6 +414,109 @@ func TestExtractRawPrefetchCarrier_RandomParityWithCollectMockTokens(t *testing.
 		for tok := range got {
 			if _, ok := want[tok]; !ok {
 				t.Fatalf("mock %d (%s): raw scan emitted unexpected token %q\nurl=%s\nbody=%s\nwant=%v", i, m.Name, tok, rawURL, body, want)
+			}
+		}
+	}
+}
+
+// TestExtractRawPrefetchCarrier_RandomBase64BinaryParity generates 100 seeded
+// random binary Generic (Redis-style) mocks with 1..4 encrypted tokens at
+// random byte offsets (exercising all three base64 alignment phases), plus
+// invalid stray ENC: text and arbitrary binary framing bytes, marshals each to
+// YAML, and verifies extractRawPrefetchCarrier matches the independent
+// refFindEncTokenRuns reference with zero YAML-decode fallback needed.
+func TestExtractRawPrefetchCarrier_RandomBase64BinaryParity(t *testing.T) {
+	rng := rand.New(rand.NewSource(20261231))
+	typeTags := []string{"string", "number", "boolean", "null", ""}
+
+	randBytes := func(n int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			// Avoid accidentally colliding with a base64 token continuation byte
+			// right before/after delimiters by mixing control/delimiter bytes.
+			b[i] = byte(rng.Intn(32))
+		}
+		return b
+	}
+
+	buildBinPayload := func(nToks int, padMod3 int) []byte {
+		var buf []byte
+		// Force exact alignment offset (0, 1, or 2 mod 3) before first token so
+		// all three base64 prefixes (RU5DO / VOQz / FTkM6) are exercised.
+		prefixLen := 9 + padMod3
+		buf = append(buf, randBytes(prefixLen)...)
+		for j := 0; j < nToks; j++ {
+			keyID := fmt.Sprintf("rk_%d", rng.Intn(4))
+			tag := typeTags[rng.Intn(len(typeTags))]
+			var tok string
+			if rng.Intn(5) == 0 {
+				tok = makeValidStdLegacyToken(rng, keyID, 28+rng.Intn(36))
+			} else {
+				tok = makeValidRawURLToken(rng, tag, keyID, 28+rng.Intn(36))
+			}
+			buf = append(buf, '$')
+			buf = append(buf, []byte(tok)...)
+			buf = append(buf, '\r', '\n')
+			if rng.Intn(2) == 0 {
+				buf = append(buf, []byte("ENC:short:noise\r\n")...)
+			}
+			buf = append(buf, randBytes(3+rng.Intn(25))...)
+		}
+		return buf
+	}
+
+	var scratch []byte
+	for i := 0; i < 100; i++ {
+		reqRaw := buildBinPayload(1+rng.Intn(3), i%3)
+		respRaw := buildBinPayload(1+rng.Intn(2), (i+1)%3)
+		reqB64 := base64.StdEncoding.EncodeToString(reqRaw)
+		respB64 := base64.StdEncoding.EncodeToString(respRaw)
+
+		m := &Mock{
+			Name: fmt.Sprintf("rand-b64-bin-%03d", i),
+			Kind: GENERIC,
+			Spec: MockSpec{
+				GenericRequests: []Payload{
+					{Origin: FromClient, Message: []OutputBinary{{Type: "binary", Data: reqB64}}},
+				},
+				GenericResponses: []Payload{
+					{Origin: FromServer, Message: []OutputBinary{{Type: "binary", Data: respB64}}},
+				},
+			},
+		}
+
+		rawYAML, err := yaml.Marshal(m)
+		if err != nil {
+			t.Fatalf("seed %d yaml.Marshal: %v", i, err)
+		}
+
+		want := make(map[string]struct{})
+		for _, bin := range [][]byte{reqRaw, respRaw} {
+			s := string(bin)
+			for _, r := range refFindEncTokenRuns(s) {
+				tok := s[r[0]:r[1]]
+				if isValidRefEncToken(tok) {
+					want[tok] = struct{}{}
+				}
+			}
+		}
+
+		if !isBase64EncProtocol(m.Kind) || !rawHasBase64EncMarker(rawYAML) {
+			t.Fatalf("binary mock %d (%s): rawHasBase64EncMarker=false (want true)", i, m.Name)
+		}
+		carrier, ok := extractBase64RawPrefetchCarrier(m, rawYAML, &scratch)
+		if !ok {
+			t.Fatalf("binary mock %d (%s): extractBase64RawPrefetchCarrier fell back to decode (want ok=true)", i, m.Name)
+		}
+		got := carrierTokenSet(carrier)
+		for tok := range want {
+			if _, ok := got[tok]; !ok {
+				t.Fatalf("binary mock %d (%s): raw base64 scan MISSED token %q; got=%v", i, m.Name, tok, got)
+			}
+		}
+		for tok := range got {
+			if _, ok := want[tok]; !ok {
+				t.Fatalf("binary mock %d (%s): raw base64 scan emitted unexpected token %q; want=%v", i, m.Name, tok, want)
 			}
 		}
 	}

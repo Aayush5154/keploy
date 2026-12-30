@@ -24,11 +24,28 @@ import (
 // again.
 type keyIndex struct {
 	lists map[string][]keyedEntry
+	// singleKind, when non-empty on a kindIndex, records that lists[""] and
+	// lists[singleKind] share the same backing slice so single-kind trees do
+	// not duplicate all keyedEntry values. Any mutation detaches it first.
+	singleKind string
 	// ver moves on every change to lists after the build (follow,
 	// swapInPlace), so a reader that keeps what it read of lists (the
 	// verify mode's walk, exactView.walkedLocked) knows when to read again
 	// without trusting the tree's generation. A rebuild is a new keyIndex.
 	ver uint64
+}
+
+func (ki *keyIndex) detachSingleKind() {
+	if ki.singleKind == "" {
+		return
+	}
+	k := ki.singleKind
+	ki.singleKind = ""
+	if orig := ki.lists[k]; len(orig) > 0 {
+		cp := make([]keyedEntry, len(orig))
+		copy(cp, orig)
+		ki.lists[k] = cp
+	}
 }
 
 // keyedEntry is one mock filed under one key. key is the tree key it was filed
@@ -68,6 +85,7 @@ func KeyIndexBuilds() uint64 { return keyIndexBuilds.Load() }
 // insert inserts (or updates) mk under key in every list for ix's keys in
 // strict tree-key order without dropping or rebuilding the key index.
 func (ki *keyIndex) insert(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
+	ki.detachSingleKind()
 	ks := distinctKeys(ix, mk)
 	if len(ks) == 0 {
 		return
@@ -92,6 +110,7 @@ func (ki *keyIndex) insert(db *TreeDb, ix *integrations.MockIndex, key interface
 // remove deletes mk's entry under key from every list for ix's keys without
 // dropping or rebuilding the key index.
 func (ki *keyIndex) remove(db *TreeDb, ix *integrations.MockIndex, key interface{}, mk *models.Mock) {
+	ki.detachSingleKind()
 	ks := distinctKeys(ix, mk)
 	if len(ks) == 0 {
 		return
@@ -124,6 +143,55 @@ func (ki *keyIndex) remove(db *TreeDb, ix *integrations.MockIndex, key interface
 // writing.
 func (db *TreeDb) buildKeyIndexLocked(ix *integrations.MockIndex) *keyIndex {
 	keyIndexBuilds.Add(1)
+	if ix == kindIndex {
+		n := db.rbt.Size()
+		all := make([]keyedEntry, 0, n)
+		var firstKind string
+		multiKind := false
+		it := db.rbt.Iterator()
+		for it.Next() {
+			boxed := it.Key()
+			if _, ok := boxed.(models.TestModeInfo); !ok {
+				continue
+			}
+			mk, ok := it.Value().(*models.Mock)
+			if !ok || mk == nil {
+				continue
+			}
+			e := keyedEntry{boxed, mk}
+			all = append(all, e)
+			k := string(mk.Kind)
+			if len(all) == 1 {
+				firstKind = k
+			} else if k != firstKind {
+				multiKind = true
+			}
+		}
+		if !multiKind {
+			lists := make(map[string][]keyedEntry, 2)
+			if len(all) > 0 {
+				all = all[:len(all):len(all)]
+				lists[""] = all
+				if firstKind != "" {
+					lists[firstKind] = all
+					return &keyIndex{lists: lists, singleKind: firstKind}
+				}
+			}
+			return &keyIndex{lists: lists}
+		}
+		lists := make(map[string][]keyedEntry, 4)
+		lists[""] = all[:len(all):len(all)]
+		for _, e := range all {
+			k := string(e.mk.Kind)
+			if k != "" {
+				lists[k] = append(lists[k], e)
+			}
+		}
+		for k, l := range lists {
+			lists[k] = l[:len(l):len(l)]
+		}
+		return &keyIndex{lists: lists}
+	}
 	ki := &keyIndex{lists: map[string][]keyedEntry{}}
 	it := db.rbt.Iterator()
 	for it.Next() {
@@ -181,6 +249,7 @@ func (db *TreeDb) followKeyedLocked(curKey, newKey interface{}, cur, newObj inte
 // of each list; one that took its sort number before another re-stamp landed
 // lands just in front of it.
 func (ki *keyIndex) follow(db *TreeDb, ix *integrations.MockIndex, curKey, newKey interface{}, cur, n *models.Mock) bool {
+	ki.detachSingleKind()
 	cmp := db.rbt.Comparator
 	ks := distinctKeys(ix, n)
 	old := distinctKeys(ix, cur)
@@ -238,6 +307,7 @@ func (ki *keyIndex) follow(db *TreeDb, ix *integrations.MockIndex, curKey, newKe
 // the tree); the caller drops the index then, and the next lookup rebuilds it.
 // db.mu must be held for writing.
 func (ki *keyIndex) swapInPlace(db *TreeDb, ix *integrations.MockIndex, key models.TestModeInfo, cur, n *models.Mock) bool {
+	ki.detachSingleKind()
 	ks := distinctKeys(ix, n)
 	old := distinctKeys(ix, cur)
 	if len(ks) != len(old) {
@@ -272,6 +342,10 @@ func (ki *keyIndex) swapInPlace(db *TreeDb, ix *integrations.MockIndex, key mode
 // across a rebuild of the index. Like successive reads, a walk passes a mock
 // re-stamped behind it to fn again, as the copy the re-stamp stored.
 func (db *TreeDb) rangeKeyed(ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) {
+	db = db.target()
+	if db == nil {
+		return
+	}
 	const batch = 16
 	cmp := db.rbt.Comparator
 	var (
@@ -331,6 +405,10 @@ func (db *TreeDb) rangeKeyed(ix *integrations.MockIndex, key string, fn func(*mo
 // recomputed from the tree's values, under the same read lock, and a
 // difference panics (verifyExactRead).
 func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind models.Kind) []*models.Mock {
+	db = db.target()
+	if db == nil {
+		return nil
+	}
 	db.mu.RLock()
 	for db.keyed[ix] == nil {
 		db.mu.RUnlock()
@@ -397,6 +475,10 @@ func (db *TreeDb) keyedValues(ix *integrations.MockIndex, keys []string, kind mo
 // ("" for any) filed under any of keys, deduplicated and in strict tree order,
 // for merged resident+off-heap walks.
 func (db *TreeDb) keyedEntries(ix *integrations.MockIndex, keys []string, kind models.Kind) []treeBatchEntry {
+	db = db.target()
+	if db == nil {
+		return nil
+	}
 	db.mu.RLock()
 	for db.keyed[ix] == nil {
 		db.mu.RUnlock()

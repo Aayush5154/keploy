@@ -958,11 +958,20 @@ func (m *MockManager) findResidentMockByName(kind models.Kind, name string) (*mo
 		return nil, nil
 	}
 	m.treesMu.RLock()
-	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
+	unfTree := m.unfiltered
+	trees := []*TreeDb{m.filtered, unfTree, m.startup}
 	m.treesMu.RUnlock()
 	for _, t := range trees {
 		if t == nil {
 			continue
+		}
+		if t == unfTree {
+			if mk, handled := m.findUnfilteredByNameFast(name, kind); handled {
+				if mk != nil {
+					return mk, nil
+				}
+				continue
+			}
 		}
 		if mk, indexed := t.findByNameAndKind(name, kind); indexed {
 			if mk != nil {

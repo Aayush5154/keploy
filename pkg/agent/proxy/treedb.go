@@ -32,6 +32,11 @@ var customComparator = func(a, b interface{}) int {
 }
 
 type TreeDb struct {
+	// backing, when non-nil, delegates read/query operations to the tier's
+	// root TreeDb for single-kind tiers so per-kind views share the root's
+	// red-black tree, idIndex, and shown/keyIndex caches without duplicating
+	// nodes or map buckets while keeping this wrapper's trackByName=false.
+	backing *TreeDb
 	rbt     *redblacktree.Tree
 	idIndex map[int]models.TestModeInfo // O(1) lookup by ID
 	mu      sync.RWMutex                // RWMutex: many reads, few writes
@@ -61,6 +66,11 @@ type TreeDb struct {
 	// and connection trees stay unindexed; tier root trees enable it once
 	// exact serving or post-learn outsideState is armed.
 	trackByName bool
+	// byNameLazy defers allocating and populating byName/byNameDup until a
+	// name lookup actually needs them, avoiding multi-megabyte duplicate name
+	// maps on large tiers whose lookups are answered by key/ID or
+	// MockManager.unfilteredByName. Guarded by mu.
+	byNameLazy bool
 	// hasDeletes records whether any key has been removed from rbt or idIndex
 	// since the tree was created or cleared by deleteAll. Every mutator that
 	// removes from rbt or idIndex must set hasDeletes = true; only deleteAll
@@ -103,6 +113,13 @@ type TreeDb struct {
 	hasVars atomic.Bool
 }
 
+func (db *TreeDb) target() *TreeDb {
+	if db != nil && db.backing != nil {
+		return db.backing
+	}
+	return db
+}
+
 func (db *TreeDb) noteVars(obj interface{}) {
 	if mk, ok := obj.(*models.Mock); ok && mk != nil && len(mk.Spec.Variables) > 0 {
 		db.hasVars.Store(true)
@@ -110,6 +127,7 @@ func (db *TreeDb) noteVars(obj interface{}) {
 }
 
 func (db *TreeDb) hasVariables() bool {
+	db = db.target()
 	return db != nil && db.hasVars.Load()
 }
 
@@ -122,6 +140,7 @@ func (db *TreeDb) hold(set map[*models.Mock]struct{}) {
 // serves reports whether the tree serves mk without exact serving: every mock
 // it stores but the held ones (held).
 func (db *TreeDb) serves(mk *models.Mock) bool {
+	db = db.target()
 	h := db.held.Load()
 	if h == nil {
 		return true
@@ -133,12 +152,25 @@ func (db *TreeDb) serves(mk *models.Mock) bool {
 // hasDuplicateNames reports whether this tree currently stores more than one
 // mock under the same name.
 func (db *TreeDb) hasDuplicateNames() bool {
+	db = db.target()
 	if db == nil {
 		return false
 	}
 	db.mu.RLock()
-	dup := len(db.byNameDup) > 0
+	if !db.byNameLazy {
+		dup := len(db.byNameDup) > 0
+		db.mu.RUnlock()
+		return dup
+	}
+	if db.rbt.Size() <= 1 {
+		db.mu.RUnlock()
+		return false
+	}
 	db.mu.RUnlock()
+	db.mu.Lock()
+	db.ensureByNameLocked()
+	dup := len(db.byNameDup) > 0
+	db.mu.Unlock()
 	return dup
 }
 
@@ -181,19 +213,68 @@ func newTreeDbUnindexedWithCap(comparator func(a, b interface{}) int, capHint in
 	}
 }
 
+// newTreeDbLazyIndexedWithCap constructs a TreeDb whose trackByName flag is
+// armed but whose byName map is materialized lazily on the first name lookup
+// (skipping allocation completely when the tree is empty, small, or answered
+// via key/ID or MockManager.unfilteredByName).
+func newTreeDbLazyIndexedWithCap(comparator func(a, b interface{}) int, capHint int) *TreeDb {
+	if capHint < 0 {
+		capHint = 0
+	}
+	return &TreeDb{
+		rbt:         redblacktree.NewWith(comparator),
+		idIndex:     make(map[int]models.TestModeInfo, capHint),
+		trackByName: true,
+		byNameLazy:  true,
+	}
+}
+
+// armLazyNameIndex marks an unindexed TreeDb as name-indexed without eagerly
+// allocating byName until a name lookup actually needs it.
+func (db *TreeDb) armLazyNameIndex() {
+	if db == nil {
+		return
+	}
+	db.mu.Lock()
+	if !db.trackByName {
+		db.trackByName = true
+		db.byNameLazy = true
+	}
+	db.mu.Unlock()
+}
+
+// ensureByNameLocked materializes db.byName / db.byNameDup from db.rbt when
+// db.byNameLazy is true. Caller holds db.mu for writing.
+func (db *TreeDb) ensureByNameLocked() {
+	if !db.byNameLazy {
+		return
+	}
+	db.byNameLazy = false
+	db.byName = make(map[string]keyedEntry, db.rbt.Size())
+	db.byNameDup = nil
+	it := db.rbt.Iterator()
+	for it.Next() {
+		db.byNameAddLocked(it.Key(), it.Value())
+	}
+}
+
 // enableNameIndex upgrades an unindexed TreeDb in place so findByName answers
 // in O(1) under RLock and every subsequent mutation keeps byName/byNameDup in
-// step. No-op when name indexing is already enabled.
+// step. No-op when name indexing is already eagerly materialized.
 func (db *TreeDb) enableNameIndex() {
 	if db == nil {
 		return
 	}
 	db.mu.Lock()
 	if db.trackByName {
+		if db.byNameLazy {
+			db.ensureByNameLocked()
+		}
 		db.mu.Unlock()
 		return
 	}
 	db.trackByName = true
+	db.byNameLazy = false
 	db.byName = make(map[string]keyedEntry, db.rbt.Size())
 	db.byNameDup = nil
 	it := db.rbt.Iterator()
@@ -271,7 +352,7 @@ func (db *TreeDb) noteBootMetaLocked(key interface{}, obj interface{}) {
 // byNameDup when two entries share a mock name). Caller holds db.mu for
 // writing.
 func (db *TreeDb) byNameAddLocked(key, obj interface{}) {
-	if !db.trackByName {
+	if !db.trackByName || db.byNameLazy {
 		return
 	}
 	mk, ok := obj.(*models.Mock)
@@ -296,7 +377,7 @@ func (db *TreeDb) byNameAddLocked(key, obj interface{}) {
 // promoting a duplicate-name entry if one remains. Caller holds db.mu for
 // writing.
 func (db *TreeDb) byNameRemoveLocked(obj interface{}) {
-	if !db.trackByName || db.byName == nil {
+	if !db.trackByName || db.byNameLazy || db.byName == nil {
 		return
 	}
 	mk, ok := obj.(*models.Mock)
@@ -340,7 +421,7 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	db.keyed = nil // nor do the key indexes
 	db.storedStructLocked()
 	info, isInfo := key.(models.TestModeInfo)
-	if db.trackByName {
+	if db.trackByName && !db.byNameLazy {
 		// On a tree with no prior deletes, every resident TestModeInfo key's
 		// ID is present in db.idIndex. Skipping db.rbt.Get when info.ID is
 		// absent avoids an extra O(log N) lookup on every fresh-tree insert.
@@ -476,6 +557,7 @@ func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
 // getByKeyOrID looks up an entry by its TestModeInfo key, falling back to
 // idIndex[key.ID] if its SortOrder was updated.
 func (db *TreeDb) getByKeyOrID(key models.TestModeInfo) (interface{}, bool) {
+	db = db.target()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if v, ok := db.rbt.Get(key); ok {
@@ -491,6 +573,7 @@ func (db *TreeDb) getByKeyOrID(key models.TestModeInfo) (interface{}, bool) {
 // mock with Name == want.Name when want carries this tree's TestModeInfo key
 // or ID.
 func (db *TreeDb) findByKeyOrID(want *models.Mock) *models.Mock {
+	db = db.target()
 	if db == nil || want == nil || want.Name == "" {
 		return nil
 	}
@@ -511,20 +594,53 @@ func (db *TreeDb) findByKeyOrID(want *models.Mock) *models.Mock {
 	return nil
 }
 
+const lazyByNameLinearScanLimit = 16
+
 // findByName returns a live *models.Mock in db with Name == name in O(1) under
-// the read lock using the incrementally maintained byName index.
+// the read lock using the incrementally maintained (or lazily materialized)
+// byName index.
 func (db *TreeDb) findByName(name string) *models.Mock {
 	if db == nil || name == "" {
 		return nil
 	}
 	db.mu.RLock()
-	mk := db.byName[name].mk
+	if !db.trackByName {
+		db.mu.RUnlock()
+		return nil
+	}
+	if !db.byNameLazy {
+		mk := db.byName[name].mk
+		db.mu.RUnlock()
+		return mk
+	}
+	sz := db.rbt.Size()
+	if sz == 0 {
+		db.mu.RUnlock()
+		return nil
+	}
+	if sz <= lazyByNameLinearScanLimit {
+		it := db.rbt.Iterator()
+		for it.Next() {
+			if mk, ok := it.Value().(*models.Mock); ok && mk != nil && mk.Name == name {
+				db.mu.RUnlock()
+				return mk
+			}
+		}
+		db.mu.RUnlock()
+		return nil
+	}
 	db.mu.RUnlock()
+
+	db.mu.Lock()
+	db.ensureByNameLocked()
+	mk := db.byName[name].mk
+	db.mu.Unlock()
 	return mk
 }
 
 // findByNameAndKind returns a live *models.Mock in db matching (name, kind)
-// and whether db's incremental name index was enabled, under a single RLock.
+// and whether db's incremental name index was enabled, under a single RLock
+// (upgrading once to materialize byName on first lookup of a large lazy tree).
 // It inspects both byName and byNameDup so duplicate mock names with distinct
 // kinds never silently miss, and avoids split-lock races with enableNameIndex.
 func (db *TreeDb) findByNameAndKind(name string, kind models.Kind) (*models.Mock, bool) {
@@ -532,24 +648,63 @@ func (db *TreeDb) findByNameAndKind(name string, kind models.Kind) (*models.Mock
 		return nil, false
 	}
 	db.mu.RLock()
-	defer db.mu.RUnlock()
 	if !db.trackByName {
+		db.mu.RUnlock()
 		return nil, false
 	}
-	if mk := db.byName[name].mk; mk != nil && (kind == "" || mk.Kind == kind) {
-		return mk, true
+	if !db.byNameLazy {
+		if mk := db.byName[name].mk; mk != nil && (kind == "" || mk.Kind == kind) {
+			db.mu.RUnlock()
+			return mk, true
+		}
+		for _, dup := range db.byNameDup[name] {
+			if dup.mk != nil && (kind == "" || dup.mk.Kind == kind) {
+				db.mu.RUnlock()
+				return dup.mk, true
+			}
+		}
+		db.mu.RUnlock()
+		return nil, true
 	}
-	for _, dup := range db.byNameDup[name] {
-		if dup.mk != nil && (kind == "" || dup.mk.Kind == kind) {
-			return dup.mk, true
+	sz := db.rbt.Size()
+	if sz == 0 {
+		db.mu.RUnlock()
+		return nil, true
+	}
+	if sz <= lazyByNameLinearScanLimit {
+		it := db.rbt.Iterator()
+		for it.Next() {
+			if mk, ok := it.Value().(*models.Mock); ok && mk != nil && mk.Name == name && (kind == "" || mk.Kind == kind) {
+				db.mu.RUnlock()
+				return mk, true
+			}
+		}
+		db.mu.RUnlock()
+		return nil, true
+	}
+	db.mu.RUnlock()
+
+	db.mu.Lock()
+	db.ensureByNameLocked()
+	var found *models.Mock
+	if mk := db.byName[name].mk; mk != nil && (kind == "" || mk.Kind == kind) {
+		found = mk
+	} else {
+		for _, dup := range db.byNameDup[name] {
+			if dup.mk != nil && (kind == "" || dup.mk.Kind == kind) {
+				found = dup.mk
+				break
+			}
 		}
 	}
-	return nil, true
+	db.mu.Unlock()
+	return found, true
 }
 
 // snapshotKeyedEntries returns all live (TestModeInfo, *models.Mock) pairs in
 // strict tree order for two-pointer merge walks with off-heap entries.
 func (db *TreeDb) snapshotKeyedEntries() []treeBatchEntry {
+	db = db.target()
 	if db == nil {
 		return nil
 	}
@@ -624,7 +779,8 @@ func (db *TreeDb) delete(key interface{}) bool {
 
 // holds reports whether the entry at key is the mock want names (sameMock).
 func (db *TreeDb) holds(key models.TestModeInfo, want *models.Mock) bool {
-	if want == nil {
+	db = db.target()
+	if db == nil || want == nil {
 		return false
 	}
 	db.mu.RLock()
@@ -760,6 +916,7 @@ func (db *TreeDb) update(oldKey interface{}, newKey interface{}, newObj interfac
 // hasSame reports whether oldKey (or its idIndex entry) currently points to a
 // mock matching want in this tree, without mutating the tree.
 func (db *TreeDb) hasSame(oldKey models.TestModeInfo, want models.Mock) bool {
+	db = db.target()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if cur, found := db.rbt.Get(oldKey); found && sameMock(cur, want) {
@@ -807,7 +964,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		db.delGen++
 		db.modGen.Add(1)
 		db.byNameRemoveLocked(cur)
-		if db.trackByName {
+		if db.trackByName && !db.byNameLazy {
 			if prev, overwrote := db.rbt.Get(newKey); overwrote {
 				db.byNameRemoveLocked(prev)
 			}
@@ -864,7 +1021,7 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	db.delGen++
 	db.modGen.Add(1)
 	db.byNameRemoveLocked(cur)
-	if db.trackByName {
+	if db.trackByName && !db.byNameLazy {
 		if prev, overwrote := db.rbt.Get(newKey); overwrote {
 			db.byNameRemoveLocked(prev)
 		}
@@ -891,7 +1048,7 @@ func (db *TreeDb) deleteAll() {
 	db.hasVars.Store(false)
 	db.delGen++
 	db.modGen.Add(1)
-	if db.trackByName {
+	if db.trackByName && !db.byNameLazy {
 		db.byName = make(map[string]keyedEntry)
 	} else {
 		db.byName = nil
@@ -913,6 +1070,10 @@ func (db *TreeDb) deleteAll() {
 
 // size returns the number of entries the tree holds.
 func (db *TreeDb) size() int {
+	db = db.target()
+	if db == nil {
+		return 0
+	}
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	return db.rbt.Size()
@@ -920,6 +1081,10 @@ func (db *TreeDb) size() int {
 
 // rangeValues iterates without allocating a []interface{} snapshot.
 func (db *TreeDb) rangeValues(fn func(v interface{}) bool) {
+	db = db.target()
+	if db == nil {
+		return
+	}
 	if w := rangeValuesWatch.Load(); w != nil {
 		(*w)(db)
 	}
@@ -956,6 +1121,10 @@ func (db *TreeDb) dropWindowUnlessFiled(oldID, newID int, newObj interface{}) {
 // lookup after a staging or a change builds. It holds the tree's lock from
 // reading the index to resolving its IDs, so no change can land in between.
 func (db *TreeDb) valuesInWindow(start, end time.Time) []*models.Mock {
+	db = db.target()
+	if db == nil {
+		return nil
+	}
 	db.mu.RLock()
 	if db.win == nil {
 		db.mu.RUnlock()

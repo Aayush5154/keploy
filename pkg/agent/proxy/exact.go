@@ -2180,7 +2180,11 @@ func (m *MockManager) lookupLiveOutsideMock(mk *models.Mock) *models.Mock {
 	if live := filtered.findByName(mk.Name); live != nil {
 		return live
 	}
-	if live := unfiltered.findByName(mk.Name); live != nil {
+	if live, handled := m.findUnfilteredByNameFast(mk.Name, ""); handled {
+		if live != nil {
+			return live
+		}
+	} else if live := unfiltered.findByName(mk.Name); live != nil {
 		return live
 	}
 	if live := startup.findByName(mk.Name); live != nil {
@@ -2288,8 +2292,8 @@ func (m *MockManager) enableTierNameIndexes() {
 	m.treesMu.RLock()
 	f, u, s := m.filtered, m.unfiltered, m.startup
 	m.treesMu.RUnlock()
-	f.enableNameIndex()
-	u.enableNameIndex()
+	f.armLazyNameIndex()
+	u.armLazyNameIndex()
 	s.enableNameIndex()
 }
 
@@ -6461,9 +6465,18 @@ func (m *MockManager) resolveMockForAppStartCheck(v *exactView, mk *models.Mock)
 			return cand
 		}
 	}
-	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), m.unfilteredTree()} {
+	unfTree := m.unfilteredTree()
+	for _, tr := range []*TreeDb{m.startupTree(), m.filteredTree(), unfTree} {
 		if tr == nil {
 			continue
+		}
+		if tr == unfTree {
+			if cand, handled := m.findUnfilteredByNameFast(name, kind); handled {
+				if cand != nil {
+					return cand
+				}
+				continue
+			}
 		}
 		if cand, indexed := tr.findByNameAndKind(name, kind); indexed {
 			if cand != nil {

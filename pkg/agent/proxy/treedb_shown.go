@@ -61,15 +61,80 @@ type keyParts struct {
 
 // keyPart is the split of the entries filed under one key, each in tree order
 // and live when it was built: phase holds the protocol-phase ones, which every
-// exact view shows; rest holds every other, and byName their positions in
-// rest by mock name, so a view finds the few of them it shows (its worker
-// scope, its pool) without examining the rest.
+// exact view shows; rest holds every other, and byNameFirst/byNameDup are
+// lazily built on first name lookup (so full-pool views that walk rest directly
+// allocate zero name-index bytes, and unique names allocate zero []int slices).
 type keyPart struct {
 	phase          []keyedEntry
 	rest           []keyedEntry
-	byName         map[string][]int
+	byNameOnce     sync.Once
+	byNameFirst    map[string]int
+	byNameDup      map[string][]int
 	phaseHasCursor bool
 	restHasCursor  bool
+}
+
+func (p *keyPart) ensureByName() {
+	p.byNameOnce.Do(func() {
+		if len(p.rest) == 0 {
+			return
+		}
+		first := make(map[string]int, len(p.rest))
+		var dups map[string][]int
+		for i, e := range p.rest {
+			name := e.mk.Name
+			if _, exists := first[name]; !exists {
+				first[name] = i
+				continue
+			}
+			if dups == nil {
+				dups = make(map[string][]int)
+			}
+			dups[name] = append(dups[name], i)
+		}
+		p.byNameFirst = first
+		p.byNameDup = dups
+	})
+}
+
+func (p *keyPart) hasName(name string) bool {
+	if len(p.rest) == 0 {
+		return false
+	}
+	p.ensureByName()
+	_, ok := p.byNameFirst[name]
+	return ok
+}
+
+func (p *keyPart) appendPos(dst []int, name string) []int {
+	if len(p.rest) == 0 {
+		return dst
+	}
+	p.ensureByName()
+	pos, ok := p.byNameFirst[name]
+	if !ok {
+		return dst
+	}
+	dst = append(dst, pos)
+	if dups := p.byNameDup[name]; len(dups) > 0 {
+		dst = append(dst, dups...)
+	}
+	return dst
+}
+
+func (p *keyPart) forEachPos(name string, fn func(pos int)) {
+	if len(p.rest) == 0 {
+		return
+	}
+	p.ensureByName()
+	pos, ok := p.byNameFirst[name]
+	if !ok {
+		return
+	}
+	fn(pos)
+	for _, dup := range p.byNameDup[name] {
+		fn(dup)
+	}
 }
 
 const maxTreeSwapLog = 256
@@ -124,6 +189,7 @@ func (db *TreeDb) bootAppStartValues(
 	isReusable func(*models.Mock) bool,
 	allowNoDataAck func(*models.Mock) bool,
 ) []*models.Mock {
+	db = db.target()
 	if db == nil {
 		return nil
 	}
@@ -252,6 +318,7 @@ func (db *TreeDb) storedLocked() {
 }
 
 func (db *TreeDb) modGenLoad() uint64 {
+	db = db.target()
 	if db == nil {
 		return 0
 	}
@@ -285,6 +352,7 @@ func (db *TreeDb) recordSwapLocked(key models.TestModeInfo, old, next *models.Mo
 // current generation, holding db.mu for reading; the caller releases it. The
 // first call at a generation builds it under the write lock.
 func (db *TreeDb) rlockPart(ix *integrations.MockIndex, key string) *keyPart {
+	db = db.target()
 	for {
 		db.mu.RLock()
 		if ps := db.parts[ix]; ps != nil && ps.gen == db.gen {
@@ -319,9 +387,30 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 		}
 		db.parts[ix] = ps
 	}
+	ki := db.keyed[ix]
+	// For single-kind kindIndex trees, "" and singleKind hold identical lists;
+	// share the built *keyPart between them so neither phase/rest nor lazy
+	// byName is ever duplicated.
+	if ix == kindIndex && ki.singleKind != "" {
+		if key == "" {
+			if existing := ps.lists[ki.singleKind]; existing != nil {
+				ps.lists[""] = existing
+				return
+			}
+		} else if key == ki.singleKind {
+			if existing := ps.lists[""]; existing != nil {
+				ps.lists[key] = existing
+				return
+			}
+		}
+	}
 	shownBuilds.Add(1)
-	p := &keyPart{byName: map[string][]int{}}
-	for _, e := range db.keyed[ix].lists[key] {
+	rawList := ki.lists[key]
+	p := &keyPart{}
+	if len(rawList) > 0 {
+		p.rest = make([]keyedEntry, 0, len(rawList))
+	}
+	for _, e := range rawList {
 		if !db.liveLocked(e) {
 			continue
 		}
@@ -332,13 +421,24 @@ func (db *TreeDb) buildPartLocked(ix *integrations.MockIndex, key string) {
 			}
 			continue
 		}
-		p.byName[e.mk.Name] = append(p.byName[e.mk.Name], len(p.rest))
 		p.rest = append(p.rest, e)
 		if !p.restHasCursor && models.MayBeOutsideCursor(e.mk) {
 			p.restHasCursor = true
 		}
 	}
+	if len(p.rest) == 0 {
+		p.rest = nil
+	} else {
+		p.rest = p.rest[:len(p.rest):len(p.rest)]
+	}
 	ps.lists[key] = p
+	if ix == kindIndex && ki.singleKind != "" {
+		if key == "" {
+			ps.lists[ki.singleKind] = p
+		} else if key == ki.singleKind {
+			ps.lists[""] = p
+		}
+	}
 }
 
 // shownAt names one tree's entries under one key of one MockIndex, for the
@@ -515,7 +615,7 @@ func mockInShownEntry(e *treeShownEntry, mk *models.Mock) bool {
 			}
 			return false
 		}
-		if len(p.byName[mk.Name]) == 0 {
+		if !p.hasName(mk.Name) {
 			return false
 		}
 	}
@@ -635,6 +735,7 @@ func (v *exactView) sharedShownKey(kind string) (treeShownKey, bool) {
 }
 
 func (db *TreeDb) rlockSharedShown(key treeShownKey) (*keyPart, *treeShownEntry) {
+	db = db.target()
 	for {
 		db.mu.RLock()
 		if ps := db.parts[kindIndex]; ps != nil && ps.gen == db.gen {
@@ -795,16 +896,16 @@ func (db *TreeDb) buildSharedShownLocked(key treeShownKey) {
 	case looks*8 < len(p.rest):
 		var pos []int
 		for i := 0; i < workerLimit; i++ {
-			pos = append(pos, p.byName[workerNames[i]]...)
+			pos = p.appendPos(pos, workerNames[i])
 		}
 		for name := range poolSet {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		for name := range bgPool {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		for name := range declaredSet {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		slices.Sort(pos)
 		pos = slices.Compact(pos)
@@ -918,12 +1019,12 @@ func (v *exactView) excludesAnySharedRest(p *keyPart, extraCount int) bool {
 		return false
 	}
 	for name := range v.index {
-		if len(p.byName[name]) > 0 && v.mayShareRestName(name) {
+		if p.hasName(name) && v.mayShareRestName(name) {
 			return true
 		}
 	}
 	for name := range v.sourcesReplaced {
-		if len(p.byName[name]) > 0 && v.mayShareRestName(name) {
+		if p.hasName(name) && v.mayShareRestName(name) {
 			return true
 		}
 	}
@@ -935,12 +1036,12 @@ func (v *exactView) excludesAnyWorker(p *keyPart, workerLen int) bool {
 		return false
 	}
 	for name := range v.index {
-		if v.isWorker(name) && len(p.byName[name]) > 0 {
+		if v.isWorker(name) && p.hasName(name) {
 			return true
 		}
 	}
 	for name := range v.sourcesReplaced {
-		if v.isWorker(name) && len(p.byName[name]) > 0 {
+		if v.isWorker(name) && p.hasName(name) {
 			return true
 		}
 	}
@@ -1124,17 +1225,17 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 		keyedExamined.Add(uint64(looks))
 		var pos []int
 		v.workerSrc.forEach(func(name string) bool {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 			return true
 		})
 		for name := range pool {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		for name := range bgPool {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		for name := range declared {
-			pos = append(pos, p.byName[name]...)
+			pos = p.appendPos(pos, name)
 		}
 		slices.Sort(pos)
 		pos = slices.Compact(pos)
@@ -1170,6 +1271,10 @@ func (v *exactView) extraLocked(db *TreeDb, ix *integrations.MockIndex, key stri
 // both lists when the tree's generation moved in between. Whether the view
 // spent a mock is read as fn is about to be called with it, as shows reads it.
 func (v *exactView) rangeShownKeyed(db *TreeDb, ix *integrations.MockIndex, key string, fn func(*models.Mock) bool) {
+	db = db.target()
+	if db == nil {
+		return
+	}
 	const batch = 16
 	cmp := db.rbt.Comparator
 	var (
@@ -1333,6 +1438,7 @@ var kindIndex = &integrations.MockIndex{Keys: func(mk *models.Mock) []string {
 // is (recomputeShownLocked): it does not read the generation the split
 // trusts, so a change that misses the generation still panics the next read.
 func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
+	db = db.target()
 	if db == nil {
 		return nil
 	}
@@ -1461,6 +1567,7 @@ func (v *exactView) shownOf(db *TreeDb, kind models.Kind) []*models.Mock {
 // outside db.mu rather than building a full tree key index over unreached
 // entries under db.mu.Lock.
 func (v *exactView) shownKeyed(db *TreeDb, ix *integrations.MockIndex, key string) []*models.Mock {
+	db = db.target()
 	if db == nil {
 		return nil
 	}
@@ -1517,6 +1624,7 @@ func (v *exactView) shownKeyed(db *TreeDb, ix *integrations.MockIndex, key strin
 }
 
 func (ws *workerStore) keyIndexFor(db *TreeDb, ix *integrations.MockIndex) *workerKeyIndex {
+	db = db.target()
 	k := workerKeyedKey{tree: db, ix: ix}
 	ws.keyedMu.Lock()
 	if ws.keyed == nil {
@@ -1535,6 +1643,7 @@ func (ws *workerStore) keyIndexFor(db *TreeDb, ix *integrations.MockIndex) *work
 // shownWorkerDataKeyed returns, for an exact view, the entries of db filed
 // under (ix, key) that belong to v's reached worker scope, in tree order.
 func (v *exactView) shownWorkerDataKeyed(db *TreeDb, ix *integrations.MockIndex, key string) []*models.Mock {
+	db = db.target()
 	workerN := v.workerCount()
 	if db == nil || ix == nil || workerN == 0 || v.workerSrc == nil || v.workerSrc.store == nil {
 		return nil
@@ -1558,6 +1667,7 @@ func (v *exactView) shownWorkerDataKeyed(db *TreeDb, ix *integrations.MockIndex,
 // returns cached live slices (entries and mocks) for key without copying or
 // re-checking db.liveLocked on repeated calls within the same (delGen, workerN).
 func (v *exactView) shownWorkerDataKeyedCached(db *TreeDb, ix *integrations.MockIndex, key string) ([]workerKeyedEntry, []*models.Mock) {
+	db = db.target()
 	workerN := v.workerCount()
 	if db == nil || ix == nil || workerN == 0 || v.workerSrc == nil || v.workerSrc.store == nil {
 		return nil, nil
@@ -1653,6 +1763,7 @@ func (v *exactView) shownWorkerDataKeyedCached(db *TreeDb, ix *integrations.Mock
 }
 
 func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerKeyIndex, ix *integrations.MockIndex, workerN int, wkiReady bool, wkiStructGen, wkiSwapSeq uint64, wkiLen int) {
+	db = db.target()
 	var delta []workerKeyedEntry
 	var swaps []treeSwapRec
 	var swapWorkerIdx []int
@@ -1696,6 +1807,26 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 
 	if db.trackByName {
 		if startIdx < workerN {
+			if db.byNameLazy {
+				if db.rbt.Size() == 0 {
+					db.mu.RUnlock()
+					goto afterCollect
+				}
+				db.mu.RUnlock()
+				db.mu.Lock()
+				db.ensureByNameLocked()
+				db.mu.Unlock()
+				db.mu.RLock()
+				curStructGen = db.structGen
+				curSwapGen = db.swapGen
+				cmp = db.rbt.Comparator
+				if !wkiReady || wkiStructGen != curStructGen {
+					fullRebuild = true
+					startIdx = 0
+					swaps = nil
+					swapWorkerIdx = nil
+				}
+			}
 			addEntry := func(i int, e keyedEntry) {
 				if e.mk == nil || e.mk.IsProtocolPhase() {
 					return
@@ -1746,22 +1877,23 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 		if startIdx < workerN {
 			ws.mu.RLock()
 			for i := startIdx; i < workerN; i++ {
-				for _, pos := range p.byName[ws.names[i]] {
+				p.forEachPos(ws.names[i], func(pos int) {
 					e := p.rest[pos]
 					if checkLive && !db.liveLocked(e) {
-						continue
+						return
 					}
 					delta = append(delta, workerKeyedEntry{
 						workerIdx: i,
 						key:       e.key,
 						mk:        e.mk,
 					})
-				}
+				})
 			}
 			ws.mu.RUnlock()
 		}
 		db.mu.RUnlock()
 	}
+afterCollect:
 
 	// Compute keys outside db.mu and wki.mu so expensive payload parsing
 	// never blocks tree readers or writers.
@@ -1944,6 +2076,7 @@ func (v *exactView) syncWorkerKeyIndex(db *TreeDb, ws *workerStore, wki *workerK
 // shownWorkerDataKeyedEntries returns, for an exact view, the live keyed
 // data-plane worker-scope recordings v shows in tree order.
 func (v *exactView) shownWorkerDataKeyedEntries(db *TreeDb, ix *integrations.MockIndex, key string) []workerKeyedEntry {
+	db = db.target()
 	entries, _ := v.shownWorkerDataKeyedCached(db, ix, key)
 	var out []workerKeyedEntry
 	if len(entries) > 0 {
@@ -2074,6 +2207,7 @@ type treeTeardownCache struct {
 }
 
 func (db *TreeDb) teardownPoolCacheFor(tdKey treeTeardownKey, on func(clock string) func(time.Time) bool) *treeTeardownCache {
+	db = db.target()
 	db.mu.RLock()
 	curStructGen := db.structGen
 	curSwapGen := db.swapGen
@@ -2253,6 +2387,7 @@ func lookupTeardownCacheKeyed(tc *treeTeardownCache, ix *integrations.MockIndex,
 // (ix, key), keying only non-worker pool teardown mocks and reached worker
 // mocks outside db.mu.
 func (m *MockManager) shownAfterTestsKeyed(v *exactView, db *TreeDb, ix *integrations.MockIndex, key string) []*models.Mock {
+	db = db.target()
 	if db == nil {
 		return nil
 	}
@@ -2416,6 +2551,7 @@ func (m *MockManager) shownAfterTestsKeyed(v *exactView, db *TreeDb, ix *integra
 // result on treeShownEntry keyed by the immutable teardown bound pointer so
 // repeated between-tests reads do not re-walk all startup mocks.
 func (m *MockManager) shownAfterTestsOf(v *exactView, db *TreeDb, kind models.Kind) (mocks []*models.Mock, hasCursor, ok bool) {
+	db = db.target()
 	if db == nil {
 		return nil, false, true
 	}
@@ -2451,6 +2587,7 @@ func (m *MockManager) shownAfterTestsOf(v *exactView, db *TreeDb, kind models.Ki
 // When forBG is true and background rules are active on the shared entry,
 // mocks are returned already sorted by workerOrder (bgOrdered=true).
 func (v *exactView) shownWorkerDataOf(db *TreeDb, kind models.Kind, forBG bool) (mocks []*models.Mock, hasCursor, bgOrdered bool) {
+	db = db.target()
 	if db == nil || v.workerCount() == 0 {
 		return nil, false, false
 	}

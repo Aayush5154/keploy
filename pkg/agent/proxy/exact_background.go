@@ -417,20 +417,41 @@ func (m *MockManager) syncRecordedSources() {
 // startup, in that order), each once, by name.
 func (m *MockManager) stagedOfKind(kind models.Kind) []*models.Mock {
 	m.treesMu.RLock()
-	trees := []*TreeDb{m.filtered, m.unfiltered, m.startup}
-	m.treesMu.RUnlock()
-	seen := map[string]bool{}
-	var out []*models.Mock
-	for _, t := range trees {
-		for _, mk := range m.treeValues(t, kind) {
-			if mk.Name == "" || seen[mk.Name] {
-				continue
-			}
-			seen[mk.Name] = true
-			out = append(out, mk)
-		}
+	var fTree, uTree *TreeDb
+	if kind != "" {
+		fTree = m.filteredByKind[kind]
+		uTree = m.unfilteredByKind[kind]
+	} else {
+		fTree = m.filtered
+		uTree = m.unfiltered
 	}
-	return out
+	sTree := m.startup
+	m.treesMu.RUnlock()
+	trees := [3]*TreeDb{fTree, uTree, sTree}
+	est := fTree.size() + uTree.size()
+	if est == 0 {
+		est = sTree.size()
+	}
+	seen := make(map[string]struct{}, est)
+	out := make([]*models.Mock, 0, est)
+	for _, t := range trees {
+		if t == nil {
+			continue
+		}
+		t.rangeValues(func(v interface{}) bool {
+			mk, ok := v.(*models.Mock)
+			if !ok || mk == nil || mk.Name == "" || (kind != "" && mk.Kind != kind) {
+				return true
+			}
+			if _, dup := seen[mk.Name]; dup {
+				return true
+			}
+			seen[mk.Name] = struct{}{}
+			out = append(out, mk)
+			return true
+		})
+	}
+	return out[:len(out):len(out)]
 }
 
 // isBackgroundRecording reports whether mk is a data-plane recording of v's

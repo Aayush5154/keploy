@@ -920,6 +920,7 @@ type MockManager struct {
 	// target for timestamp / empty-mapping tests). Guarded by treesMu.
 	unfilteredByName        map[string]namedUnfilteredEntry
 	unfilteredNameDups      map[string][]namedUnfilteredEntry
+	unfilteredByNameModGen  uint64
 	mappedUnfiltered        map[string]struct{}
 	sessionMappedUnfiltered map[string]struct{}
 	sessionMappedState      sessionMappedModeState
@@ -2187,6 +2188,31 @@ func (m *MockManager) MockSpent(name string) bool {
 	return v.spentNow(name)
 }
 
+// detachKindAliasLocked materializes any single-kind backing alias in byKind
+// when a different kind arrives (or when force is true so a caller can mutate
+// the per-kind tree independently). Caller holds m.treesMu.Lock().
+func detachKindAliasLocked(root *TreeDb, byKind map[models.Kind]*TreeDb, incoming models.Kind, force bool) {
+	if root == nil || len(byKind) == 0 {
+		return
+	}
+	for k, kt := range byKind {
+		if kt == nil || kt.backing != root {
+			continue
+		}
+		if !force && k == incoming {
+			continue
+		}
+		mat := newTreeDbUnindexedWithCap(customComparator, root.size())
+		root.rangeValues(func(v interface{}) bool {
+			if mk, ok := v.(*models.Mock); ok && mk != nil && mk.Kind == k {
+				mat.insert(mk.TestModeInfo, mk)
+			}
+			return true
+		})
+		byKind[k] = mat
+	}
+}
+
 // ensureKindTrees returns per-kind trees, creating them if missing.
 // It is safe for concurrent use.
 func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
@@ -2202,10 +2228,12 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 	// Slow path: upgrade to write lock and double-check
 	m.treesMu.Lock()
 	if f = m.filteredByKind[kind]; f == nil {
+		detachKindAliasLocked(m.filtered, m.filteredByKind, kind, false)
 		f = newTreeDbUnindexed(customComparator)
 		m.filteredByKind[kind] = f
 	}
 	if u = m.unfilteredByKind[kind]; u == nil {
+		detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
 		u = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[kind] = u
 	}
@@ -7149,9 +7177,27 @@ func (b *tierBuild) piiMaskedPtr() *map[string]mocknoise.DeliveredFakeEntry {
 func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 	var rootTree *TreeDb
 	if m.tierNameIndexEnabled.Load() {
-		rootTree = newTreeDbIndexed(customComparator, len(mocks))
+		rootTree = newTreeDbLazyIndexedWithCap(customComparator, len(mocks))
 	} else {
 		rootTree = newTreeDbUnindexedWithCap(customComparator, len(mocks))
+	}
+	var singleKind models.Kind
+	isSingleKind := len(mocks) > 0
+	var kindCounts map[models.Kind]int
+	if isSingleKind {
+		singleKind = mocks[0].Kind
+		for i := 1; i < len(mocks); i++ {
+			if mocks[i].Kind != singleKind {
+				isSingleKind = false
+				break
+			}
+		}
+		if !isSingleKind {
+			kindCounts = make(map[models.Kind]int, 4)
+			for _, mk := range mocks {
+				kindCounts[mk.Kind]++
+			}
+		}
 	}
 	b := tierBuild{
 		tree:      rootTree,
@@ -7159,6 +7205,10 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 		stateless: make(map[models.Kind]map[string][]*models.Mock),
 		touched:   map[models.Kind]struct{}{},
 		inputs:    len(mocks),
+	}
+	if isSingleKind {
+		b.byKind[singleKind] = &TreeDb{backing: rootTree}
+		b.touched[singleKind] = struct{}{}
 	}
 	if !filtered && len(mocks) > 0 {
 		b.byName = make(map[string]namedUnfilteredEntry, len(mocks))
@@ -7182,13 +7232,15 @@ func (m *MockManager) buildTier(mocks []*models.Mock, filtered bool) tierBuild {
 		mock.TestModeInfo.ID = index
 		b.tree.insert(mock.TestModeInfo, mock)
 		k := mock.Kind
-		td := b.byKind[k]
-		if td == nil {
-			td = newTreeDbUnindexed(customComparator)
-			b.byKind[k] = td
+		if !isSingleKind {
+			td := b.byKind[k]
+			if td == nil {
+				td = newTreeDbUnindexedWithCap(customComparator, kindCounts[k])
+				b.byKind[k] = td
+			}
+			td.insert(mock.TestModeInfo, mock)
+			b.touched[k] = struct{}{}
 		}
-		td.insert(mock.TestModeInfo, mock)
-		b.touched[k] = struct{}{}
 		// Only DNS uses the stateless fast-path map in production; non-DNS
 		// GetStatelessMocks lookups fall back to scanning the per-kind tree,
 		// avoiding an extra O(U) map+slice index per staging.
@@ -7430,7 +7482,7 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 		b.touched[k] = struct{}{}
 	}
 	if m.tierNameIndexEnabled.Load() {
-		b.tree.enableNameIndex()
+		b.tree.armLazyNameIndex()
 	}
 	m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
 	m.exact.piiMaskedFiltered.Store(b.piiMaskedPtr())
@@ -7485,12 +7537,13 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]
 		b.touched[k] = struct{}{}
 	}
 	if m.tierNameIndexEnabled.Load() {
-		b.tree.enableNameIndex()
+		b.tree.armLazyNameIndex()
 	}
 	m.unfiltered, m.unfilteredByKind, m.statelessUnfiltered = b.tree, b.byKind, b.stateless
 	m.retainedDirty = nil
 	m.unfilteredByName = b.byName
 	m.unfilteredNameDups = b.nameDups
+	m.unfilteredByNameModGen = b.tree.modGenLoad()
 	m.mappedUnfiltered = b.mappedNames
 	m.sessionMappedUnfiltered = b.sessionMappedNames
 	switch {
@@ -7589,7 +7642,7 @@ func (m *MockManager) restoreRetainedUnfilteredLocked() (map[models.Kind]struct{
 			m.retainedDirty = nil
 			return nil, false
 		}
-		if unf := m.unfilteredByKind[orig.Kind]; unf != nil {
+		if unf := m.unfilteredByKind[orig.Kind]; unf != nil && unf.backing != m.unfiltered {
 			if !unf.update(cur.TestModeInfo, orig.TestModeInfo, orig, *cur) {
 				m.unfilteredDeleted.Store(true)
 				m.retainedDirty = nil
@@ -7621,16 +7674,44 @@ func (m *MockManager) swapUnfilteredByNameLocked(from, to *models.Mock) {
 	}
 	if cur, ok := m.unfilteredByName[from.Name]; ok && cur.mk == from {
 		m.unfilteredByName[from.Name] = namedUnfilteredEntry{key: to.TestModeInfo, mk: to, untimed: cur.untimed}
+		m.unfilteredByNameModGen = m.unfiltered.modGenLoad()
 		return
 	}
 	if dups := m.unfilteredNameDups[from.Name]; len(dups) > 0 {
 		for i, d := range dups {
 			if d.mk == from {
 				dups[i] = namedUnfilteredEntry{key: to.TestModeInfo, mk: to, untimed: d.untimed}
+				m.unfilteredByNameModGen = m.unfiltered.modGenLoad()
 				return
 			}
 		}
 	}
+}
+
+// findUnfilteredByNameFast resolves (name, kind) from MockManager's
+// already-populated unfilteredByName/unfilteredNameDups maps when no delete,
+// rename, or window mutation has diverged them from m.unfiltered (proved by
+// unfilteredByNameModGen == m.unfiltered.modGenLoad()), avoiding materializing
+// a duplicate byName map inside m.unfiltered.
+func (m *MockManager) findUnfilteredByNameFast(name string, kind models.Kind) (*models.Mock, bool) {
+	if m == nil || name == "" || m.unfilteredDeleted.Load() || m.activeUnfilteredWindow() != nil {
+		return nil, false
+	}
+	m.treesMu.RLock()
+	defer m.treesMu.RUnlock()
+	if m.unfilteredDeleted.Load() || m.unfiltered == nil || m.unfilteredByName == nil ||
+		m.unfiltered.modGenLoad() != m.unfilteredByNameModGen {
+		return nil, false
+	}
+	if e, ok := m.unfilteredByName[name]; ok && e.mk != nil && (kind == "" || e.mk.Kind == kind) {
+		return e.mk, true
+	}
+	for _, dup := range m.unfilteredNameDups[name] {
+		if dup.mk != nil && (kind == "" || dup.mk.Kind == kind) {
+			return dup.mk, true
+		}
+	}
+	return nil, true
 }
 
 // applyMappingDeltaLocked updates TestModeInfo.IsFiltered ONLY for unfiltered
@@ -7719,7 +7800,7 @@ func (m *MockManager) applyMappingDeltaLocked(applyMapping bool, mockMapping []s
 			m.retainedDirty = nil
 			return namedUnfilteredEntry{}, false
 		}
-		if unf := m.unfilteredByKind[cur.Kind]; unf != nil {
+		if unf := m.unfilteredByKind[cur.Kind]; unf != nil && unf.backing != m.unfiltered {
 			if !unf.update(entry.key, next.TestModeInfo, next, *cur) {
 				m.unfilteredDeleted.Store(true)
 				m.retainedDirty = nil
@@ -8126,7 +8207,11 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		// Same kind: update the per-kind tree under lock
 		_, unf := m.ensureKindTrees(newK)
 		m.treesMu.Lock()
-		updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
+		if unf.backing == m.unfiltered {
+			updatedNewKind = updatedGlobal
+		} else {
+			updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
+		}
 
 		// Self-heal if global updated but per-kind missed.
 		//
@@ -8194,6 +8279,13 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		_, oldUnf := m.ensureKindTrees(oldK)
 		_, newUnf := m.ensureKindTrees(newK)
 		m.treesMu.Lock()
+		detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, newK, true)
+		if curOld := m.unfilteredByKind[oldK]; curOld != nil {
+			oldUnf = curOld
+		}
+		if curNew := m.unfilteredByKind[newK]; curNew != nil {
+			newUnf = curNew
+		}
 		updatedOldKind = oldUnf.delete(old.TestModeInfo)
 		updatedNewKind = newUnf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
 		if !updatedNewKind {
@@ -8364,7 +8456,12 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	k := mock.Kind
 	flt, _ := m.ensureKindTrees(k)
 	m.treesMu.Lock()
-	deletedKind := flt.deleteMock(mock.TestModeInfo, mock)
+	var deletedKind bool
+	if flt.backing == globalTree {
+		deletedKind = deletedGlobal
+	} else {
+		deletedKind = flt.deleteMock(mock.TestModeInfo, mock)
+	}
 	m.treesMu.Unlock()
 
 	// consumed: the per-test tree held it and the consume counts. A
@@ -8561,7 +8658,12 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 	k := mock.Kind
 	_, unf := m.ensureKindTrees(k)
 	m.treesMu.Lock()
-	deletedKind := unf.deleteMock(mock.TestModeInfo, mock)
+	var deletedKind bool
+	if unf.backing == globalTree {
+		deletedKind = deletedGlobal
+	} else {
+		deletedKind = unf.deleteMock(mock.TestModeInfo, mock)
+	}
 	if deletedGlobal {
 		m.retainedDirty = nil
 	}
@@ -9940,12 +10042,45 @@ func tierKey(mk *models.Mock, id int) models.TestModeInfo {
 //
 // NOTE: a bare SetFilteredMocks / SetUnFilteredMocks swaps its tree WITHOUT
 // indexing here, leaving its new names to bumpHitCount's slow path.
+const hitCounterSlabChunk = 256
+
 func (m *MockManager) rebuildHitIndex(setBoundary bool, slices ...[]*models.Mock) {
-	total := 0
-	for _, s := range slices {
-		total += len(s)
+	// Estimate unique mock count without double-counting overlapping slices
+	// (e.g. startupForHit and unfilteredForTree often share the same session
+	// mocks, which otherwise pushes the map across a power-of-two growth
+	// boundary).
+	capHint := 0
+	for i, s := range slices {
+		if len(s) == 0 {
+			continue
+		}
+		overlaps := false
+		first, last := s[0], s[len(s)-1]
+		for j := 0; j < i; j++ {
+			prev := slices[j]
+			if len(prev) >= len(s) && (prev[0] == first || prev[len(prev)-1] == last) {
+				overlaps = true
+				break
+			}
+		}
+		if !overlaps {
+			capHint += len(s)
+		}
 	}
-	idx := make(map[string]*atomic.Uint64, total)
+	idx := make(map[string]*atomic.Uint64, capHint)
+	var slab []atomic.Uint64
+	allocCounter := func() *atomic.Uint64 {
+		if len(slab) == 0 {
+			chunk := hitCounterSlabChunk
+			if rem := capHint - len(idx); rem > 0 && rem < chunk {
+				chunk = rem
+			}
+			slab = make([]atomic.Uint64, chunk)
+		}
+		c := &slab[0]
+		slab = slab[1:]
+		return c
+	}
 	keep := func() {
 		for _, s := range slices {
 			for _, mk := range s {
@@ -9955,7 +10090,7 @@ func (m *MockManager) rebuildHitIndex(setBoundary bool, slices ...[]*models.Mock
 				if n := m.hitIdx[mk.Name]; n != nil && !setBoundary {
 					idx[mk.Name] = n
 				} else if idx[mk.Name] == nil {
-					idx[mk.Name] = new(atomic.Uint64)
+					idx[mk.Name] = allocCounter()
 				}
 			}
 		}

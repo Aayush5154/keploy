@@ -461,7 +461,16 @@ func (m *MockManager) lookupLiveMockByName(v *exactView, st *outsideState, epoch
 			return res
 		}
 	}
-	for _, tr := range []*TreeDb{m.filteredTree(), m.unfilteredTree(), m.startupTree()} {
+	unfTree := m.unfilteredTree()
+	for _, tr := range []*TreeDb{m.filteredTree(), unfTree, m.startupTree()} {
+		if tr == unfTree {
+			if mk, handled := m.findUnfilteredByNameFast(name, kind); handled {
+				if mk != nil {
+					return mk
+				}
+				continue
+			}
+		}
 		if mk, indexed := tr.findByNameAndKind(name, kind); indexed && mk != nil {
 			return mk
 		}

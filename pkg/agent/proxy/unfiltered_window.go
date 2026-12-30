@@ -1273,7 +1273,7 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 			}
 			next.MarkPooled()
 			m.unfiltered.updateReplacing(cur.TestModeInfo, next.TestModeInfo, next, *cur)
-			if kt := m.unfilteredByKind[cur.Kind]; kt != nil {
+			if kt := m.unfilteredByKind[cur.Kind]; kt != nil && kt.backing != m.unfiltered {
 				kt.update(cur.TestModeInfo, next.TestModeInfo, next, *cur)
 			}
 			if cur.Kind == models.DNS {
@@ -1292,35 +1292,41 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 	}
 	w.residentBytesAtom.Store(w.residentBytes)
 	for k, keys := range dropByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil {
+		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
 			kt.removeBatchIncremental(keys)
 		}
 	}
 	for k, keys := range evictByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil {
+		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
 			kt.removeBatchIncremental(keys)
 		}
 	}
 	for k, keys := range restoreOldByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil {
+		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
 			kt.removeBatchIncremental(keys)
 		}
 	}
 	for k, entries := range restoreByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
+			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
 			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
-		kt.insertBatchIncremental(entries)
+		if kt.backing != m.unfiltered {
+			kt.insertBatchIncremental(entries)
+		}
 	}
 	for k, entries := range admitByKind {
 		kt := m.unfilteredByKind[k]
 		if kt == nil {
+			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
 			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[k] = kt
 		}
-		kt.insertBatchIncremental(entries)
+		if kt.backing != m.unfiltered {
+			kt.insertBatchIncremental(entries)
+		}
 	}
 	if len(evictKeysGlobal) > 0 || len(dropKeysGlobal) > 0 {
 		w.lastSlideRemoved = true
@@ -1600,10 +1606,13 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
+			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
 			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
-		kt.insertBatchIncremental(newEntries)
+		if kt.backing != m.unfiltered {
+			kt.insertBatchIncremental(newEntries)
+		}
 		for _, mk := range newDNS {
 			m.appendStatelessDNSLocked(mk)
 		}
@@ -2066,10 +2075,13 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	m.noteWindowAdmitted(entry)
 	kt := m.unfilteredByKind[admittedPtr.Kind]
 	if kt == nil {
+		detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, admittedPtr.Kind, false)
 		kt = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[admittedPtr.Kind] = kt
 	}
-	kt.insertBatchIncremental(entry)
+	if kt.backing != m.unfiltered {
+		kt.insertBatchIncremental(entry)
+	}
 	if admittedPtr.Kind == models.DNS {
 		m.appendStatelessDNSLocked(admittedPtr)
 	}
@@ -2178,10 +2190,13 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 		m.noteWindowAdmitted(newEntries)
 		kt := m.unfilteredByKind[kind]
 		if kt == nil {
+			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
 			kt = newTreeDbUnindexed(customComparator)
 			m.unfilteredByKind[kind] = kt
 		}
-		kt.insertBatchIncremental(newEntries)
+		if kt.backing != m.unfiltered {
+			kt.insertBatchIncremental(newEntries)
+		}
 		for _, mk := range newDNS {
 			m.appendStatelessDNSLocked(mk)
 		}
@@ -2392,7 +2407,7 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 				m.unfiltered.removeBatchIncremental(evictKeysGlobal)
 			}
 			for k, keys := range evictByKind {
-				if kt := m.unfilteredByKind[k]; kt != nil {
+				if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
 					kt.removeBatchIncremental(keys)
 				}
 			}
@@ -3112,7 +3127,7 @@ func sortStatelessDNSList(list []*models.Mock) {
 func (m *MockManager) buildTierIndexed(items []IndexedMock, filtered bool, maxFullSortOrder int64) tierBuild {
 	var rootTree *TreeDb
 	if m.tierNameIndexEnabled.Load() {
-		rootTree = newTreeDbIndexed(customComparator, len(items))
+		rootTree = newTreeDbLazyIndexedWithCap(customComparator, len(items))
 	} else {
 		rootTree = newTreeDbUnindexedWithCap(customComparator, len(items))
 	}

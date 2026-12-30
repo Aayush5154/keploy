@@ -1,0 +1,752 @@
+package proxy
+
+import (
+	"fmt"
+	"math/rand"
+	"reflect"
+	"runtime"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"go.keploy.io/server/v3/pkg/agent/proxy/integrations"
+	"go.keploy.io/server/v3/pkg/models"
+	"go.uber.org/zap"
+)
+
+func makeMemCureMock(name string, kind models.Kind, ts time.Time, lifetime models.Lifetime, filtered bool, protoPhase bool, urlPath string) *models.Mock {
+	meta := map[string]string{"type": "mocks"}
+	if protoPhase {
+		meta["operation"] = "AUTH"
+		meta["protocol_phase"] = "true"
+	}
+	mk := &models.Mock{
+		Version: models.GetVersion(),
+		Name:    name,
+		Kind:    kind,
+		Spec: models.MockSpec{
+			Metadata:         meta,
+			ReqTimestampMock: ts,
+			ResTimestampMock: ts.Add(time.Millisecond),
+		},
+		TestModeInfo: models.TestModeInfo{
+			Lifetime:   lifetime,
+			IsFiltered: filtered,
+		},
+	}
+	if kind == models.HTTP {
+		mk.Spec.HTTPReq = &models.HTTPReq{
+			Method: models.Method("GET"),
+			URL:    "http://svc.local" + urlPath,
+		}
+		mk.Spec.HTTPResp = &models.HTTPResp{StatusCode: 200, Body: name}
+	} else {
+		mk.Spec.GenericRequests = []models.Payload{
+			{Message: []models.OutputBinary{{Type: "utf-8", Data: "GET " + urlPath}}},
+		}
+		mk.Spec.GenericResponses = []models.Payload{
+			{Message: []models.OutputBinary{{Type: "utf-8", Data: "+OK " + name}}},
+		}
+	}
+	return mk
+}
+
+// TestTreeDbMemCure_NextDay8070LazyAndAliasBound pins all four shared
+// MockManager/TreeDb memory cures on the 8,070-mock nextday- shape (70 per-test
+// + 8,000 unfiltered single-kind session mocks):
+//  1. keyPart leaves byNameFirst/byNameDup nil when full-pool views walk rest.
+//  2. unfiltered keeps byNameLazy=true / byName=nil even after ServeExactPool,
+//     ServeExactWorker, findResidentMockByName, and lookupLiveOutsideMock.
+//  3. single-kind unfilteredByKind[REDIS] delegates via backing=unfiltered with
+//     rbt=nil, trackByName=false, byName=nil (zero duplicate tree/idIndex).
+//  4. rebuildHitIndex indexes all 8,070 names with tight capHint + slab counters.
+func TestTreeDbMemCure_NextDay8070LazyAndAliasBound(t *testing.T) {
+	const (
+		nFiltered   = 70
+		nUnfiltered = 8000
+	)
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	filtered := make([]*models.Mock, nFiltered)
+	for i := 0; i < nFiltered; i++ {
+		filtered[i] = makeMemCureMock(
+			fmt.Sprintf("pt-redis-%04d", i),
+			models.REDIS,
+			winStart.Add(time.Duration(i)*time.Millisecond),
+			models.LifetimePerTest,
+			true,
+			false,
+			fmt.Sprintf("/k/%d", i%32),
+		)
+	}
+	unfiltered := make([]*models.Mock, nUnfiltered)
+	poolNames := make([]string, nUnfiltered)
+	for i := 0; i < nUnfiltered; i++ {
+		name := fmt.Sprintf("pool-redis-%05d", i)
+		poolNames[i] = name
+		unfiltered[i] = makeMemCureMock(
+			name,
+			models.REDIS,
+			base.Add(time.Duration(i)*time.Millisecond),
+			models.LifetimeSession,
+			false,
+			false,
+			fmt.Sprintf("/p/%d", i%64),
+		)
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var msBefore runtime.MemStats
+	runtime.ReadMemStats(&msBefore)
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(filtered, unfiltered, winStart, winEnd)
+	mm.ServeExactPoolWithTrailing("pause-0", poolNames, nil, nil)
+	mm.ServeExactWorker(poolNames[:16])
+
+	gotUnf, err := mm.GetUnFilteredMocks()
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocks: %v", err)
+	}
+	if len(gotUnf) != nUnfiltered {
+		t.Fatalf("GetUnFilteredMocks len = %d, want %d", len(gotUnf), nUnfiltered)
+	}
+	gotByKind, err := mm.GetUnFilteredMocksByKind(models.REDIS)
+	if err != nil {
+		t.Fatalf("GetUnFilteredMocksByKind: %v", err)
+	}
+	if len(gotByKind) != nUnfiltered {
+		t.Fatalf("GetUnFilteredMocksByKind len = %d, want %d", len(gotByKind), nUnfiltered)
+	}
+	for i := 0; i < nUnfiltered; i++ {
+		if gotUnf[i].Name != gotByKind[i].Name {
+			t.Fatalf("order mismatch at %d: unf=%q byKind=%q", i, gotUnf[i].Name, gotByKind[i].Name)
+		}
+	}
+
+	// Name lookups on resident unfiltered mocks must hit findUnfilteredByNameFast
+	// without materializing unfiltered.byName.
+	res, err := mm.findResidentMockByName(models.REDIS, "pool-redis-04321")
+	if err != nil || res == nil || res.Name != "pool-redis-04321" {
+		t.Fatalf("findResidentMockByName = (%v, %v), want pool-redis-04321", res, err)
+	}
+	live := mm.lookupLiveOutsideMock(&models.Mock{Name: "pool-redis-07999", Kind: models.REDIS})
+	if live == nil || live.Name != "pool-redis-07999" {
+		t.Fatalf("lookupLiveOutsideMock = %v, want pool-redis-07999", live)
+	}
+
+	// Verify Cure 1: keyPart.byNameFirst stayed nil on the full-pool walk.
+	mm.treesMu.RLock()
+	unfRoot := mm.unfiltered
+	unfKind := mm.unfilteredByKind[models.REDIS]
+	fltRoot := mm.filtered
+	fltKind := mm.filteredByKind[models.REDIS]
+	mm.treesMu.RUnlock()
+
+	p := unfRoot.rlockPart(kindIndex, string(models.REDIS))
+	hasPartMap := p.byNameFirst != nil || p.byNameDup != nil
+	unfRoot.mu.RUnlock()
+	if hasPartMap {
+		t.Fatal("Cure 1 violated: keyPart materialized byName map during full-pool view")
+	}
+
+	// Verify Cure 2: unfiltered root keeps trackByName=true, byNameLazy=true, byName=nil.
+	unfRoot.mu.RLock()
+	unfTrack := unfRoot.trackByName
+	unfLazy := unfRoot.byNameLazy
+	unfMapNil := unfRoot.byName == nil
+	unfRoot.mu.RUnlock()
+	if !unfTrack || !unfLazy || !unfMapNil {
+		t.Fatalf("Cure 2 violated: unfiltered trackByName=%v byNameLazy=%v byNameNil=%v, want true true true",
+			unfTrack, unfLazy, unfMapNil)
+	}
+
+	// Verify Cure 3: single-kind per-kind trees share backing root without duplicating rbt/idIndex.
+	if unfKind == nil || unfKind == unfRoot || unfKind.backing != unfRoot || unfKind.rbt != nil || unfKind.idIndex != nil {
+		t.Fatalf("Cure 3 violated on unfilteredByKind[REDIS]: nil=%v samePtr=%v backingMatch=%v rbtNil=%v idNil=%v",
+			unfKind == nil, unfKind == unfRoot, unfKind != nil && unfKind.backing == unfRoot,
+			unfKind != nil && unfKind.rbt == nil, unfKind != nil && unfKind.idIndex == nil)
+	}
+	if unfKind.trackByName || unfKind.byName != nil {
+		t.Fatalf("Cure 3 wrapper must keep trackByName=false and byName=nil")
+	}
+	if fltKind == nil || fltKind == fltRoot || fltKind.backing != fltRoot || fltKind.rbt != nil {
+		t.Fatalf("Cure 3 violated on filteredByKind[REDIS]")
+	}
+
+	// Verify Cure 4: all 8,070 names indexed in hitIdx.
+	mm.hitMu.RLock()
+	hitLen := len(mm.hitIdx)
+	mm.hitMu.RUnlock()
+	if hitLen != nFiltered+nUnfiltered {
+		t.Fatalf("hitIdx len = %d, want %d", hitLen, nFiltered+nUnfiltered)
+	}
+
+	runtime.GC()
+	runtime.GC()
+	var msAfter runtime.MemStats
+	runtime.ReadMemStats(&msAfter)
+	deltaMiB := float64(int64(msAfter.HeapAlloc)-int64(msBefore.HeapAlloc)) / (1024 * 1024)
+	t.Logf("NEXTDAY_8070_CURED_HEAP_DELTA=%.2f MiB (before=%.2f after=%.2f)",
+		deltaMiB, float64(msBefore.HeapAlloc)/(1024*1024), float64(msAfter.HeapAlloc)/(1024*1024))
+}
+
+// TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost pins
+// Question 21 (INBOX 15:23 #3): on a 30,000-recording single-kind pool, the
+// first call builds at most one keyIndex/keyPart and zero rangeValues walks,
+// and 200 concurrent callers add ZERO keyIndexBuilds, ZERO shownBuilds, and
+// ZERO rangeValues walks while keeping unfiltered.byName unmaterialized and
+// unfilteredByKind aliased.
+func TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost(t *testing.T) {
+	const N = 30000
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	unf := make([]*models.Mock, N)
+	poolNames := make([]string, N)
+	for i := 0; i < N; i++ {
+		name := fmt.Sprintf("q21-30k-%05d", i)
+		poolNames[i] = name
+		unf[i] = makeMemCureMock(name, models.REDIS, base.Add(time.Duration(i)*time.Microsecond), models.LifetimeSession, false, false, fmt.Sprintf("/q/%d", i%128))
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(nil, unf, winStart, winEnd)
+	mm.ServeExactPoolWithTrailing("q21-p0", poolNames, nil, nil)
+	mm.ServeExactWorker(poolNames[:8])
+
+	var rangeWalks atomic.Uint64
+	watchFn := func(_ *TreeDb) { rangeWalks.Add(1) }
+	rangeValuesWatch.Store(&watchFn)
+	defer rangeValuesWatch.Store(nil)
+
+	ki0 := keyIndexBuilds.Load()
+	sb0 := shownBuilds.Load()
+	rw0 := rangeWalks.Load()
+
+	// 1st call
+	got1, err := mm.GetUnFilteredMocksByKind(models.REDIS)
+	if err != nil || len(got1) != N {
+		t.Fatalf("first call GetUnFilteredMocksByKind len=%d err=%v, want %d", len(got1), err, N)
+	}
+	res1, err := mm.findResidentMockByName(models.REDIS, "q21-30k-29999")
+	if err != nil || res1 == nil || res1.Name != "q21-30k-29999" {
+		t.Fatalf("first call findResidentMockByName = (%v, %v)", res1, err)
+	}
+	if !mm.MarkMockAsUsed(*got1[0]) {
+		t.Fatal("first call MarkMockAsUsed returned false")
+	}
+
+	firstKI := keyIndexBuilds.Load() - ki0
+	firstSB := shownBuilds.Load() - sb0
+	firstRW := rangeWalks.Load() - rw0
+	if firstKI > 1 || firstSB > 1 || firstRW != 0 {
+		t.Fatalf("first call on 30k pool did excessive work: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d (want <=1, <=1, 0)",
+			firstKI, firstSB, firstRW)
+	}
+
+	// 200 concurrent callers at once
+	ki1 := keyIndexBuilds.Load()
+	sb1 := shownBuilds.Load()
+	rw1 := rangeWalks.Load()
+
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	var errCount atomic.Int64
+	for g := 0; g < 200; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			got, e := mm.GetUnFilteredMocksByKind(models.REDIS)
+			if e != nil || len(got) != N {
+				errCount.Add(1)
+				return
+			}
+			r, e := mm.findResidentMockByName(models.REDIS, poolNames[(g*137)%N])
+			if e != nil || r == nil {
+				errCount.Add(1)
+				return
+			}
+			if !mm.MarkMockAsUsed(*got[(g*137)%N]) {
+				errCount.Add(1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	if ec := errCount.Load(); ec != 0 {
+		t.Fatalf("200 concurrent callers had %d errors", ec)
+	}
+
+	concKI := keyIndexBuilds.Load() - ki1
+	concSB := shownBuilds.Load() - sb1
+	concRW := rangeWalks.Load() - rw1
+	t.Logf("Q21_30K_COST first=(ki=%d sb=%d rw=%d) conc200=(ki=%d sb=%d rw=%d)",
+		firstKI, firstSB, firstRW, concKI, concSB, concRW)
+	if concKI != 0 || concSB != 0 || concRW != 0 {
+		t.Fatalf("200 concurrent callers on 30k pool rebuilt/walked: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d, want 0 0 0",
+			concKI, concSB, concRW)
+	}
+
+	mm.treesMu.RLock()
+	unfRoot := mm.unfiltered
+	unfKind := mm.unfilteredByKind[models.REDIS]
+	mm.treesMu.RUnlock()
+	unfRoot.mu.RLock()
+	byNameLen := len(unfRoot.byName)
+	unfRoot.mu.RUnlock()
+	if byNameLen != 0 || unfKind.rbt != nil {
+		t.Fatalf("30k pool materialized eager duplicate structures: byNameLen=%d unfKind.rbtNil=%v", byNameLen, unfKind.rbt == nil)
+	}
+}
+
+// TestTreeDbMemCure_SingleKindAliasDetachesOnSecondKind verifies that a
+// single-kind backing alias cleanly materializes into an independent per-kind
+// tree if a second kind is introduced via ensureKindTrees or UpdateUnFilteredMock.
+func TestTreeDbMemCure_SingleKindAliasDetachesOnSecondKind(t *testing.T) {
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	u0 := makeMemCureMock("r-0", models.REDIS, base, models.LifetimeSession, false, false, "/a")
+	u1 := makeMemCureMock("r-1", models.REDIS, base.Add(time.Second), models.LifetimeSession, false, false, "/b")
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetUnFilteredMocks([]*models.Mock{u0, u1})
+
+	mm.treesMu.RLock()
+	if mm.unfilteredByKind[models.REDIS].backing != mm.unfiltered {
+		mm.treesMu.RUnlock()
+		t.Fatal("precondition: single-kind REDIS should be backed by unfiltered root")
+	}
+	mm.treesMu.RUnlock()
+
+	// Move r-1 from REDIS to HTTP via UpdateUnFilteredMock.
+	gotBefore, _ := mm.GetUnFilteredMocks()
+	if len(gotBefore) != 2 {
+		t.Fatalf("gotBefore len = %d, want 2", len(gotBefore))
+	}
+	moved := gotBefore[1].ShallowCopy()
+	moved.Kind = models.HTTP
+	moved.Spec.HTTPReq = &models.HTTPReq{Method: models.Method("GET"), URL: "http://svc.local/moved"}
+	if !mm.UpdateUnFilteredMock(gotBefore[1], moved) {
+		t.Fatal("UpdateUnFilteredMock cross-kind failed")
+	}
+
+	mm.treesMu.RLock()
+	redisTree := mm.unfilteredByKind[models.REDIS]
+	httpTree := mm.unfilteredByKind[models.HTTP]
+	mm.treesMu.RUnlock()
+	if redisTree == nil || redisTree.backing != nil {
+		t.Fatalf("REDIS tree must detach from root after cross-kind move: %+v", redisTree)
+	}
+	if httpTree == nil || httpTree.backing != nil {
+		t.Fatalf("HTTP tree must be standalone after cross-kind move: %+v", httpTree)
+	}
+
+	gotRedis, err := mm.GetUnFilteredMocksByKind(models.REDIS)
+	if err != nil || len(gotRedis) != 1 || gotRedis[0].Name != "r-0" {
+		t.Fatalf("GetUnFilteredMocksByKind(REDIS) = %v err=%v, want [r-0]", mockNamesList(gotRedis), err)
+	}
+	gotHTTP, err := mm.GetUnFilteredMocksByKind(models.HTTP)
+	if err != nil || len(gotHTTP) != 1 || gotHTTP[0].Name != "r-1" {
+		t.Fatalf("GetUnFilteredMocksByKind(HTTP) = %v err=%v, want [r-1]", mockNamesList(gotHTTP), err)
+	}
+}
+
+func mockNamesList(ms []*models.Mock) []string {
+	out := make([]string, len(ms))
+	for i, m := range ms {
+		if m != nil {
+			out[i] = m.Name
+		}
+	}
+	return out
+}
+
+func consumedSummary(states []models.MockState) []string {
+	out := make([]string, len(states))
+	for i, st := range states {
+		out[i] = fmt.Sprintf("%s|%s|%v|%v|%d", st.Name, st.Kind, st.Usage, st.Lifetime, st.SortOrder)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// forceEagerMode converts a MockManager's trees to the pre-cure eager layout
+// (eager byName on all tier roots, materialized separate per-kind trees, and
+// eager keyPart.byName) for strict head-to-head parity comparison.
+func forceEagerMode(mm *MockManager) {
+	mm.treesMu.Lock()
+	if mm.filtered != nil {
+		mm.filtered.enableNameIndex()
+		detachKindAliasLocked(mm.filtered, mm.filteredByKind, "", true)
+	}
+	if mm.unfiltered != nil {
+		mm.unfiltered.enableNameIndex()
+		detachKindAliasLocked(mm.unfiltered, mm.unfilteredByKind, "", true)
+	}
+	if mm.startup != nil {
+		mm.startup.enableNameIndex()
+	}
+	mm.unfilteredDeleted.Store(true) // force eager TreeDb.byName path instead of unfilteredByName fast-path
+	mm.treesMu.Unlock()
+}
+
+// TestTreeDbMemCure_RandomParityOrderHitsAndUsedMarks runs seeded random
+// schedules across single-kind and multi-kind datasets (including duplicate
+// mock names, protocol-phase mocks, worker scopes, full and partial pools,
+// open tests, keyed reads, updates, deletes, and hits) and proves exact parity
+// on mock ordering, hit counts, used marks, and name lookups between the cured
+// lazy/aliased MockManager and the eager baseline.
+func TestTreeDbMemCure_RandomParityOrderHitsAndUsedMarks(t *testing.T) {
+	keyIx := &integrations.MockIndex{Keys: func(m *models.Mock) []string {
+		if m == nil {
+			return nil
+		}
+		if m.Spec.HTTPReq != nil {
+			return []string{"H:" + m.Spec.HTTPReq.URL}
+		}
+		if len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 {
+			return []string{"G:" + m.Spec.GenericRequests[0].Message[0].Data}
+		}
+		return []string{"N:" + m.Name}
+	}}
+
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	for seed := int64(1); seed <= 12; seed++ {
+		seed := seed
+		t.Run(fmt.Sprintf("seed_%02d", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewSource(seed * 7919))
+			singleKind := seed%2 == 1
+			kinds := []models.Kind{models.REDIS}
+			if !singleKind {
+				kinds = []models.Kind{models.REDIS, models.HTTP}
+			}
+
+			buildDataset := func() (flt, unf, st []*models.Mock, allNames []string) {
+				nF := 12 + rng.Intn(25)
+				nU := 25 + rng.Intn(50)
+				nS := 6 + rng.Intn(10)
+				flt = make([]*models.Mock, 0, nF)
+				unf = make([]*models.Mock, 0, nU)
+				st = make([]*models.Mock, 0, nS)
+				for i := 0; i < nF; i++ {
+					k := kinds[rng.Intn(len(kinds))]
+					name := fmt.Sprintf("f-%02d", i)
+					if i > 0 && rng.Intn(8) == 0 {
+						name = fmt.Sprintf("f-%02d", i-1) // duplicate mock name
+					}
+					mk := makeMemCureMock(name, k, winStart.Add(time.Duration(i)*time.Millisecond), models.LifetimePerTest, true, i%11 == 0, fmt.Sprintf("/f/%d", i%6))
+					flt = append(flt, mk)
+					allNames = append(allNames, name)
+				}
+				for i := 0; i < nU; i++ {
+					k := kinds[rng.Intn(len(kinds))]
+					name := fmt.Sprintf("u-%02d", i)
+					if i > 0 && rng.Intn(9) == 0 {
+						name = fmt.Sprintf("u-%02d", i-1) // duplicate mock name
+					}
+					mk := makeMemCureMock(name, k, base.Add(time.Duration(i)*time.Millisecond), models.LifetimeSession, false, i%13 == 0, fmt.Sprintf("/u/%d", i%7))
+					unf = append(unf, mk)
+					allNames = append(allNames, name)
+				}
+				for i := 0; i < nS; i++ {
+					k := kinds[rng.Intn(len(kinds))]
+					name := fmt.Sprintf("s-%02d", i)
+					mk := makeMemCureMock(name, k, base.Add(-time.Hour+time.Duration(i)*time.Millisecond), models.LifetimeSession, false, i%5 == 0, fmt.Sprintf("/s/%d", i%4))
+					st = append(st, mk)
+					allNames = append(allNames, name)
+				}
+				return flt, unf, st, allNames
+			}
+
+			cloneSlice := func(in []*models.Mock) []*models.Mock {
+				out := make([]*models.Mock, len(in))
+				for i, m := range in {
+					out[i] = m.ShallowCopy()
+				}
+				return out
+			}
+
+			flt, unf, st, allNames := buildDataset()
+			cured := NewMockManager(nil, nil, zap.NewNop())
+			defer cured.Close()
+			eager := NewMockManager(nil, nil, zap.NewNop())
+			defer eager.Close()
+
+			cured.SeedStartupCutoff(winStart)
+			eager.SeedStartupCutoff(winStart)
+			cured.SetMocksWithWindowThreeTier(cloneSlice(flt), cloneSlice(unf), cloneSlice(st), winStart, winEnd)
+			eager.SetMocksWithWindowThreeTier(cloneSlice(flt), cloneSlice(unf), cloneSlice(st), winStart, winEnd)
+			// Arm exact-serving name indexing identically on both managers (lazy on
+			// cured, eager on eager) before the random schedule begins.
+			cured.enableTierNameIndexes()
+			eager.enableTierNameIndexes()
+			forceEagerMode(eager)
+
+			assertParity := func(step int, op string) {
+				t.Helper()
+				cf, _ := cured.GetFilteredMocks()
+				ef, _ := eager.GetFilteredMocks()
+				if !slices.Equal(mockNamesList(cf), mockNamesList(ef)) {
+					t.Fatalf("seed=%d step=%d (%s) GetFilteredMocks order mismatch:\ncured=%v\neager=%v",
+						seed, step, op, mockNamesList(cf), mockNamesList(ef))
+				}
+				cu, _ := cured.GetUnFilteredMocks()
+				eu, _ := eager.GetUnFilteredMocks()
+				if !slices.Equal(mockNamesList(cu), mockNamesList(eu)) {
+					t.Fatalf("seed=%d step=%d (%s) GetUnFilteredMocks order mismatch:\ncured=%v\neager=%v",
+						seed, step, op, mockNamesList(cu), mockNamesList(eu))
+				}
+				cs, _ := cured.GetSessionMocks()
+				es, _ := eager.GetSessionMocks()
+				if !slices.Equal(mockNamesList(cs), mockNamesList(es)) {
+					t.Fatalf("seed=%d step=%d (%s) GetSessionMocks order mismatch:\ncured=%v\neager=%v",
+						seed, step, op, mockNamesList(cs), mockNamesList(es))
+				}
+				for _, k := range kinds {
+					cfk, _ := cured.GetFilteredMocksByKind(k)
+					efk, _ := eager.GetFilteredMocksByKind(k)
+					if !slices.Equal(mockNamesList(cfk), mockNamesList(efk)) {
+						t.Fatalf("seed=%d step=%d (%s) GetFilteredMocksByKind(%s) mismatch:\ncured=%v\neager=%v",
+							seed, step, op, k, mockNamesList(cfk), mockNamesList(efk))
+					}
+					cuk, _ := cured.GetUnFilteredMocksByKind(k)
+					euk, _ := eager.GetUnFilteredMocksByKind(k)
+					if !slices.Equal(mockNamesList(cuk), mockNamesList(euk)) {
+						t.Fatalf("seed=%d step=%d (%s) GetUnFilteredMocksByKind(%s) mismatch:\ncured=%v\neager=%v",
+							seed, step, op, k, mockNamesList(cuk), mockNamesList(euk))
+					}
+				}
+				// Keyed read parity (exercises keyPart lazy byName vs eager byName)
+				probeKey := fmt.Sprintf("G:GET /u/%d", step%7)
+				if !singleKind && step%2 == 1 {
+					probeKey = fmt.Sprintf("H:http://svc.local/u/%d", step%7)
+				}
+				var ckNames, ekNames []string
+				_ = cured.RangePerTestMocksWithKey(keyIx, probeKey, func(mk *models.Mock) bool {
+					ckNames = append(ckNames, mk.Name)
+					return true
+				})
+				_ = eager.RangePerTestMocksWithKey(keyIx, probeKey, func(mk *models.Mock) bool {
+					ekNames = append(ekNames, mk.Name)
+					return true
+				})
+				if !slices.Equal(ckNames, ekNames) {
+					t.Fatalf("seed=%d step=%d (%s) keyed read(%q) mismatch:\ncured=%v\neager=%v",
+						seed, step, op, probeKey, ckNames, ekNames)
+				}
+				// Hit counts parity
+				ch := cured.SessionMockHitCounts()
+				eh := eager.SessionMockHitCounts()
+				if !reflect.DeepEqual(ch, eh) {
+					t.Fatalf("seed=%d step=%d (%s) SessionMockHitCounts mismatch:\ncured=%v\neager=%v",
+						seed, step, op, ch, eh)
+				}
+				// Used/consumed marks parity
+				cm := consumedSummary(cured.GetConsumedMocks())
+				em := consumedSummary(eager.GetConsumedMocks())
+				if !slices.Equal(cm, em) {
+					t.Fatalf("seed=%d step=%d (%s) GetConsumedMocks mismatch:\ncured=%v\neager=%v",
+						seed, step, op, cm, em)
+				}
+			}
+
+			assertParity(0, "init")
+
+			for step := 1; step <= 80; step++ {
+				op := rng.Intn(9)
+				switch op {
+				case 0: // Full pool view (default path, keyPart.byName stays unbuilt)
+					pool := make([]string, len(unf))
+					for i, m := range unf {
+						pool[i] = m.Name
+					}
+					key := fmt.Sprintf("p-%d", step)
+					cured.ServeExactPoolWithTrailing(key, pool, nil, nil)
+					eager.ServeExactPoolWithTrailing(key, pool, nil, nil)
+					assertParity(step, "ServeExactPool_full")
+				case 1: // Small subset pool (looks*8 < len(p.rest), exercises lazy keyPart.ensureByName)
+					nSub := 1 + rng.Intn(3)
+					sub := make([]string, 0, nSub)
+					for i := 0; i < nSub && i < len(unf); i++ {
+						sub = append(sub, unf[rng.Intn(len(unf))].Name)
+					}
+					key := fmt.Sprintf("sub-%d", step)
+					cured.ServeExactPoolWithTrailing(key, sub, nil, nil)
+					eager.ServeExactPoolWithTrailing(key, sub, nil, nil)
+					assertParity(step, "ServeExactPool_small")
+				case 2: // Growing worker scope
+					nW := 1 + rng.Intn(6)
+					ws := make([]string, 0, nW)
+					for i := 0; i < nW; i++ {
+						ws = append(ws, allNames[rng.Intn(len(allNames))])
+					}
+					cured.ServeExactWorker(ws)
+					eager.ServeExactWorker(ws)
+					assertParity(step, "ServeExactWorker")
+				case 3: // Open test with owned mocks
+					cf, _ := cured.GetFilteredMocks()
+					ef, _ := eager.GetFilteredMocks()
+					nOwn := min(len(cf), 1+rng.Intn(4))
+					var cOwn, eOwn []*models.Mock
+					for i := 0; i < nOwn; i++ {
+						cOwn = append(cOwn, cf[i].ShallowCopy())
+						eOwn = append(eOwn, ef[i].ShallowCopy())
+					}
+					testName := fmt.Sprintf("tc-%d", step)
+					cured.ServeExactTest(testName, cOwn)
+					eager.ServeExactTest(testName, eOwn)
+					assertParity(step, "ServeExactTest")
+				case 4: // MarkMockAsUsed on unfiltered or filtered mock
+					cu, _ := cured.GetUnFilteredMocks()
+					eu, _ := eager.GetUnFilteredMocks()
+					if len(cu) > 0 {
+						idx := rng.Intn(len(cu))
+						cOK := cured.MarkMockAsUsed(*cu[idx])
+						eOK := eager.MarkMockAsUsed(*eu[idx])
+						if cOK != eOK {
+							t.Fatalf("seed=%d step=%d MarkMockAsUsed(%s) cured=%v eager=%v", seed, step, cu[idx].Name, cOK, eOK)
+						}
+					}
+					assertParity(step, "MarkMockAsUsed")
+				case 5: // DeleteFilteredMock
+					cf, _ := cured.GetFilteredMocks()
+					ef, _ := eager.GetFilteredMocks()
+					if len(cf) > 0 {
+						idx := rng.Intn(len(cf))
+						cOK := cured.DeleteFilteredMock(*cf[idx])
+						eOK := eager.DeleteFilteredMock(*ef[idx])
+						if cOK != eOK {
+							t.Fatalf("seed=%d step=%d DeleteFilteredMock(%s) cured=%v eager=%v", seed, step, cf[idx].Name, cOK, eOK)
+						}
+					}
+					assertParity(step, "DeleteFilteredMock")
+				case 6: // DeleteUnFilteredMock
+					cu, _ := cured.GetUnFilteredMocks()
+					eu, _ := eager.GetUnFilteredMocks()
+					if len(cu) > 0 {
+						idx := rng.Intn(len(cu))
+						cOK := cured.DeleteUnFilteredMock(*cu[idx])
+						eOK := eager.DeleteUnFilteredMock(*eu[idx])
+						if cOK != eOK {
+							t.Fatalf("seed=%d step=%d DeleteUnFilteredMock(%s) cured=%v eager=%v", seed, step, cu[idx].Name, cOK, eOK)
+						}
+					}
+					assertParity(step, "DeleteUnFilteredMock")
+				case 7: // UpdateUnFilteredMock (same-kind or cross-kind)
+					cu, _ := cured.GetUnFilteredMocks()
+					eu, _ := eager.GetUnFilteredMocks()
+					if len(cu) > 0 {
+						idx := rng.Intn(len(cu))
+						cNew := cu[idx].ShallowCopy()
+						eNew := eu[idx].ShallowCopy()
+						cNew.TestModeInfo.SortOrder += 1000 + int64(step)
+						eNew.TestModeInfo.SortOrder += 1000 + int64(step)
+						if !singleKind && rng.Intn(4) == 0 {
+							nextK := models.HTTP
+							if cNew.Kind == models.HTTP {
+								nextK = models.REDIS
+							}
+							cNew.Kind = nextK
+							eNew.Kind = nextK
+						}
+						cOK := cured.UpdateUnFilteredMock(cu[idx], cNew)
+						eOK := eager.UpdateUnFilteredMock(eu[idx], eNew)
+						if cOK != eOK {
+							t.Fatalf("seed=%d step=%d UpdateUnFilteredMock(%s) cured=%v eager=%v", seed, step, cu[idx].Name, cOK, eOK)
+						}
+					}
+					assertParity(step, "UpdateUnFilteredMock")
+				case 8: // Name lookup parity (findResidentMockByName + lookupLiveOutsideMock)
+					probeName := allNames[rng.Intn(len(allNames))]
+					probeKind := kinds[rng.Intn(len(kinds))]
+					cr, _ := cured.findResidentMockByName(probeKind, probeName)
+					er, _ := eager.findResidentMockByName(probeKind, probeName)
+					if (cr == nil) != (er == nil) || (cr != nil && cr.Name != er.Name) {
+						t.Fatalf("seed=%d step=%d findResidentMockByName(%s,%s) cured=%v eager=%v",
+							seed, step, probeKind, probeName, cr, er)
+					}
+					cl := cured.lookupLiveOutsideMock(&models.Mock{Name: probeName, Kind: probeKind})
+					el := eager.lookupLiveOutsideMock(&models.Mock{Name: probeName, Kind: probeKind})
+					if (cl == nil) != (el == nil) || (cl != nil && cl.Name != el.Name) {
+						t.Fatalf("seed=%d step=%d lookupLiveOutsideMock(%s) cured=%v eager=%v",
+							seed, step, probeName, cl, el)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestTreeDbMemCure_ConcurrentLazyAndAliasRace exercises concurrent readers,
+// lazy byName materializers, hit counters, and mutators under go test -race.
+func TestTreeDbMemCure_ConcurrentLazyAndAliasRace(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	const N = 200
+	flt := make([]*models.Mock, 32)
+	for i := range flt {
+		flt[i] = makeMemCureMock(fmt.Sprintf("rf-%03d", i), models.REDIS, winStart.Add(time.Duration(i)*time.Millisecond), models.LifetimePerTest, true, false, fmt.Sprintf("/rf/%d", i%8))
+	}
+	unf := make([]*models.Mock, N)
+	poolNames := make([]string, N)
+	for i := range unf {
+		name := fmt.Sprintf("ru-%03d", i)
+		poolNames[i] = name
+		unf[i] = makeMemCureMock(name, models.REDIS, base.Add(time.Duration(i)*time.Millisecond), models.LifetimeSession, false, false, fmt.Sprintf("/ru/%d", i%16))
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(flt, unf, winStart, winEnd)
+	mm.ServeExactPoolWithTrailing("race-p0", poolNames[:10], nil, nil)
+	mm.ServeExactWorker(poolNames[:20])
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		g := g
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 60; i++ {
+				name := poolNames[(g*13+i)%N]
+				switch (g + i) % 6 {
+				case 0:
+					_, _ = mm.GetUnFilteredMocks()
+				case 1:
+					_, _ = mm.GetUnFilteredMocksByKind(models.REDIS)
+				case 2:
+					_, _ = mm.findResidentMockByName(models.REDIS, name)
+				case 3:
+					_ = mm.lookupLiveOutsideMock(&models.Mock{Name: name, Kind: models.REDIS})
+				case 4:
+					_ = mm.MarkMockAsUsed(*unf[(g*7+i)%N])
+				case 5:
+					if i%15 == 0 {
+						mm.ServeExactWorker(poolNames[:min(N, 20+i)])
+					}
+					_, _ = mm.GetFilteredMocksByKind(models.REDIS)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if got := mm.SessionMockHitCounts(); len(got) == 0 {
+		t.Fatal("expected non-zero SessionMockHitCounts after concurrent race workload")
+	}
+}

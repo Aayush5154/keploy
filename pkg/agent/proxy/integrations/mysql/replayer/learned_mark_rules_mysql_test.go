@@ -39,6 +39,7 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	liveNow := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	windows := []models.TestWindow{
+		{TestCase: "T0", Start: t0.Add(1 * time.Second), End: t0.Add(6 * time.Second)},
 		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
 		{TestCase: "T2", Start: t0.Add(30 * time.Second), End: t0.Add(40 * time.Second)},
 	}
@@ -104,9 +105,13 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			owners[m.Name] = "T1"
 		}
 		for _, m := range otherTestMocks {
-			owners[m.Name] = "T2"
+			if m.Spec.ReqTimestampMock.Before(windows[1].Start) {
+				owners[m.Name] = "T0"
+			} else {
+				owners[m.Name] = "T2"
+			}
 		}
-		mm.SetColdCacheOwners(owners, []string{"T1", "T2"}, nil, true)
+		mm.SetColdCacheOwners(owners, []string{"T0", "T1", "T2"}, nil, true)
 		mm.SetMocksWithWindow(openMocks, nil, models.BaseTime, t0.Add(2*time.Hour))
 		mm.ServeExactTest("T1", openMocks)
 		ks := dynamicval.NewKnownSet()
@@ -176,9 +181,9 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			}),
 		}
 		otherMocks := []*models.Mock{
-			mkExec("t2-a1", "cust-a", "4539", "fixed-req", 301, t0.Add(31*time.Second), 10, nil),
-			mkExec("t2-b1", "cust-b", "4539", "fixed-req", 302, t0.Add(32*time.Second), 11, nil),
-			mkExec("t2-b2", "cust-b", "4539", "fixed-req", 303, t0.Add(33*time.Second), 12, nil),
+			mkExec("t0-a1", "cust-a", "4539", "fixed-req", 301, t0.Add(2*time.Second), 10, nil),
+			mkExec("t0-b1", "cust-b", "4539", "fixed-req", 302, t0.Add(3*time.Second), 11, nil),
+			mkExec("t0-b2", "cust-b", "4539", "fixed-req", 303, t0.Add(4*time.Second), 12, nil),
 		}
 		mm := setupOpenTest(t, openMocks, otherMocks)
 
@@ -290,9 +295,9 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			}),
 		}
 		otherMocks := []*models.Mock{
-			mkQ("q-t2-a1", "cust-a", "fixed-req", 801, t0.Add(31*time.Second), 10, nil),
-			mkQ("q-t2-b1", "cust-b", "fixed-req", 802, t0.Add(32*time.Second), 11, nil),
-			mkQ("q-t2-b2", "cust-b", "fixed-req", 803, t0.Add(33*time.Second), 12, nil),
+			mkQ("q-t0-a1", "cust-a", "fixed-req", 801, t0.Add(2*time.Second), 10, nil),
+			mkQ("q-t0-b1", "cust-b", "fixed-req", 802, t0.Add(3*time.Second), 11, nil),
+			mkQ("q-t0-b2", "cust-b", "fixed-req", 803, t0.Add(4*time.Second), 12, nil),
 		}
 		mm := setupOpenTest(t, openMocks, otherMocks)
 
@@ -357,9 +362,9 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 					}),
 				}
 				otherMocks := []*models.Mock{
-					mkExec("t2-a1", "cust-a", "4539", "fixed-req", 911, t0.Add(31*time.Second), 10, nil),
-					mkExec("t2-b1", "cust-b", "4539", "fixed-req", 912, t0.Add(32*time.Second), 11, nil),
-					mkExec("t2-b2", "cust-b", "4539", "fixed-req", 913, t0.Add(33*time.Second), 12, nil),
+					mkExec("t0-a1", "cust-a", "4539", "fixed-req", 911, t0.Add(2*time.Second), 10, nil),
+					mkExec("t0-b1", "cust-b", "4539", "fixed-req", 912, t0.Add(3*time.Second), 11, nil),
+					mkExec("t0-b2", "cust-b", "4539", "fixed-req", 913, t0.Add(4*time.Second), 12, nil),
 				}
 				mm := setupOpenTest(t, openMocks, otherMocks)
 
@@ -430,8 +435,8 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 		mB.Spec.MySQLResponses[0].Payload = "cust-c-unrecorded"
 		mB.Noise = []string{`^cust-c-unrecorded$`}
 		other := []*models.Mock{
-			mkExec("t2-a", "cust-a", "k1", "req-4", 811, t0.Add(31*time.Second), 10, nil),
-			mkExec("t2-b", "cust-b", "k1", "req-5", 812, t0.Add(32*time.Second), 11, nil),
+			mkExec("t0-a", "cust-a", "k1", "req-4", 811, t0.Add(2*time.Second), 10, nil),
+			mkExec("t0-b", "cust-b", "k1", "req-5", 812, t0.Add(3*time.Second), 11, nil),
 		}
 		mm := setupOpenTest(t, []*models.Mock{mA1, mA2, mB}, other)
 
@@ -480,14 +485,17 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 		mA1 := mkExec("open-a1", "cust-a", "k1", "req-1", 851, t0.Add(11*time.Second), 1, map[string][]string{
 			"body.parameters": {},
 		})
-		mB1 := mkExec("open-b1", "cust-b", "k1", "req-2", 852, t0.Add(12*time.Second), 2, map[string][]string{
+		mA2 := mkExec("open-a2", "cust-a", "k1", "req-2", 852, t0.Add(12*time.Second), 2, map[string][]string{
+			"body.parameters": {},
+		})
+		mB1 := mkExec("open-b1", "cust-b", "k1", "req-3", 853, t0.Add(13*time.Second), 3, map[string][]string{
 			"body.parameters": {},
 		})
 		other := []*models.Mock{
-			mkExec("t2-a", "cust-a", "k1", "req-3", 861, t0.Add(31*time.Second), 10, nil),
-			mkExec("t2-b", "cust-b", "k1", "req-4", 862, t0.Add(32*time.Second), 11, nil),
+			mkExec("t0-a", "cust-a", "k1", "req-4", 861, t0.Add(2*time.Second), 10, nil),
+			mkExec("t0-b", "cust-b", "k1", "req-5", 862, t0.Add(3*time.Second), 11, nil),
 		}
-		mm := setupOpenTest(t, []*models.Mock{mA1, mB1}, other)
+		mm := setupOpenTest(t, []*models.Mock{mA1, mA2, mB1}, other)
 
 		req, dc := mkMySQLExecLive(1, execSQL, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-z-unrecorded"},
@@ -638,7 +646,7 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			}
 
 			// Afterwards T2 must still get its own recordings cleanly.
-			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ReleaseExactTest("T1", windows[1].End)
 			mm.ServeExactTest("T2", otherMocks)
 			reqT2D, dcT2D := mkMySQLExecLive(3, dataSQL, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-a"},
@@ -701,7 +709,7 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			mm.SetRecordedOfKind(disk.RangeKind)
 			mm.SetMocksWithWindow(nil, pMocks, models.BaseTime, t0.Add(2*time.Hour))
 			mm.ServeExactTest("T1", nil)
-			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ReleaseExactTest("T1", windows[1].End)
 			mm.ServeExactPool("gap1", pNames)
 			ks := dynamicval.NewKnownSet()
 			ks.Freeze()
@@ -803,7 +811,7 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 					t.Fatalf("T2 recording %s must stay unspent after T1 cross-test read/bare-write", name)
 				}
 			}
-			mm.ReleaseExactTest("T1", windows[0].End)
+			mm.ReleaseExactTest("T1", windows[1].End)
 			mm.ServeExactTest("T2", otherMocks)
 			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqR, mm, dcR); err != nil || !ok || resp == nil || firstRowString(resp) != "ans-c" {
 				t.Fatalf("T2 own read cust-c afterward: want ans-c, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
@@ -836,10 +844,15 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 		u3 := "3f2504e0-4f89-41d3-9a0c-0305e82c3301"
 
 		t.Run("compound_id_rest", func(t *testing.T) {
-			openMocks := []*models.Mock{
-				mkRow("r6-custa", "cust-a:"+u1, "ans-custa", t0.Add(11*time.Second), 1, mark0),
+			earlierMocks := []*models.Mock{
+				mkRow("r6-t0-custa", "cust-a:"+u1, "ans-custa", t0.Add(2*time.Second), 1, nil),
 			}
-			mm := setupOpenTest(t, openMocks, nil)
+			openMocks := []*models.Mock{
+				mkRow("r6-custa1", "cust-a:"+u1, "ans-custa", t0.Add(11*time.Second), 2, mark0),
+				mkRow("r6-custa2", "cust-a:"+u2, "ans-custa", t0.Add(12*time.Second), 3, mark0),
+				mkRow("r6-custx1", "cust-x:"+u3, "ans-custx", t0.Add(13*time.Second), 4, mark0),
+			}
+			mm := setupOpenTest(t, openMocks, earlierMocks)
 			strict := replayer.StrictEngineForTest()
 
 			// Compound request ID with DIFFERENT customer rest -> REFUSED by Rule 6.
@@ -901,12 +914,13 @@ func TestMySQL_LearnedMarkRules1To5(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					openC := []*models.Mock{
-						mkRow("r6-neg-a", tc.recA, "ans-a", t0.Add(11*time.Second), 1, mark0),
+						mkRow("r6-neg-a1", tc.recA, "ans-a", t0.Add(11*time.Second), 1, mark0),
+						mkRow("r6-neg-a2", tc.recA, "ans-a", t0.Add(12*time.Second), 2, mark0),
+						mkRow("r6-neg-b1", tc.recB, "ans-b", t0.Add(13*time.Second), 3, mark0),
 					}
 					otherC := []*models.Mock{
-						mkRow("r6-neg-a2", tc.recA, "ans-a", t0.Add(31*time.Second), 10, nil),
-						mkRow("r6-neg-b1", tc.recB, "ans-b", t0.Add(32*time.Second), 11, nil),
-						mkRow("r6-neg-b2", tc.recB, "ans-b", t0.Add(33*time.Second), 12, nil),
+						mkRow("r6-neg-t0-a", tc.recA, "ans-a", t0.Add(2*time.Second), 10, nil),
+						mkRow("r6-neg-t0-b", tc.recB, "ans-b", t0.Add(3*time.Second), 11, nil),
 					}
 					mmC := setupOpenTest(t, openC, otherC)
 					reqC, dcC := mkMySQLExecLive(1, sqlText, []mysql.Parameter{

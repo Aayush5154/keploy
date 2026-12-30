@@ -170,7 +170,7 @@ func TestMySQL_StartMem_12Conns300CallsBoundedDecodes(t *testing.T) {
 	}
 }
 
-// TestMySQL_StartID_12CallersReadAndBareWrite verifies INBOX 11:30 #3 + 11:31 #1
+// TestMySQL_StartID_12CallersReadAndBareWrite verifies app-start multi-caller
 // + 11:32 #3: 12 concurrent callers before the first test, each with a brand-new
 // UUID (as a SQL parameter/literal AND inside a leading/trailing SQL comment
 // /* req=<uuid> */), across 12 distinct customers with exact response body

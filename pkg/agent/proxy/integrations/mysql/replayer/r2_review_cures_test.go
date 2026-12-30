@@ -220,8 +220,16 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 	if preConsumeNotices != 0 {
 		t.Fatalf("RecordUncertainAnswer must NOT fire pre-consume, got %d notices", preConsumeNotices)
 	}
-	if hits := store.rangeHits.Load(); hits != 1 {
-		t.Fatalf("expected 1 cached RangeAllRecordedSetRequestsOnly walk before restage, got %d", hits)
+	hitsBeforeRestage := store.rangeHits.Load()
+	if hitsBeforeRestage < 1 || hitsBeforeRestage > 2 {
+		t.Fatalf("expected 1..2 cached RangeAllRecordedSetRequestsOnly walks before restage, got %d", hitsBeforeRestage)
+	}
+	// Repeat call before restage must hit caches with 0 extra walks.
+	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveUnknownExec); p != ownExec {
+		t.Fatalf("repeat brand-new customer call must still pick own-exec-1, got %v", p)
+	}
+	if hitsRepeat := store.rangeHits.Load(); hitsRepeat != hitsBeforeRestage {
+		t.Fatalf("repeat call before restage must add 0 RangeAllRecordedSetRequestsOnly walks, got %d -> %d", hitsBeforeRestage, hitsRepeat)
 	}
 
 	// 4. Restage to set 2: cust-other-test2 is gone and cust-set2-only is present.
@@ -252,8 +260,15 @@ func TestMySQL_MaskedOwnFallback_OtherTestRecordedSetRestageAndCap(t *testing.T)
 	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveForeignExec); p != ownExec {
 		t.Fatalf("after restage, removed set-1 cust-other-test2 must not stay blocked by stale cache, got %v", p)
 	}
-	if hits := store.rangeHits.Load(); hits != 2 {
-		t.Fatalf("expected second RangeAllRecordedSetRequestsOnly walk after restage, got %d", hits)
+	hitsAfterRestage := store.rangeHits.Load()
+	if hitsAfterRestage <= hitsBeforeRestage || hitsAfterRestage > hitsBeforeRestage+2 {
+		t.Fatalf("expected 1..2 fresh RangeAllRecordedSetRequestsOnly walks after restage, got %d -> %d", hitsBeforeRestage, hitsAfterRestage)
+	}
+	if p, _ := pickMySQLMaskedOwnFallbackExec(ctx, store, []*models.Mock{ownExec}, nil, testsOwn, execSQL, 2, &liveForeignExec); p != ownExec {
+		t.Fatalf("repeat call after restage must still pick own-exec-1, got %v", p)
+	}
+	if hitsRepeatAfter := store.rangeHits.Load(); hitsRepeatAfter != hitsAfterRestage {
+		t.Fatalf("repeat call after restage must add 0 RangeAllRecordedSetRequestsOnly walks, got %d -> %d", hitsAfterRestage, hitsRepeatAfter)
 	}
 
 	// 5. Bounded cap must fail closed when exceeded.

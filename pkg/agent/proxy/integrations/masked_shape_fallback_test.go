@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2724,6 +2725,168 @@ func TestCaseDOrdinaryJudge_OwnIDAndPlainNumberException(t *testing.T) {
 			[]*models.Mock{mOrd}, func(string, string) bool { return false }, extractKV,
 		); !ok || got != mOrd {
 			t.Fatalf("ordbatch + live UUID must stay allowed, got (%v, %v)", got, ok)
+		}
+	})
+}
+
+func TestCaseDOrdinaryJudge_ListFieldsEqualRemovalAndAllRemainingDifferent(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	mkListMock := func(name string, tags []string, md map[string]string, noise []string) *models.Mock {
+		return &models.Mock{
+			Name:  name,
+			Kind:  models.HTTP,
+			Noise: noise,
+			Spec: models.MockSpec{
+				ReqTimestampMock: t0,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://127.0.0.1:8097/mandrill/send",
+					Body:   strings.Join(tags, "|") + ";last4=9999",
+				},
+				Metadata: md,
+			},
+		}
+	}
+	extractList := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		parts := strings.Split(m.Spec.HTTPReq.Body, ";")
+		var out []ClearIDEntry
+		for _, tag := range strings.Split(parts[0], "|") {
+			if tag != "" {
+				out = append(out, ClearIDEntry{Field: "body.tags", Value: tag})
+			}
+		}
+		out = append(out, ClearIDEntry{Field: "body.last4", Value: "9999"})
+		return out
+	}
+
+	df := mocknoise.NewDeliveredFakes()
+	df.AddLiteral("555-0199-4321")
+
+	makeDB := func(gen uint64, m *models.Mock) (*recordedSetTestStore, func(string, string) bool) {
+		recSet := make(map[string]bool)
+		for _, e := range extractList(m) {
+			recSet[e.Field+"="+e.Value] = true
+		}
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     gen,
+			allMocks:   []*models.Mock{m},
+			owned:      []*models.Mock{m},
+			ownMock:    map[string]bool{m.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		isRec := func(field, val string) bool { return recSet[field+"="+val] }
+		return db, isRec
+	}
+
+	// 1. Tags list: ["order-1001","order-paid"] -> ["order-4821","order-paid"] served.
+	t.Run("tags_order_id_and_status_served", func(t *testing.T) {
+		m := mkListMock("tags-1", []string{"order-1001", "order-paid"}, nil, nil)
+		db, isRec := makeDB(301, m)
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			db,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "order-4821"},
+				{Field: "body.tags", Value: "order-paid"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m}, isRec, extractList,
+		)
+		if !ok || got != m {
+			t.Fatalf("tags list [order-1001,order-paid] -> [order-4821,order-paid] must be served, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 2. Weekday beside unchanged status: ["Wednesday","confirmed"] -> ["Saturday","confirmed"] served.
+	t.Run("weekday_and_status_same_served", func(t *testing.T) {
+		m := mkListMock("wk-1", []string{"Wednesday", "confirmed"}, nil, nil)
+		db, isRec := makeDB(302, m)
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			db,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "Saturday"},
+				{Field: "body.tags", Value: "confirmed"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m}, isRec, extractList,
+		)
+		if !ok || got != m {
+			t.Fatalf("weekday list [Wednesday,confirmed] -> [Saturday,confirmed] must be served, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 3. Weekday beside changed status: ["Wednesday","confirmed"] -> ["Saturday","cancelled"] refused.
+	t.Run("weekday_and_status_changed_refused", func(t *testing.T) {
+		m := mkListMock("wk-2", []string{"Wednesday", "confirmed"}, nil, nil)
+		db, isRec := makeDB(303, m)
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			db,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "Saturday"},
+				{Field: "body.tags", Value: "cancelled"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m}, isRec, extractList,
+		)
+		if ok || got != nil {
+			t.Fatalf("weekday list [Wednesday,confirmed] -> [Saturday,cancelled] must be refused, got (%v, %v)", got, ok)
+		}
+	})
+
+	// 4. Masked name beside plain word: served both when plain word matches and when live sends only the name.
+	t.Run("masked_name_beside_plain_word_served", func(t *testing.T) {
+		piiMD := map[string]string{
+			"keployPII":      "v1:hmac",
+			"keployPIINoise": "1",
+		}
+		m1 := mkListMock("mask-list-1", []string{"Fake Alice", "confirmed"}, piiMD, []string{`^Fake Alice$`})
+		db1, isRec1 := makeDB(304, m1)
+		got1, ok1 := SelectOwnMaskedShapeFallbackWithLookup(
+			db1,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "Real Bob"},
+				{Field: "body.tags", Value: "confirmed"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m1}, isRec1, extractList,
+		)
+		if !ok1 || got1 != m1 {
+			t.Fatalf("masked name beside matching plain word must be served, got (%v, %v)", got1, ok1)
+		}
+
+		m2 := mkListMock("mask-list-2", []string{"Fake Alice", "confirmed"}, piiMD, []string{`^Fake Alice$`})
+		db2, isRec2 := makeDB(305, m2)
+		got2, ok2 := SelectOwnMaskedShapeFallbackWithLookup(
+			db2,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "Real Bob"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m2}, isRec2, extractList,
+		)
+		if !ok2 || got2 != m2 {
+			t.Fatalf("masked remaining item beside plain word must not be refused by ordinary judge, got (%v, %v)", got2, ok2)
+		}
+	})
+
+	// 5. Two plain words vs stranger: ["own-m","own-n"] -> ["fresh-m"] refused.
+	t.Run("two_plain_words_stranger_refused", func(t *testing.T) {
+		m := mkListMock("plain-list-1", []string{"own-m", "own-n"}, nil, nil)
+		db, isRec := makeDB(306, m)
+		got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			db,
+			[]ClearIDEntry{
+				{Field: "body.tags", Value: "fresh-m"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{m}, isRec, extractList,
+		)
+		if ok || got != nil {
+			t.Fatalf("[own-m,own-n] -> [fresh-m] must be refused, got (%v, %v)", got, ok)
 		}
 	})
 }

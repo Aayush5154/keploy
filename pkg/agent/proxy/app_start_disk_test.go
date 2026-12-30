@@ -3,6 +3,7 @@ package proxy
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1259,4 +1260,146 @@ func TestFindExactAppStartDiskMock_AllProductionWrappersUseKeyedIndex(t *testing
 			t.Fatalf("unkeyed kind #1,599 emitted %d warnings, want 0: %v", logs.Len(), logs.All())
 		}
 	})
+}
+
+func genericExactCandidateKey(m *models.Mock) (string, bool) {
+	if m == nil || m.Kind != models.GENERIC || len(m.Spec.GenericRequests) == 0 || len(m.Spec.GenericRequests[0].Message) == 0 {
+		return "", false
+	}
+	return m.Spec.GenericRequests[0].Message[0].Data, true
+}
+
+// TestFindExactAppStartDiskMock_RealStoreRandomParity_IndexOnVsOff verifies
+// randomized exact-key index ON vs OFF parity on real MockManager, heldScope,
+// and scopedMockDb backed by real DiskMocks across multiple restages.
+func TestFindExactAppStartDiskMock_RealStoreRandomParity_IndexOnVsOff(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	t.Setenv(provenswitch.Env, "1")
+
+	wrappers := []struct {
+		name string
+		wrap func(t *testing.T, mm *MockManager) integrations.MockMemDb
+	}{
+		{
+			name: "MockManager",
+			wrap: func(_ *testing.T, mm *MockManager) integrations.MockMemDb { return mm },
+		},
+		{
+			name: "heldScope",
+			wrap: func(t *testing.T, mm *MockManager) integrations.MockMemDb {
+				held, release := integrations.HoldToRound(mm, integrations.MarkCallRound(mm))
+				t.Cleanup(func() { release() })
+				return held
+			},
+		},
+		{
+			name: "scopedMockDb",
+			wrap: func(_ *testing.T, mm *MockManager) integrations.MockMemDb {
+				return &scopedMockDb{MockMemDb: mm}
+			},
+		},
+	}
+
+	stageDiskSet := func(t *testing.T, mm *MockManager, round int, rng *rand.Rand) []string {
+		t.Helper()
+		disk, err := NewDiskMocksWithBudget(zap.NewNop(), 0)
+		if err != nil {
+			t.Fatalf("NewDiskMocksWithBudget: %v", err)
+		}
+		t.Cleanup(func() { _ = disk.Close() })
+		disk.SetIndexBudget(4 << 20)
+
+		var reqs []string
+		seq := 0
+		for k := 0; k < 12; k++ {
+			req := fmt.Sprintf("keyless:r%d-item-%02d", round, k)
+			reqs = append(reqs, req)
+			copies := 1 + rng.Intn(2)
+			for c := 0; c < copies; c++ {
+				seq++
+				if err := disk.Add(makeDiskGenericMock(
+					fmt.Sprintf("r%d-rec-%03d", round, seq),
+					req,
+					fmt.Sprintf("resp-%d-%d", round, seq),
+					t0.Add(time.Duration(seq)*time.Millisecond),
+				)); err != nil {
+					t.Fatalf("disk.Add: %v", err)
+				}
+			}
+		}
+		disk.Finalize()
+		mm.ResetForReplaySession()
+		mm.ArmSetFence()
+		mm.SeedStartupCutoff(t0)
+		mm.SetRecordedOfKind(disk.RangeKind)
+		mm.SetRecordingSource(disk.RangeKeys)
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, t0.Add(time.Hour))
+		mm.ServeExactPool(models.PoolKeyNone, nil)
+		return reqs
+	}
+
+	for _, w := range wrappers {
+		t.Run(w.name, func(t *testing.T) {
+			rngOn := rand.New(rand.NewSource(61215))
+			rngOff := rand.New(rand.NewSource(61215))
+			rngCalls := rand.New(rand.NewSource(61216))
+
+			mmOn := NewMockManager(nil, nil, zap.NewNop())
+			mmOff := NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(mmOn.Close)
+			t.Cleanup(mmOff.Close)
+
+			for round := 0; round < 2; round++ {
+				reqs := stageDiskSet(t, mmOn, round, rngOn)
+				_ = stageDiskSet(t, mmOff, round, rngOff)
+				dbOn := w.wrap(t, mmOn)
+				dbOff := w.wrap(t, mmOff)
+
+				for step := 0; step < 40; step++ {
+					var req string
+					if rngCalls.Intn(3) == 0 {
+						req = fmt.Sprintf("keyless:miss-%d-%d", round, step)
+					} else {
+						req = reqs[rngCalls.Intn(len(reqs))]
+					}
+					isRead := rngCalls.Intn(2) == 0
+					repeatWrite := rngCalls.Intn(3) == 0
+					eq := genericReqEquals(req)
+
+					hitOn, errOn := integrations.FindExactAppStartDiskMock(dbOn, integrations.AppStartDiskLookup{
+						Kind:               models.GENERIC,
+						Keys:               nil,
+						RequestKey:         req,
+						IndexScope:         "real-parity-" + w.name,
+						CandidateKey:       genericExactCandidateKey,
+						IsRead:             isRead,
+						RepeatWriteAtStart: repeatWrite,
+						Equal:              eq,
+					})
+					hitOff, errOff := integrations.FindExactAppStartDiskMock(dbOff, integrations.AppStartDiskLookup{
+						Kind:               models.GENERIC,
+						Keys:               nil,
+						RequestKey:         req,
+						IsRead:             isRead,
+						RepeatWriteAtStart: repeatWrite,
+						Equal:              eq,
+					})
+					if (errOn == nil) != (errOff == nil) {
+						t.Fatalf("%s round %d step %d: err mismatch on=%v off=%v", w.name, round, step, errOn, errOff)
+					}
+					nOn, nOff := "", ""
+					if hitOn != nil {
+						nOn = hitOn.Name
+					}
+					if hitOff != nil {
+						nOff = hitOff.Name
+					}
+					if nOn != nOff {
+						t.Fatalf("%s round %d step %d (req=%q isRead=%v repeatWrite=%v): hit mismatch on=%q off=%q",
+							w.name, round, step, req, isRead, repeatWrite, nOn, nOff)
+					}
+				}
+			}
+		})
+	}
 }

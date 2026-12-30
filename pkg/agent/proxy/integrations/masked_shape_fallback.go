@@ -231,22 +231,16 @@ func selectOwnMaskedShapeFallback(
 		}
 	}
 
-	if len(unrecorded) > 0 && extractClearIDs != nil {
-		if hasRefusedUnrecordedClearValue(
-			db,
-			fakes,
-			unrecorded,
-			ownUnusedInOrder,
-			shapeHintMocks,
-			extractClearIDs,
-		) {
-			return nil, false
-		}
-	}
-
 	var rule5 *LearnedMarkRule5Lookup
-	var compoundRefusedFields map[string]struct{}
-	if extractClearIDs != nil && (len(compoundEntries) > 0 || (db != nil && len(unrecorded) > 0)) {
+	var rule5Built bool
+	getRule5 := func() *LearnedMarkRule5Lookup {
+		if rule5Built {
+			return rule5
+		}
+		rule5Built = true
+		if db == nil || extractClearIDs == nil {
+			return nil
+		}
 		var kind models.Kind
 		for _, m := range ownUnusedInOrder {
 			if m != nil && m.Kind != "" {
@@ -254,23 +248,40 @@ func selectOwnMaskedShapeFallback(
 				break
 			}
 		}
-		if db != nil {
-			hints := ownUnusedInOrder
-			if len(shapeHintMocks) > 0 {
-				hints = make([]*models.Mock, 0, len(ownUnusedInOrder)+len(shapeHintMocks))
-				hints = append(hints, ownUnusedInOrder...)
-				hints = append(hints, shapeHintMocks...)
-			}
-			rule5 = NewLearnedMarkRule5Lookup(db, kind, hints, extractClearIDs, fakes, nil)
-		} else if len(compoundEntries) > 0 {
-			compoundRefusedFields = refusedCompoundRestFields(
-				db,
-				compoundEntries,
-				ownUnusedInOrder,
-				shapeHintMocks,
-				extractClearIDs,
-			)
+		hints := ownUnusedInOrder
+		if len(shapeHintMocks) > 0 {
+			hints = make([]*models.Mock, 0, len(ownUnusedInOrder)+len(shapeHintMocks))
+			hints = append(hints, ownUnusedInOrder...)
+			hints = append(hints, shapeHintMocks...)
 		}
+		rule5 = NewLearnedMarkRule5Lookup(db, kind, hints, extractClearIDs, fakes, nil)
+		return rule5
+	}
+
+	if len(unrecorded) > 0 && extractClearIDs != nil {
+		if hasRefusedUnrecordedClearValue(
+			db,
+			fakes,
+			liveNonFake,
+			unrecorded,
+			ownUnusedInOrder,
+			shapeHintMocks,
+			extractClearIDs,
+			getRule5,
+		) {
+			return nil, false
+		}
+	}
+
+	var compoundRefusedFields map[string]struct{}
+	if extractClearIDs != nil && db == nil && len(compoundEntries) > 0 {
+		compoundRefusedFields = refusedCompoundRestFields(
+			db,
+			compoundEntries,
+			ownUnusedInOrder,
+			shapeHintMocks,
+			extractClearIDs,
+		)
 	}
 
 	var nowClock time.Time
@@ -282,29 +293,30 @@ func selectOwnMaskedShapeFallback(
 		clockPin = dynamicValClockZonePin(db).Clone()
 	}
 
+	needRecEntries := extractClearIDs != nil && (len(required) > 0 || len(compoundRefusedFields) > 0 || (db != nil && (len(unrecorded) > 0 || len(compoundEntries) > 0)))
 	var judgeFallback *models.Mock
 	for _, cand := range ownUnusedInOrder {
 		if !isEligibleOwnUnusedMaskedCand(db, cand) {
 			continue
 		}
 		var recEntries []ClearIDEntry
-		if extractClearIDs != nil && (rule5 != nil || len(compoundRefusedFields) > 0 || len(required) > 0) {
+		if needRecEntries {
 			recEntries = extractClearIDs(cand)
 		}
 		// When a store is present, skip any candidate for which RefusesField
 		// refuses a live unrecorded value (e.g. two own recordings with
 		// distinct inbound counterparts: cand1=cust-a->cust-b, cand2=cust-x->cust-y,
 		// live cust-y must skip cand1 and take cand2).
-		if rule5 != nil && len(unrecorded) > 0 && extractClearIDs != nil {
-			if clearIDEntriesRefusedByUnrecordedRule(rule5, fakes, cand, recEntries, unrecorded) {
+		if db != nil && len(unrecorded) > 0 && extractClearIDs != nil {
+			if clearIDEntriesRefusedByUnrecordedRule(getRule5, fakes, cand, recEntries, liveNonFake, unrecorded) {
 				continue
 			}
 		}
 		// Rule 6: when a store is present, route compound rest mismatches
 		// through the shared RefusesField helper so Case D matches learned
 		// marks and unmarked unclear values identically.
-		if rule5 != nil && len(compoundEntries) > 0 && extractClearIDs != nil {
-			if clearIDEntriesRefusedByOpenCompoundRule(rule5, cand, recEntries, compoundEntries) {
+		if db != nil && len(compoundEntries) > 0 && extractClearIDs != nil {
+			if clearIDEntriesRefusedByOpenCompoundRule(getRule5(), cand, recEntries, compoundEntries) {
 				continue
 			}
 		} else if len(compoundRefusedFields) > 0 && extractClearIDs != nil {
@@ -1413,10 +1425,12 @@ func maskedMockRequestHash(m *models.Mock, entries []ClearIDEntry) (maskedValueH
 func hasRefusedUnrecordedClearValue(
 	db MockMemDb,
 	fakes *mocknoise.DeliveredFakes,
+	liveNonFake []ClearIDEntry,
 	unrecorded []ClearIDEntry,
 	ownUnusedInOrder []*models.Mock,
 	shapeHintMocks []*models.Mock,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
+	getRule5 func() *LearnedMarkRule5Lookup,
 ) bool {
 	// Collect valid own mocks and a recorded sample value per field for
 	// timestamp/measured classification (never touching start-up or foreign rows).
@@ -1451,27 +1465,45 @@ func hasRefusedUnrecordedClearValue(
 	// and evaluating every own candidate's recorded value at each unrecorded
 	// field so a URL customer on recording 2 cannot be missed).
 	if db != nil {
-		hints := validOwn
-		if len(shapeHintMocks) > 0 {
-			hints = make([]*models.Mock, 0, len(validOwn)+len(shapeHintMocks))
-			hints = append(hints, validOwn...)
-			hints = append(hints, shapeHintMocks...)
+		// Fast skip when every unrecorded entry is a derived delivered fake so
+		// we do not even build ownValsByField or LearnedMarkRule5Lookup.
+		anyNonDerived := false
+		for _, e := range unrecorded {
+			if !fakes.IsDerivedFromLiveFake(e.Value) {
+				anyNonDerived = true
+				break
+			}
+		}
+		if !anyNonDerived {
+			return false
 		}
 		type ownCandVal struct {
 			mock *models.Mock
 			val  string
 		}
 		ownValsByField := make(map[string][]ownCandVal, 8)
+		seenFields := make(map[string]struct{}, 8)
 		for _, m := range validOwn {
 			ents := extractClearIDs(m)
+			clear(seenFields)
 			for _, re := range ents {
 				if re.Field == "" || re.Value == "" {
 					continue
 				}
-				ownValsByField[re.Field] = append(ownValsByField[re.Field], ownCandVal{mock: m, val: re.Value})
+				if _, done := seenFields[re.Field]; done {
+					continue
+				}
+				seenFields[re.Field] = struct{}{}
+				rem, _ := unmatchedRecordedValuesForField(ents, re.Field, liveNonFake)
+				for _, rv := range rem {
+					ownValsByField[re.Field] = append(ownValsByField[re.Field], ownCandVal{mock: m, val: rv})
+				}
 			}
 		}
-		rule5 := NewLearnedMarkRule5Lookup(db, sample.Kind, hints, extractClearIDs, fakes, nil)
+		rule5 := getRule5()
+		if rule5 == nil {
+			return false
+		}
 		for _, e := range unrecorded {
 			if fakes.IsDerivedFromLiveFake(e.Value) {
 				continue
@@ -1497,9 +1529,9 @@ func hasRefusedUnrecordedClearValue(
 			}
 			// Ask the ordinary judge first for unmasked, unmarked, non-derived
 			// fields (with plain-number VerdictDifferent routed to Steps 1 & 2).
-			// Refuse as a whole if every own candidate is refused by the
-			// ordinary judge, OR if no candidate is allowed/Step-1-matched and
-			// Rule 5 refuses.
+			// Equal list items were already removed above; refuse as a whole if
+			// every remaining recorded item is refused by the ordinary judge,
+			// OR if no candidate is allowed/Step-1-matched and Rule 5 refuses.
 			anyStep1Match := false
 			anyJudgeAllowed := false
 			anyRule5Refused := false
@@ -2950,7 +2982,7 @@ func caseDOrdinaryJudgeVerdict(
 	if rule5 == nil || rule5.beforeFirstTest || cand == nil || field == "" || recVal == "" || liveVal == "" || recVal == liveVal {
 		return dynamicval.VerdictUnclear, false
 	}
-	if fakes != nil && (fakes.ContainsLiveFake(liveVal) || fakes.IsDerivedFromLiveFake(liveVal)) {
+	if fakes != nil && (fakes.HasIncomplete() || fakes.ContainsLiveFake(liveVal) || fakes.IsDerivedFromLiveFake(liveVal)) {
 		return dynamicval.VerdictUnclear, false
 	}
 	if fieldHasLearnedMark(cand.Spec.ReqBodyNoise, field) {
@@ -2960,6 +2992,9 @@ func caseDOrdinaryJudgeVerdict(
 		return dynamicval.VerdictUnclear, false
 	}
 	opts := rule5.ensureBaseDVOpts(mockRecordedTime(cand))
+	if opts.IndexIncomplete {
+		return dynamicval.VerdictUnclear, false
+	}
 	// Preserve Step 1 inbound-counterpart matches (including weak plain-word
 	// inbound pairs such as cust-a -> cust-b) before applying ordinary-judge
 	// plain-word VerdictDifferent.
@@ -2982,16 +3017,67 @@ func caseDOrdinaryJudgeVerdict(
 	}
 }
 
+// unmatchedRecordedValuesForField returns the recorded values in have at field
+// after taking out items that are equal on both sides (1-for-1 multiset match
+// against liveEntries at the same field). Uses a zero-map fast path for
+// single-item fields.
+func unmatchedRecordedValuesForField(
+	have []ClearIDEntry,
+	field string,
+	liveEntries []ClearIDEntry,
+) (rem []string, foundField bool) {
+	recCount := 0
+	var singleRec string
+	for _, h := range have {
+		if h.Field != field || h.Value == "" {
+			continue
+		}
+		recCount++
+		singleRec = h.Value
+	}
+	if recCount == 0 {
+		return nil, false
+	}
+	if recCount == 1 {
+		for _, le := range liveEntries {
+			if le.Field == field && le.Value == singleRec {
+				return nil, true
+			}
+		}
+		return []string{singleRec}, true
+	}
+	liveCounts := make(map[string]int, recCount)
+	for _, le := range liveEntries {
+		if le.Field == field && le.Value != "" {
+			liveCounts[le.Value]++
+		}
+	}
+	rem = make([]string, 0, recCount)
+	for _, h := range have {
+		if h.Field != field || h.Value == "" {
+			continue
+		}
+		if c := liveCounts[h.Value]; c > 0 {
+			liveCounts[h.Value] = c - 1
+			continue
+		}
+		rem = append(rem, h.Value)
+	}
+	return rem, true
+}
+
 func clearIDEntriesRefusedByUnrecordedRule(
-	rule5 *LearnedMarkRule5Lookup,
+	getRule5 func() *LearnedMarkRule5Lookup,
 	fakes *mocknoise.DeliveredFakes,
 	cand *models.Mock,
 	have []ClearIDEntry,
+	liveEntries []ClearIDEntry,
 	unrecorded []ClearIDEntry,
 ) bool {
-	if rule5 == nil || cand == nil {
+	if getRule5 == nil || cand == nil {
 		return false
 	}
+	var rule5 *LearnedMarkRule5Lookup
 	for _, want := range unrecorded {
 		if want.Field == "" || want.Value == "" {
 			continue
@@ -2999,48 +3085,54 @@ func clearIDEntriesRefusedByUnrecordedRule(
 		if fakes != nil && (fakes.ContainsLiveFake(want.Value) || fakes.IsDerivedFromLiveFake(want.Value)) {
 			continue
 		}
+		if rule5 == nil {
+			rule5 = getRule5()
+			if rule5 == nil {
+				return false
+			}
+		}
+		rem, foundField := unmatchedRecordedValuesForField(have, want.Field, liveEntries)
+		if !foundField || len(rem) == 0 {
+			if rule5.RefusesField(cand, want.Field, "", want.Value) {
+				return true
+			}
+			continue
+		}
 		matchedRest := false
-		foundField := false
-		refusedField := false
-		for _, h := range have {
-			if h.Field != want.Field {
-				continue
-			}
-			foundField = true
-			if h.Value == want.Value {
+		rule5Refused := false
+		judgeRefusedCount := 0
+		for _, hVal := range rem {
+			if hVal == want.Value {
 				matchedRest = true
 				break
 			}
-			if applies, eq := learnedMarkRestCompare([]string{want.Value}, []string{h.Value}); applies && eq {
+			if applies, eq := learnedMarkRestCompare([]string{want.Value}, []string{hVal}); applies && eq {
 				matchedRest = true
 				break
 			}
-			if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, cand, want.Field, h.Value, want.Value); decided {
+			if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, cand, want.Field, hVal, want.Value); decided {
 				if v == dynamicval.VerdictAppMinted {
 					matchedRest = true
 					break
 				}
 				if v == dynamicval.VerdictDifferent {
-					refusedField = true
+					judgeRefusedCount++
 					continue
 				}
 			}
-			refused, s1Match := rule5.refusesFieldDetailed(cand, want.Field, h.Value, want.Value)
+			refused, s1Match := rule5.refusesFieldDetailed(cand, want.Field, hVal, want.Value)
 			if s1Match {
 				matchedRest = true
 				break
 			}
 			if refused {
-				refusedField = true
+				rule5Refused = true
 			}
 		}
 		if matchedRest {
 			continue
 		}
-		if foundField && refusedField {
-			return true
-		}
-		if !foundField && rule5.RefusesField(cand, want.Field, "", want.Value) {
+		if judgeRefusedCount == len(rem) || rule5Refused {
 			return true
 		}
 	}

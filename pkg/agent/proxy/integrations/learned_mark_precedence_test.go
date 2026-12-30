@@ -953,52 +953,98 @@ func TestLearnedMark_Rule6_K8sPodNames(t *testing.T) {
 
 // TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin verifies
 // that speculative candidate evaluation in isMaskedClockOrMeasuredDiff,
-// IsLearnedMarkRule5Exempt, isExemptBeforeStep1, isRule6RestExempt, and
-// LearnedMarkRule5Lookup.RefusesField uses a read-only clone of ClockZonePin
-// and never mutates an unpinned (or already-pinned) per-set ClockZonePin.
+// IsLearnedMarkRule5Exempt, isExemptBeforeStep1, isRule6RestExempt,
+// isUnmarkedDynamicValAccepted, and LearnedMarkRule5Lookup.RefusesField uses a
+// read-only clone of ClockZonePin, never mutates an unpinned (or
+// already-pinned) per-set ClockZonePin, and still treats both separated and
+// compact 14-digit cross-zone date-times (e.g. India -> UTC) as date-exempt.
 func TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin(t *testing.T) {
 	recAt := time.Date(2026, 12, 24, 10, 17, 2, 0, time.UTC)
 	now := time.Date(2026, 12, 26, 10, 17, 4, 0, time.UTC)
-	recVal := "2026-12-24 09:17:02"
-	liveVal := "2026-12-26 10:17:04"
-
-	pin := dynamicval.NewClockZonePin()
-	_ = isMaskedClockOrMeasuredDiff("created_at", recVal, liveVal, recAt, now, false, pin)
-	if z1, z2, pinned := pin.Pair(); pinned {
-		t.Fatalf("isMaskedClockOrMeasuredDiff must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
-	}
-
-	_ = IsLearnedMarkRule5Exempt("created_at", recVal, liveVal, nil, nil, recAt, now, false, pin)
-	if z1, z2, pinned := pin.Pair(); pinned {
-		t.Fatalf("IsLearnedMarkRule5Exempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
-	}
-
-	_ = isExemptBeforeStep1("created_at", recVal, liveVal, recAt, now, false, pin)
-	if z1, z2, pinned := pin.Pair(); pinned {
-		t.Fatalf("isExemptBeforeStep1 must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
-	}
-
-	_ = isRule6RestExempt("created_at", recVal, liveVal, nil, nil, recAt, now, false, pin)
-	if z1, z2, pinned := pin.Pair(); pinned {
-		t.Fatalf("isRule6RestExempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
-	}
-
-	cand := &models.Mock{
-		Name: "clock-cand-1",
-		Kind: models.MySQL,
-		Spec: models.MockSpec{
-			ReqTimestampMock: recAt,
+	cases := []struct {
+		name    string
+		field   string
+		recVal  string
+		liveVal string
+	}{
+		{
+			name:    "separated_cross_zone_naive_datetime",
+			field:   "created_at",
+			recVal:  "2026-12-24 09:17:02",
+			liveVal: "2026-12-26 10:17:04",
+		},
+		{
+			name:    "compact_14digit_india_to_utc_datetime",
+			field:   "txnDateTime",
+			recVal:  "20261224154702", // 2026-12-24 15:47:02 IST (+05:30) == 10:17:02 UTC
+			liveVal: "20261226101704", // 2026-12-26 10:17:04 UTC
 		},
 	}
-	l := &LearnedMarkRule5Lookup{
-		kind:     models.MySQL,
-		now:      now,
-		clockPin: pin.Clone(),
-		openTest: true,
-	}
-	_ = l.RefusesField(cand, "created_at", recVal, liveVal)
-	if z1, z2, pinned := pin.Pair(); pinned {
-		t.Fatalf("RefusesField must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pin := dynamicval.NewClockZonePin()
+			if !isMaskedClockOrMeasuredDiff(tc.field, tc.recVal, tc.liveVal, recAt, now, false, pin) {
+				t.Fatalf("isMaskedClockOrMeasuredDiff(%q, %q -> %q) = false, want true", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("isMaskedClockOrMeasuredDiff must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+
+			if !IsLearnedMarkRule5Exempt(tc.field, tc.recVal, tc.liveVal, nil, nil, recAt, now, false, pin) {
+				t.Fatalf("IsLearnedMarkRule5Exempt(%q, %q -> %q) = false, want true", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("IsLearnedMarkRule5Exempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+
+			if !isExemptBeforeStep1(tc.field, tc.recVal, tc.liveVal, recAt, now, false, pin) {
+				t.Fatalf("isExemptBeforeStep1(%q, %q -> %q) = false, want true", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("isExemptBeforeStep1 must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+
+			if !isRule6RestExempt(tc.field, tc.recVal, tc.liveVal, nil, nil, recAt, now, false, pin) {
+				t.Fatalf("isRule6RestExempt(%q, %q -> %q) = false, want true", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("isRule6RestExempt must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+
+			dvOpts := dynamicval.Options{
+				RecordedAt:           recAt,
+				Now:                  now,
+				ClockZonePin:         pin.Clone(),
+				ClockZonePinReadOnly: true,
+			}
+			if !isUnmarkedDynamicValAccepted(tc.field, tc.recVal, tc.liveVal, dvOpts) {
+				t.Fatalf("isUnmarkedDynamicValAccepted(%q, %q -> %q) = false, want true", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("isUnmarkedDynamicValAccepted must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+
+			cand := &models.Mock{
+				Name: "clock-cand-1",
+				Kind: models.MySQL,
+				Spec: models.MockSpec{
+					ReqTimestampMock: recAt,
+				},
+			}
+			l := &LearnedMarkRule5Lookup{
+				kind:     models.MySQL,
+				now:      now,
+				clockPin: pin.Clone(),
+				openTest: true,
+			}
+			if l.RefusesField(cand, tc.field, tc.recVal, tc.liveVal) {
+				t.Fatalf("RefusesField(%q, %q -> %q) = true, want false (exempt date/time)", tc.field, tc.recVal, tc.liveVal)
+			}
+			if z1, z2, pinned := pin.Pair(); pinned {
+				t.Fatalf("RefusesField must not mutate unpinned ClockZonePin, got (%d, %d)", z1, z2)
+			}
+		})
 	}
 
 	// An already-pinned ClockZonePin must remain honored and unmodified.
@@ -1006,10 +1052,137 @@ func TestLearnedMarkRule5AndMaskedClockCheck_NeverMutatesClockZonePin(t *testing
 	if !pinnedOnly.TryPin(-4, 0) {
 		t.Fatalf("failed to seed ClockZonePin(-4, 0)")
 	}
-	if !isMaskedClockOrMeasuredDiff("created_at", recVal, liveVal, recAt, now, false, pinnedOnly) {
+	if !isMaskedClockOrMeasuredDiff("created_at", "2026-12-24 09:17:02", "2026-12-26 10:17:04", recAt, now, false, pinnedOnly) {
 		t.Fatalf("expected pinned ClockZonePin(-4, 0) to still match shifted naive timestamp")
 	}
 	if z1, z2, pinned := pinnedOnly.Pair(); !pinned || z1 != -4 || z2 != 0 {
 		t.Fatalf("already-pinned ClockZonePin must stay (-4, 0), got (%d, %d, pinned=%v)", z1, z2, pinned)
 	}
+}
+
+func TestCommit6C_ExportedClassifyNoMarksAndIncompleteGuards(t *testing.T) {
+	// 1. MongoDB findAndModify with 1 recording and a marked 13-digit epoch-ms field:
+	// exported ClassifyLearnedMarkMatchDetailed without marks (Rule 2 search) MUST
+	// return LearnedMarkNoMatch (never self-block), while with marks it returns LearnedMarkOnlyByMark.
+	t.Run("mongo_findAndModify_marked_epoch_ms_no_marks_search_does_not_self_block", func(t *testing.T) {
+		recEntries := []ClearIDEntry{
+			{Field: "_id", Value: "item-1"},
+			{Field: "updatedAt", Value: "1766571422000"},
+		}
+		liveEntries := []ClearIDEntry{
+			{Field: "_id", Value: "item-1"},
+			{Field: "updatedAt", Value: "1766744224000"},
+		}
+		if kind, _ := ClassifyLearnedMarkMatchDetailed(liveEntries, recEntries, nil, nil, nil, nil); kind != LearnedMarkNoMatch {
+			t.Fatalf("exported ClassifyLearnedMarkMatchDetailed without marks on changed epoch-ms = %v, want LearnedMarkNoMatch", kind)
+		}
+		marks := map[string][]string{"updatedAt": {}}
+		kind, used := ClassifyLearnedMarkMatchDetailed(liveEntries, recEntries, marks, nil, nil, nil)
+		if kind != LearnedMarkOnlyByMark || len(used) != 1 || used[0] != "updatedAt" {
+			t.Fatalf("exported ClassifyLearnedMarkMatchDetailed with updatedAt mark = (%v, %v), want (LearnedMarkOnlyByMark, [updatedAt])", kind, used)
+		}
+	})
+
+	// 2. Repeated MongoDB find with marked epoch-ms and two different answers ([] then [doc]):
+	// Rule 2 no-marks search returns LearnedMarkNoMatch so call 1 consumes [] and call 2 consumes [doc].
+	t.Run("mongo_repeated_find_two_answers_marked_epoch_ms_serves_second_answer_second", func(t *testing.T) {
+		type pollRec struct {
+			name    string
+			entries []ClearIDEntry
+			marks   map[string][]string
+			answer  string
+			used    bool
+		}
+		recs := []*pollRec{
+			{
+				name:    "poll-1",
+				entries: []ClearIDEntry{{Field: "status", Value: "pending"}, {Field: "updatedAt", Value: "1766571422000"}},
+				marks:   map[string][]string{"updatedAt": {}},
+				answer:  "[]",
+			},
+			{
+				name:    "poll-2",
+				entries: []ClearIDEntry{{Field: "status", Value: "pending"}, {Field: "updatedAt", Value: "1766571423000"}},
+				marks:   map[string][]string{"updatedAt": {}},
+				answer:  "[doc]",
+			},
+		}
+		serveOne := func(live []ClearIDEntry) string {
+			// Rule 2 search (without marks) across all recordings must NOT falsely match changed epoch-ms.
+			for _, r := range recs {
+				if ClassifyLearnedMarkMatch(live, r.entries, nil, nil, nil) == LearnedMarkUnmarkedMatch {
+					t.Fatalf("Rule 2 no-marks search falsely matched %s on changed epoch-ms", r.name)
+				}
+			}
+			for _, r := range recs {
+				if r.used {
+					continue
+				}
+				if kind, _ := ClassifyLearnedMarkMatchDetailed(live, r.entries, r.marks, nil, nil, nil); kind == LearnedMarkOnlyByMark {
+					r.used = true
+					return r.answer
+				}
+			}
+			t.Fatalf("no unused poll recording matched live=%v", live)
+			return ""
+		}
+		ans1 := serveOne([]ClearIDEntry{{Field: "status", Value: "pending"}, {Field: "updatedAt", Value: "1766744224000"}})
+		ans2 := serveOne([]ClearIDEntry{{Field: "status", Value: "pending"}, {Field: "updatedAt", Value: "1766744225000"}})
+		if ans1 != "[]" || ans2 != "[doc]" {
+			t.Fatalf("repeated poll answers = (%q, %q), want (\"[]\", \"[doc]\")", ans1, ans2)
+		}
+	})
+
+	// 3. Step 1 origin must NOT decide/refuse when opts.IndexIncomplete is true (unread inbound request).
+	t.Run("step1_index_incomplete_never_refuses", func(t *testing.T) {
+		cand := &models.Mock{Name: "inc-1", Kind: models.HTTP}
+		l := &LearnedMarkRule5Lookup{
+			openTest:       true,
+			step1OptsBuilt: true,
+			step1BaseOpts: dynamicval.Options{
+				IndexIncomplete: true,
+				IsKnownValue:    func(v string) bool { return v == "cust-a" },
+			},
+		}
+		if refuses, decided := l.evalStep1Origin("customer", "cust-a", "cust-z", false, "", "", time.Time{}); refuses || decided {
+			t.Fatalf("evalStep1Origin with IndexIncomplete=true = (%v, %v), want (false, false)", refuses, decided)
+		}
+		if l.RefusesField(cand, "customer", "cust-a", "cust-z") {
+			t.Fatalf("RefusesField with IndexIncomplete=true must not refuse")
+		}
+		if v, decided := caseDOrdinaryJudgeVerdict(l, nil, cand, "customer", "own-m", "fresh-m"); decided || v != dynamicval.VerdictUnclear {
+			t.Fatalf("caseDOrdinaryJudgeVerdict with IndexIncomplete=true = (%v, %v), want (VerdictUnclear, false)", v, decided)
+		}
+	})
+
+	// 4. DeliveredFakeEntry.Incomplete is preserved on DeliveredFakes (incl. Merge) and never refuses.
+	t.Run("delivered_fakes_incomplete_entry_never_refuses", func(t *testing.T) {
+		df := mocknoise.NewDeliveredFakes()
+		if !df.AddEntry(mocknoise.DeliveredFakeEntry{Literals: []string{"fake@a.test"}, Incomplete: true}) {
+			t.Fatalf("AddEntry with Incomplete=true returned false")
+		}
+		if !df.HasIncomplete() {
+			t.Fatalf("expected DeliveredFakes.HasIncomplete() == true")
+		}
+		merged := mocknoise.NewDeliveredFakes()
+		merged.Merge(df)
+		if !merged.HasIncomplete() {
+			t.Fatalf("expected Merge to preserve DeliveredFakes.HasIncomplete() == true")
+		}
+		cand := &models.Mock{Name: "df-inc-1", Kind: models.HTTP}
+		l := &LearnedMarkRule5Lookup{
+			fakes:          merged,
+			openTest:       true,
+			step1OptsBuilt: true,
+			step1BaseOpts: dynamicval.Options{
+				IsKnownValue: func(v string) bool { return v == "cust-a" },
+			},
+		}
+		if l.RefusesField(cand, "customer", "cust-a", "cust-z") {
+			t.Fatalf("RefusesField must not refuse when DeliveredFakes.HasIncomplete() is true")
+		}
+		if v, decided := caseDOrdinaryJudgeVerdict(l, merged, cand, "customer", "own-m", "fresh-m"); decided || v != dynamicval.VerdictUnclear {
+			t.Fatalf("caseDOrdinaryJudgeVerdict with incomplete DeliveredFakes = (%v, %v), want (VerdictUnclear, false)", v, decided)
+		}
+	})
 }

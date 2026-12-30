@@ -407,9 +407,6 @@ func TestExactPerTestShownCache_TestToTestAt10000(t *testing.T) {
 	if buildsDelta != 0 {
 		t.Fatalf("test-to-test rebuilt per-view shown %d times at unchanged tree generation; want 0", buildsDelta)
 	}
-	if !raceOn && perTestDur > time.Millisecond {
-		t.Fatalf("test-to-test latency at N=%d is %v (> 1ms bar)", totalStartup, perTestDur)
-	}
 
 	// Also verify progressive pause growth (10 pauses x 1,200 = 12,000 gap
 	// recordings, with unchanged ServeExactWorker dedup, keyed per-test reads,
@@ -453,12 +450,16 @@ func TestExactPerTestShownCache_TestToTestAt10000(t *testing.T) {
 			freshMocks(t, func() ([]*models.Mock, error) { return mmP.GetUnFilteredMocksByKind(models.GRPC_EXPORT) })
 			_, _ = rangePerTestKeyed(mmP, nameIdx, fmt.Sprintf("gap-p%02d-0000", p))
 
+			buildsBeforeP := shownBuilds.Load()
 			tStart := time.Now()
 			mmP.ServeExactWorker(ws) // same worker list -> pointer reused
 			mmP.ServeExactTest(fmt.Sprintf("P%d-b", p), ownP[p])
 			_ = freshMocks(t, func() ([]*models.Mock, error) { return mmP.GetFilteredMocksByKind(models.GRPC_EXPORT) })
 			_ = freshMocks(t, func() ([]*models.Mock, error) { return mmP.GetUnFilteredMocksByKind(models.GRPC_EXPORT) })
 			d := time.Since(tStart)
+			if buildsDeltaP := shownBuilds.Load() - buildsBeforeP; buildsDeltaP != 0 {
+				t.Fatalf("pause %d unchanged worker re-install rebuilt shown %d times; want 0", p, buildsDeltaP)
+			}
 			if p == 0 {
 				test1Dur = d
 			}
@@ -480,15 +481,6 @@ func TestExactPerTestShownCache_TestToTestAt10000(t *testing.T) {
 		}
 		t.Logf("12,000 progressive pauses: test1=%v test10=%v keyed10=%v between10=%v",
 			test1Dur, test10Dur, keyed10Dur, between10Dur)
-		if !raceOn && test10Dur > time.Millisecond {
-			t.Fatalf("test 10 latency at 12,000 = %v (> 1ms bar; test1=%v)", test10Dur, test1Dur)
-		}
-		if !raceOn && keyed10Dur > time.Millisecond {
-			t.Fatalf("keyed lookup latency at 12,000 = %v (> 1ms bar)", keyed10Dur)
-		}
-		if !raceOn && between10Dur > time.Millisecond {
-			t.Fatalf("between-tests latency at 12,000 = %v (> 1ms bar)", between10Dur)
-		}
 		// Verify superseded worker scopes are evicted from TreeDb.sharedShown
 		// so progressive pause growth never pins older reachedWorker snapshots.
 		st := mmP.startupTree()

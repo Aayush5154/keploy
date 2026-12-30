@@ -307,6 +307,7 @@ type appStartExactIndexCache struct {
 	mu           sync.Mutex
 	gen          appStartDiskGenKey
 	indexes      map[appStartExactIndexKey]*appStartExactIndex
+	unindexable  map[appStartExactIndexKey]struct{}
 	inflight     map[appStartExactIndexKey]*appStartExactBuildFlight
 	totalEntries int
 }
@@ -341,10 +342,11 @@ func (c *appStartExactIndexCache) invalidate(root MockMemDb) bool {
 	if !ok || cur.gen == 0 || !KeptGeneration(cur.gen) || cur != c.gen {
 		c.gen = appStartDiskGenKey{}
 		c.indexes = nil
+		c.unindexable = nil
 		c.totalEntries = 0
 		return true
 	}
-	return len(c.indexes) == 0
+	return len(c.indexes) == 0 && len(c.unindexable) == 0
 }
 
 func (c *appStartExactIndexCache) arm(root MockMemDb) {
@@ -375,10 +377,18 @@ func (c *appStartExactIndexCache) getOrBuild(
 	}
 
 	c.mu.Lock()
-	if c.gen == setGen && c.indexes != nil {
-		if hit, exists := c.indexes[idxKey]; exists {
-			c.mu.Unlock()
-			return hit, true, false, false, nil
+	if c.gen == setGen {
+		if c.indexes != nil {
+			if hit, exists := c.indexes[idxKey]; exists {
+				c.mu.Unlock()
+				return hit, true, false, false, nil
+			}
+		}
+		if c.unindexable != nil {
+			if _, skip := c.unindexable[idxKey]; skip {
+				c.mu.Unlock()
+				return nil, false, false, false, nil
+			}
 		}
 	}
 	if c.inflight != nil {
@@ -406,7 +416,7 @@ func (c *appStartExactIndexCache) getOrBuild(
 	fl.notAtStart = bNotAtStart
 	fl.storeClosed = bStoreClosed
 	fl.err = bErr
-	if bNotAtStart || bStoreClosed || bErr != nil || !complete || built == nil {
+	if bNotAtStart || bStoreClosed || bErr != nil {
 		return nil, false, bNotAtStart, bStoreClosed, bErr
 	}
 
@@ -416,10 +426,34 @@ func (c *appStartExactIndexCache) getOrBuild(
 		return nil, false, false, false, nil
 	}
 
+	if !complete || built == nil {
+		// Remember deterministic unindexable states (cap exceeded, anonymous
+		// recording, unkeyed cap cut, or store without whole-set walk) for this
+		// generation so subsequent calls do not rebuild and discard on every
+		// lookup. Transient read errors above are never memoized here.
+		c.mu.Lock()
+		if c.gen != setGen {
+			c.gen = setGen
+			c.indexes = make(map[appStartExactIndexKey]*appStartExactIndex)
+			c.unindexable = make(map[appStartExactIndexKey]struct{})
+			c.totalEntries = 0
+		}
+		if c.unindexable == nil {
+			c.unindexable = make(map[appStartExactIndexKey]struct{})
+		}
+		if len(c.unindexable) < 64 {
+			c.unindexable[idxKey] = struct{}{}
+		}
+		c.mu.Unlock()
+		c.arm(root)
+		return nil, false, false, false, nil
+	}
+
 	c.mu.Lock()
 	if c.gen != setGen {
 		c.gen = setGen
 		c.indexes = make(map[appStartExactIndexKey]*appStartExactIndex)
+		c.unindexable = nil
 		c.totalEntries = 0
 	}
 	if c.indexes == nil {

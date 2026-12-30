@@ -678,3 +678,58 @@ func TestMaskedShapeRepeatCache_25WindowSlides_SingleFullScan(t *testing.T) {
 		t.Fatalf("after setGen bump performed %d full-set scans, want 2", got)
 	}
 }
+
+func TestFindExactAppStartDiskMock_UnindexableMemoizedPerGeneration(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	// An anonymous mock (empty Name) makes the exact-key index deterministically unindexable.
+	anon := makeAppStartHTTPMock("", `{"k":"anon"}`, `{"ok":0}`, t0)
+	named := makeAppStartHTTPMock("named-1", `{"k":"named"}`, `{"ok":1}`, t0.Add(time.Millisecond))
+	db := newAppStartIndexTestDb(70, []*models.Mock{anon, named})
+
+	// 10 calls with distinct keys: call 1 attempts index build (1 pass) + fallback walk (1 pass) = 2;
+	// calls 2..10 MUST skip rebuilding the unindexable index (1 fallback walk each = 9, total 11, NOT 20!).
+	for i := 0; i < 10; i++ {
+		liveBody := fmt.Sprintf(`{"k":"miss-%d"}`, i)
+		hit, err := FindExactAppStartDiskMock(db, AppStartDiskLookup{
+			Kind:         models.HTTP,
+			Keys:         []string{"POST /v1/settings"},
+			RequestKey:   "POST|http://127.0.0.1:8097/v1/settings|" + liveBody,
+			IndexScope:   "unindexable-scope",
+			CandidateKey: httpTestCandidateKey,
+			IsRead:       true,
+			Equal: func(cand *models.Mock) bool {
+				return cand != nil && cand.Spec.HTTPReq != nil && cand.Spec.HTTPReq.Body == liveBody
+			},
+		})
+		if err != nil || hit != nil {
+			t.Fatalf("call %d got (%v, %v), want (nil, nil)", i, hit, err)
+		}
+	}
+	if got := db.rangeCalls.Load(); got != 11 {
+		t.Fatalf("10 calls on unindexable set made %d range walks, want 11 (1 build attempt + 10 fallback walks)", got)
+	}
+
+	// Restaging to a clean named set clears unindexable via WhenRestaged and indexes cleanly.
+	db.restage(71, []*models.Mock{named})
+	beforeRestage := db.rangeCalls.Load()
+	for i := 0; i < 5; i++ {
+		liveBody := fmt.Sprintf(`{"k":"clean-miss-%d"}`, i)
+		hit, err := FindExactAppStartDiskMock(db, AppStartDiskLookup{
+			Kind:         models.HTTP,
+			Keys:         []string{"POST /v1/settings"},
+			RequestKey:   "POST|http://127.0.0.1:8097/v1/settings|" + liveBody,
+			IndexScope:   "unindexable-scope",
+			CandidateKey: httpTestCandidateKey,
+			IsRead:       true,
+			Equal: func(cand *models.Mock) bool {
+				return cand != nil && cand.Spec.HTTPReq != nil && cand.Spec.HTTPReq.Body == liveBody
+			},
+		})
+		if err != nil || hit != nil {
+			t.Fatalf("post-restage call %d got (%v, %v), want (nil, nil)", i, hit, err)
+		}
+	}
+	if got := db.rangeCalls.Load() - beforeRestage; got != 1 {
+		t.Fatalf("after restage to clean set, 5 calls made %d range walks, want 1", got)
+	}
+}

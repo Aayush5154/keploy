@@ -76,8 +76,9 @@ func matchExactDateTokenSpan(s string, i int, ref time.Time) (int, string, bool)
 			}
 		}
 	}
-	// 2. Compact 8-digit calendar date YYYYMMDD + optional valid attached time:
-	// bare number, so cut ONLY when ref is non-zero and within 48h of ref.
+	// 2. Compact 8-digit calendar date YYYYMMDD (+ optional separated time) or
+	// compact 14-digit date-time YYYYMMDDHHMMSS: bare number, so cut ONLY when
+	// ref is non-zero and within 48h of ref.
 	if !ref.IsZero() {
 		if y, okY := parseDatedDigits4(s, i); okY && i+8 <= len(s) {
 			if m, okM := parseDatedDigits2(s, i+4); okM {
@@ -97,6 +98,17 @@ func matchExactDateTokenSpan(s string, i int, ref time.Time) (int, string, bool)
 								return tEnd, fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d%s", y, m, d, hh, mm, ss, tail), true
 							}
 							return end, fmt.Sprintf("%04d-%02d-%02d", y, m, d), true
+						}
+					} else if i+14 <= len(s) && (i+14 == len(s) || !isDatedASCIIDigit(s[i+14])) {
+						if hh, okH := parseDatedDigits2(s, i+8); okH {
+							if mm, okMin := parseDatedDigits2(s, i+10); okMin {
+								if ss, okS := parseDatedDigits2(s, i+12); okS && isDatedClockTime(hh, mm, ss) {
+									tokTime := time.Date(y, time.Month(m), d, hh, mm, ss, 0, time.UTC)
+									if withinDatedRef48h(tokTime, ref) {
+										return i + 14, fmt.Sprintf("%04d-%02d-%02dT%02d:%02d:%02d", y, m, d, hh, mm, ss), true
+									}
+								}
+							}
 						}
 					}
 				}

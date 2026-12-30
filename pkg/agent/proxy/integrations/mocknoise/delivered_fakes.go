@@ -75,16 +75,17 @@ type DeliveredFakes struct {
 	hasAny  atomic.Bool
 	version atomic.Uint64
 
-	mu         sync.RWMutex
-	exact      map[string]struct{}
-	lower      map[string]struct{}
-	sha256Hex  map[string]struct{}
-	literals   []string
-	lowerLits  []string
-	hashes     []string
-	totalBytes int
-	hasLegacy  bool
-	overflow   bool
+	mu            sync.RWMutex
+	exact         map[string]struct{}
+	lower         map[string]struct{}
+	sha256Hex     map[string]struct{}
+	literals      []string
+	lowerLits     []string
+	hashes        []string
+	totalBytes    int
+	hasLegacy     bool
+	hasIncomplete bool
+	overflow      bool
 }
 
 // NewDeliveredFakes returns an empty DeliveredFakes tracker.
@@ -116,6 +117,19 @@ func (d *DeliveredFakes) HasLegacy() bool {
 	}
 	d.mu.RLock()
 	v := d.hasLegacy
+	d.mu.RUnlock()
+	return v
+}
+
+// HasIncomplete reports whether any delivered masked answer scan hit its size
+// budget before reading the entire response, so callers know the fake set is
+// incomplete and must never refuse based on absence from DeliveredFakes.
+func (d *DeliveredFakes) HasIncomplete() bool {
+	if d == nil || !d.hasAny.Load() {
+		return false
+	}
+	d.mu.RLock()
+	v := d.hasIncomplete
 	d.mu.RUnlock()
 	return v
 }
@@ -785,13 +799,16 @@ func literalInAnyText(lit string, texts []string) bool {
 // AddEntry records a pre-extracted DeliveredFakeEntry (plus lower-cased and
 // SHA-256 hex forms) for the current test scope.
 func (d *DeliveredFakes) AddEntry(entry DeliveredFakeEntry) bool {
-	if d == nil || (len(entry.Literals) == 0 && !entry.Legacy) {
+	if d == nil || (len(entry.Literals) == 0 && !entry.Legacy && !entry.Incomplete) {
 		return false
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if entry.Legacy {
 		d.hasLegacy = true
+	}
+	if entry.Incomplete {
+		d.hasIncomplete = true
 	}
 	for _, lit := range entry.Literals {
 		d.addLiteralLocked(lit)
@@ -895,6 +912,7 @@ func (d *DeliveredFakes) Merge(other *DeliveredFakes) {
 	}
 	legacy := other.hasLegacy
 	overflow := other.overflow
+	incomplete := other.hasIncomplete
 	other.mu.RUnlock()
 
 	d.mu.Lock()
@@ -906,6 +924,9 @@ func (d *DeliveredFakes) Merge(other *DeliveredFakes) {
 	}
 	if overflow {
 		d.overflow = true
+	}
+	if incomplete {
+		d.hasIncomplete = true
 	}
 	d.hasAny.Store(true)
 	d.version.Add(1)

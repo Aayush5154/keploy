@@ -347,7 +347,9 @@ func NewLearnedMarkRule5Lookup(
 //   - App start (before the first test) never refuses by itself.
 //   - Masked places, delivered/derived live fakes, equal Rule 6 rests, and
 //     dates/times/epoch/measured/flag exemptions (including on Rule 6 rests)
-//     are never refused.
+//     are never refused by RefusesField itself. Note: in Case D, an unmarked
+//     boolean flag (true/false) is judged first by dynamicval.MatchFieldValueVerdict
+//     and refused when changed, just as in an ordinary call.
 //   - Step 1 (origin via DynamicValOptions: IsKnownValue / IsInboundFieldValue /
 //     IsInboundPair / IsInboundPairMatch / IsDeliveredFake, never
 //     WasAnsweredBefore): if candidate's recorded value (or its Rule 6 rest)
@@ -383,6 +385,9 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 	}
 	recordedAt := mockRecordedTime(candidate)
 	if l.isMaskedPlace != nil && l.isMaskedPlace(field) {
+		return false, false
+	}
+	if l.fakes != nil && l.fakes.HasIncomplete() {
 		return false, false
 	}
 	if liveVal != "" && l.fakes != nil && l.fakes.HasAny() &&
@@ -494,7 +499,9 @@ func (l *LearnedMarkRule5Lookup) ensureBaseDVOpts(recordedAt time.Time) dynamicv
 		opts.ClockZonePin = opts.ClockZonePin.Clone()
 		opts.ClockZonePinReadOnly = true
 		if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
-			if inIdx, unread := InboundOriginOf(l.db); !unread && inIdx != nil {
+			if inIdx, unread := InboundOriginOf(l.db); unread {
+				opts.IndexIncomplete = true
+			} else if inIdx != nil {
 				opts.IsKnownValue = inIdx.FromOutside
 				if inIdx.HasInboundFieldValues() {
 					opts.IsInboundFieldValue = inIdx.HasInboundFieldValue
@@ -538,7 +545,7 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 	recordedAt time.Time,
 ) (refuses bool, decided bool) {
 	opts := l.ensureBaseDVOpts(recordedAt)
-	if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
+	if opts.IndexIncomplete || (opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil) {
 		return false, false
 	}
 
@@ -941,7 +948,7 @@ func ClassifyLearnedMarkMatchDetailed(
 	refuseLearnedField func(field, recVal, liveVal string) bool,
 ) (LearnedMarkMatchKind, []string) {
 	return classifyLearnedMarkMatchDetailedWithOpts(
-		liveEntries, recEntries, learnedMarks, fakes, isMaskedPlace, refuseLearnedField, dynamicval.Options{},
+		liveEntries, recEntries, learnedMarks, fakes, isMaskedPlace, refuseLearnedField, dynamicval.Options{}, len(learnedMarks) > 0,
 	)
 }
 
@@ -953,6 +960,7 @@ func classifyLearnedMarkMatchDetailedWithOpts(
 	isMaskedPlace func(field string) bool,
 	refuseLearnedField func(field, recVal, liveVal string) bool,
 	dvOpts dynamicval.Options,
+	allowUnmarkedDynamicVal bool,
 ) (LearnedMarkMatchKind, []string) {
 	if len(liveEntries) == 0 && len(recEntries) == 0 {
 		return LearnedMarkUnmarkedMatch, nil
@@ -983,7 +991,7 @@ func classifyLearnedMarkMatchDetailedWithOpts(
 			continue
 		}
 		if !fieldHasLearnedMark(learnedMarks, field) {
-			if exists && unmarkedFieldAcceptedByDynamicVal(field, recVals, liveVals, dvOpts) {
+			if allowUnmarkedDynamicVal && exists && unmarkedFieldAcceptedByDynamicVal(field, recVals, liveVals, dvOpts) {
 				continue
 			}
 			return LearnedMarkNoMatch, nil
@@ -1212,7 +1220,7 @@ func filterByLearnedMarkPrecedence(
 			}
 		}
 		kind, usedFields := classifyLearnedMarkMatchDetailedWithOpts(
-			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m),
+			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m), true,
 		)
 		switch kind {
 		case LearnedMarkUnmarkedMatch:
@@ -1248,7 +1256,7 @@ func filterByLearnedMarkPrecedence(
 			}
 		}
 		kind, usedFields := classifyLearnedMarkMatchDetailedWithOpts(
-			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m),
+			liveEntries, extract(m), marksOf(m), fakes, isMaskedPlace, refuseFn, dvOptsFor(m), true,
 		)
 		switch kind {
 		case LearnedMarkUnmarkedMatch:

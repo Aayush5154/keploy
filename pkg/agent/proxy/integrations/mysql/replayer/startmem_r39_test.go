@@ -396,13 +396,13 @@ func TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped(t *testing.T) {
 
 	const nTenants = 50
 	t.Run("nested_json_50_tenants", func(t *testing.T) {
-		const sqlText = "SELECT cfg FROM start_json_tenants WHERE payload = ?"
+		const sqlText = "SELECT cfg FROM start_json_tenants WHERE payload = ? AND run_day = ?"
 		mocks := make([]*models.Mock, 0, nTenants)
 		for i := 0; i < nTenants; i++ {
-			recUUID := fmt.Sprintf("22222222-2222-4222-8222-%012d", i+1)
-			payload := fmt.Sprintf(`{"filter":{"tenant":"t-%03d"},"req":"%s"}`, i, recUUID)
+			payload := fmt.Sprintf(`{"filter":{"tenant":"t-%03d"}}`, i)
 			m := mkCountedSelectExecMock(fmt.Sprintf("sj-%03d", i), sqlText, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: payload},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-29"},
 			}, fmt.Sprintf("row-t-%03d", i), t0.Add(time.Duration(i)*time.Millisecond), int64(i+1))
 			m.Spec.Metadata["database"] = "shop"
 			m.Spec.Metadata["connID"] = "c1"
@@ -411,12 +411,13 @@ func TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped(t *testing.T) {
 			mocks = append(mocks, m)
 		}
 		mm := setupStartMemDiskEnv(t, mocks, windows, t0, liveNow)
-		livePayload := `{"filter":{"tenant":"t-045"},"req":"99999999-9999-4999-8999-000000000045"}`
+		livePayload := `{"filter":{"tenant":"t-045"}}`
 		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: livePayload},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "2026-12-30"},
 		})
 		dc.Database = "shop"
-		resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, replayer.StrictEngineForTest())
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 		if err != nil || !ok || resp == nil || firstRowString(resp) != "row-t-045" {
 			t.Fatalf("nested JSON tenant #45 at app start: want row-t-045, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
 		}
@@ -426,8 +427,7 @@ func TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped(t *testing.T) {
 		const sqlText = "SELECT cfg FROM start_comp_tenants WHERE tag = ?"
 		mocks := make([]*models.Mock, 0, nTenants)
 		for i := 0; i < nTenants; i++ {
-			recUUID := fmt.Sprintf("33333333-3333-4333-8333-%012d", i+1)
-			tag := fmt.Sprintf("t-%03d:%s", i, recUUID)
+			tag := fmt.Sprintf("t-%03d:2026-12-29", i)
 			m := mkCountedSelectExecMock(fmt.Sprintf("sc-%03d", i), sqlText, []mysql.Parameter{
 				{Type: uint16(mysql.FieldTypeVarString), Value: tag},
 			}, fmt.Sprintf("row-t-%03d", i), t0.Add(time.Duration(i)*time.Millisecond), int64(i+1))
@@ -438,12 +438,12 @@ func TestMySQL_StartMem_MultiTenantJSONAndCompositeNeverDropped(t *testing.T) {
 			mocks = append(mocks, m)
 		}
 		mm := setupStartMemDiskEnv(t, mocks, windows, t0, liveNow)
-		liveTag := "t-045:88888888-8888-4888-8888-000000000045"
+		liveTag := "t-045:2026-12-30"
 		req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
 			{Type: uint16(mysql.FieldTypeVarString), Value: liveTag},
 		})
 		dc.Database = "shop"
-		resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, replayer.StrictEngineForTest())
+		resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
 		if err != nil || !ok || resp == nil || firstRowString(resp) != "row-t-045" {
 			t.Fatalf("composite tenant #45 at app start: want row-t-045, got ok=%v row=%q err=%v miss=%s", ok, firstRowString(resp), err, miss)
 		}

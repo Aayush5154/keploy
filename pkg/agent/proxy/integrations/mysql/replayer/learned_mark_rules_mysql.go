@@ -72,11 +72,12 @@ func mysqlMaskedNoiseChecker(m *models.Mock) *util.NoiseChecker {
 	return util.NewNoiseChecker(m.Noise)
 }
 
-// mysqlRequestPlaceIsMasked consults the shared mocknoise.RequestPlaceMatcher
-// so both secret-only Noise recordings (no metadata) and real 3.13.23 PII-only
-// recordings (keployPII/keployPIIFields with empty m.Noise) are recognized
+// mysqlRequestPlaceIsMaskedWithCol consults the shared
+// mocknoise.RequestPlaceMatcher so both secret-only Noise recordings (no
+// metadata) and real 3.13.23 PII-only recordings (keployPII/keployPIIFields
+// such as "email: mysql.customer" with empty m.Noise) are recognized
 // identically across open tests and pauses.
-func mysqlRequestPlaceIsMasked(m *models.Mock, field, recVal string) bool {
+func mysqlRequestPlaceIsMaskedWithCol(m *models.Mock, field, colName, recVal string) bool {
 	if m == nil {
 		return false
 	}
@@ -87,11 +88,29 @@ func mysqlRequestPlaceIsMasked(m *models.Mock, field, recVal string) bool {
 	if rpm.IsPlaceMasked(field, recVal) {
 		return true
 	}
+	if colName != "" {
+		if rpm.IsPlaceMasked("mysql."+colName, recVal) || rpm.IsPlaceMasked(colName, recVal) {
+			return true
+		}
+	}
 	if strings.HasPrefix(field, "param.") {
 		idx := strings.TrimPrefix(field, "param.")
 		if rpm.IsPlaceMasked("body.parameters."+idx+".value", recVal) ||
 			rpm.IsPlaceMasked("parameters."+idx+".value", recVal) {
 			return true
+		}
+		if colName == "" {
+			if n, err := strconv.Atoi(idx); err == nil && n >= 0 {
+				if sqlText := mysqlMockSQLText(m); sqlText != "" {
+					fnames := extractSQLValueFieldNames(sqlText)
+					if n < len(fnames.paramCols) && fnames.paramCols[n] != "" {
+						col := fnames.paramCols[n]
+						if rpm.IsPlaceMasked("mysql."+col, recVal) || rpm.IsPlaceMasked(col, recVal) {
+							return true
+						}
+					}
+				}
+			}
 		}
 	} else if strings.HasPrefix(field, "lit.") {
 		idx := strings.TrimPrefix(field, "lit.")
@@ -99,8 +118,25 @@ func mysqlRequestPlaceIsMasked(m *models.Mock, field, recVal string) bool {
 			rpm.IsPlaceMasked("query.literals."+idx, recVal) {
 			return true
 		}
+		if colName == "" {
+			if n, err := strconv.Atoi(idx); err == nil && n >= 0 {
+				if sqlText := mysqlMockSQLText(m); sqlText != "" {
+					fnames := extractSQLValueFieldNames(sqlText)
+					if n < len(fnames.litCols) && fnames.litCols[n] != "" {
+						col := fnames.litCols[n]
+						if rpm.IsPlaceMasked("mysql."+col, recVal) || rpm.IsPlaceMasked(col, recVal) {
+							return true
+						}
+					}
+				}
+			}
+		}
 	}
 	return false
+}
+
+func mysqlRequestPlaceIsMasked(m *models.Mock, field, recVal string) bool {
+	return mysqlRequestPlaceIsMaskedWithCol(m, field, "", recVal)
 }
 
 func newMySQLLearnedMarkContext(
@@ -693,22 +729,18 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 			return false
 		}
 		// Rule 3: delivered/derived fakes, secret-only masked places, and
-		// pause-side PII-masked places (via shared RequestPlaceMatcher) stay
-		// untouched. Open-test PII-masked places without a delivered fake still
-		// flow to shared rule5.RefusesField so open-test repeating-PII stranger
-		// protection stays active while single-recording PII remains served.
+		// PII-masked places (via shared RequestPlaceMatcher) stay untouched
+		// across both open tests and pauses.
 		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, nil) {
 			return false
 		}
-		if integrations.IsOutsideTest(c.mockDb) || !models.MockHasPIIMaskedValues(m) {
-			if mysqlValsMaskedOrObfuscated(liveVals, nil, mockNC) ||
-				mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) {
+		if mysqlValsMaskedOrObfuscated(liveVals, nil, mockNC) ||
+			mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) {
+			return false
+		}
+		for _, rv := range recVals {
+			if mysqlRequestPlaceIsMasked(m, field, rv) {
 				return false
-			}
-			for _, rv := range recVals {
-				if mysqlRequestPlaceIsMasked(m, field, rv) {
-					return false
-				}
 			}
 		}
 
@@ -930,13 +962,11 @@ func (c *mysqlLearnedMarkContext) blocksUnmarkedUnclearPath(
 	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, nil) {
 		return false
 	}
-	if integrations.IsOutsideTest(c.mockDb) || !models.MockHasPIIMaskedValues(m) {
-		mockNC := mysqlMaskedNoiseChecker(m)
-		if mysqlValsMaskedOrObfuscated([]string{liveVal}, nil, mockNC) ||
-			(mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal))) ||
-			mysqlRequestPlaceIsMasked(m, field, recVal) {
-			return false
-		}
+	mockNC := mysqlMaskedNoiseChecker(m)
+	if mysqlValsMaskedOrObfuscated([]string{liveVal}, nil, mockNC) ||
+		(mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal))) ||
+		mysqlRequestPlaceIsMasked(m, field, recVal) {
+		return false
 	}
 	return c.rule5.RefusesField(m, field, recVal, liveVal)
 }

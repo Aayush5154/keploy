@@ -3741,6 +3741,23 @@ func mysqlCandidateEqualAndDateStats(
 	}
 	cOpts := baseOpts
 	cOpts.RecordedAt = m.Spec.ReqTimestampMock
+	fakes := integrations.DeliveredPIIMaskedFakes(mockDb)
+	mockNC := mysqlMaskedNoiseChecker(m)
+	slotMaskedOrDerived := func(field, colName, recVal, liveVal string) bool {
+		if fakes != nil && fakes.HasAny() && liveVal != "" &&
+			(fakes.ContainsLiveFake(liveVal) || fakes.IsDerivedFromLiveFake(liveVal)) {
+			return true
+		}
+		if mockNC != nil {
+			if recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
+				return true
+			}
+			if liveVal != "" && (mockNC.IsNoisy(liveVal) || mockNC.IsNoisyWithin(liveVal)) {
+				return true
+			}
+		}
+		return mysqlRequestPlaceIsMaskedWithCol(m, field, colName, recVal)
+	}
 	switch req.Header.Type {
 	case comQuery:
 		if liveSQL == "" {
@@ -3768,37 +3785,36 @@ func mysqlCandidateEqualAndDateStats(
 		}
 		fnames := extractSQLValueFieldNames(liveSQL)
 		for k := range liveShape.literals {
+			colName := ""
+			if k < len(fnames.litCols) {
+				colName = fnames.litCols[k]
+			}
+			recLit := unquoteSQLLiteral(recShape.literals[k])
+			liveLit := unquoteSQLLiteral(liveShape.literals[k])
+			if slotMaskedOrDerived(fmt.Sprintf("lit.%d", k), colName, recLit, liveLit) {
+				continue
+			}
 			if recShape.literals[k] == liveShape.literals[k] {
 				if mysqlValueLooksLikeClockDateOrTime(liveShape.literals[k]) {
 					if mysqlLiveValueKnownFromInbound(mockDb, cOpts, liveShape.literals[k]) {
 						knownReqDateEqual++
 					}
 				} else {
-					colName := ""
-					if k < len(fnames.litCols) {
-						colName = fnames.litCols[k]
-					}
 					if !isMySQLMeasuredEqualLeaf(colName, liveShape.literals[k]) {
 						equalNonDateLeaves++
 					}
 				}
 			} else {
 				jsonEq := false
-				if mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(recShape.literals[k])) &&
-					mysqlLooksLikeJSONContainerText(unquoteSQLLiteral(liveShape.literals[k])) {
-					if rh, rOK := mysqlSlotValueHash(unquoteSQLLiteral(recShape.literals[k])); rOK {
-						if lh, lOK := mysqlSlotValueHash(unquoteSQLLiteral(liveShape.literals[k])); lOK && rh == lh {
+				if mysqlLooksLikeJSONContainerText(recLit) &&
+					mysqlLooksLikeJSONContainerText(liveLit) {
+					if rh, rOK := mysqlSlotValueHash(recLit); rOK {
+						if lh, lOK := mysqlSlotValueHash(liveLit); lOK && rh == lh {
 							equalNonDateLeaves++
 							jsonEq = true
 						}
 					}
 				}
-				colName := ""
-				if k < len(fnames.litCols) {
-					colName = fnames.litCols[k]
-				}
-				recLit := unquoteSQLLiteral(recShape.literals[k])
-				liveLit := unquoteSQLLiteral(liveShape.literals[k])
 				if computeOverlap && !jsonEq && !integrations.IsOutsideTest(mockDb) && len(recLit) <= 65536 && len(liveLit) <= 65536 &&
 					(!isAutoLearnUUID36(strings.TrimSpace(recLit)) || !isAutoLearnUUID36(strings.TrimSpace(liveLit))) &&
 					!mysqlValueLooksLikeClockDateOrTime(liveLit) && !mysqlValueLooksLikeClockDateOrTime(recLit) &&
@@ -3839,6 +3855,9 @@ func mysqlCandidateEqualAndDateStats(
 				colName = fnames.paramCols[k]
 			}
 			if rOK && lOK {
+				if slotMaskedOrDerived(fmt.Sprintf("param.%d", k), colName, rs, ls) {
+					continue
+				}
 				if rs == ls {
 					if mysqlValueLooksLikeClockDateOrTime(ls) {
 						if mysqlLiveValueKnownFromInbound(mockDb, cOpts, ls) {

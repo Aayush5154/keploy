@@ -833,21 +833,33 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 	t.Run("real_masked_three_forms_pii_only_secret_only_both", func(t *testing.T) {
 		const sqlText = "SELECT status FROM real_mask_3way WHERE tag = ? AND token = ?"
 		for _, tc := range []struct {
-			name   string
-			meta   map[string]string
-			noise  []string
-			recTok string
-			live   string
+			name     string
+			openTest bool
+			meta     map[string]string
+			noise    []string
+			recTok   string
+			live     string
 		}{
 			{
 				name: "pii_only_no_noise_pause",
 				meta: map[string]string{
 					models.PIIMetadataKey:       "v1:deadbeef",
-					models.PIIFieldsMetadataKey: "parameters.1.value: mysql.email",
+					models.PIIFieldsMetadataKey: "email: mysql.token",
 				},
 				noise:  nil,
-				recTok: "alice@example.invalid",
-				live:   "bob@example.com",
+				recTok: "flsn.sdvg-56@shop-mail.com",
+				live:   "cust-21@shop-mail.com",
+			},
+			{
+				name:     "pii_only_no_noise_open_test",
+				openTest: true,
+				meta: map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "email: mysql.token",
+				},
+				noise:  nil,
+				recTok: "flsn.sdvg-56@shop-mail.com",
+				live:   "cust-21@shop-mail.com",
 			},
 			{
 				name:   "secret_only_noise_no_meta_pause",
@@ -860,14 +872,51 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 				name: "both_pii_and_secret_pause",
 				meta: map[string]string{
 					models.PIIMetadataKey:       "v1:deadbeef",
-					models.PIIFieldsMetadataKey: "parameters.1.value: mysql.email",
+					models.PIIFieldsMetadataKey: "email: mysql.token",
 				},
-				noise:  []string{`^alice@example\.invalid$`},
-				recTok: "alice@example.invalid",
-				live:   "carol@example.com",
+				noise:  []string{`^flsn\.sdvg-56@shop-mail\.com$`},
+				recTok: "flsn.sdvg-56@shop-mail.com",
+				live:   "cust-22@shop-mail.com",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.openTest {
+					mkO := func(name, tok string, at time.Time, ord int64) *models.Mock {
+						m := mkCountedSelectExecMock(name, sqlText, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: "same"},
+							{Type: uint16(mysql.FieldTypeVarString), Value: tok},
+						}, "ok-"+tc.name, at, ord)
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["connID"] = "c1"
+						for k, v := range tc.meta {
+							m.Spec.Metadata[k] = v
+						}
+						m.Noise = append([]string(nil), tc.noise...)
+						m.Spec.ReqBodyNoise = map[string][]string{"parameters.1.value": {}}
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						m.TestModeInfo.IsFiltered = true
+						return m
+					}
+					t1 := []*models.Mock{
+						mkO("rm-o1-1", tc.recTok, windows[0].Start.Add(time.Second), 1),
+						mkO("rm-o1-2", tc.recTok, windows[0].Start.Add(2*time.Second), 2),
+					}
+					t2 := []*models.Mock{
+						mkO("rm-o2-1", "utft.ugzr-17@shop-mail.com", windows[1].Start.Add(time.Second), 3),
+						mkO("rm-o2-2", "utft.ugzr-17@shop-mail.com", windows[1].Start.Add(2*time.Second), 4),
+					}
+					mm := setupOpenTest(t, append(append([]*models.Mock{}, t1...), t2...), t1, "T1", windows[0], nil)
+					req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: "same"},
+						{Type: uint16(mysql.FieldTypeVarString), Value: tc.live},
+					})
+					dc.Database = "shop"
+					resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, strict)
+					if err != nil || !ok || resp == nil || firstRowString(resp) != "ok-"+tc.name {
+						t.Fatalf("%s: masked place must be served, got ok=%v row=%q err=%v miss=%s", tc.name, ok, firstRowString(resp), err, miss)
+					}
+					return
+				}
 				p1At := windows[0].End.Add(2 * time.Second)
 				p2At := windows[1].End.Add(2 * time.Second)
 				mkP := func(name, tok string, at time.Time, ord int64) *models.Mock {
@@ -945,4 +994,158 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestMySQL_OwnIDMail_MaskedOrderPreserved verifies recorded-order matching
+// when recordings hold MASKED emails alongside derived last4 digits:
+//   - Recordings hold MASKED emails (with keployPIIFields: "email: mysql.customer"
+//     and m.Noise == nil) plus last4 digits derived from a delivered masked
+//     phone read; live calls send the REAL customer emails (cust-21..23@shop-mail.com).
+//   - Subtest 1: all 5 writes carry ReqBodyNoise on both parameters, and the
+//     5th recording's randomly generated fake email ("fnci.qprj-21@shop-mail.com")
+//     happens to share token "21" with live call 1 ("cust-21@shop-mail.com").
+//     Masked fields must NEVER drive sameFieldOverlap tie-breaking; calls 1..3
+//     must receive 5031, 5032, 5033 in recorded order (never 5035).
+//   - Subtest 2: only the 5th recording carries auto-learned ReqBodyNoise on
+//     derived last4 (param 1) while recordings 1..4 carry it only on param 0;
+//     call 1 must step #5 aside and serve 5031, 5032, 5033 in recorded order.
+func TestMySQL_OwnIDMail_MaskedOrderPreserved(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	liveNow := t0.Add(time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "T7", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+	}
+	strict := replayer.StrictEngineForTest()
+
+	const selPhoneSQL = "SELECT phone FROM customers WHERE id = ?"
+	const insSMSSQL = "INSERT INTO sms (customer, last4) VALUES (?, ?)"
+
+	for _, onlyLastMarkedLast4 := range []bool{false, true} {
+		name := "all_five_reqbodynoise_random_fake_overlap"
+		if onlyLastMarkedLast4 {
+			name = "last_mock_only_reqbodynoise_on_derived_last4"
+		}
+		t.Run(name, func(t *testing.T) {
+			readPhone := mkCountedSelectExecMock("mock-111", selPhoneSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-21"},
+			}, "+1-555-010-0094", windows[0].Start.Add(100*time.Millisecond), 1)
+			readPhone.Spec.Metadata["database"] = "shop"
+			readPhone.Spec.Metadata["connID"] = "c1"
+			readPhone.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+			readPhone.Spec.Metadata[models.PIIFieldsMetadataKey] = "phone: mysql.phone"
+			readPhone.TestModeInfo.Lifetime = models.LifetimePerTest
+			readPhone.TestModeInfo.IsFiltered = true
+
+			type recRow struct {
+				name  string
+				email string
+				last4 string
+				id    uint64
+			}
+			recRows := []recRow{
+				{"mock-114", "flsn.sdvg-56@shop-mail.com", "0094", 5031},
+				{"mock-117", "utft.ugzr-17@shop-mail.com", "0094", 5032},
+				{"mock-120", "harr.jbvj-63@shop-mail.com", "0094", 5033},
+				{"mock-123", "jzlg.qkfq-99@shop-mail.com", "0094", 5034},
+				{"mock-126", "fnci.qprj-21@shop-mail.com", "0094", 5035},
+			}
+			allMocks := []*models.Mock{readPhone}
+			for i, r := range recRows {
+				last4 := r.last4
+				if onlyLastMarkedLast4 {
+					last4 = fmt.Sprintf("88%02d", i+1)
+				}
+				m := mkBareOKExecWriteMock(r.name, insSMSSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: r.email},
+					{Type: uint16(mysql.FieldTypeVarString), Value: last4},
+				}, windows[0].Start.Add(time.Duration(2+i)*time.Second), int64(2+i))
+				m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = r.id
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+				m.Spec.Metadata[models.PIIFieldsMetadataKey] = "email: mysql.customer"
+				if onlyLastMarkedLast4 && i < len(recRows)-1 {
+					m.Spec.ReqBodyNoise = map[string][]string{
+						"body.parameters.0.value": {},
+					}
+				} else {
+					m.Spec.ReqBodyNoise = map[string][]string{
+						"body.parameters.0.value": {},
+						"body.parameters.1.value": {},
+					}
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = true
+				allMocks = append(allMocks, m)
+			}
+
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range allMocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add %s: %v", m.Name, err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows(windows)
+			mm.SetRecordedAll(disk.RangeAll)
+			mm.SetRecordingSource(disk.RangeKeys)
+			mm.SetRecordedOfKind(disk.RangeKind)
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+			mm.SetMocksWithWindow(allMocks, nil, windows[0].Start, windows[0].End)
+			mm.ServeExactTest("T7", allMocks)
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+
+			// Step 1: deliver masked phone so DeliveredPIIMaskedFakes records "+1-555-010-0094".
+			rReq, rDC := mkMySQLExecLive(1, selPhoneSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "cust-21"},
+			})
+			rDC.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), rReq, mm, rDC, strict); err != nil || !ok || resp == nil {
+				t.Fatalf("read phone: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+
+			// Step 2: send real live emails for cust-21, cust-22, cust-23 with derived last4 "0094".
+			want := []struct {
+				email string
+				id    uint64
+			}{
+				{"cust-21@shop-mail.com", 5031},
+				{"cust-22@shop-mail.com", 5032},
+				{"cust-23@shop-mail.com", 5033},
+			}
+			for i, w := range want {
+				wReq, wDC := mkMySQLExecLive(2, insSMSSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: w.email},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "0094"},
+				})
+				wDC.Database = "shop"
+				resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), wReq, mm, wDC, strict)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("call %d (%s): want LastInsertID=%d, got ok=%v err=%v miss=%s", i+1, w.email, w.id, ok, err, miss)
+				}
+				gotID := resp.Message.(*mysql.OKPacket).LastInsertID
+				if gotID != w.id {
+					t.Fatalf("call %d (%s): want LastInsertID=%d, got %d (out of recorded order)", i+1, w.email, w.id, gotID)
+				}
+			}
+		})
+	}
 }

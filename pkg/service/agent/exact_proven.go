@@ -853,11 +853,16 @@ func (a *Agent) serveKeployTestExactly(ctx context.Context, params models.MockFi
 		workerNames := entryNames(ex.Worker)
 		nonOptBg := nonOptionalBackgroundNames(params.BackgroundMocks, ex.Worker)
 		optBg := optionalWorkerNameSet(ex.Worker)
+		// Required pins (required workers, worker-rule mocks, and non-startup
+		// non-lazy background mocks) always stay pinned. Plain StartupMocks
+		// are appended inside loadExactStagePoolPinned ONLY when
+		// !preCutoffOffHeap so large startup bands (> unfilteredResidentLimit)
+		// stay lazily off-heap on ExactPoolWindow instead of triggering
+		// pinned_names_overflow.
 		pinnedNames := exactStagePinnedNames(
 			requiredWorkerNames(ex.Worker),
 			params.WorkerRuleMocks,
-			nonLazyPoolBackgroundNames(nonOptBg, ex.Worker, ex.Pool),
-			params.StartupMocks,
+			nonLazyPoolBackgroundNames(nonStartupBackgroundNames(nonOptBg, params.StartupMocks), ex.Worker, ex.Pool),
 		)
 		if err := a.stageMocksWithMode(ctx, staging, append(append([]string(nil), ex.Pool...), workerNames...), nil, true, pinnedNames, optBg); err != nil {
 			return fmt.Errorf("stage the test set's mocks: %w", err)
@@ -1322,23 +1327,64 @@ func optionalWorkerNameSet(worker []models.MockEntry) map[string]struct{} {
 	return optional
 }
 
+// nonStartupBackgroundNames removes names that appear solely as plain
+// StartupMocks from bg so required background pins stay distinct from large
+// pre-cutoff startup bands (> unfilteredResidentLimit) kept off-heap on
+// ExactPoolWindow.
+func nonStartupBackgroundNames(bg, startup []string) []string {
+	if len(bg) == 0 || len(startup) == 0 {
+		return bg
+	}
+	st := make(map[string]struct{}, len(startup))
+	for _, n := range startup {
+		if n != "" {
+			st[n] = struct{}{}
+		}
+	}
+	if len(st) == 0 {
+		return bg
+	}
+	out := make([]string, 0, len(bg))
+	for _, n := range bg {
+		if _, isStart := st[n]; isStart {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 // filterBackgroundNamesForExactPoolWindow narrows BackgroundMocks seeded into
 // MockManager.background when ExactPoolWindow is active. Every required
-// background name (!optionalBg) and every optional background mock whose kind
-// is not ExactPoolKeyPagedKind (for example HTTP/2, MongoDB, gRPC, Redis, or
-// Generic) stays intact, while optional key-paged gap mocks (such as HTTP/1.1)
-// are omitted from the in-memory background slice (except StartupMocks up to
-// limit) and classified on demand via ExactPoolWindow's keyed disk index.
+// background name (!optionalBg and, when !preCutoffOffHeap, !startup) and every
+// optional/startup background mock whose kind is not ExactPoolKeyPagedKind (for
+// example HTTP/2, MongoDB, gRPC, Redis, or Generic) stays intact, while
+// optional key-paged gap mocks and (when preCutoffOffHeap is true) key-paged
+// non-pinned StartupMocks are omitted from the in-memory background slice and
+// served/classified on demand via ExactPoolWindow's keyed disk index. The
+// second return value lists omitted StartupMocks names so
+// exactView.startupOwned stays byte-identical in open tests without decoding
+// their bodies into RAM.
 func filterBackgroundNamesForExactPoolWindow(
 	allBg []string,
 	optionalBg map[string]struct{},
 	startup []string,
+	preCutoffOffHeap bool,
 	limit int,
 	disk, unfDisk *proxyPkg.DiskMocks,
 	residentFiltered, residentUnfiltered []*models.Mock,
-) []string {
-	if limit <= 0 || len(allBg) <= limit || len(optionalBg) == 0 {
-		return allBg
+) ([]string, []string) {
+	if limit <= 0 || len(allBg) <= limit || (len(optionalBg) == 0 && !preCutoffOffHeap) {
+		return allBg, nil
+	}
+	var startupSet map[string]struct{}
+	if preCutoffOffHeap && len(startup) > 0 {
+		startupSet = make(map[string]struct{}, len(startup))
+		for _, n := range startup {
+			if n != "" {
+				startupSet[n] = struct{}{}
+			}
+		}
 	}
 	var resKind map[string]models.Kind
 	if len(residentFiltered) > 0 || len(residentUnfiltered) > 0 {
@@ -1356,13 +1402,13 @@ func filterBackgroundNamesForExactPoolWindow(
 	lookupKindAndPinned := func(name string) (models.Kind, bool) {
 		if disk != nil {
 			if meta, ok, err := disk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
-				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex())
+				pinned := meta.Pinned || meta.ProtocolPhase || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !disk.HasWindowKeyIndex())
 				return meta.Kind, pinned
 			}
 		}
 		if unfDisk != nil {
 			if meta, ok, err := unfDisk.LookupEntryMetaByName(name); err == nil && ok && meta.Kind != "" {
-				pinned := meta.Pinned || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !unfDisk.HasWindowKeyIndex())
+				pinned := meta.Pinned || meta.ProtocolPhase || (proxyPkg.ExactPoolWindowKeyKind(meta.Kind) && !unfDisk.HasWindowKeyIndex())
 				return meta.Kind, pinned
 			}
 		}
@@ -1380,6 +1426,7 @@ func filterBackgroundNamesForExactPoolWindow(
 	}
 	seen := make(map[string]struct{}, initCap)
 	out := make([]string, 0, initCap)
+	var omittedStartup []string
 	add := func(name string) {
 		if name == "" {
 			return
@@ -1394,22 +1441,28 @@ func filterBackgroundNamesForExactPoolWindow(
 		if n == "" {
 			continue
 		}
-		if _, opt := optionalBg[n]; !opt {
+		_, isOpt := optionalBg[n]
+		_, isStart := startupSet[n]
+		if !isOpt && !isStart {
 			add(n)
 			continue
 		}
 		k, pinned := lookupKindAndPinned(n)
 		if k == "" || !proxyPkg.ExactPoolKeyPagedKind(k) || pinned {
 			add(n)
+		} else if isStart {
+			omittedStartup = append(omittedStartup, n)
 		}
 	}
-	for _, n := range startup {
-		if len(out) >= limit {
-			break
+	if !preCutoffOffHeap {
+		for _, n := range startup {
+			if len(out) >= limit {
+				break
+			}
+			add(n)
 		}
-		add(n)
 	}
-	return out
+	return out, omittedStartup
 }
 
 func exactStagePinnedNames(nameLists ...[]string) []string {
@@ -1459,6 +1512,11 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 	}
 	for _, n := range basePinned {
 		add(n)
+	}
+	if len(params.StartupMocks) <= unfilteredResidentLimit {
+		for _, n := range params.StartupMocks {
+			add(n)
+		}
 	}
 	cutoff, hasCutoff := stagingStartupCutoff(params)
 	if unfDisk != nil {
@@ -1512,10 +1570,18 @@ func exactStageWindowPinnedNames(unfDisk *proxyPkg.DiskMocks, params models.Mock
 // window-pinned entries of window-evictable kinds (such as HTTP variables,
 // learned URLs, OpenAtStop, ExpectContinueRefused, SQS, and MySQL handshakes).
 func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models.MockFilterParams, exactPinnedNames, alsoLoad []string, preCutoffOffHeap bool) ([]*models.Mock, string, error) {
-	// Never silently discard required pins (required workers, startup,
-	// background, worker-rules): if they exceed the residency limit, fall back
-	// to eager staging cleanly with an explicit warning reason.
-	if len(exactPinnedNames) > unfilteredResidentLimit {
+	// Never silently discard required pins (required workers, worker-rules,
+	// non-startup background mocks, and -- when !preCutoffOffHeap -- plain
+	// StartupMocks): if they exceed the residency limit, fall back to eager
+	// staging cleanly with an explicit reason. When preCutoffOffHeap is true
+	// (> unfilteredResidentLimit pre-cutoff startup mocks), plain StartupMocks
+	// of key-paged kinds stay off-heap on ExactPoolWindow while truly required
+	// pins stay pinned and non-key-paged kinds still load eagerly below.
+	effectivePinned := exactPinnedNames
+	if !preCutoffOffHeap && len(params.StartupMocks) > 0 {
+		effectivePinned = exactStagePinnedNames(exactPinnedNames, params.StartupMocks)
+	}
+	if len(effectivePinned) > unfilteredResidentLimit {
 		return nil, "pinned_names_overflow", nil
 	}
 	var loaded []*models.Mock
@@ -1557,7 +1623,7 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 		seenWant[name] = struct{}{}
 		want = append(want, name)
 	}
-	for _, n := range exactPinnedNames {
+	for _, n := range effectivePinned {
 		addWant(n)
 	}
 	var protoNames []string
@@ -1644,6 +1710,7 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 	// stays 100% eagerly loaded for all pool/worker/pre-cutoff entries so zero
 	// outside recordings can ever be dropped in mixed-protocol sets.
 	var alsoSet map[string]struct{}
+	var startupSet map[string]struct{}
 	var cutoffNano int64
 	if preCutoffOffHeap && hasCutoff {
 		cutoffNano = cutoff.UnixNano()
@@ -1660,12 +1727,23 @@ func (a *Agent) loadExactStagePoolPinned(disk *proxyPkg.DiskMocks, params models
 				}
 			}
 		}
+		if startupSet == nil && preCutoffOffHeap && len(params.StartupMocks) > 0 {
+			startupSet = make(map[string]struct{}, len(params.StartupMocks))
+			for _, n := range params.StartupMocks {
+				if n != "" {
+					startupSet[n] = struct{}{}
+				}
+			}
+		}
 		kindMocks, kerr := disk.LoadKindMatchingWithIdx(k, func(_ int, name string, placeTsNano int64) bool {
 			if name != "" {
 				if _, already := have[name]; already {
 					return false
 				}
 				if _, inAlso := alsoSet[name]; inAlso {
+					return true
+				}
+				if _, inStartup := startupSet[name]; inStartup {
 					return true
 				}
 			}

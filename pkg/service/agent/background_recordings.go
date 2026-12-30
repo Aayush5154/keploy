@@ -49,6 +49,10 @@ var (
 // whose recordings cannot be read is handed none: every miss stays its
 // test's, as before.
 func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) {
+	a.seedBackgroundRecordingsWithOmittedStartup(params, nil, resident, disks...)
+}
+
+func (a *Agent) seedBackgroundRecordingsWithOmittedStartup(params models.MockFilterParams, omittedStartup []string, resident [][]*models.Mock, disks ...*proxyPkg.DiskMocks) {
 	seeder, ok := a.Proxy.(coreAgent.BackgroundRecordingsSeeder)
 	if !ok {
 		return
@@ -88,6 +92,13 @@ func (a *Agent) seedBackgroundRecordings(params models.MockFilterParams, residen
 		recs = nil
 	}
 	seeder.SeedBackgroundRecordings(recs)
+	if stSeeder, ok := a.Proxy.(interface{ SeedStartupOwnedNames([]string) }); ok {
+		if provenswitch.ExactMatching() && len(omittedStartup) > 0 {
+			stSeeder.SeedStartupOwnedNames(omittedStartup)
+		} else {
+			stSeeder.SeedStartupOwnedNames(nil)
+		}
+	}
 }
 
 // derivedBackgroundRecordingsOf derives outside-window background recordings

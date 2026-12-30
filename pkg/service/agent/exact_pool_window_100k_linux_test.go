@@ -635,8 +635,9 @@ func TestExactStagingPinnedOverflowFallsBackToEager(t *testing.T) {
 		}))
 		require.Nil(t, p.mm.ActiveExactPoolWindow(), "required pinned overflow (>1024) must fall back to eager staging")
 		entries := obsLogs.FilterMessage("exact pool window fell back to eager staging").All()
-		require.Len(t, entries, 1, "eager fallback must emit exactly one debug entry naming the reason")
-		require.Equal(t, zap.DebugLevel, entries[0].Level)
+		require.Len(t, entries, 1, "eager fallback must emit exactly one entry naming the reason")
+		// totalN=6000 exceeds exactPoolFallbackWarnThreshold (5000), so eager fallback logs at WarnLevel.
+		require.Equal(t, zap.WarnLevel, entries[0].Level)
 		require.Equal(t, "pinned_names_overflow", entries[0].ContextMap()["reason"])
 		pool, _, ok := integrations.OutsideTestPool(p.mm, models.HTTP)
 		require.True(t, ok)

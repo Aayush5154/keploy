@@ -3525,13 +3525,39 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	// ExactPoolWindow instead of decoding every outside recording into RAM.
 	const exactStagePoolTriggerBytes = 16 << 20
 	const exactStagePoolBudgetBytes = 32 << 20
+	const exactPoolFallbackWarnThreshold = 5000
 	pws, hasPoolWinSetter := a.Proxy.(exactPoolWindowSetter)
 	var useExactPoolWindow bool
 	var preCutoffOffHeap bool
+	var preCutoffCount int
 	var stageCutoff time.Time
+	logExactPoolFallback := func(reason string, extra ...zap.Field) {
+		if a.logger == nil {
+			return
+		}
+		affected := len(alsoLoad) + preCutoffCount
+		if disk != nil {
+			if total := disk.Len(); affected > total {
+				affected = total
+			}
+		}
+		fields := make([]zap.Field, 0, 5+len(extra))
+		fields = append(fields,
+			zap.String("reason", reason),
+			zap.Int("affected", affected),
+			zap.Int("pre_cutoff", preCutoffCount),
+			zap.Int("also_load", len(alsoLoad)),
+			zap.Int("limit", unfilteredResidentLimit),
+		)
+		fields = append(fields, extra...)
+		if affected > exactPoolFallbackWarnThreshold {
+			a.logger.Warn("exact pool window fell back to eager staging", fields...)
+		} else {
+			a.logger.Debug("exact pool window fell back to eager staging", fields...)
+		}
+	}
 	if exactUnfilteredSubset && disk != nil && len(residentFiltered) == 0 &&
-		disk.EstimatedDecodedBytes() > exactStagePoolTriggerBytes {
-		var preCutoffCount int
+		(disk.EstimatedDecodedBytes() > exactStagePoolTriggerBytes || disk.Len() > exactPoolFallbackWarnThreshold) {
 		if cutoff, hasCutoff := stagingStartupCutoff(params); hasCutoff {
 			stageCutoff = cutoff
 			var cntErr error
@@ -3565,13 +3591,8 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 			default:
 				useExactPoolWindow = true
 			}
-			if skipReason != "" && a.logger != nil {
-				a.logger.Debug("exact pool window fell back to eager staging",
-					zap.String("reason", skipReason),
-					zap.Int("also_load", len(alsoLoad)),
-					zap.Int("key_paged_count", keyPagedCount),
-					zap.Int("limit", unfilteredResidentLimit),
-				)
+			if skipReason != "" {
+				logExactPoolFallback(skipReason, zap.Int("key_paged_count", keyPagedCount))
 			}
 		}
 	}
@@ -3582,18 +3603,17 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 		var fallbackReason string
 		originalFiltered, fallbackReason, err = a.loadExactStagePoolPinned(disk, params, exactPinnedNames, alsoLoad, preCutoffOffHeap)
 		if err == nil && fallbackReason != "" {
-			if a.logger != nil {
-				a.logger.Debug("exact pool window fell back to eager staging",
-					zap.String("reason", fallbackReason),
-					zap.Int("pinned_names", len(exactPinnedNames)),
-					zap.Int("also_load", len(alsoLoad)),
-					zap.Int("limit", unfilteredResidentLimit),
-				)
-			}
+			logExactPoolFallback(fallbackReason, zap.Int("pinned_names", len(exactPinnedNames)))
 			useExactPoolWindow = false
 		}
 		if err == nil && useExactPoolWindow {
-			poolWin, pwErr := proxyPkg.NewExactPoolWindow(disk, exactStagePoolBudgetBytes, alsoLoad, preCutoffOffHeap, stageCutoff, a.logger)
+			windowPoolNames := alsoLoad
+			if preCutoffOffHeap && len(params.StartupMocks) > 0 {
+				windowPoolNames = make([]string, 0, len(alsoLoad)+len(params.StartupMocks))
+				windowPoolNames = append(windowPoolNames, alsoLoad...)
+				windowPoolNames = append(windowPoolNames, params.StartupMocks...)
+			}
+			poolWin, pwErr := proxyPkg.NewExactPoolWindow(disk, exactStagePoolBudgetBytes, windowPoolNames, preCutoffOffHeap, stageCutoff, a.logger)
 			if pwErr != nil {
 				utils.LogError(a.logger, pwErr, "failed to initialize bounded exact pool window")
 				return nil, nil, stageRetainPlan{}, pwErr
@@ -3616,11 +3636,13 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 	}
 	if seedBg {
 		bgParams := params
-		if useExactPoolWindow && len(params.BackgroundMocks) > unfilteredResidentLimit && len(exactOptionalBg) > 0 {
-			bgParams.BackgroundMocks = filterBackgroundNamesForExactPoolWindow(
+		var omittedStartup []string
+		if useExactPoolWindow && len(params.BackgroundMocks) > unfilteredResidentLimit && (len(exactOptionalBg) > 0 || preCutoffOffHeap) {
+			bgParams.BackgroundMocks, omittedStartup = filterBackgroundNamesForExactPoolWindow(
 				params.BackgroundMocks,
 				exactOptionalBg,
 				params.StartupMocks,
+				preCutoffOffHeap,
 				unfilteredResidentLimit,
 				disk,
 				unfDisk,
@@ -3628,7 +3650,7 @@ func (a *Agent) mocksForParamsWithRetainAndMode(ctx context.Context, params mode
 				residentUnfiltered,
 			)
 		}
-		a.seedBackgroundRecordings(bgParams, [][]*models.Mock{residentFiltered, residentUnfiltered}, disk, unfDisk)
+		a.seedBackgroundRecordingsWithOmittedStartup(bgParams, omittedStartup, [][]*models.Mock{residentFiltered, residentUnfiltered}, disk, unfDisk)
 	}
 	carryOver, err := a.loadCarryOverLookahead(disk, params)
 	if err != nil {

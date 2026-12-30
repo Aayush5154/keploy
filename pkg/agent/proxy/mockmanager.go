@@ -649,8 +649,9 @@ type MockManager struct {
 	// effect at, and the one before it too (backgroundInstall), for a call
 	// marked in the set before to be judged by that set's
 	// (BackgroundRecordingsIn). Stored under swapMu, read lock-free.
-	background       atomic.Pointer[backgroundInstall]
-	backgroundSeeded map[models.Kind][]models.BackgroundRecording
+	background         atomic.Pointer[backgroundInstall]
+	backgroundSeeded   map[models.Kind][]models.BackgroundRecording
+	startupOwnedSeeded map[string]bool
 	// appStartBgIdx caches the per-staging-generation bucket index of
 	// IsAppStartHidden background recordings by (kind, command, collection) or
 	// (kind, method, path) so app-start misses avoid O(N) re-parses.
@@ -1425,6 +1426,7 @@ func (m *MockManager) ResetForReplaySession() {
 	m.testWindowsSeeded = nil
 	m.placeWindowsSeeded = nil
 	m.backgroundSeeded = nil
+	m.startupOwnedSeeded = nil
 	m.appStartBgIdx.Store(nil)
 	m.explicitWorkerStartupSeeded = nil
 	m.explicitWorkerStartup.Store(nil)
@@ -3471,8 +3473,9 @@ func (m *MockManager) setMocksWithWindowLockedRetainingOptionsMapping(filtered, 
 		// there, and a call marked before it is judged by the previous
 		// set's (BackgroundRecordingsIn).
 		if m.boundaryPending {
-			m.installBackgroundLocked(m.backgroundSeeded, m.stagingEpoch.Load()+1)
+			m.installBackgroundLocked(m.backgroundSeeded, m.startupOwnedSeeded, m.stagingEpoch.Load()+1)
 			m.backgroundSeeded = nil
+			m.startupOwnedSeeded = nil
 			m.explicitWorkerStartup.Store(m.explicitWorkerStartupSeeded)
 			m.explicitWorkerStartupSeeded = nil
 		}
@@ -9038,7 +9041,41 @@ func (m *MockManager) SeedBackgroundRecordings(recs []models.BackgroundRecording
 		m.backgroundSeeded = byKind
 		return
 	}
-	m.installBackgroundLocked(byKind, m.stagingEpoch.Load())
+	m.installBackgroundLocked(byKind, nil, m.stagingEpoch.Load())
+}
+
+// SeedStartupOwnedNames records additional plain startup: recording names
+// whose decoded bodies stayed off-heap on ExactPoolWindow when
+// preCutoffOffHeap is active, so exactView.startupOwned stays byte-identical
+// in open tests without retaining thousands of decoded mocks in
+// MockManager.background.
+func (m *MockManager) SeedStartupOwnedNames(names []string) {
+	var extra map[string]bool
+	if len(names) > 0 {
+		extra = make(map[string]bool, len(names))
+		for _, n := range names {
+			if n != "" {
+				extra[n] = true
+			}
+		}
+		if len(extra) == 0 {
+			extra = nil
+		}
+	}
+	m.swapMu.Lock()
+	defer m.swapMu.Unlock()
+	if m.boundaryPending {
+		m.startupOwnedSeeded = extra
+		return
+	}
+	cur := m.background.Load()
+	var byKind map[models.Kind][]models.BackgroundRecording
+	from := m.stagingEpoch.Load()
+	if cur != nil {
+		byKind = cur.byKind
+		from = cur.from
+	}
+	m.installBackgroundLocked(byKind, extra, from)
 }
 
 // SetExplicitWorkerStartupMocks records the mock names explicitly listed in
@@ -9098,7 +9135,7 @@ type backgroundInstall struct {
 // for the calls marked before from; one made within the epoch the install
 // in force took effect at replaces it there (a call marked in that epoch
 // reads the latest, as it did before). Holding swapMu.
-func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.BackgroundRecording, from uint64) {
+func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.BackgroundRecording, extraStartup map[string]bool, from uint64) {
 	in := &backgroundInstall{from: from, byKind: byKind}
 	for _, list := range byKind {
 		for _, r := range list {
@@ -9107,6 +9144,16 @@ func (m *MockManager) installBackgroundLocked(byKind map[models.Kind][]models.Ba
 					in.startup = map[string]bool{}
 				}
 				in.startup[r.Mock.Name] = true
+			}
+		}
+	}
+	if len(extraStartup) > 0 {
+		if in.startup == nil {
+			in.startup = make(map[string]bool, len(extraStartup))
+		}
+		for n := range extraStartup {
+			if n != "" {
+				in.startup[n] = true
 			}
 		}
 	}

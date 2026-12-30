@@ -6131,6 +6131,12 @@ func (p *Proxy) SeedBackgroundRecordings(recs []models.BackgroundRecording) {
 	_ = p.stageOn("backgroundRecordings", func(m *MockManager) { m.SeedBackgroundRecordings(recs) })
 }
 
+// SeedStartupOwnedNames hands the underlying MockManager plain startup:
+// recording names kept off-heap on ExactPoolWindow (MockManager.SeedStartupOwnedNames).
+func (p *Proxy) SeedStartupOwnedNames(names []string) {
+	_ = p.stageOn("startupOwnedNames", func(m *MockManager) { m.SeedStartupOwnedNames(names) })
+}
+
 // SeedRecordedWindows hands the underlying MockManager the recorded window of
 // every test of the set being staged. Satisfies the agent's optional
 // RecordedWindowsSeeder extension interface.

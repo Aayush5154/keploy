@@ -120,6 +120,8 @@ func IsLearnedMarkRule5Exempt(
 	return false
 }
 
+const rawPrefixedIDFieldPrefix = "\x00raw:"
+
 type openTestOwnValCount struct {
 	h     maskedValueHash
 	count int
@@ -174,35 +176,99 @@ type LearnedMarkRule5Lookup struct {
 	db            MockMemDb
 	kind          models.Kind
 	extract       func(*models.Mock) []ClearIDEntry
+	shapeKey      func(*models.Mock) string
 	fakes         *mocknoise.DeliveredFakes
 	isMaskedPlace func(string) bool
 	now           time.Time
 	mockReplay    bool
 	clockPin      *dynamicval.ClockZonePin
 
-	openTest          bool
-	outsideTest       bool
-	beforeFirstTest   bool
-	inboundUnread     bool
-	step1OptsBuilt    bool
-	step1BaseOpts     dynamicval.Options
-	openOwnBuilt      bool
-	openOwnPreChecked bool
-	openStart         time.Time
-	openOwnShapes     map[string]map[string]openTestOwnFieldSummary
-	openMockShapeKey  map[*models.Mock]string
+	openTest         bool
+	outsideTest      bool
+	beforeFirstTest  bool
+	bareReceiptWrite bool
+	inboundUnread    bool
+	step1OptsBuilt   bool
+	step1BaseOpts    dynamicval.Options
+	openOwnBuilt     bool
+	openStart        time.Time
+	openOwnShapes    map[string]map[string]openTestOwnFieldSummary
+	openMockShapeKey map[*models.Mock]string
 
 	useWholeSet  bool
+	wholeBuilt   bool
 	incomplete   bool
 	wholeShapes  map[string]map[string]maskedFieldSummary
 	wholeVisited map[maskedValueHash]struct{}
 
-	inMemBuilt      bool
-	inMemMocks      []*models.Mock
-	inMemShapes     map[string]map[string]maskedFieldSummary
-	rpmByMock       map[*models.Mock]*mocknoise.RequestPlaceMatcher
-	entriesByMock   map[*models.Mock][]ClearIDEntry
-	liveFieldHashes map[string][]maskedValueHash
+	inMemBuilt       bool
+	inMemMocks       []*models.Mock
+	inMemShapes      map[string]map[string]maskedFieldSummary
+	rpmByMock        map[*models.Mock]*mocknoise.RequestPlaceMatcher
+	piiOnlyRPMByMock map[*models.Mock]*mocknoise.RequestPlaceMatcher
+	entriesByMock    map[*models.Mock][]ClearIDEntry
+	liveFieldHashes  map[string][]maskedValueHash
+}
+
+// SetShapeKey installs an optional per-parser shape key function overriding
+// the default maskedFallbackShapeKeyOf (e.g. ZooKeeper normalizing dynamic
+// znode paths). Call before evaluating candidates; resets cached summaries on
+// this lookup instance.
+func (l *LearnedMarkRule5Lookup) SetShapeKey(fn func(*models.Mock) string) {
+	if l == nil {
+		return
+	}
+	l.shapeKey = fn
+	l.wholeBuilt = false
+	l.wholeShapes = nil
+	l.wholeVisited = nil
+	l.openOwnBuilt = false
+	l.openOwnShapes = nil
+	l.openMockShapeKey = nil
+	l.inMemBuilt = false
+	l.inMemShapes = nil
+}
+
+// SetBareReceiptWrite marks whether candidates judged by this lookup are
+// bare-receipt writes in a parser using dynamicval's shared repeat-value rule.
+func (l *LearnedMarkRule5Lookup) SetBareReceiptWrite(v bool) {
+	if l == nil {
+		return
+	}
+	l.bareReceiptWrite = v
+}
+
+func (l *LearnedMarkRule5Lookup) isRepeatValueAppMadePerStart(candidate *models.Mock, field, liveVal string) bool {
+	if l == nil || !l.bareReceiptWrite || candidate == nil || field == "" || liveVal == "" {
+		return false
+	}
+	if !dynamicval.IsAppMadePerStartValue(field, liveVal) {
+		return false
+	}
+	fm, _, _, mismatch := l.lookupShapeFieldMap(candidate)
+	if mismatch || fm == nil {
+		return false
+	}
+	sum, ok := lookupFieldSummaryNormalized(fm, field)
+	return ok && !sum.incomplete && sum.appMadePerStart
+}
+
+func (l *LearnedMarkRule5Lookup) shapeKeyForMock(m *models.Mock, entries []ClearIDEntry) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	if l != nil && l.shapeKey != nil {
+		sk := l.shapeKey(m)
+		return sk, sk != ""
+	}
+	return maskedFallbackShapeKeyOf(m, entries)
+}
+
+func (l *LearnedMarkRule5Lookup) shapeKeyPC() uintptr {
+	if l == nil || l.shapeKey == nil {
+		return 0
+	}
+	return reflect.ValueOf(l.shapeKey).Pointer()
 }
 
 func (l *LearnedMarkRule5Lookup) extractCached(m *models.Mock) []ClearIDEntry {
@@ -227,7 +293,11 @@ func (l *LearnedMarkRule5Lookup) extractCached(m *models.Mock) []ClearIDEntry {
 // carries in the SAME field before counting (a) distinct values, (b) repeats,
 // and (c) earlier-test presence.
 func (l *LearnedMarkRule5Lookup) SetLiveEntries(entries []ClearIDEntry) {
-	if l == nil || len(entries) == 0 {
+	if l == nil {
+		return
+	}
+	l.liveFieldHashes = nil
+	if len(entries) == 0 {
 		return
 	}
 	m := make(map[string][]maskedValueHash, len(entries))
@@ -238,6 +308,13 @@ func (l *LearnedMarkRule5Lookup) SetLiveEntries(entries []ClearIDEntry) {
 		h := hashMaskedStatValue(e.Value)
 		if !hashInSlice(h, m[e.Field]) {
 			m[e.Field] = append(m[e.Field], h)
+		}
+		if rest, hadID, hadNonPod := dynamicval.StripStructuredIDsClassified(e.Value); hadID && rest != "" && hadNonPod {
+			rawKey := rawPrefixedIDFieldPrefix + e.Field
+			rh := hashMaskedFieldValue(strings.TrimSpace(e.Value))
+			if !hashInSlice(rh, m[rawKey]) {
+				m[rawKey] = append(m[rawKey], rh)
+			}
 		}
 	}
 	if len(m) > 0 {
@@ -269,13 +346,23 @@ func (l *LearnedMarkRule5Lookup) step2SkipHashes(candidate *models.Mock, field s
 	if len(liveHashes) == 0 || candidate == nil || len(candEntries) == 0 {
 		return nil
 	}
+	isRaw := strings.HasPrefix(field, rawPrefixedIDFieldPrefix)
+	matchField := field
+	if isRaw {
+		matchField = strings.TrimPrefix(field, rawPrefixedIDFieldPrefix)
+	}
 	var shared []maskedValueHash
 	hasCandOnly := false
 	for _, ce := range candEntries {
-		if ce.Field == "" || ce.Value == "" || !learnedFieldNameMatches(ce.Field, field) {
+		if ce.Field == "" || ce.Value == "" || !learnedFieldNameMatches(ce.Field, matchField) {
 			continue
 		}
-		h := hashMaskedStatValue(ce.Value)
+		var h maskedValueHash
+		if isRaw {
+			h = hashMaskedFieldValue(strings.TrimSpace(ce.Value))
+		} else {
+			h = hashMaskedStatValue(ce.Value)
+		}
 		if hashInSlice(h, liveHashes) {
 			if !hashInSlice(h, shared) {
 				shared = append(shared, h)
@@ -461,16 +548,30 @@ func NewLearnedMarkRule5Lookup(
 	l.inMemMocks = shapeMocks
 	if hasKindRecordedSetRanger(db) {
 		l.useWholeSet = true
-		shapes, visitedNames, incomplete := getOrBuildWholeShapeRepeatSummaries(db, kind, extract)
-		if incomplete || shapes == nil {
-			l.incomplete = true
-		} else {
-			l.wholeShapes = shapes
-			l.wholeVisited = visitedNames
-		}
-		return l
 	}
 	return l
+}
+
+func (l *LearnedMarkRule5Lookup) ensureWholeShapes() {
+	if l == nil || !l.useWholeSet || l.wholeBuilt || l.incomplete {
+		return
+	}
+	l.wholeBuilt = true
+	shapes, visitedNames, noSource, incomplete := getOrBuildWholeShapeRepeatSummariesWithShapeKeyStatus(l.db, l.kind, l.extract, l.shapeKey)
+	if noSource {
+		// An empty ranger without a backing source (e.g. a RAM-only
+		// MockManager with SetRecordedOfKind/SetRecordedAll unset) falls back
+		// to the caller's in-memory shapeMocks rather than marking statistics
+		// incomplete.
+		l.useWholeSet = false
+		return
+	}
+	if incomplete || shapes == nil {
+		l.incomplete = true
+		return
+	}
+	l.wholeShapes = shapes
+	l.wholeVisited = visitedNames
 }
 
 // RefusesField reports whether a differing value recVal -> liveVal at field on
@@ -534,13 +635,18 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 
 	// When Step 1 has no usable origin index (no inbound/answer index or unread
 	// inbound), RefusesField can only refuse via Step 2. Check the O(1) Step 2
-	// summary before running expensive dynamicval clock/rest classifiers so
-	// fields that Step 2 cannot refuse return immediately with identical semantics.
+	// summary before running expensive dynamicval clock/rest classifiers ONLY
+	// when doing so does not trigger a cold whole-set disk scan (open-test own
+	// recordings check openOwnShapes first; pauses check early only once
+	// wholeShapes is already built in RAM) so date/flag/epoch diffs in pauses
+	// exit via isExemptBeforeStep1 with 0 disk loads.
 	var step2Checked, step2Refuses bool
 	if l.openTest || l.outsideTest {
 		opts := l.ensureBaseDVOpts(recordedAt)
 		hasOrigin := !l.inboundUnread && (opts.IsKnownValue != nil || opts.IsInboundFieldValue != nil)
-		if !hasOrigin {
+		canPreCheckStep2 := (l.openTest && !l.isPauseCandidateDuringOpenTest(candidate)) ||
+			!l.useWholeSet || l.wholeBuilt
+		if !hasOrigin && canPreCheckStep2 {
 			if l.incomplete {
 				return false, false
 			}
@@ -550,7 +656,10 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 			} else {
 				step2Refuses = l.evalStep2Pause(candidate, field)
 			}
-			if !step2Refuses {
+			if step2Refuses && l.isRepeatValueAppMadePerStart(candidate, field, liveVal) {
+				step2Refuses = false
+			}
+			if !step2Refuses && !l.hasRawPrefixedSummary(candidate, field) {
 				return false, false
 			}
 		}
@@ -558,6 +667,32 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 
 	appliesRule6, restEqual := learnedMarkRestCompare([]string{liveVal}, []string{recVal})
 	if appliesRule6 && restEqual {
+		// Same-prefix Kubernetes Deployment pod suffixes (-HASH-SUFFIX) stay
+		// allowed. Prefixed non-pod structured IDs (e.g. cust-<uuid>) still
+		// run the existing Step 1 origin check and Step 2 (a)-(c) / pause
+		// check on the raw value so repeating prefixed customer UUIDs
+		// (A, A, B -> C) refuse while fresh per-call prefixed UUIDs
+		// (req-<uuid1..3>) and single-test session/job IDs remain allowed.
+		_, _, recNonPod := dynamicval.StripStructuredIDsClassified(recVal)
+		_, _, liveNonPod := dynamicval.StripStructuredIDsClassified(liveVal)
+		if !recNonPod && !liveNonPod {
+			return false, false
+		}
+		if l.openTest || l.outsideTest {
+			if !step2Checked {
+				if step1Refuses, step1Decided := l.evalStep1Origin(field, recVal, liveVal, false, "", "", recordedAt); step1Decided {
+					return step1Refuses, !step1Refuses
+				}
+			}
+			if l.incomplete {
+				return false, false
+			}
+			rawField := rawPrefixedIDFieldPrefix + field
+			if l.openTest {
+				return l.evalStep2OpenTest(candidate, rawField), false
+			}
+			return l.evalStep2Pause(candidate, rawField), false
+		}
 		return false, false
 	}
 
@@ -587,22 +722,17 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 		if appliesRule6 && isUpTo4DigitNumber(liveRest) && (recRest == "" || isUpTo4DigitNumber(recRest)) {
 			return false, false
 		}
-		// Bare request-ID exemption (UUID, ULID, long hex) applies ONLY with a
-		// test open; in a pause evalStep2Pause decides (unique UUIDs never
-		// repeat across 2 pauses, while repeating customer UUIDs refuse).
-		if l.openTest && !appliesRule6 && dynamicval.IsBareStructuredID(recVal) && dynamicval.IsBareStructuredID(liveVal) {
+		// Bare request-ID exemption (UUID, ULID, long hex) applies ONLY to own
+		// recordings with a test open; in a pause -- or when judging a pause
+		// candidate while a test is open -- evalStep2Pause decides (unique UUIDs
+		// never repeat across 2 pauses, while repeating customer UUIDs refuse).
+		if l.openTest && !l.isPauseCandidateDuringOpenTest(candidate) && !appliesRule6 && dynamicval.IsBareStructuredID(recVal) && dynamicval.IsBareStructuredID(liveVal) {
 			return false, false
 		}
-		if step2Checked {
-			return step2Refuses, false
-		}
-		if l.incomplete {
+		if l.isRepeatValueAppMadePerStart(candidate, field, liveVal) {
 			return false, false
 		}
-		if l.openTest {
-			return l.evalStep2OpenTest(candidate, field), false
-		}
-		return l.evalStep2Pause(candidate, field), false
+		return l.evalStep2WithRawFallback(candidate, field, recVal, step2Checked, step2Refuses), false
 	}
 
 	// Legacy nil-db path (standalone unit tests with no store).
@@ -624,9 +754,57 @@ func (l *LearnedMarkRule5Lookup) refusesFieldDetailed(candidate *models.Mock, fi
 		return false, false
 	}
 	if appliesRule6 && sum.hasRecordedPiece {
-		return sum.multiDistinct, false
+		if sum.multiDistinct {
+			return true, false
+		}
+	} else if sum.shouldRefuse() {
+		return true, false
 	}
-	return sum.shouldRefuse(), false
+	if rawSum, rawOK := lookupFieldSummaryNormalized(fm, rawPrefixedIDFieldPrefix+field); rawOK && !rawSum.incomplete {
+		_, recHadID, recNonPod := dynamicval.StripStructuredIDsClassified(recVal)
+		if !recHadID || recNonPod {
+			return rawSum.shouldRefuse(), false
+		}
+	}
+	return false, false
+}
+
+// evalStep2WithRawFallback runs Step 2 on the stripped field summary and, when
+// that does not refuse because all recorded values collapsed to one prefix
+// (e.g. repeating cust-<uuidA> / cust-<uuidB> collapsing to "cust"), falls back
+// to the companion rawPrefixedIDFieldPrefix summary so a live stranger with a
+// different prefix ("vip-<uuidC>") or no UUID ("cust-99999") cannot bypass
+// Step 2 while same-prefix K8s Deployment pods remain allowed.
+func (l *LearnedMarkRule5Lookup) evalStep2WithRawFallback(candidate *models.Mock, field, recVal string, prechecked, preRefuses bool) bool {
+	if prechecked && preRefuses {
+		return true
+	}
+	if l.incomplete {
+		return false
+	}
+	refuses := preRefuses
+	if !prechecked {
+		if l.openTest {
+			refuses = l.evalStep2OpenTest(candidate, field)
+		} else {
+			refuses = l.evalStep2Pause(candidate, field)
+		}
+	}
+	if refuses {
+		return true
+	}
+	if !l.hasRawPrefixedSummary(candidate, field) {
+		return false
+	}
+	_, recHadID, recNonPod := dynamicval.StripStructuredIDsClassified(recVal)
+	if recHadID && !recNonPod {
+		return false
+	}
+	rawField := rawPrefixedIDFieldPrefix + field
+	if l.openTest {
+		return l.evalStep2OpenTest(candidate, rawField)
+	}
+	return l.evalStep2Pause(candidate, rawField)
 }
 
 func (l *LearnedMarkRule5Lookup) lookupShapeFieldMap(candidate *models.Mock) (fm map[string]maskedFieldSummary, sk string, entries []ClearIDEntry, mismatch bool) {
@@ -641,29 +819,35 @@ func (l *LearnedMarkRule5Lookup) lookupShapeFieldMap(candidate *models.Mock) (fm
 	if sk == "" {
 		entries = l.extractCached(candidate)
 		var known bool
-		sk, known = maskedFallbackShapeKeyOf(candidate, entries)
+		sk, known = l.shapeKeyForMock(candidate, entries)
 		if !known {
 			return nil, "", entries, false
 		}
 	}
 	if l.useWholeSet {
-		fm = l.wholeShapes[sk]
-		if fm == nil {
-			// Fail closed ONLY on a proven wiring/extractor mismatch where
-			// candidate WAS visited by the whole-set scan yet its current
-			// shapeKey is absent. If candidate was staged outside the ranged
-			// set (e.g. ServeExactTest outside SetRecordedOfKind), fall back
-			// to the local in-memory summary rather than refusing valid own
-			// recordings.
-			if candidate.Name != "" && l.wholeVisited != nil {
-				if _, wasRanged := l.wholeVisited[hashMaskedFieldValue(candidate.Name)]; wasRanged {
-					return nil, sk, entries, true
-				}
+		l.ensureWholeShapes()
+		if l.useWholeSet {
+			if l.incomplete || l.wholeShapes == nil {
+				return nil, sk, entries, false
 			}
-			l.ensureInMemShapes()
-			fm = l.inMemShapes[sk]
+			fm = l.wholeShapes[sk]
+			if fm == nil {
+				// Fail closed ONLY on a proven wiring/extractor mismatch where
+				// candidate WAS visited by the whole-set scan yet its current
+				// shapeKey is absent. If candidate was staged outside the ranged
+				// set (e.g. ServeExactTest outside SetRecordedOfKind), fall back
+				// to the local in-memory summary rather than refusing valid own
+				// recordings.
+				if candidate.Name != "" && l.wholeVisited != nil {
+					if _, wasRanged := l.wholeVisited[hashMaskedFieldValue(candidate.Name)]; wasRanged {
+						return nil, sk, entries, true
+					}
+				}
+				l.ensureInMemShapes()
+				fm = l.inMemShapes[sk]
+			}
+			return fm, sk, entries, false
 		}
-		return fm, sk, entries, false
 	}
 	l.ensureInMemShapes()
 	return l.inMemShapes[sk], sk, entries, false
@@ -699,6 +883,62 @@ func (l *LearnedMarkRule5Lookup) ensureBaseDVOpts(recordedAt time.Time) dynamicv
 	return opts
 }
 
+func (l *LearnedMarkRule5Lookup) hasRawPrefixedSummary(candidate *models.Mock, field string) bool {
+	if l == nil || candidate == nil || field == "" || strings.HasPrefix(field, rawPrefixedIDFieldPrefix) {
+		return false
+	}
+	rawField := rawPrefixedIDFieldPrefix + field
+	if l.openTest && !l.isPauseCandidateDuringOpenTest(candidate) {
+		l.ensureOpenOwnShapes()
+		if l.openStart.IsZero() || len(l.openOwnShapes) == 0 {
+			return false
+		}
+		sk := ""
+		if l.openMockShapeKey != nil {
+			sk = l.openMockShapeKey[candidate]
+		}
+		if sk == "" {
+			var known bool
+			sk, known = l.shapeKeyForMock(candidate, l.extractCached(candidate))
+			if !known {
+				return false
+			}
+		}
+		ownSum, okOwn := lookupOpenOwnSummaryNormalized(l.openOwnShapes[sk], rawField)
+		return okOwn && len(ownSum.valCounts) >= 2
+	}
+	fm, _, _, mismatch := l.lookupShapeFieldMap(candidate)
+	if mismatch || fm == nil {
+		return false
+	}
+	_, ok := lookupFieldSummaryNormalized(fm, rawField)
+	return ok
+}
+
+func (l *LearnedMarkRule5Lookup) piiOnlyRequestPlaceMatcherFor(candidate *models.Mock) *mocknoise.RequestPlaceMatcher {
+	if l == nil || candidate == nil {
+		return nil
+	}
+	if l.piiOnlyRPMByMock == nil {
+		l.piiOnlyRPMByMock = make(map[*models.Mock]*mocknoise.RequestPlaceMatcher, 4)
+	}
+	if rpm, ok := l.piiOnlyRPMByMock[candidate]; ok {
+		return rpm
+	}
+	if l.db != nil && candidate.Name != "" {
+		if c := openOwnShapesCacheFor(l.db); c != nil {
+			rpm := c.getOrBuildPIIOnlyRPM(candidate, safeCurrentTestWindowStart(l.db))
+			l.piiOnlyRPMByMock[candidate] = rpm
+			return rpm
+		}
+	}
+	rpm := mocknoise.NewRequestPlaceMatcherWithOptions(candidate, mocknoise.RequestPlaceMatcherOptions{
+		IgnoreMockNoise: true,
+	})
+	l.piiOnlyRPMByMock[candidate] = rpm
+	return rpm
+}
+
 func (l *LearnedMarkRule5Lookup) requestPlaceMatcherFor(candidate *models.Mock) *mocknoise.RequestPlaceMatcher {
 	if l == nil || candidate == nil {
 		return nil
@@ -709,9 +949,9 @@ func (l *LearnedMarkRule5Lookup) requestPlaceMatcherFor(candidate *models.Mock) 
 	if rpm, ok := l.rpmByMock[candidate]; ok {
 		return rpm
 	}
-	if l.db != nil {
+	if l.db != nil && candidate.Name != "" {
 		if c := openOwnShapesCacheFor(l.db); c != nil {
-			rpm := c.getOrBuildRPM(candidate)
+			rpm := c.getOrBuildRPM(candidate, safeCurrentTestWindowStart(l.db))
 			l.rpmByMock[candidate] = rpm
 			return rpm
 		}
@@ -743,11 +983,17 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 			// came in (IsInboundFieldValue), never by bare value match.
 			cameIn = opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv)
 		} else {
-			// Use IsKnownValue (inbound request or earlier answer), never
-			// WasAnsweredBefore, so app-written values echoed by a later read
-			// stay app-made.
-			cameIn = (opts.IsKnownValue != nil && opts.IsKnownValue(rv)) ||
-				(opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv))
+			// Use time-aware IsKnownValueAt when available (inbound request or
+			// answer at or before recordedAt) so an app-minted ID sent at t=0
+			// and echoed in a later response at t+1s stays app-made at t=0
+			// while the reverse (answered at t=0, sent at t+1s) refuses.
+			if opts.IsKnownValueAt != nil && !recordedAt.IsZero() {
+				cameIn = opts.IsKnownValueAt(rv, recordedAt) ||
+					(opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv))
+			} else {
+				cameIn = (opts.IsKnownValue != nil && opts.IsKnownValue(rv)) ||
+					(opts.IsInboundFieldValue != nil && opts.IsInboundFieldValue(field, rv))
+			}
 		}
 		if !cameIn {
 			return false, false
@@ -789,6 +1035,7 @@ type openOwnShapesCacheKey struct {
 	gen               uint64
 	kind              models.Kind
 	extractorPC       uintptr
+	shapeKeyPC        uintptr
 	explicitStartNano int64
 	ownLen            int
 	firstMock         *models.Mock
@@ -828,19 +1075,21 @@ func (l *LearnedMarkRule5Lookup) openOwnCacheEntryMatches(ent *openOwnShapesCach
 		return false
 	}
 	ents := l.extractCached(ent.probeMock)
-	sk, known := maskedFallbackShapeKeyOf(ent.probeMock, ents)
+	sk, known := l.shapeKeyForMock(ent.probeMock, ents)
 	return known && sk == ent.probeShapeKey && hashClearIDEntries(ents) == ent.probeEntryHash
 }
 
 const maxOpenOwnRPMCacheEntries = 4096
 
 type openOwnShapesCache struct {
-	mu           sync.Mutex
-	armed        atomic.Bool
-	restageEpoch atomic.Uint64
-	key          openOwnShapesCacheKey
-	entry        *openOwnShapesCacheEntry
-	rpmByMock    map[*models.Mock]*mocknoise.RequestPlaceMatcher
+	mu               sync.Mutex
+	armed            atomic.Bool
+	restageEpoch     atomic.Uint64
+	key              openOwnShapesCacheKey
+	entry            *openOwnShapesCacheEntry
+	rpmWinStart      time.Time
+	rpmByName        map[string]*mocknoise.RequestPlaceMatcher
+	piiOnlyRPMByName map[string]*mocknoise.RequestPlaceMatcher
 }
 
 func (c *openOwnShapesCache) invalidate() {
@@ -848,7 +1097,9 @@ func (c *openOwnShapesCache) invalidate() {
 	c.restageEpoch.Add(1)
 	c.entry = nil
 	c.key = openOwnShapesCacheKey{}
-	c.rpmByMock = nil
+	c.rpmWinStart = time.Time{}
+	c.rpmByName = nil
+	c.piiOnlyRPMByName = nil
 	c.armed.Store(false)
 	c.mu.Unlock()
 }
@@ -859,10 +1110,53 @@ func (c *openOwnShapesCache) ensureArmed(target MockMemDb) {
 	}
 }
 
-func (c *openOwnShapesCache) getOrBuildRPM(candidate *models.Mock) *mocknoise.RequestPlaceMatcher {
+func (c *openOwnShapesCache) clearRPMOnTestChangeLocked(winStart time.Time) {
+	if !winStart.IsZero() && !c.rpmWinStart.IsZero() && !c.rpmWinStart.Equal(winStart) {
+		c.rpmByName = nil
+		c.piiOnlyRPMByName = nil
+	}
+	if !winStart.IsZero() {
+		c.rpmWinStart = winStart
+	}
+}
+
+func (c *openOwnShapesCache) getOrBuildPIIOnlyRPM(candidate *models.Mock, winStart time.Time) *mocknoise.RequestPlaceMatcher {
 	epochBefore := c.restageEpoch.Load()
+	name := candidate.Name
 	c.mu.Lock()
-	if rpm, ok := c.rpmByMock[candidate]; ok {
+	c.clearRPMOnTestChangeLocked(winStart)
+	if rpm, ok := c.piiOnlyRPMByName[name]; ok {
+		c.mu.Unlock()
+		return rpm
+	}
+	c.mu.Unlock()
+	rpm := mocknoise.NewRequestPlaceMatcherWithOptions(candidate, mocknoise.RequestPlaceMatcherOptions{
+		IgnoreMockNoise: true,
+	})
+	c.mu.Lock()
+	if c.restageEpoch.Load() == epochBefore && c.armed.Load() {
+		c.clearRPMOnTestChangeLocked(winStart)
+		if c.piiOnlyRPMByName == nil {
+			c.piiOnlyRPMByName = make(map[string]*mocknoise.RequestPlaceMatcher, 8)
+		}
+		if existing, ok := c.piiOnlyRPMByName[name]; ok {
+			c.mu.Unlock()
+			return existing
+		}
+		if len(c.piiOnlyRPMByName) < maxOpenOwnRPMCacheEntries {
+			c.piiOnlyRPMByName[name] = rpm
+		}
+	}
+	c.mu.Unlock()
+	return rpm
+}
+
+func (c *openOwnShapesCache) getOrBuildRPM(candidate *models.Mock, winStart time.Time) *mocknoise.RequestPlaceMatcher {
+	epochBefore := c.restageEpoch.Load()
+	name := candidate.Name
+	c.mu.Lock()
+	c.clearRPMOnTestChangeLocked(winStart)
+	if rpm, ok := c.rpmByName[name]; ok {
 		c.mu.Unlock()
 		return rpm
 	}
@@ -870,15 +1164,16 @@ func (c *openOwnShapesCache) getOrBuildRPM(candidate *models.Mock) *mocknoise.Re
 	rpm := mocknoise.NewRequestPlaceMatcher(candidate)
 	c.mu.Lock()
 	if c.restageEpoch.Load() == epochBefore && c.armed.Load() {
-		if c.rpmByMock == nil {
-			c.rpmByMock = make(map[*models.Mock]*mocknoise.RequestPlaceMatcher, 8)
+		c.clearRPMOnTestChangeLocked(winStart)
+		if c.rpmByName == nil {
+			c.rpmByName = make(map[string]*mocknoise.RequestPlaceMatcher, 8)
 		}
-		if existing, ok := c.rpmByMock[candidate]; ok {
+		if existing, ok := c.rpmByName[name]; ok {
 			c.mu.Unlock()
 			return existing
 		}
-		if len(c.rpmByMock) < maxOpenOwnRPMCacheEntries {
-			c.rpmByMock[candidate] = rpm
+		if len(c.rpmByName) < maxOpenOwnRPMCacheEntries {
+			c.rpmByName[name] = rpm
 		}
 	}
 	c.mu.Unlock()
@@ -955,6 +1250,7 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 					gen:               curGen,
 					kind:              l.kind,
 					extractorPC:       reflect.ValueOf(l.extract).Pointer(),
+					shapeKeyPC:        l.shapeKeyPC(),
 					explicitStartNano: explicitStart.UnixNano(),
 					ownLen:            len(rawOwn),
 					firstMock:         rawOwn[0],
@@ -1030,7 +1326,7 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 		if len(ents) == 0 {
 			continue
 		}
-		sk, known := maskedFallbackShapeKeyOf(m, ents)
+		sk, known := l.shapeKeyForMock(m, ents)
 		if !known {
 			continue
 		}
@@ -1046,47 +1342,51 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 			builders[sk] = ft
 		}
 		reqHash, hasReqHash := maskedMockRequestHash(m, ents)
-		seenEntry := make(map[ClearIDEntry]struct{}, len(ents))
 		fieldDedup := make(map[string]bool, 4)
 		for _, e := range ents {
 			if e.Field == "" || e.Value == "" {
 				continue
 			}
-			if _, dup := seenEntry[e]; dup {
-				continue
-			}
-			seenEntry[e] = struct{}{}
 
-			statVal := strings.TrimSpace(e.Value)
-			if rest, hadID := dynamicval.StripStructuredIDs(e.Value); hadID && rest != "" {
+			rawTrimmed := strings.TrimSpace(e.Value)
+			statVal := rawTrimmed
+			trackRawPrefixed := false
+			if rest, hadID, hadNonPod := dynamicval.StripStructuredIDsClassified(e.Value); hadID && rest != "" {
 				statVal = rest
+				trackRawPrefixed = hadNonPod
 			}
-			acc := ft[e.Field]
-			if acc == nil {
-				acc = &fieldAcc{counts: make(map[maskedValueHash]int, 4)}
-				ft[e.Field] = acc
-			}
-			if hasReqHash && dynamicval.IsAppMadePerStartValue(e.Field, statVal) {
-				if dup, checked := fieldDedup[e.Field]; checked {
-					if dup {
-						continue
-					}
-				} else {
-					if acc.seenReqHashes == nil {
-						acc.seenReqHashes = make(map[maskedValueHash]struct{}, 4)
-					}
-					_, isDup := acc.seenReqHashes[reqHash]
-					if !isDup {
-						acc.seenReqHashes[reqHash] = struct{}{}
-					}
-					fieldDedup[e.Field] = isDup
-					if isDup {
-						continue
+			observeOpenField := func(fieldKey, val, origField string) {
+				acc := ft[fieldKey]
+				if acc == nil {
+					acc = &fieldAcc{counts: make(map[maskedValueHash]int, 4)}
+					ft[fieldKey] = acc
+				}
+				if hasReqHash && dynamicval.IsAppMadePerStartValue(origField, val) {
+					if dup, checked := fieldDedup[fieldKey]; checked {
+						if dup {
+							return
+						}
+					} else {
+						if acc.seenReqHashes == nil {
+							acc.seenReqHashes = make(map[maskedValueHash]struct{}, 4)
+						}
+						_, isDup := acc.seenReqHashes[reqHash]
+						if !isDup {
+							acc.seenReqHashes[reqHash] = struct{}{}
+						}
+						fieldDedup[fieldKey] = isDup
+						if isDup {
+							return
+						}
 					}
 				}
+				h := hashMaskedFieldValue(val)
+				acc.counts[h]++
 			}
-			h := hashMaskedFieldValue(statVal)
-			acc.counts[h]++
+			observeOpenField(e.Field, statVal, e.Field)
+			if trackRawPrefixed {
+				observeOpenField(rawPrefixedIDFieldPrefix+e.Field, rawTrimmed, e.Field)
+			}
 		}
 	}
 
@@ -1123,28 +1423,46 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 	}
 }
 
+func (l *LearnedMarkRule5Lookup) isPauseCandidateDuringOpenTest(candidate *models.Mock) bool {
+	if l == nil || !l.openTest || l.db == nil || candidate == nil {
+		return false
+	}
+	if IsOutsideEveryTestRecording(l.db, candidate) {
+		return true
+	}
+	if to, ok := l.db.(TestOwner); ok && to != nil && !to.OwnedByOpenTest(candidate) && !MappedToOtherTest(l.db, candidate.Name) {
+		return true
+	}
+	return false
+}
+
 func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field string) bool {
-	if !l.openOwnBuilt && !l.openOwnPreChecked && l.openTest && l.db != nil && l.extract != nil {
-		l.openOwnPreChecked = true
-		// Fast-attach cached open-test shape keys (only when gen, kind,
-		// extractor PC, AND a 1-mock probe match, preventing same-PC closures
-		// with different captures from masking a shape mismatch).
-		if curGen, genOK := maskedFallbackSetGen(l.db); genOK && curGen != 0 {
-			if c := openOwnShapesCacheFor(l.db); c != nil {
-				pc := reflect.ValueOf(l.extract).Pointer()
-				c.mu.Lock()
-				var ent *openOwnShapesCacheEntry
-				if c.entry != nil && c.key.gen == curGen && c.key.kind == l.kind && c.key.extractorPC == pc {
-					ent = c.entry
-				}
-				c.mu.Unlock()
-				if ent != nil && l.openOwnCacheEntryMatches(ent) {
-					l.openMockShapeKey = ent.shapeKeyByM
-				}
-			}
+	if l.isPauseCandidateDuringOpenTest(candidate) {
+		return l.evalStep2Pause(candidate, field)
+	}
+	l.ensureOpenOwnShapes()
+	if l.openStart.IsZero() || len(l.openOwnShapes) == 0 {
+		return false
+	}
+	sk := ""
+	if l.openMockShapeKey != nil {
+		sk = l.openMockShapeKey[candidate]
+	}
+	var entries []ClearIDEntry
+	if sk == "" {
+		entries = l.extractCached(candidate)
+		var known bool
+		sk, known = l.shapeKeyForMock(candidate, entries)
+		if !known {
+			return false
 		}
 	}
-	fm, sk, entries, mismatch := l.lookupShapeFieldMap(candidate)
+	ownFM := l.openOwnShapes[sk]
+	ownSum, okOwn := lookupOpenOwnSummaryNormalized(ownFM, field)
+	if !okOwn || len(ownSum.valCounts) < 2 {
+		return false
+	}
+	fm, _, lookupEntries, mismatch := l.lookupShapeFieldMap(candidate)
 	if mismatch || fm == nil {
 		return false
 	}
@@ -1152,14 +1470,8 @@ func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field
 	if !okSet || sum.incomplete || sum.earliestIncomplete || len(sum.earliestSorted) == 0 {
 		return false
 	}
-	l.ensureOpenOwnShapes()
-	if l.openStart.IsZero() || len(l.openOwnShapes) == 0 {
-		return false
-	}
-	ownFM := l.openOwnShapes[sk]
-	ownSum, okOwn := lookupOpenOwnSummaryNormalized(ownFM, field)
-	if !okOwn || len(ownSum.valCounts) < 2 {
-		return false
+	if len(entries) == 0 {
+		entries = lookupEntries
 	}
 	if len(entries) == 0 && len(l.liveFieldHashes) > 0 {
 		entries = l.extractCached(candidate)
@@ -1300,7 +1612,7 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 		if len(ents) == 0 {
 			continue
 		}
-		sk, known := maskedFallbackShapeKeyOf(m, ents)
+		sk, known := l.shapeKeyForMock(m, ents)
 		if !known {
 			continue
 		}
@@ -1405,6 +1717,11 @@ func classifyLearnedMarkMatchDetailedWithOpts(
 				continue
 			}
 			return LearnedMarkNoMatch, nil
+		}
+		// A measured value, timestamp, date, or epoch difference is the same
+		// request even under a learned mark (do not classify as OnlyByMark).
+		if allowUnmarkedDynamicVal && exists && unmarkedFieldMatchesDynamicVal(field, recVals, liveVals, dvOpts, true) {
+			continue
 		}
 		// Rule 6: for a field with a learned mark, strip structured ID pieces
 		// and compare the rest. Rest equal counts as equal without a mark
@@ -1763,6 +2080,18 @@ func lookupFieldSummaryNormalized(fm map[string]maskedFieldSummary, field string
 }
 
 func normalizedLearnedFieldNames(field string) []string {
+	if strings.HasPrefix(field, rawPrefixedIDFieldPrefix) {
+		base := strings.TrimPrefix(field, rawPrefixedIDFieldPrefix)
+		baseCands := normalizedLearnedFieldNames(base)
+		if len(baseCands) == 0 {
+			return nil
+		}
+		out := make([]string, len(baseCands))
+		for i, c := range baseCands {
+			out[i] = rawPrefixedIDFieldPrefix + c
+		}
+		return out
+	}
 	var out []string
 	add := func(s string) {
 		if s != "" && s != field {
@@ -2068,35 +2397,48 @@ func isRule6RestExempt(
 // is wired (opts.IsKnownValue == nil && opts.RecordedAt.IsZero()), ID/token
 // kinds are not blindly accepted so foreign customer UUIDs cannot slip past.
 func isUnmarkedDynamicValAccepted(field, recVal, liveVal string, opts dynamicval.Options) bool {
+	return isDynamicValAcceptedForLearnedMark(field, recVal, liveVal, opts, false)
+}
+
+func isDynamicValAcceptedForLearnedMark(field, recVal, liveVal string, opts dynamicval.Options, measuredOrTimeOnly bool) bool {
 	if recVal == liveVal {
 		return true
 	}
 	if opts.MockReplay || recVal == "" || liveVal == "" {
 		return false
 	}
-	if dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
+	hasClockContext := !opts.RecordedAt.IsZero() || !opts.Now.IsZero()
+	if (!measuredOrTimeOnly || hasClockContext) && dynamicval.DiffersOnlyByDate(recVal, liveVal, opts) {
 		return true
 	}
 	verdict, kind, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
-	if verdict != dynamicval.VerdictDifferent &&
-		(kind == dynamicval.KindTimestamp || kind == dynamicval.KindMeasured) {
+	if verdict != dynamicval.VerdictDifferent {
+		if kind == dynamicval.KindMeasured {
+			return true
+		}
+		if kind == dynamicval.KindTimestamp && (!measuredOrTimeOnly || hasClockContext) {
+			return true
+		}
+	}
+	if !measuredOrTimeOnly && verdict == dynamicval.VerdictAppMinted && opts.IsKnownValue != nil {
 		return true
 	}
-	if verdict == dynamicval.VerdictAppMinted && opts.IsKnownValue != nil {
-		return true
-	}
-	if isEpochSecondsOrMillisRestPair(recVal, liveVal, opts.RecordedAt, opts.Now) {
+	if (!measuredOrTimeOnly || hasClockContext) && isEpochSecondsOrMillisRestPair(recVal, liveVal, opts.RecordedAt, opts.Now) {
 		return true
 	}
 	return false
 }
 
 func unmarkedFieldAcceptedByDynamicVal(field string, recVals, liveVals []string, opts dynamicval.Options) bool {
+	return unmarkedFieldMatchesDynamicVal(field, recVals, liveVals, opts, false)
+}
+
+func unmarkedFieldMatchesDynamicVal(field string, recVals, liveVals []string, opts dynamicval.Options, measuredOrTimeOnly bool) bool {
 	if len(recVals) == 0 || len(recVals) != len(liveVals) {
 		return false
 	}
 	if len(recVals) == 1 {
-		return isUnmarkedDynamicValAccepted(field, recVals[0], liveVals[0], opts)
+		return isDynamicValAcceptedForLearnedMark(field, recVals[0], liveVals[0], opts, measuredOrTimeOnly)
 	}
 	counts := make(map[string]int, len(recVals))
 	for _, r := range recVals {
@@ -2129,7 +2471,7 @@ func unmarkedFieldAcceptedByDynamicVal(field string, recVals, liveVals []string,
 		return false
 	}
 	for i := range remLive {
-		if !isUnmarkedDynamicValAccepted(field, remRec[i], remLive[i], opts) {
+		if !isDynamicValAcceptedForLearnedMark(field, remRec[i], remLive[i], opts, measuredOrTimeOnly) {
 			return false
 		}
 	}

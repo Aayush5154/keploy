@@ -590,10 +590,13 @@ func TestOpenTestUnifiedChangedValueRule_Table(t *testing.T) {
 		uCustA := "23cd92ee-0a16-4961-a529-84516083ddca"
 		uCustB := "af8a808a-68ad-4f48-866b-d8d0435602c3"
 		uCustC := "c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84"
-		// Pause 1 & Pause 3 hold uCustA, Pause 2 holds uCustB -> repeating customer UUID across 2 pauses MUST refuse in pause!
-		cu1 := mkHTTP("cu-1", "body.customer_id", uCustA, "", tBase.Add(15*time.Second), true)
-		cu2 := mkHTTP("cu-2", "body.customer_id", uCustB, "", tBase.Add(45*time.Second), true)
-		cu3 := mkHTTP("cu-3", "body.customer_id", uCustA, "", tBase.Add(75*time.Second), true)
+		// Pause 1 & Pause 3 hold uCustA in two distinct requests (different
+		// payload beside the bare UUID so 11:39 #1 byte-identical app-made
+		// poll dedup does not collapse them), Pause 2 holds uCustB ->
+		// repeating customer UUID across 2 pauses MUST refuse in pause!
+		cu1 := mkHTTP("cu-1", "body.customer_id", uCustA, "1111", tBase.Add(15*time.Second), true)
+		cu2 := mkHTTP("cu-2", "body.customer_id", uCustB, "2222", tBase.Add(45*time.Second), true)
+		cu3 := mkHTTP("cu-3", "body.customer_id", uCustA, "3333", tBase.Add(75*time.Second), true)
 		cuAll := []*models.Mock{cu1, cu2, cu3}
 		dbCU := newStore(cuAll, cuAll, tBase, nil, nil)
 		dbCU.outside = true

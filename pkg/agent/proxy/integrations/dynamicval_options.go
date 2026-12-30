@@ -400,8 +400,12 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 						opts.IsKnownValue = func(v string) bool {
 							return inboundIdx.FromOutside(v) || partial.FromOutside(v)
 						}
+						opts.IsKnownValueAt = func(v string, at time.Time) bool {
+							return inboundIdx.FromOutside(v) || partial.FromOutsideAt(v, at)
+						}
 					} else {
 						opts.IsKnownValue = partial.FromOutside
+						opts.IsKnownValueAt = partial.FromOutsideAt
 					}
 					opts.IsKnownRecordedValue = partial.InRecordedSet
 					opts.IsCredentialRotation = partial.SameTokenAnswerOrigin
@@ -452,6 +456,9 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		opts.IsKnownValue = func(v string) bool {
 			return inboundIdx.FromOutside(v) || setIdx.FromOutside(v)
 		}
+		opts.IsKnownValueAt = func(v string, at time.Time) bool {
+			return inboundIdx.FromOutside(v) || setIdx.FromOutsideAt(v, at)
+		}
 		opts.IsKnownWordOrPhrase = func(v string) bool {
 			return inboundIdx.HasOutsideWordOrPhrase(v) || setIdx.HasOutsideWordOrPhraseAt(v, recordedAt)
 		}
@@ -480,6 +487,7 @@ func DynamicValOptions(db MockMemDb, recordedAt time.Time) dynamicval.Options {
 		}
 	} else {
 		opts.IsKnownValue = setIdx.FromOutside
+		opts.IsKnownValueAt = setIdx.FromOutsideAt
 		// No inbound index (e.g. keploy mock replay or pool serving with no
 		// open test): leave IsKnownWordOrPhrase and AnyKnownWordOrPhraseIn nil
 		// so generated-phrase promotion fails closed whenever there is no

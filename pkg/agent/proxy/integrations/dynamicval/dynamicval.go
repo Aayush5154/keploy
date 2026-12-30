@@ -264,6 +264,13 @@ type Options struct {
 	// returns false).
 	WasAnsweredBefore func(recVal string, recordedAt time.Time) bool
 
+	// IsKnownValueAt, when non-nil and RecordedAt is non-zero, reports whether
+	// recVal came from the open test's inbound request, an untimed recorded
+	// answer, or a timed recorded answer whose request started at or before
+	// RecordedAt. Consulted by Rule 5 Step 1 so an app-minted ID sent at t=0
+	// and echoed in a response at t+1s is not treated as known at t=0.
+	IsKnownValueAt func(recVal string, recordedAt time.Time) bool
+
 	// IsKnownDate, when non-nil, reports whether v is a calendar date, period,
 	// or timestamp seen in a non-echoed recorded answer (typically
 	// KnownSet.IsAnswerDate). Consulted only by SameClockDistance, never by

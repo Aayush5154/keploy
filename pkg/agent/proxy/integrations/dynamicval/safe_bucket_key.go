@@ -600,12 +600,22 @@ func stripK8sPodSuffix(seg string) (string, bool) {
 // stripped. When value contains none, returns (value, false). When removing
 // structured IDs leaves only delimiters/whitespace, returns ("", true).
 func StripStructuredIDs(value string) (rest string, hadID bool) {
+	rest, hadID, _ = StripStructuredIDsClassified(value)
+	return rest, hadID
+}
+
+// StripStructuredIDsClassified behaves like StripStructuredIDs and also
+// reports hadNonPodID=true when at least one non-pod structured ID (UUID,
+// dashless UUID, ULID, KSUID, ObjectID, or 16..32-char hex ID) was stripped.
+// When only a Kubernetes Deployment -HASH-SUFFIX pod suffix was stripped,
+// hadID is true and hadNonPodID is false.
+func StripStructuredIDsClassified(value string) (rest string, hadID bool, hadNonPodID bool) {
 	s := strings.TrimSpace(value)
 	if len(s) < 16 || len(s) > MaxJWTLen {
-		return value, false
+		return value, false, false
 	}
 	if isBareStructuredDynamicID(s) {
-		return "", true
+		return "", true, true
 	}
 
 	type tok struct {
@@ -631,12 +641,14 @@ func StripStructuredIDs(value string) (rest string, hadID bool) {
 		seg := s[start:i]
 		if len(seg) >= 16 && isBareStructuredDynamicID(seg) {
 			hadID = true
+			hadNonPodID = true
 			toks = append(toks, tok{wasRemoved: true})
 			continue
 		}
 		if len(seg) >= 17 {
 			if stripped, ok := stripPrefixedOrSuffixedStructuredID(seg); ok {
 				hadID = true
+				hadNonPodID = true
 				if stripped == "" {
 					toks = append(toks, tok{wasRemoved: true})
 				} else {
@@ -655,7 +667,7 @@ func StripStructuredIDs(value string) (rest string, hadID bool) {
 		toks = append(toks, tok{text: seg})
 	}
 	if !hadID {
-		return value, false
+		return value, false, false
 	}
 
 	// Find first and last surviving non-delimiter token.
@@ -669,7 +681,7 @@ func StripStructuredIDs(value string) (rest string, hadID bool) {
 		}
 	}
 	if firstKeep < 0 {
-		return "", true
+		return "", true, hadNonPodID
 	}
 
 	// Preserve non-stripped outer delimiters (if no ID was removed before/after),
@@ -701,9 +713,9 @@ func StripStructuredIDs(value string) (rest string, hadID bool) {
 	}
 	out := strings.TrimSpace(b.String())
 	if out == "" {
-		return "", true
+		return "", true, hadNonPodID
 	}
-	return out, true
+	return out, true, hadNonPodID
 }
 
 func canonicalSafeNumericText(s string) (string, bool) {

@@ -89,6 +89,14 @@ type RequestPlaceMatcherOptions struct {
 	// ClearJudge evaluates differing unmasked places using the protocol's
 	// normal unmasked rules (timestamps, weekdays, app-made IDs, etc.).
 	ClearJudge ClearPlaceJudge
+	// IgnoreMockNoise, when true, ignores Spec.ReqBodyNoise and unanchored or
+	// wildcard Mock.Noise (which may carry learned noise marks rather than
+	// PII/redaction masks) while keeping anchored literal secret/mask patterns
+	// ("^...$" and "(?i)^...$") in Mock.Noise alongside explicit PII/redaction
+	// metadata (keployPII, keployPIIFields, keployRedaction, keployPIIUnmasked,
+	// and detector fallback). User-configured noise stays controlled separately
+	// by the caller.
+	IgnoreMockNoise bool
 }
 
 // RequestPlace carries the recorded and live values at one logical place of a
@@ -193,6 +201,7 @@ type compoundSpan struct {
 // across callers: it is immutable after construction, holds no locks, and
 // retains no request or response bodies from *models.Mock.
 type RequestPlaceMatcher struct {
+	mockKind          models.Kind
 	metaMock          *models.Mock // metadata-only shallow stub (0 bodies); nil when unnecessary
 	matcher           *MaskedValueMatcher
 	ncRegexOnly       *util.NoiseChecker // non-nil only when non-literal regex patterns exist
@@ -239,6 +248,7 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 	if m == nil {
 		return rpm
 	}
+	rpm.mockKind = m.Kind
 
 	remask := opts.Remasker
 	if remask == nil {
@@ -260,19 +270,34 @@ func NewRequestPlaceMatcherWithOptions(m *models.Mock, opts RequestPlaceMatcherO
 			rpm.wholeReqUnclear = true
 			rpm.wholeReqReason = "blanked"
 		}
-		rpm.hasPIINoiseProof = strings.TrimSpace(md[PIINoiseMetadataKey]) != ""
-		rpm.piiFields, rpm.piiTruncated = parsePlacePIIFields(md[PIIFieldsMetadataKey])
+		if !opts.IgnoreMockNoise {
+			rpm.hasPIINoiseProof = strings.TrimSpace(md[PIINoiseMetadataKey]) != ""
+		}
+		rpm.piiFields, rpm.piiTruncated = parsePlacePIIFieldsForKind(md[PIIFieldsMetadataKey], m.Kind)
 		rpm.hasRedaction = hasRedactionStamp(md)
 	}
 
-	rpm.hasReqBodyNoise = len(m.Spec.ReqBodyNoise) > 0
-	nonEmptyNoise := make([]string, 0, len(m.Noise))
-	for _, pat := range m.Noise {
-		if strings.TrimSpace(pat) != "" {
-			nonEmptyNoise = append(nonEmptyNoise, pat)
+	var nonEmptyNoise []string
+	if !opts.IgnoreMockNoise {
+		rpm.hasReqBodyNoise = len(m.Spec.ReqBodyNoise) > 0
+		nonEmptyNoise = make([]string, 0, len(m.Noise))
+		for _, pat := range m.Noise {
+			if strings.TrimSpace(pat) != "" {
+				nonEmptyNoise = append(nonEmptyNoise, pat)
+			}
 		}
+		rpm.hasNonEmptyNoise = len(nonEmptyNoise) > 0
+	} else if len(m.Noise) > 0 {
+		// Preserve anchored literal secret/mask patterns ("^...$" / "(?i)^...$")
+		// written by v3.13.23 secret redaction even when no metadata keys exist,
+		// while ignoring unanchored/wildcard Mock.Noise and Spec.ReqBodyNoise.
+		for _, pat := range m.Noise {
+			if isAnchoredMaskNoisePattern(pat) {
+				nonEmptyNoise = append(nonEmptyNoise, strings.TrimSpace(pat))
+			}
+		}
+		rpm.hasNonEmptyNoise = len(nonEmptyNoise) > 0
 	}
-	rpm.hasNonEmptyNoise = len(nonEmptyNoise) > 0
 
 	hasPIIMasked := models.MockHasPIIMaskedValues(m)
 	rpm.hasAnyMaskMeta = rpm.wholeReqUnclear ||
@@ -1161,6 +1186,10 @@ func (rpm *RequestPlaceMatcher) CompareCommandArgsWithJudge(cmdPrefix string, re
 // side-agnostic field entries and reports whether any entry was truncated or
 // dropped ("and more", ellipsis, empty path, or generic "a field").
 func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
+	return parsePlacePIIFieldsForKind(raw, "")
+}
+
+func parsePlacePIIFieldsForKind(raw string, mockKind models.Kind) ([]placePIIEntry, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, false
@@ -1187,7 +1216,7 @@ func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
 			truncated = true
 			continue
 		}
-		norm := normalizePlaceFieldPath(path)
+		norm := normalizePlaceFieldPathForKind(path, mockKind)
 		if norm == "" {
 			truncated = true
 			continue
@@ -1201,15 +1230,34 @@ func parsePlacePIIFields(raw string) ([]placePIIEntry, bool) {
 	return out, truncated
 }
 
+// isAnchoredMaskNoisePattern reports whether pat is an anchored literal
+// secret/mask regex ("^...$" or "(?i)^...$") emitted by secret redaction,
+// rejecting unanchored patterns and wildcards such as "^.*$".
+func isAnchoredMaskNoisePattern(pat string) bool {
+	p := strings.TrimPrefix(strings.TrimSpace(pat), "(?i)")
+	_, ok := extractAnchoredLiteral(p)
+	return ok
+}
+
 // normalizePlaceFieldPath strips side (request/response) and protocol envelope
 // prefixes so a keployPIIFields entry matches a request place regardless of
 // which side wrote the metadata label.
 func normalizePlaceFieldPath(p string) string {
+	return normalizePlaceFieldPathForKind(p, "")
+}
+
+func normalizePlaceFieldPathForKind(p string, mockKind models.Kind) string {
 	p = strings.ToLower(strings.TrimSpace(p))
+	kindPref := mockKindPrefix(mockKind)
 	for {
 		trimmed := p
+		if kindPref != "" {
+			trimmed = strings.TrimPrefix(trimmed, kindPref)
+		}
 		for _, prefix := range []string{
-			"request.body.", "response.body.", "req.body.", "resp.body.",
+			"request.body.", "request.url.", "request.query.", "request.header.", "request.form.",
+			"response.body.", "response.header.",
+			"req.body.", "resp.body.",
 			"httpreq.body.", "httpresp.body.", "http_req.body.", "http_resp.body.",
 			"http2req.body.", "http2resp.body.", "http2_req.body.", "http2_resp.body.",
 			"grpcreq.body.", "grpcresp.body.", "grpc_req.body.", "grpc_resp.body.",
@@ -1217,11 +1265,11 @@ func normalizePlaceFieldPath(p string) string {
 			"httpreq.", "httpresp.", "http_req.", "http_resp.",
 			"http2req.", "http2resp.", "http2_req.", "http2_resp.",
 			"grpcreq.", "grpcresp.", "grpc_req.", "grpc_resp.",
-			"body.", "payload.", "value.", "data.", "bins.",
-			"mongo.", "mysql.", "postgres.", "postgresv3.",
+			"body.", "payload.", "payloaddata.", "messagebody.", "value.", "data.", "bins.",
+			"mongo.", "mysql.", "postgres.", "postgresv2.", "postgresv3.",
 			"http.", "http2.", "grpc.", "redis.", "kafka.",
 			"pulsar.", "sqs.", "generic.", "memcached.", "couchbase.",
-			"aerospike.", "zk.", "zookeeper.",
+			"aerospike.", "zk.", "zookeeper.", "hbase.", "dns.",
 		} {
 			trimmed = strings.TrimPrefix(trimmed, prefix)
 		}
@@ -1230,14 +1278,14 @@ func normalizePlaceFieldPath(p string) string {
 		}
 		p = trimmed
 	}
-	return normalizeMaskedFieldPath(p)
+	return normalizeMaskedFieldPathForKind(p, mockKind)
 }
 
 func (rpm *RequestPlaceMatcher) matchPIIFieldByPath(fieldPath string) (string, bool) {
 	if len(rpm.piiFields) == 0 || fieldPath == "" {
 		return "", false
 	}
-	norm := normalizePlaceFieldPath(fieldPath)
+	norm := normalizePlaceFieldPathForKind(fieldPath, rpm.mockKind)
 	if norm == "" {
 		return "", false
 	}
@@ -1272,7 +1320,7 @@ func isDirectPlaceBareFieldPath(norm, leaf string) bool {
 	}
 	// Positional/parameter-prefixed JSON leaves such as "p1.email",
 	// "param[].email", or "filter.email".
-	for _, prefix := range []string{"filter.", "p1.", "p2.", "p3.", "p4.", "arg.", "param."} {
+	for _, prefix := range []string{"filter.", "p1.", "p2.", "p3.", "p4.", "arg.", "param.", "header.", "query.", "form.", "url."} {
 		if norm == prefix+leaf {
 			return true
 		}

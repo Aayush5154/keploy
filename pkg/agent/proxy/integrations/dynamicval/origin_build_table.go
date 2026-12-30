@@ -1204,6 +1204,11 @@ type respStartEntry struct {
 // slices and releases all mutable build tables progressively so input chunks
 // are freed in lockstep as output slices grow.
 func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, respStarts []respStartEntry) {
+	outside, _, recorded, shared, respStarts = t.freezeIntoWithOutsideRespStarts()
+	return outside, recorded, shared, respStarts
+}
+
+func (t *originBuildTable) freezeIntoWithOutsideRespStarts() (outside []uint64, outsideRespStarts []int64, recorded, shared []uint64, respStarts []respStartEntry) {
 	if t.bufLen > 0 {
 		t.flushBufToRun()
 	}
@@ -1220,7 +1225,7 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 		t.extraReq = 0
 		t.extraResp = 0
 		t.extraFirstMock = 0
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, nil
 	}
 	initOut := t.runRespHint
 	if initOut > t.runEntries {
@@ -1234,6 +1239,8 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 		initRec = originBufFlushLen
 	}
 	outside = make([]uint64, 0, initOut)
+	outsideRespStarts = make([]int64, 0, initOut)
+	hasTimedOutside := false
 	recorded = make([]uint64, 0, initRec)
 	// mergeRuns emits keys in strictly ascending sorted order and drops each
 	// 512-entry chunk as it finishes, so outside, recorded, shared, and
@@ -1241,6 +1248,12 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 	t.mergeRuns(true, func(h uint64, e originResolvedEntry) {
 		if e.isOutside() {
 			outside = append(outside, h)
+			var respStart int64
+			if e.flags&originBitOutside == 0 && e.hasResp && e.firstRespStart > 0 {
+				respStart = e.firstRespStart
+				hasTimedOutside = true
+			}
+			outsideRespStarts = append(outsideRespStarts, respStart)
 		} else if e.hasResp && e.firstRespStart > 0 {
 			respStarts = append(respStarts, respStartEntry{h: h, start: e.firstRespStart})
 		}
@@ -1263,10 +1276,27 @@ func (t *originBuildTable) freezeInto() (outside, recorded, shared []uint64, res
 	// Release any spare append growth capacity now that all build runs are freed
 	// so the frozen index retains exact-sized backing arrays.
 	outside = trimUint64Cap(outside)
+	if !hasTimedOutside {
+		outsideRespStarts = nil
+	} else {
+		outsideRespStarts = trimInt64Cap(outsideRespStarts)
+	}
 	recorded = trimUint64Cap(recorded)
 	shared = trimUint64Cap(shared)
 	respStarts = trimRespStartsCap(respStarts)
-	return outside, recorded, shared, respStarts
+	return outside, outsideRespStarts, recorded, shared, respStarts
+}
+
+func trimInt64Cap(s []int64) []int64 {
+	if len(s) == 0 {
+		return nil
+	}
+	if cap(s)-len(s) <= 64 {
+		return s
+	}
+	out := make([]int64, len(s))
+	copy(out, s)
+	return out
 }
 
 func trimUint64Cap(s []uint64) []uint64 {

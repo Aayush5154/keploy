@@ -139,6 +139,7 @@ type KnownSet struct {
 	frozenRecPhraseCut        bool
 	frozenPhraseCutReason     string
 	outsideHashes             []uint64
+	outsideRespStartNanos     []int64
 	recordHashes              []uint64
 	sharedHashes              []uint64
 	answerDateHashes          []uint64
@@ -470,7 +471,7 @@ func (s *KnownSet) Freeze() {
 	if s.frozen.Load() {
 		return
 	}
-	outside, recorded, shared, respStarts := s.entries.freezeInto()
+	outside, outsideRespStarts, recorded, shared, respStarts := s.entries.freezeIntoWithOutsideRespStarts()
 
 	if len(respStarts) > 0 {
 		s.respStartKeys = make([]uint64, len(respStarts))
@@ -604,6 +605,7 @@ func (s *KnownSet) Freeze() {
 
 	slices.Sort(answerDates)
 	s.outsideHashes = outside
+	s.outsideRespStartNanos = outsideRespStarts
 	s.recordHashes = recorded
 	s.sharedHashes = shared
 	s.answerDateHashes = answerDates
@@ -673,6 +675,7 @@ func (s *KnownSet) FrozenBytes() int64 {
 		return 0
 	}
 	return int64(cap(s.outsideHashes))*8 +
+		int64(cap(s.outsideRespStartNanos))*8 +
 		int64(cap(s.recordHashes))*8 +
 		int64(cap(s.sharedHashes))*8 +
 		int64(cap(s.answerDateHashes))*8 +
@@ -707,6 +710,7 @@ func (s *KnownSet) EqualFrozen(other *KnownSet) bool {
 		s.frozenRecPhraseCut == other.frozenRecPhraseCut &&
 		s.frozenPhraseCutReason == other.frozenPhraseCutReason &&
 		slices.Equal(s.outsideHashes, other.outsideHashes) &&
+		slices.Equal(s.outsideRespStartNanos, other.outsideRespStartNanos) &&
 		slices.Equal(s.recordHashes, other.recordHashes) &&
 		slices.Equal(s.sharedHashes, other.sharedHashes) &&
 		slices.Equal(s.answerDateHashes, other.answerDateHashes) &&
@@ -3586,6 +3590,60 @@ func (s *KnownSet) FromOutside(v string) bool {
 		return true
 	}
 	return hasCanon && s.isHashOutsideMutableLocked(canonical)
+}
+
+// FromOutsideAt reports whether v (or its canonical dashless UUID form) came
+// from an inbound request, an untimed recorded answer, or a timed recorded
+// answer whose request started at or before at. When at is zero, it falls back
+// to FromOutside(v).
+func (s *KnownSet) FromOutsideAt(v string, at time.Time) bool {
+	if s == nil {
+		return false
+	}
+	if at.IsZero() {
+		return s.FromOutside(v)
+	}
+	h, canonical, hasCanon, ok := hashKnownValue(v)
+	if !ok {
+		return false
+	}
+	atNano := at.UnixNano()
+	checkFrozen := func(key uint64) bool {
+		if idx, found := slices.BinarySearch(s.outsideHashes, key); found {
+			if len(s.outsideRespStartNanos) != len(s.outsideHashes) || s.outsideRespStartNanos[idx] == 0 {
+				return true
+			}
+			if s.outsideRespStartNanos[idx] <= atNano {
+				return true
+			}
+		}
+		if idx, found := slices.BinarySearch(s.respStartKeys, key); found && s.respStartNanos[idx] <= atNano {
+			return true
+		}
+		return false
+	}
+	if s.frozen.Load() {
+		return checkFrozen(h) || (hasCanon && checkFrozen(canonical))
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.frozen.Load() {
+		return checkFrozen(h) || (hasCanon && checkFrozen(canonical))
+	}
+	checkMutable := func(key uint64) bool {
+		e, exists := s.entries.lookup(key)
+		if !exists {
+			return false
+		}
+		if e.flags&originBitOutside != 0 {
+			return true
+		}
+		if e.hasResp {
+			return e.firstRespStart == 0 || e.firstRespStart <= atNano
+		}
+		return false
+	}
+	return checkMutable(h) || (hasCanon && checkMutable(canonical))
 }
 
 // InRecordedSet reports whether v (or its canonical dashless UUID form)

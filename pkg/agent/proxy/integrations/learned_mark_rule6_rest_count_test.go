@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"errors"
 	"strconv"
 	"testing"
 	"time"
@@ -207,13 +208,13 @@ func TestLearnedMark_Rule6_RestCountOverShape(t *testing.T) {
 			mkMock("ca", "cust-a-23cd92ee-0a16-4961-a529-84516083ddca"),
 			mkMock("cb", "cust-b-859580e2-b985-4ce1-86da-c838bb2e1133"),
 		}
-		// recordedSetTestStore with rangeWhole=false simulates an incomplete whole-set scan.
+		// recordedSetTestStore with rangeErr simulates an incomplete whole-set scan.
 		db := &recordedSetTestStore{
-			setGen:     1602,
-			allMocks:   all,
-			owned:      all,
-			ownMock:    map[string]bool{"ca": true, "cb": true},
-			rangeWhole: false,
+			setGen:   1602,
+			allMocks: all,
+			owned:    all,
+			ownMock:  map[string]bool{"ca": true, "cb": true},
+			rangeErr: errors.New("simulated incomplete scan"),
 		}
 		rule5 := NewLearnedMarkRule5Lookup(db, models.HTTP, all, extract, nil, nil)
 		if rule5.RefusesField(all[0], "body.host", all[0].Spec.Metadata["host"], "cust-c-c9f1a7b3-4e2d-48a1-9b6c-7f0e3a5d2c84") {

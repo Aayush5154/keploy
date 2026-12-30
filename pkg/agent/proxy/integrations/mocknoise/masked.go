@@ -216,6 +216,7 @@ type piiFieldEntry struct {
 // differing leaves without recompiling regexes or resplitting metadata.
 type MaskedValueMatcher struct {
 	mock           *models.Mock
+	mockKind       models.Kind
 	nc             *util.NoiseChecker
 	piiFields      []piiFieldEntry
 	hasProvenMasks bool
@@ -250,13 +251,14 @@ func NewMaskedValueMatcherWithRemasker(m *models.Mock, remask MaskedValueRemaske
 	if len(m.Noise) > 0 {
 		nc = util.NewNoiseChecker(m.Noise)
 	}
-	piiEntries := parsePIIFields(m.Spec.Metadata[PIIFieldsMetadataKey])
+	piiEntries := parsePIIFieldsForKind(m.Spec.Metadata[PIIFieldsMetadataKey], m.Kind)
 	proven := HasProvenMasks(m)
 	if !proven && remask == nil {
 		return nil
 	}
 	return &MaskedValueMatcher{
 		mock:           m,
+		mockKind:       m.Kind,
 		nc:             nc,
 		piiFields:      piiEntries,
 		hasProvenMasks: proven,
@@ -397,7 +399,7 @@ func (mm *MaskedValueMatcher) IsFieldListed(fieldPath, recordedVal string) bool 
 // shadowed by the generic "noise" label.
 func (mm *MaskedValueMatcher) listedAsMasked(fieldPath, recordedVal string) (string, bool) {
 	if len(mm.piiFields) > 0 && fieldPath != "" {
-		norm := normalizeMaskedFieldPath(fieldPath)
+		norm := normalizeMaskedFieldPathForKind(fieldPath, mm.mockKind)
 		leaf := lastPathSegment(norm)
 		isControl := isMongoQueryControlPath(norm)
 		for _, entry := range mm.piiFields {
@@ -443,7 +445,7 @@ func (mm *MaskedValueMatcher) legacyPIIFieldFallback(fieldPath, recordedVal, liv
 	if !IsLegacyMaskedRecording(mm.mock) {
 		return "", false
 	}
-	norm := normalizeMaskedFieldPath(fieldPath)
+	norm := normalizeMaskedFieldPathForKind(fieldPath, mm.mockKind)
 	leaf := lastPathSegment(norm)
 	if leaf == "" {
 		return "", false
@@ -592,7 +594,7 @@ func isDirectBareFieldPath(norm, leaf string) bool {
 	if norm == leaf {
 		return true
 	}
-	for _, prefix := range []string{"cmd.", "query.", "cmd.filter.", "cmd.query."} {
+	for _, prefix := range []string{"cmd.", "query.", "header.", "form.", "url.", "cmd.filter.", "cmd.query."} {
 		if norm == prefix+leaf {
 			return true
 		}
@@ -606,6 +608,10 @@ func isDirectBareFieldPath(norm, leaf string) bool {
 }
 
 func parsePIIFields(raw string) []piiFieldEntry {
+	return parsePIIFieldsForKind(raw, "")
+}
+
+func parsePIIFieldsForKind(raw string, mockKind models.Kind) []piiFieldEntry {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil
@@ -628,7 +634,7 @@ func parsePIIFields(raw string) []piiFieldEntry {
 		if path == "" || path == "a field" || strings.Contains(path, "…") {
 			continue
 		}
-		norm := normalizeMaskedFieldPath(path)
+		norm := normalizeMaskedFieldPathForKind(path, mockKind)
 		if norm == "" {
 			continue
 		}
@@ -641,18 +647,50 @@ func parsePIIFields(raw string) []piiFieldEntry {
 	return out
 }
 
+func mockKindPrefix(mockKind models.Kind) string {
+	k := strings.ToLower(strings.TrimSpace(string(mockKind)))
+	if k == "" {
+		return ""
+	}
+	return k + "."
+}
+
+var maskedFieldPathStaticPrefixes = []string{
+	"request.body.", "request.url.", "request.query.", "request.header.", "request.form.",
+	"response.body.", "response.header.", "body.",
+	"payloaddata.", "messagebody.",
+	"http.", "http2.", "grpc.", "generic.",
+	"mysql.", "mongo.", "postgres.", "postgresv2.", "postgresv3.",
+	"redis.", "kafka.", "pulsar.", "sqs.",
+	"memcached.", "couchbase.", "aerospike.", "zk.", "zookeeper.",
+	"hbase.", "dns.",
+}
+
+var maskedEnvelopeWrapperPrefixes = []string{
+	"topics[].partitions[].recordbatches[].records[].headers[].value.",
+	"topics[].partitions[].recordbatches[].records[].value.",
+	"topics[].partitions[].recordbatches[].records[].key.",
+	"payloaddata.",
+	"messagebody.",
+	"body.",
+}
+
 // normalizeMaskedFieldPath canonicalizes dotted/bracketed field paths so
 // "mongo.filter.name", "body.cmd.indexes[3].name", "cmd.indexes.3.name", and
 // "indexes[].name" compare consistently without matching unrelated fields.
 func normalizeMaskedFieldPath(p string) string {
+	return normalizeMaskedFieldPathForKind(p, "")
+}
+
+func normalizeMaskedFieldPathForKind(p string, mockKind models.Kind) string {
 	p = strings.ToLower(strings.TrimSpace(p))
+	kindPref := mockKindPrefix(mockKind)
 	for {
 		trimmed := p
-		for _, prefix := range []string{
-			"request.body.", "response.body.", "body.",
-			"mongo.", "mysql.", "postgres.", "http.", "http2.", "grpc.",
-			"redis.", "kafka.", "pulsar.", "sqs.", "generic.",
-		} {
+		if kindPref != "" {
+			trimmed = strings.TrimPrefix(trimmed, kindPref)
+		}
+		for _, prefix := range maskedFieldPathStaticPrefixes {
 			trimmed = strings.TrimPrefix(trimmed, prefix)
 		}
 		if trimmed == p {
@@ -674,26 +712,60 @@ func normalizeMaskedFieldPath(p string) string {
 	if p == "" {
 		return ""
 	}
-	// Replace numeric path segments ("indexes.3.name") and "[3]" with "[]".
+	// Replace numeric path segments ("indexes.3.name") and "[3]" with "[]",
+	// and strip leading JSON array indices ("0.email" -> "email"), while
+	// preserving pure-digit protobuf wire-tag paths ("grpc.body.2" -> "2",
+	// "grpc.body.2.3" -> "2.3").
 	segs := strings.Split(p, ".")
-	out := make([]string, 0, len(segs))
+	allDigitPath := true
 	for _, s := range segs {
-		if s == "" {
-			continue
+		if s != "" && !isAllDigits(s) {
+			allDigitPath = false
+			break
 		}
-		if isAllDigits(s) {
-			if len(out) > 0 && !strings.HasSuffix(out[len(out)-1], "[]") {
-				out[len(out)-1] += "[]"
-			}
-			continue
-		}
-		// Normalize foo[12] -> foo[]
-		if lb := strings.IndexByte(s, '['); lb >= 0 && strings.HasSuffix(s, "]") {
-			s = s[:lb] + "[]"
-		}
-		out = append(out, s)
 	}
-	return strings.Join(out, ".")
+	out := make([]string, 0, len(segs))
+	if allDigitPath {
+		for _, s := range segs {
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+	} else {
+		for _, s := range segs {
+			if s == "" {
+				continue
+			}
+			if isAllDigits(s) {
+				if len(out) > 0 && !strings.HasSuffix(out[len(out)-1], "[]") {
+					out[len(out)-1] += "[]"
+				}
+				continue
+			}
+			// Normalize foo[12] -> foo[]
+			if lb := strings.IndexByte(s, '['); lb >= 0 && strings.HasSuffix(s, "]") {
+				s = s[:lb] + "[]"
+			}
+			out = append(out, s)
+		}
+	}
+	norm := strings.Join(out, ".")
+	// Strip protocol record-envelope wrappers (including Kafka recordBatches
+	// after numeric segment normalization, Pulsar payloadData, SQS MessageBody).
+	for {
+		trimmed := norm
+		if kindPref != "" {
+			trimmed = strings.TrimPrefix(trimmed, kindPref)
+		}
+		for _, wrapper := range maskedEnvelopeWrapperPrefixes {
+			trimmed = strings.TrimPrefix(trimmed, wrapper)
+		}
+		if trimmed == norm {
+			break
+		}
+		norm = trimmed
+	}
+	return norm
 }
 
 func lastPathSegment(norm string) string {

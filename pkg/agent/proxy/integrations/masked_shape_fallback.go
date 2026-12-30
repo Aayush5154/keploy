@@ -187,50 +187,6 @@ func selectOwnMaskedShapeFallback(
 		}
 	}
 
-	// Strict order invariant: if the open test still has an eligible unused
-	// own recording whose readable values all equal the call's non-fake
-	// readable values, serve it right away before asking "recorded nowhere"
-	// or whole-shape unrecorded-value refusal.
-	if len(liveNonFake) > 0 && extractClearIDs != nil {
-		for _, cand := range ownUnusedInOrder {
-			if !isEligibleOwnUnusedMaskedCand(db, cand) {
-				continue
-			}
-			recEntries := extractClearIDs(cand)
-			if literalOK, _ := clearIDEntriesMatchAll(recEntries, liveNonFake, nil); literalOK {
-				return cand, true
-			}
-		}
-		// Rule 6 compound rest match: if any live non-fake field mixes a
-		// static identity with a structured request ID (e.g. "cust-a <uuid>"),
-		// prefer an eligible unused own recording whose literal values and
-		// compound rests all match liveNonFake before checking Case D or
-		// falling through to unrelated own recordings.
-		if len(compoundEntries) > 0 {
-			for _, cand := range ownUnusedInOrder {
-				if !isEligibleOwnUnusedMaskedCand(db, cand) {
-					continue
-				}
-				recEntries := extractClearIDs(cand)
-				if clearIDEntriesMatchAllWithCompoundRest(recEntries, liveNonFake) {
-					return cand, true
-				}
-			}
-		}
-	}
-
-	var required []ClearIDEntry
-	var unrecorded []ClearIDEntry
-	if len(liveNonFake) > 0 && isRecordedInShape != nil {
-		for _, e := range liveNonFake {
-			if isRecordedInShape(e.Field, e.Value) {
-				required = append(required, e)
-			} else {
-				unrecorded = append(unrecorded, e)
-			}
-		}
-	}
-
 	var rule5 *LearnedMarkRule5Lookup
 	var rule5Built bool
 	getRule5 := func() *LearnedMarkRule5Lookup {
@@ -255,8 +211,59 @@ func selectOwnMaskedShapeFallback(
 			hints = append(hints, shapeHintMocks...)
 		}
 		rule5 = NewLearnedMarkRule5Lookup(db, kind, hints, extractClearIDs, fakes, nil)
+		rule5.ensureWholeShapes()
 		rule5.SetLiveEntries(liveClearIDs)
 		return rule5
+	}
+
+	// Strict order invariant: if the open test still has an eligible unused
+	// own recording whose readable values all equal the call's non-fake
+	// readable values, serve it right away before asking "recorded nowhere"
+	// or whole-shape unrecorded-value refusal.
+	if len(liveNonFake) > 0 && extractClearIDs != nil {
+		for _, cand := range ownUnusedInOrder {
+			if !isEligibleOwnUnusedMaskedCand(db, cand) {
+				continue
+			}
+			recEntries := extractClearIDs(cand)
+			if literalOK, _ := clearIDEntriesMatchAll(recEntries, liveNonFake, nil); literalOK {
+				return cand, true
+			}
+		}
+		// Rule 6 compound rest match: if any live non-fake field mixes a
+		// static identity with a structured request ID (e.g. "cust-a <uuid>"),
+		// prefer an eligible unused own recording whose literal values and
+		// compound rests all match liveNonFake before checking Case D or
+		// falling through to unrelated own recordings. Skip when Rule 5 proves
+		// the prefixed structured ID itself is a repeating customer ID
+		// (Step 1 origin or Step 2 (a)-(c) on raw values).
+		if len(compoundEntries) > 0 {
+			for _, cand := range ownUnusedInOrder {
+				if !isEligibleOwnUnusedMaskedCand(db, cand) {
+					continue
+				}
+				recEntries := extractClearIDs(cand)
+				if !clearIDEntriesMatchAllWithCompoundRest(recEntries, liveNonFake) {
+					continue
+				}
+				if db != nil && clearIDEntriesRefusedByOpenCompoundRule(getRule5(), cand, recEntries, compoundEntries) {
+					continue
+				}
+				return cand, true
+			}
+		}
+	}
+
+	var required []ClearIDEntry
+	var unrecorded []ClearIDEntry
+	if len(liveNonFake) > 0 && isRecordedInShape != nil {
+		for _, e := range liveNonFake {
+			if isRecordedInShape(e.Field, e.Value) {
+				required = append(required, e)
+			} else {
+				unrecorded = append(unrecorded, e)
+			}
+		}
 	}
 
 	if len(unrecorded) > 0 && extractClearIDs != nil {
@@ -373,6 +380,7 @@ type maskedFieldSummary struct {
 	multiDistinct      bool
 	hasRepeat          bool
 	hasRecordedPiece   bool
+	appMadePerStart    bool
 	incomplete         bool
 	earliestSorted     []earliestValEntry
 	earliestIncomplete bool
@@ -511,6 +519,33 @@ func (c *maskedFieldSimpleCounts) observe(k maskedValueHash) {
 	}
 }
 
+func (c *maskedFieldSimpleCounts) repeatValueKind(answerHasData bool) dynamicval.RepeatValueKind {
+	if c.overflow {
+		return dynamicval.RepeatValueUnclassified
+	}
+	if !c.hasFirst {
+		return dynamicval.RepeatValueUnclassified
+	}
+	if c.counts == nil {
+		total := int(c.firstCount)
+		repeated := 0
+		if c.firstCount >= 2 {
+			repeated = 1
+		}
+		return dynamicval.ClassifyRepeatValueSummary(total, 1, repeated, answerHasData)
+	}
+	distinct := len(c.counts)
+	total := 0
+	repeated := 0
+	for _, cnt := range c.counts {
+		total += int(cnt)
+		if cnt >= 2 {
+			repeated++
+		}
+	}
+	return dynamicval.ClassifyRepeatValueSummary(total, distinct, repeated, answerHasData)
+}
+
 func (c *maskedFieldSimpleCounts) summary() maskedFieldSummary {
 	if c.overflow {
 		return maskedFieldSummary{incomplete: true}
@@ -551,17 +586,24 @@ type maskedFieldRepeatTracker struct {
 	// IsAppMadePerStartValue):
 	//   - Byte-identical requests (same full request hash) are counted ONCE so
 	//     repeating background polls do not make a per-request ID field look
-	//     like a repeating customer identifier.
+	//     like a repeating customer identifier in dedupApp, dedupEarliestByVal,
+	//     or dedupBucketByVal.
 	//   - When test ownership is known, multiple writes of one app-made ID
 	//     within a single-value test count as one occurrence across the set.
-	hasNonAppValue  bool
-	hasFirstReqHash bool
-	firstReqHash    maskedValueHash
-	seenReqHashes   map[maskedValueHash]struct{}
-	dedupApp        maskedFieldSimpleCounts
-	hasOwnedObs     bool
-	perTest         map[string]*maskedFieldTestAgg
-	unownedAppKeys  []maskedValueHash
+	hasNonAppValue             bool
+	hasFirstReqHash            bool
+	firstReqHash               maskedValueHash
+	seenReqHashes              map[maskedValueHash]struct{}
+	dedupApp                   maskedFieldSimpleCounts
+	dedupEarliestByVal         map[maskedValueHash]earliestValTrackerEntry
+	dedupEarliestIncomplete    bool
+	dedupBucketByVal           map[maskedValueHash]bucketValTrackerEntry
+	dedupCrossBucketMulti      bool
+	dedupCrossBucketRepeat     bool
+	dedupCrossBucketIncomplete bool
+	hasOwnedObs                bool
+	perTest                    map[string]*maskedFieldTestAgg
+	unownedAppKeys             []maskedValueHash
 }
 
 func (t *maskedFieldRepeatTracker) markReqHashSeen(reqHash maskedValueHash) bool {
@@ -599,6 +641,8 @@ func (t *maskedFieldRepeatTracker) observeWithOwnerAndDedup(k maskedValueHash, i
 		t.unownedAppKeys = nil
 		t.seenReqHashes = nil
 		t.dedupApp = maskedFieldSimpleCounts{}
+		t.dedupEarliestByVal = nil
+		t.dedupBucketByVal = nil
 		return
 	}
 	if t.hasNonAppValue || t.overflow || t.raw.overflow || skipAppMade {
@@ -635,68 +679,106 @@ func (t *maskedFieldRepeatTracker) observeWithOwnerAndDedup(k maskedValueHash, i
 	}
 }
 
-func (t *maskedFieldRepeatTracker) observeEarliestTime(k maskedValueHash, ts time.Time) {
-	if t.earliestIncomplete {
+func observeEarliestMap(
+	byVal *map[maskedValueHash]earliestValTrackerEntry,
+	incomplete *bool,
+	k maskedValueHash,
+	ts time.Time,
+	countDuplicate bool,
+) {
+	if *incomplete {
 		return
 	}
 	if ts.IsZero() {
-		if prev, ok := t.earliestByVal[k]; ok && !prev.multi {
-			prev.multi = true
-			t.earliestByVal[k] = prev
+		if countDuplicate {
+			if prev, ok := (*byVal)[k]; ok && !prev.multi {
+				prev.multi = true
+				(*byVal)[k] = prev
+			}
 		}
 		return
 	}
 	ns := ts.UnixNano()
-	if t.earliestByVal == nil {
-		t.earliestByVal = make(map[maskedValueHash]earliestValTrackerEntry, 4)
+	if *byVal == nil {
+		*byVal = make(map[maskedValueHash]earliestValTrackerEntry, 4)
 	}
-	if prev, ok := t.earliestByVal[k]; ok {
-		prev.multi = true
+	if prev, ok := (*byVal)[k]; ok {
+		if countDuplicate {
+			prev.multi = true
+		}
 		if ns < prev.ts {
 			prev.ts = ns
 		}
-		t.earliestByVal[k] = prev
+		(*byVal)[k] = prev
 		return
 	}
-	if len(t.earliestByVal) >= maxMaskedFallbackFieldDistinct {
-		t.earliestIncomplete = true
-		t.earliestByVal = nil
+	if len(*byVal) >= maxMaskedFallbackFieldDistinct {
+		*incomplete = true
+		*byVal = nil
 		return
 	}
-	t.earliestByVal[k] = earliestValTrackerEntry{ts: ns}
+	(*byVal)[k] = earliestValTrackerEntry{ts: ns}
 }
 
-func (t *maskedFieldRepeatTracker) observeBucket(bucketID int64, k maskedValueHash) {
-	if bucketID == 0 || t.crossBucketIncomplete {
+func (t *maskedFieldRepeatTracker) observeEarliestTime(k maskedValueHash, ts time.Time, isAppMade, skipAppMade bool) {
+	observeEarliestMap(&t.earliestByVal, &t.earliestIncomplete, k, ts, true)
+	if isAppMade && !t.hasNonAppValue {
+		observeEarliestMap(&t.dedupEarliestByVal, &t.dedupEarliestIncomplete, k, ts, !skipAppMade)
+	}
+}
+
+func observeBucketMap(
+	byVal *map[maskedValueHash]bucketValTrackerEntry,
+	multi *bool,
+	repeat *bool,
+	incomplete *bool,
+	bucketID int64,
+	k maskedValueHash,
+) {
+	if bucketID == 0 || *incomplete {
 		return
 	}
-	if t.bucketByVal == nil {
-		t.bucketByVal = make(map[maskedValueHash]bucketValTrackerEntry, 4)
+	if *byVal == nil {
+		*byVal = make(map[maskedValueHash]bucketValTrackerEntry, 4)
 	}
-	if prev, seen := t.bucketByVal[k]; seen {
+	if prev, seen := (*byVal)[k]; seen {
 		if !prev.multi && prev.firstBucket != bucketID {
 			prev.multi = true
-			t.bucketByVal[k] = prev
-			t.crossBucketRepeat = true
+			(*byVal)[k] = prev
+			*repeat = true
 		}
 		return
 	}
-	if len(t.bucketByVal) >= maxMaskedFallbackFieldDistinct {
-		t.crossBucketIncomplete = true
-		t.bucketByVal = nil
+	if len(*byVal) >= maxMaskedFallbackFieldDistinct {
+		*incomplete = true
+		*byVal = nil
 		return
 	}
-	t.bucketByVal[k] = bucketValTrackerEntry{firstBucket: bucketID}
-	if len(t.bucketByVal) >= 2 {
-		t.crossBucketMulti = true
+	(*byVal)[k] = bucketValTrackerEntry{firstBucket: bucketID}
+	if len(*byVal) >= 2 {
+		*multi = true
+	}
+}
+
+func (t *maskedFieldRepeatTracker) observeBucket(bucketID int64, k maskedValueHash, isAppMade, skipAppMade bool) {
+	observeBucketMap(&t.bucketByVal, &t.crossBucketMulti, &t.crossBucketRepeat, &t.crossBucketIncomplete, bucketID, k)
+	if isAppMade && !t.hasNonAppValue && !skipAppMade {
+		observeBucketMap(&t.dedupBucketByVal, &t.dedupCrossBucketMulti, &t.dedupCrossBucketRepeat, &t.dedupCrossBucketIncomplete, bucketID, k)
 	}
 }
 
 func (t *maskedFieldRepeatTracker) buildCompactEarliestAndPauseRefuse() ([]earliestValEntry, bool, bool, []pauseValEntry) {
+	earliestMap, earliestInc := t.earliestByVal, t.earliestIncomplete
+	bucketMap := t.bucketByVal
+	cbMulti, cbRepeat, cbInc := t.crossBucketMulti, t.crossBucketRepeat, t.crossBucketIncomplete
+	if !t.hasNonAppValue {
+		earliestMap, earliestInc = t.dedupEarliestByVal, t.dedupEarliestIncomplete
+		bucketMap = t.dedupBucketByVal
+		cbMulti, cbRepeat, cbInc = t.dedupCrossBucketMulti, t.dedupCrossBucketRepeat, t.dedupCrossBucketIncomplete
+	}
 	var earliest []earliestValEntry
-	earliestInc := t.earliestIncomplete
-	if !earliestInc && len(t.earliestByVal) > 0 {
-		for h, ent := range t.earliestByVal {
+	if !earliestInc && len(earliestMap) > 0 {
+		for h, ent := range earliestMap {
 			if !ent.multi {
 				continue
 			}
@@ -711,11 +793,11 @@ func (t *maskedFieldRepeatTracker) buildCompactEarliestAndPauseRefuse() ([]earli
 			})
 		}
 	}
-	pauseRefuse := !t.crossBucketIncomplete && t.crossBucketMulti && t.crossBucketRepeat
+	pauseRefuse := !cbInc && cbMulti && cbRepeat
 	var pauseVals []pauseValEntry
-	if pauseRefuse && len(t.bucketByVal) > 0 {
-		pauseVals = make([]pauseValEntry, 0, len(t.bucketByVal))
-		for h, ent := range t.bucketByVal {
+	if pauseRefuse && len(bucketMap) > 0 {
+		pauseVals = make([]pauseValEntry, 0, len(bucketMap))
+		for h, ent := range bucketMap {
 			pauseVals = append(pauseVals, pauseValEntry{h: h, multi: ent.multi})
 		}
 	}
@@ -748,6 +830,7 @@ func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 					multiDistinct:      true,
 					hasRepeat:          true,
 					hasRecordedPiece:   t.hasRecordedPiece,
+					appMadePerStart:    t.raw.repeatValueKind(false) == dynamicval.RepeatValueAppMadePerStart,
 					earliestSorted:     earliest,
 					earliestIncomplete: earliestInc,
 					pauseShouldRefuse:  pauseRefuse,
@@ -770,6 +853,9 @@ func (t *maskedFieldRepeatTracker) summary() maskedFieldSummary {
 		out.earliestIncomplete = earliestInc
 		out.pauseShouldRefuse = pauseRefuse
 		out.pauseVals = pauseVals
+		if !t.hasNonAppValue {
+			out.appMadePerStart = t.raw.repeatValueKind(false) == dynamicval.RepeatValueAppMadePerStart
+		}
 	} else {
 		out.earliestIncomplete = true
 	}
@@ -781,6 +867,7 @@ type maskedShapeRepeatCacheSlot struct{}
 type maskedKindCacheKey struct {
 	kind        models.Kind
 	extractorPC uintptr
+	shapeKeyPC  uintptr
 }
 
 type maskedShapeRepeatCache struct {
@@ -793,6 +880,7 @@ type maskedKindRepeatState struct {
 	mu           sync.Mutex
 	built        bool
 	builtGen     uint64
+	noSource     bool
 	incomplete   bool
 	building     chan struct{}
 	shapes       map[string]map[string]maskedFieldSummary
@@ -824,12 +912,15 @@ func (c *maskedShapeRepeatCache) armWhenRestaged(db MockMemDb) {
 	c.invalidateIfStale(target)
 }
 
-func (c *maskedShapeRepeatCache) kindState(curGen uint64, kind models.Kind, extractClearIDs func(*models.Mock) []ClearIDEntry) (*maskedKindRepeatState, bool) {
-	var pc uintptr
+func (c *maskedShapeRepeatCache) kindState(curGen uint64, kind models.Kind, extractClearIDs func(*models.Mock) []ClearIDEntry, shapeKeyFn func(*models.Mock) string) (*maskedKindRepeatState, bool) {
+	var pc, skPC uintptr
 	if extractClearIDs != nil {
 		pc = reflect.ValueOf(extractClearIDs).Pointer()
 	}
-	key := maskedKindCacheKey{kind: kind, extractorPC: pc}
+	if shapeKeyFn != nil {
+		skPC = reflect.ValueOf(shapeKeyFn).Pointer()
+	}
+	key := maskedKindCacheKey{kind: kind, extractorPC: pc, shapeKeyPC: skPC}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.gen != curGen {
@@ -886,37 +977,68 @@ func getOrBuildWholeShapeRepeatSummaries(
 	kind models.Kind,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
 ) (shapes map[string]map[string]maskedFieldSummary, visitedNames map[maskedValueHash]struct{}, incomplete bool) {
+	return getOrBuildWholeShapeRepeatSummariesWithShapeKey(db, kind, extractClearIDs, nil)
+}
+
+func getOrBuildWholeShapeRepeatSummariesWithShapeKey(
+	db MockMemDb,
+	kind models.Kind,
+	extractClearIDs func(*models.Mock) []ClearIDEntry,
+	shapeKeyFn func(*models.Mock) string,
+) (shapes map[string]map[string]maskedFieldSummary, visitedNames map[maskedValueHash]struct{}, incomplete bool) {
+	sh, vn, noSource, inc := getOrBuildWholeShapeRepeatSummariesWithShapeKeyStatus(db, kind, extractClearIDs, shapeKeyFn)
+	return sh, vn, noSource || inc
+}
+
+// getOrBuildWholeShapeRepeatSummariesWithShapeKeyStatus distinguishes an empty
+// ranger without a backing source (noSource=true, incomplete=false) from a
+// genuine scan error / overflow / generation drift (incomplete=true). Callers
+// with in-memory shapeMocks fall back to those recordings when noSource is true
+// instead of treating an empty ranger as incomplete.
+func getOrBuildWholeShapeRepeatSummariesWithShapeKeyStatus(
+	db MockMemDb,
+	kind models.Kind,
+	extractClearIDs func(*models.Mock) []ClearIDEntry,
+	shapeKeyFn func(*models.Mock) string,
+) (shapes map[string]map[string]maskedFieldSummary, visitedNames map[maskedValueHash]struct{}, noSource bool, incomplete bool) {
 	curGen, genOK := maskedFallbackSetGen(db)
-	if !genOK || curGen == 0 {
-		return nil, nil, true
+	if curGen == 0 {
+		return nil, nil, true, false
+	}
+	if !genOK {
+		return nil, nil, false, true
 	}
 	raw, kept := Keep(db, maskedShapeRepeatCacheSlot{}, func() any {
 		return &maskedShapeRepeatCache{}
 	})
 	if !kept {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 	cache, ok := raw.(*maskedShapeRepeatCache)
 	if !ok || cache == nil {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
-	ks, okSlot := cache.kindState(curGen, kind, extractClearIDs)
+	ks, okSlot := cache.kindState(curGen, kind, extractClearIDs, shapeKeyFn)
 	if !okSlot {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 
 	for {
 		curGen, genOK = maskedFallbackSetGen(db)
-		if !genOK || curGen == 0 {
-			return nil, nil, true
+		if curGen == 0 {
+			return nil, nil, true, false
+		}
+		if !genOK {
+			return nil, nil, false, true
 		}
 		ks.mu.Lock()
 		if ks.built && ks.builtGen == curGen {
 			sh := ks.shapes
 			vn := ks.visitedNames
+			ns := ks.noSource
 			inc := ks.incomplete
 			ks.mu.Unlock()
-			return sh, vn, inc
+			return sh, vn, ns, inc
 		}
 		if waitCh := ks.building; waitCh != nil {
 			ks.mu.Unlock()
@@ -927,7 +1049,7 @@ func getOrBuildWholeShapeRepeatSummaries(
 		ks.building = ch
 		ks.mu.Unlock()
 
-		builtShapes, builtVisited, builtIncomplete := buildWholeShapeRepeatSummaries(db, kind, extractClearIDs)
+		builtShapes, builtVisited, builtNoSource, builtIncomplete := buildWholeShapeRepeatSummariesWithShapeKeyStatus(db, kind, extractClearIDs, shapeKeyFn)
 		afterGen, afterOK := maskedFallbackSetGen(db)
 		sameGen := afterOK && afterGen == curGen
 
@@ -935,8 +1057,9 @@ func getOrBuildWholeShapeRepeatSummaries(
 		if sameGen {
 			ks.built = true
 			ks.builtGen = curGen
+			ks.noSource = builtNoSource
 			ks.incomplete = builtIncomplete
-			if builtIncomplete {
+			if builtIncomplete || builtNoSource {
 				ks.shapes = nil
 				ks.visitedNames = nil
 			} else {
@@ -953,23 +1076,26 @@ func getOrBuildWholeShapeRepeatSummaries(
 			cache.armWhenRestaged(db)
 		}
 		if !sameGen {
-			return nil, nil, true
+			return nil, nil, false, true
 		}
-		return builtShapes, builtVisited, builtIncomplete
+		return builtShapes, builtVisited, builtNoSource, builtIncomplete
 	}
 }
 
-func buildWholeShapeRepeatSummaries(
+func buildWholeShapeRepeatSummariesWithShapeKeyStatus(
 	db MockMemDb,
 	kind models.Kind,
 	extractClearIDs func(*models.Mock) []ClearIDEntry,
-) (map[string]map[string]maskedFieldSummary, map[maskedValueHash]struct{}, bool) {
+	shapeKeyFn func(*models.Mock) string,
+) (map[string]map[string]maskedFieldSummary, map[maskedValueHash]struct{}, bool, bool) {
 	builders := make(map[string]map[string]*maskedFieldRepeatTracker, 8)
 	visited := make(map[maskedValueHash]struct{}, 32)
 	incomplete := false
+	visitedAny := false
 
 	sched := safeRecordedWindows(db)
 	visit := func(name string, load func() (*models.Mock, error)) bool {
+		visitedAny = true
 		m, err := load()
 		if err != nil {
 			incomplete = true
@@ -989,7 +1115,14 @@ func buildWholeShapeRepeatSummaries(
 		if len(entries) == 0 {
 			return true
 		}
-		shapeKey, knownShape := maskedFallbackShapeKeyOf(m, entries)
+		var shapeKey string
+		var knownShape bool
+		if shapeKeyFn != nil {
+			shapeKey = shapeKeyFn(m)
+			knownShape = shapeKey != ""
+		} else {
+			shapeKey, knownShape = maskedFallbackShapeKeyOf(m, entries)
+		}
 		if !knownShape {
 			return true
 		}
@@ -1018,8 +1151,11 @@ func buildWholeShapeRepeatSummaries(
 		visited = make(map[maskedValueHash]struct{}, 32)
 		whole, err = RangeAllRecordedSetRequestsOnly(db, visit)
 	}
+	if err == nil && !whole && !incomplete && !visitedAny {
+		return nil, nil, true, false
+	}
 	if err != nil || !whole || incomplete {
-		return nil, nil, true
+		return nil, nil, false, true
 	}
 
 	out := make(map[string]map[string]maskedFieldSummary, len(builders))
@@ -1030,7 +1166,7 @@ func buildWholeShapeRepeatSummaries(
 		}
 		out[sk] = fm
 	}
-	return out, visited, false
+	return out, visited, false, false
 }
 
 func maskedMockOwnerTestKey(db MockMemDb, m *models.Mock) string {
@@ -1194,11 +1330,19 @@ func observeEntriesIntoTrackersWithOwnerAndReqHash(
 		// Rule 6: when a field mixes static identity text with a structured
 		// request ID (e.g. "cust-a <uuid>" or "cart:cust-a:<uuid>"), count the
 		// remaining REST rather than the whole string. Rest empty (only an ID)
-		// keeps counting the raw value as before.
-		statVal := strings.TrimSpace(e.Value)
-		if rest, hadID := dynamicval.StripStructuredIDs(e.Value); hadID && rest != "" {
+		// keeps counting the raw value as before. When a non-pod structured ID
+		// (UUID/ULID/ObjectID/KSUID/hex) was stripped alongside a non-empty
+		// prefix (e.g. "cust-<uuid>"), also track the raw value under a
+		// companion key so repeating prefixed customer UUIDs (A, A, B -> C)
+		// satisfy Step 2 (a)-(c) while fresh per-call prefixed UUIDs
+		// (req-<uuid1..3>) and same-prefix K8s Deployment pods remain allowed.
+		rawTrimmed := strings.TrimSpace(e.Value)
+		statVal := rawTrimmed
+		trackRawPrefixed := false
+		if rest, hadID, hadNonPod := dynamicval.StripStructuredIDsClassified(e.Value); hadID && rest != "" {
 			statVal = rest
 			tr.hasRecordedPiece = true
+			trackRawPrefixed = hadNonPod
 		}
 		isAppMade := dynamicval.IsAppMadePerStartValue(e.Field, statVal)
 		skipAppMade := false
@@ -1207,9 +1351,28 @@ func observeEntriesIntoTrackersWithOwnerAndReqHash(
 		}
 		h := hashMaskedFieldValue(statVal)
 		tr.observeWithOwnerAndDedup(h, isAppMade, ownerTest, skipAppMade)
-		tr.observeEarliestTime(h, recordedAt)
+		tr.observeEarliestTime(h, recordedAt, isAppMade, skipAppMade)
 		if bucketID != 0 {
-			tr.observeBucket(bucketID, h)
+			tr.observeBucket(bucketID, h, isAppMade, skipAppMade)
+		}
+		if trackRawPrefixed {
+			rawKey := rawPrefixedIDFieldPrefix + e.Field
+			rawTr := fieldTrackers[rawKey]
+			if rawTr == nil {
+				rawTr = &maskedFieldRepeatTracker{}
+				fieldTrackers[rawKey] = rawTr
+			}
+			rawAppMade := dynamicval.IsAppMadePerStartValue(e.Field, rawTrimmed)
+			rawSkip := false
+			if rawAppMade {
+				rawSkip = lookupFieldDedup(rawKey, rawTr)
+			}
+			rh := hashMaskedFieldValue(rawTrimmed)
+			rawTr.observeWithOwnerAndDedup(rh, rawAppMade, ownerTest, rawSkip)
+			rawTr.observeEarliestTime(rh, recordedAt, rawAppMade, rawSkip)
+			if bucketID != 0 {
+				rawTr.observeBucket(bucketID, rh, rawAppMade, rawSkip)
+			}
 		}
 	}
 }
@@ -1590,48 +1753,47 @@ func hasRefusedUnrecordedClearValue(
 				}
 				continue
 			}
-			// If any own candidate already shares the exact Rule 6 rest, this
-			// unrecorded live value matches an own rest (Rule 6a -> allow).
+			// If any own candidate already shares the exact Rule 6 rest (and is
+			// not refused by Rule 5's repeating prefixed-UUID raw-value guard),
+			// this unrecorded live value matches an own rest (Rule 6a -> allow).
 			matchedRest := false
 			for _, c := range cands {
 				if applies, eq := learnedMarkRestCompare([]string{e.Value}, []string{c.val}); applies && eq {
-					matchedRest = true
-					break
+					if !rule5.RefusesField(c.mock, e.Field, c.val, e.Value) {
+						matchedRest = true
+						break
+					}
 				}
 			}
 			if matchedRest {
 				continue
 			}
-			// Ask the ordinary judge first for unmasked, unmarked, non-derived
-			// fields (with plain-number VerdictDifferent routed to Steps 1 & 2).
-			// Equal list items were already removed above; refuse as a whole if
-			// every remaining recorded item is refused by the ordinary judge,
-			// OR if no candidate is allowed/Step-1-matched and Rule 5 refuses.
-			anyStep1Match := false
-			anyJudgeAllowed := false
-			anyRule5Refused := false
-			judgeRefusedCount := 0
+			// Ask the ordinary judge and Rule 5 per candidate; refuse the whole
+			// call ONLY when EVERY candidate is refused (a sibling's Step 1 or
+			// plain-word refusal never blocks a candidate that fits, e.g. a
+			// masked field on recording 1 beside an inbound number on recording 2).
+			anyCandAllowed := false
 			for _, c := range cands {
+				if rpm := rule5.requestPlaceMatcherFor(c.mock); rpm != nil && rpm.IsPlaceMasked(e.Field, c.val) {
+					anyCandAllowed = true
+					break
+				}
 				if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
 					if v == dynamicval.VerdictAppMinted {
-						anyJudgeAllowed = true
+						anyCandAllowed = true
 						break
 					}
 					if v == dynamicval.VerdictDifferent {
-						judgeRefusedCount++
 						continue
 					}
 				}
 				refused, s1Match := rule5.refusesFieldDetailed(c.mock, e.Field, c.val, e.Value)
-				if s1Match {
-					anyStep1Match = true
+				if s1Match || !refused {
+					anyCandAllowed = true
 					break
 				}
-				if refused {
-					anyRule5Refused = true
-				}
 			}
-			if judgeRefusedCount == len(cands) || (!anyStep1Match && !anyJudgeAllowed && anyRule5Refused) {
+			if !anyCandAllowed {
 				return true
 			}
 		}
@@ -3186,9 +3348,17 @@ func clearIDEntriesRefusedByUnrecordedRule(
 				matchedRest = true
 				break
 			}
-			if applies, eq := learnedMarkRestCompare([]string{want.Value}, []string{hVal}); applies && eq {
+			if rpm := rule5.requestPlaceMatcherFor(cand); rpm != nil && rpm.IsPlaceMasked(want.Field, hVal) {
 				matchedRest = true
 				break
+			}
+			if applies, eq := learnedMarkRestCompare([]string{want.Value}, []string{hVal}); applies && eq {
+				if !rule5.RefusesField(cand, want.Field, hVal, want.Value) {
+					matchedRest = true
+					break
+				}
+				rule5Refused = true
+				continue
 			}
 			if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, cand, want.Field, hVal, want.Value); decided {
 				if v == dynamicval.VerdictAppMinted {
@@ -3234,6 +3404,28 @@ func clearIDEntriesRefusedByOpenCompoundRule(
 			continue
 		}
 		if clearIDEntriesMatchCompoundRest(have, want.Field, wantRest) {
+			// Even when the stripped rest equals wantRest (e.g. "cust"),
+			// prefixed non-pod structured IDs (cust-<uuidA> -> cust-<uuidC>)
+			// must still ask RefusesField when no exact raw value matches.
+			exactRaw := false
+			recMatchRest := ""
+			for _, h := range have {
+				if h.Field != want.Field {
+					continue
+				}
+				if h.Value == want.Value {
+					exactRaw = true
+					break
+				}
+				if recMatchRest == "" {
+					if r, rOK := compoundRestOf(h.Value); rOK && r == wantRest {
+						recMatchRest = h.Value
+					}
+				}
+			}
+			if !exactRaw && recMatchRest != "" && rule5.RefusesField(cand, want.Field, recMatchRest, want.Value) {
+				return true
+			}
 			continue
 		}
 		recVal := ""

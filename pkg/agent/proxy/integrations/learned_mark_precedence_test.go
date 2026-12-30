@@ -1,6 +1,7 @@
 package integrations
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -356,7 +357,7 @@ func TestSelectByLearnedMarkPrecedenceWithRule5_AllCases(t *testing.T) {
 	})
 
 	t.Run("rule5_incomplete_stats_never_refuses", func(t *testing.T) {
-		store := &recordedSetTestStore{setGen: 7, rangeWhole: false, allMocks: all}
+		store := &recordedSetTestStore{setGen: 7, rangeErr: errors.New("simulated incomplete scan"), allMocks: all}
 		liveC := []ClearIDEntry{
 			{Field: "body.customer", Value: "cust-c"},
 			{Field: "body.request_id", Value: "req-1"},
@@ -374,7 +375,7 @@ func TestSelectByLearnedMarkPrecedenceWithRule5_AllCases(t *testing.T) {
 		// Even with incomplete stats, spent a1/a2 matched cust-a literally and
 		// only needed the mark on request_id, whereas free b1 needs marks on
 		// BOTH customer and request_id -> strict subset dominance blocks b1.
-		store := &recordedSetTestStore{setGen: 8, rangeWhole: false, allMocks: all}
+		store := &recordedSetTestStore{setGen: 8, rangeErr: errors.New("simulated incomplete scan"), allMocks: all}
 		liveExtraA := []ClearIDEntry{
 			{Field: "body.customer", Value: "cust-a"},
 			{Field: "body.request_id", Value: "req-extra-a"},

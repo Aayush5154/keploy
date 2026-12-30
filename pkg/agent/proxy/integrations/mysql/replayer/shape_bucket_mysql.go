@@ -2586,7 +2586,7 @@ func mysqlRunShapeBucketQuery(
 	// by exact request key BEFORE any ShapeBucketIndex build or mark handling,
 	// even when that recording carries noise marks.
 	if !atAppStart && hydrateOne != nil {
-		if exactCands := tryMySQLExactKeyBeforeShapeBucket(ctx, mockDb, req, liveSQL, liveParams, isWrite, outside, loginHash, isHidden, hydrateOne); len(exactCands) > 0 {
+		if exactCands := tryMySQLExactKeyBeforeShapeBucket(ctx, mockDb, req, liveSQL, liveParams, decodeCtx, isWrite, outside, loginHash, isHidden, hydrateOne); len(exactCands) > 0 {
 			return mysqlShapeBucketResult{outcome: mysqlShapeBucketNarrowed, candidates: exactCands}
 		}
 	}
@@ -2884,10 +2884,24 @@ func mysqlRunShapeBucketQuery(
 			unmarkedWriteCands := make([]uint32, 0, len(res.Candidates))
 			hasMarkedWriteCand := false
 			sawUnwindowedWrite := false
+			skippedLaterPausePre := 0
 			for _, recIdx := range res.Candidates {
 				name := idx.RecName(recIdx)
 				if name == "" {
 					continue
+				}
+				// In an open test with a complete, non-truncated index, skip
+				// strictly later-pause non-config, non-owned recordings before
+				// hydrating so later-pause writes refuse in 0 disk loads instead
+				// of bouncing to SlowPath when hydrateOne hides them.
+				if !outside && hasCurPause && idx.Complete && !idx.Truncated {
+					if meta, okMeta := idx.RecMeta(recIdx); okMeta && meta.PauseIdx > 0 &&
+						int(meta.PauseIdx) > curPause+1 &&
+						meta.Flags&integrations.ShapeBucketRecConfig == 0 &&
+						!integrations.OwnedByOpenTest(mockDb, &models.Mock{Name: name}) {
+						skippedLaterPausePre++
+						continue
+					}
 				}
 				m, herr := hydrateOne(name)
 				if herr != nil {
@@ -2920,6 +2934,14 @@ func mysqlRunShapeBucketQuery(
 				}
 			}
 			if len(candList) == 0 {
+				if !outside && hasCurPause && skippedLaterPausePre > 0 && !sawUnwindowedWrite {
+					return mysqlShapeBucketResult{outcome: mysqlShapeBucketRefused}
+				}
+				if sawUnwindowedWrite && !idx.AllAnswersHaveData && outside && idx.Complete && !idx.Truncated && bigShapeNoWalk {
+					if chosenMock, _, okBR := resolveMySQLWholeSetExactBareReceiptWriteMock(ctx, logger, req, mockDb, decodeCtx, outside, nil, nil); okBR && chosenMock != nil && len(chosenMock.Spec.MySQLResponses) > 0 {
+						return mysqlShapeBucketResult{outcome: mysqlShapeBucketServed, served: chosenMock, noConsume: true}
+					}
+				}
 				if sawUnwindowedWrite && !mysqlReqIsNonExactForUnwindowed(mockDb, req, liveSQL, decodeCtx, idx, liveSlots) {
 					return mysqlShapeBucketResult{outcome: mysqlShapeBucketSlowPath}
 				}
@@ -4759,6 +4781,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 	req mysql.Request,
 	liveSQL string,
 	liveParams int,
+	decodeCtx *wire.DecodeContext,
 	isWrite bool,
 	outside bool,
 	loginHash uint64,
@@ -4885,6 +4908,7 @@ func tryMySQLExactKeyBeforeShapeBucket(
 			mysqlStoreOutsideUsed(mockDb, name) ||
 			(hasSG && sg.MockSpent(name)))
 	}
+	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	validExactMock := func(m *models.Mock) bool {
 		if m == nil || m.Kind != models.MySQL || len(m.Spec.MySQLRequests) == 0 {
 			return false
@@ -4910,7 +4934,15 @@ func tryMySQLExactKeyBeforeShapeBucket(
 		} else if foldKey(sqlStatementIdentity(r.StoredQuery())) != stmtFold {
 			return false
 		}
-		if loginHash != 0 {
+		if liveDB != "" || liveUser != "" {
+			recDB, recUser := mysqlRecordedDBAndUserWithConn(mockDb, m, liveUser != "")
+			if recDB != "" && liveDB != "" && recDB != liveDB {
+				return false
+			}
+			if recUser != "" && liveUser != "" && recUser != liveUser {
+				return false
+			}
+		} else if loginHash != 0 {
 			recDB, recUser := mysqlRecordedDBAndUser(m)
 			if recLogin := mysqlShapeBucketLoginHash(recDB, recUser); recLogin != 0 && recLogin != loginHash {
 				return false
@@ -5090,6 +5122,14 @@ func tryMySQLExactKeyBeforeShapeBucket(
 					return true
 				}
 			}
+		}
+		if hydrateOne != nil && name != "" {
+			hm, herr := hydrateOne(name)
+			if herr != nil || hm == nil || !validExactMock(hm) {
+				return true
+			}
+			found = hm
+			return false
 		}
 		m, lerr := load()
 		if lerr != nil || !validExactMock(m) {
@@ -6852,4 +6892,148 @@ func mysqlGiantStructOnlyNoCandidate(
 		publish(noMatch)
 	}
 	return noMatch
+}
+
+type mysqlCoarseSubsetCacheSlot struct{}
+
+type mysqlCoarseSubsetCache struct {
+	mu      sync.RWMutex
+	gen     uint64
+	armed   bool
+	entries map[string]bool
+}
+
+// mysqlCoarseKeyHasNoExtraRecordedNames reports whether every recording indexed
+// under coarseKey is already covered by req's primary shape keys, using
+// metadata-only RangeAllRecordedSetByKeys (0 disk loads). When true, retrying
+// matchCommandWithCore with coarseKey cannot expose any new off-heap candidate
+// beyond pass 1; when uncertain or capped, returns false so pass 2 still runs
+// with the full candidate list untouched.
+func mysqlCoarseKeyHasNoExtraRecordedNames(
+	mockDb integrations.MockMemDb,
+	req mysql.Request,
+	decodeCtx *wire.DecodeContext,
+	coarseKey string,
+) bool {
+	if mockDb == nil || req.Header == nil || coarseKey == "" {
+		return false
+	}
+	var coarseDiskKey, liveSQL string
+	switch req.Header.Type {
+	case comQuery:
+		val, ok := strings.CutPrefix(coarseKey, winKeyQueryCoarse)
+		if !ok || val == "" {
+			return false
+		}
+		coarseDiskKey = mysqlCoarseKeyPrefix + "q:" + val
+		if qp, _ := req.Message.(*mysql.QueryPacket); qp != nil {
+			liveSQL = qp.Query
+		}
+	case comStmtExecute:
+		val, ok := strings.CutPrefix(coarseKey, winKeyExecCoarse)
+		if !ok || val == "" {
+			return false
+		}
+		coarseDiskKey = mysqlCoarseKeyPrefix + "e:" + val
+		if ep, _ := req.Message.(*mysql.StmtExecutePacket); ep != nil {
+			if decodeCtx != nil && decodeCtx.StmtIDToQuery != nil {
+				liveSQL = strings.TrimSpace(decodeCtx.StmtIDToQuery[ep.StatementID])
+			}
+			if liveSQL == "" {
+				liveSQL = strings.TrimSpace(req.StoredQuery())
+			}
+		}
+	default:
+		return false
+	}
+	shapeKeys := mysqlShapeRecordedSetKeys(req, liveSQL, decodeCtx)
+	if len(shapeKeys) == 0 {
+		return false
+	}
+	rootDb := unwrapMySQLRootMockDb(mockDb)
+	if rootDb == nil {
+		rootDb = mockDb
+	}
+	genBefore, okGen := integrations.RecordedSetGenOf(rootDb)
+	cacheKey := shapeKeys[0] + "\x00" + coarseDiskKey
+	var cache *mysqlCoarseSubsetCache
+	if okGen && genBefore != 0 && integrations.KeptGeneration(genBefore) {
+		if raw, kept := integrations.Keep(rootDb, mysqlCoarseSubsetCacheSlot{}, func() any {
+			return &mysqlCoarseSubsetCache{entries: make(map[string]bool, 16)}
+		}); kept {
+			if c, okC := raw.(*mysqlCoarseSubsetCache); okC && c != nil {
+				cache = c
+				c.mu.RLock()
+				if c.gen == genBefore {
+					if hit, okHit := c.entries[cacheKey]; okHit {
+						c.mu.RUnlock()
+						return hit
+					}
+				}
+				c.mu.RUnlock()
+			}
+		}
+	}
+
+	const maxTrackedNames = 65536
+	shapeNames := make(map[string]struct{}, 64)
+	capped := false
+	usedShape, errShape := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, shapeKeys, func(name string, _ func() (*models.Mock, error)) bool {
+		if name == "" {
+			return true
+		}
+		if len(shapeNames) >= maxTrackedNames {
+			capped = true
+			return false
+		}
+		shapeNames[name] = struct{}{}
+		return true
+	})
+	if errShape != nil || !usedShape || capped {
+		return false
+	}
+
+	hasExtra := false
+	usedCoarse, errCoarse := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, []string{coarseDiskKey}, func(name string, _ func() (*models.Mock, error)) bool {
+		if name == "" {
+			return true
+		}
+		if _, ok := shapeNames[name]; !ok {
+			hasExtra = true
+			return false
+		}
+		return true
+	})
+	if errCoarse != nil || !usedCoarse {
+		return false
+	}
+
+	noExtra := !hasExtra
+	if cache != nil && okGen && genBefore != 0 {
+		if genAfter, okAfter := integrations.RecordedSetGenOf(rootDb); okAfter && genAfter == genBefore {
+			cache.mu.Lock()
+			if cache.gen != genBefore {
+				clear(cache.entries)
+				cache.gen = genBefore
+			} else if len(cache.entries) >= 256 {
+				clear(cache.entries)
+			}
+			cache.entries[cacheKey] = noExtra
+			needArm := !cache.armed
+			if needArm {
+				cache.armed = true
+			}
+			cache.mu.Unlock()
+			if needArm {
+				integrations.WhenRestaged(rootDb, mysqlCoarseSubsetCacheSlot{}, func() {
+					cache.mu.Lock()
+					clear(cache.entries)
+					cache.gen = 0
+					cache.armed = false
+					cache.mu.Unlock()
+				})
+			}
+		}
+	}
+	return noExtra
 }

@@ -104,6 +104,9 @@ func (g *mysqlMayServeGate) Allow(candidate *models.Mock) bool {
 		return true
 	}
 	candEntries := extractMySQLMayServeEntriesFromMock(candidate)
+	if aligned := alignMySQLReorderedEntries(g.req, g.liveSQL, liveEntries, candidate); aligned != nil {
+		liveEntries = aligned
+	}
 	if mysqlMayServeEntriesEqual(candEntries, liveEntries) {
 		return true
 	}
@@ -196,6 +199,9 @@ func mysqlMayServeEntriesEqual(a, b []integrations.ClearIDEntry) bool {
 	allExact := true
 	for i := range a {
 		if a[i] != b[i] {
+			if a[i].Field == b[i].Field && mysqlCommaTokenListMultisetEqual(a[i].Value, b[i].Value) {
+				continue
+			}
 			allExact = false
 			break
 		}
@@ -219,6 +225,121 @@ func mysqlMayServeEntriesEqual(a, b []integrations.ClearIDEntry) bool {
 		}
 	}
 	return len(counts) == 0
+}
+
+func mysqlCommaTokenListMultisetEqual(a, b string) bool {
+	if !strings.Contains(a, ",") || !strings.Contains(b, ",") {
+		return false
+	}
+	ta := strings.Split(a, ",")
+	tb := strings.Split(b, ",")
+	if len(ta) != len(tb) || len(ta) < 2 {
+		return false
+	}
+	counts := make(map[string]int, len(ta))
+	for _, s := range ta {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return false
+		}
+		counts[t]++
+	}
+	for _, s := range tb {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return false
+		}
+		n := counts[t]
+		if n <= 0 {
+			return false
+		}
+		if n == 1 {
+			delete(counts, t)
+		} else {
+			counts[t] = n - 1
+		}
+	}
+	return len(counts) == 0
+}
+
+// alignMySQLReorderedEntries remaps positional param.j/lit.j entries from a
+// column-reordered live statement into candidate's positional param.i/lit.i
+// indices when both statements share the exact same column set in a different
+// order.
+func alignMySQLReorderedEntries(req mysql.Request, liveSQL string, liveEntries []integrations.ClearIDEntry, candidate *models.Mock) []integrations.ClearIDEntry {
+	if candidate == nil || req.Header == nil || liveSQL == "" || len(liveEntries) == 0 {
+		return nil
+	}
+	recSQL := mysqlMockSQLText(candidate)
+	if recSQL == "" || recSQL == liveSQL {
+		return nil
+	}
+	liveNames := extractSQLValueFieldNames(liveSQL)
+	recNames := extractSQLValueFieldNames(recSQL)
+	var liveCols, recCols []string
+	var prefix string
+	switch req.Header.Type {
+	case comStmtExecute:
+		liveCols = liveNames.paramCols
+		recCols = recNames.paramCols
+		prefix = "param."
+	case comQuery:
+		liveCols = liveNames.litCols
+		recCols = recNames.litCols
+		prefix = "lit."
+	default:
+		return nil
+	}
+	if len(liveCols) < 2 || len(liveCols) != len(recCols) {
+		return nil
+	}
+	sameOrder := true
+	for i := range liveCols {
+		if !strings.EqualFold(liveCols[i], recCols[i]) {
+			sameOrder = false
+			break
+		}
+	}
+	if sameOrder {
+		return nil
+	}
+	recIdxByCol := make(map[string]int, len(recCols))
+	for i, c := range recCols {
+		lc := strings.ToLower(strings.TrimSpace(c))
+		if lc == "" {
+			return nil
+		}
+		if _, dup := recIdxByCol[lc]; dup {
+			return nil
+		}
+		recIdxByCol[lc] = i
+	}
+	remap := make([]int, len(liveCols))
+	for j, c := range liveCols {
+		lc := strings.ToLower(strings.TrimSpace(c))
+		ri, ok := recIdxByCol[lc]
+		if !ok {
+			return nil
+		}
+		remap[j] = ri
+	}
+	out := make([]integrations.ClearIDEntry, len(liveEntries))
+	for idx, e := range liveEntries {
+		if strings.HasPrefix(e.Field, prefix) {
+			rest := e.Field[len(prefix):]
+			tail := ""
+			numStr := rest
+			if dot := strings.IndexByte(rest, '.'); dot >= 0 {
+				numStr = rest[:dot]
+				tail = rest[dot:]
+			}
+			if j, err := strconv.Atoi(numStr); err == nil && j >= 0 && j < len(remap) {
+				e.Field = prefix + strconv.Itoa(remap[j]) + tail
+			}
+		}
+		out[idx] = e
+	}
+	return out
 }
 
 func extractMySQLMayServeEntries(req mysql.Request, liveSQL string, liveStatementParams int) []integrations.ClearIDEntry {

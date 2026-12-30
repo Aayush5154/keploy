@@ -827,6 +827,7 @@ func (idx *mysqlBgWriteIndex) pickOneOutsideMockForShape(
 	liveSQL string,
 	decodeCtx *wire.DecodeContext,
 	testsOwn func(*models.Mock) bool,
+	shapeNames map[string]struct{},
 ) (*models.Mock, bool) {
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
@@ -911,6 +912,11 @@ func (idx *mysqlBgWriteIndex) pickOneOutsideMockForShape(
 				if name == "" {
 					return true
 				}
+				if len(shapeNames) > 0 {
+					if _, inShape := shapeNames[name]; !inShape {
+						return true
+					}
+				}
 				if _, dup := seenName[name]; dup {
 					return true
 				}
@@ -961,12 +967,17 @@ func (idx *mysqlBgWriteIndex) pickOneOutsideMockForShape(
 				}
 			}
 		}
+		if picked == nil {
+			// Chosen lruName was not eligible after load; fall back to the
+			// full shape path instead of falsely refusing.
+			usedIdx = false
+		}
 	}
 	if picked == nil && lruMock != nil {
 		picked = lruMock
 	}
 	if picked == nil {
-		return nil, usedIdx
+		return nil, false
 	}
 	idx.mu.Lock()
 	if idx.usedSeq == nil {
@@ -1694,7 +1705,7 @@ func pickMySQLInTestBackgroundWrite(
 				}
 			}
 		}
-		if picked, usedIdx := idx.pickOneOutsideMockForShape(ctx, mockDb, gate, shapeKey, liveSQL, decodeCtx, testsOwn); usedIdx {
+		if picked, usedIdx := idx.pickOneOutsideMockForShape(ctx, mockDb, gate, shapeKey, liveSQL, decodeCtx, testsOwn, shapeMeta.names); usedIdx {
 			if picked == nil {
 				return nil, false
 			}
@@ -1718,6 +1729,14 @@ func pickMySQLInTestBackgroundWrite(
 
 	// Also merge any explicitly outside recordings present in cands (defensive for
 	// unit tests that stage mocks only in the session pool without RangeRecordedSet).
+	curPause, sched, hasCurPause := integrations.CurrentPauseIndex(mockDb)
+	isStrictlyLaterPause := func(m *models.Mock) bool {
+		if !hasCurPause || sched == nil || m == nil {
+			return false
+		}
+		pIdx, okP := integrations.RecordingPauseIndex(sched, m)
+		return okP && pIdx > 0 && pIdx > curPause+1
+	}
 	inCands := make(map[string]*models.Mock, len(cands))
 	seenOut := make(map[string]struct{}, len(rawOutside))
 	var outside []*models.Mock
@@ -1731,6 +1750,9 @@ func pickMySQLInTestBackgroundWrite(
 			}
 		}
 		if testsOwn != nil && testsOwn(m) {
+			continue
+		}
+		if isStrictlyLaterPause(m) {
 			continue
 		}
 		if m.Name != "" {

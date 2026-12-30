@@ -1530,4 +1530,86 @@ func TestMySQL_LearnedMark_AppMintedAndUserNoiseGuards(t *testing.T) {
 			t.Fatalf("extra cust-alpha call: Rule 2 must block al-b, got ok=%v id=%d err=%v", ok2, gotID, err2)
 		}
 	})
+
+	t.Run("pause0_app_start_cache_never_reused_in_pause1_after_empty_test1", func(t *testing.T) {
+		const insSQL = "INSERT INTO jobs (customer, kind) VALUES (?, ?)"
+		pauseWins := []models.TestWindow{
+			{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+			{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(50 * time.Second)},
+		}
+		mkJob := func(name, cust string, lid uint64, at time.Time, ord int64) *models.Mock {
+			m := mkBareOKExecWriteMock(name, insSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "sync"},
+			}, at, ord)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = lid
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+			m.TestModeInfo.Lifetime = models.LifetimeSession
+			m.TestModeInfo.IsFiltered = false
+			return m
+		}
+
+		// Pause 0 (app start) has cust-a; Pause 1 (after T1) has cust-a & cust-b;
+		// Pause 2 (after T2) has cust-a & cust-b so customer repeats across 2+ pauses.
+		p0a := mkJob("p0-a", "cust-24567", 9001, t0.Add(2*time.Second), 1)
+		p1a := mkJob("p1-a", "cust-24567", 9002, t0.Add(25*time.Second), 2)
+		p1b := mkJob("p1-b", "cust-88888", 9003, t0.Add(26*time.Second), 3)
+		p2a := mkJob("p2-a", "cust-24567", 9004, t0.Add(55*time.Second), 4)
+		p2b := mkJob("p2-b", "cust-88888", 9005, t0.Add(56*time.Second), 5)
+		all := []*models.Mock{p0a, p1a, p1b, p2a, p2b}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(pauseWins)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cm := m
+				if !visit(cm.Name, func() (*models.Mock, error) { return cm, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+		mm.ServeExactPool("", nil)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// Pause 0 (app start, beforeFirstTest=true): populate learned-mark cache.
+		r0, dc0 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-24567"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "sync"},
+		})
+		dc0.Database = "shop"
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), r0, mm, dc0); err != nil || !ok || resp == nil {
+			t.Fatalf("pause 0 exact call: want ok, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// Test 1 opens and closes with ZERO MySQL calls -> now in Pause 1
+		// (outside=true, beforeFirstTest=false, same stagingEpoch).
+		mm.ServeExactTest("T1", nil)
+		mm.ServeExactPool("", nil)
+
+		// Pause 1 with unrecorded cust-66666 MUST refuse (never reuse Pause 0's
+		// beforeFirstTest=true rule5 cache entry).
+		r1, dc1 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-66666"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "sync"},
+		})
+		dc1.Database = "shop"
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), r1, mm, dc1); err != nil || ok || resp != nil {
+			var gotID uint64
+			if resp != nil {
+				if okp, ok2 := resp.Message.(*mysql.OKPacket); ok2 && okp != nil {
+					gotID = okp.LastInsertID
+				}
+			}
+			t.Fatalf("pause 1 unrecorded cust-66666 MUST refuse, got ok=%v id=%d err=%v", ok, gotID, err)
+		}
+	})
 }

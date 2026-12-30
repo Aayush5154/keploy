@@ -37,14 +37,15 @@ type mysqlLearnedMarkOpenShapeIdx struct {
 }
 
 type mysqlLearnedMarkOpenCacheKey struct {
-	epoch        uint64
-	setGen       uint64
-	viewGen      uint64
-	hasView      bool
-	winStartNano int64
-	winEndNano   int64
-	outside      bool
-	fakes        *mocknoise.DeliveredFakes
+	epoch           uint64
+	setGen          uint64
+	viewGen         uint64
+	hasView         bool
+	winStartNano    int64
+	winEndNano      int64
+	outside         bool
+	beforeFirstTest bool
+	fakes           *mocknoise.DeliveredFakes
 }
 
 type mysqlLearnedMarkOpenCache struct {
@@ -373,15 +374,17 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 			}
 		}
 	}
+	outside := integrations.IsOutsideTest(mockDb)
 	cacheKey := mysqlLearnedMarkOpenCacheKey{
-		epoch:        epoch,
-		setGen:       setGen,
-		viewGen:      viewGen,
-		hasView:      hasView,
-		winStartNano: winStartNano,
-		winEndNano:   winEndNano,
-		outside:      integrations.IsOutsideTest(mockDb),
-		fakes:        fakes,
+		epoch:           epoch,
+		setGen:          setGen,
+		viewGen:         viewGen,
+		hasView:         hasView,
+		winStartNano:    winStartNano,
+		winEndNano:      winEndNano,
+		outside:         outside,
+		beforeFirstTest: outside && isMySQLAtAppStart(mockDb),
+		fakes:           fakes,
 	}
 	v, kept := integrations.Keep(rootDb, mysqlLearnedMarkOpenCacheSlot{}, func() any {
 		return &mysqlLearnedMarkOpenCache{}

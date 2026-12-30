@@ -28,7 +28,7 @@ func TestMySQL_MaskedAnswer_CutLast4UUIDAndCOMQuery(t *testing.T) {
 	ctx := context.Background()
 	recBase := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
-	// 1. Masked phone read owned by test-1.
+	// 1. Masked phone & email reads owned by test-1.
 	mMaskedPhone := mkPauseQueryMock("mysql-masked-phone", "SELECT phone FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(1*time.Second), nil)
 	mMaskedPhone.TestModeInfo.Lifetime = models.LifetimePerTest
 	mMaskedPhone.TestModeInfo.IsFiltered = true
@@ -36,6 +36,14 @@ func TestMySQL_MaskedAnswer_CutLast4UUIDAndCOMQuery(t *testing.T) {
 	mMaskedPhone.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.phone"
 	mMaskedPhone.Noise = []string{`^\+1-555-019-8841$`}
 	mMaskedPhone.Spec.MySQLResponses[0].Payload = "+1-555-019-8841"
+
+	mMaskedEmail := mkPauseQueryMock("mysql-masked-email", "SELECT email FROM users WHERE id=1", 0, 1, 0x0002, recBase.Add(1500*time.Millisecond), nil)
+	mMaskedEmail.TestModeInfo.Lifetime = models.LifetimePerTest
+	mMaskedEmail.TestModeInfo.IsFiltered = true
+	mMaskedEmail.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+	mMaskedEmail.Spec.Metadata[models.PIIFieldsMetadataKey] = "response.email"
+	mMaskedEmail.Noise = []string{`^fakealice@example\.com$`}
+	mMaskedEmail.Spec.MySQLResponses[0].Payload = "fakealice@example.com"
 
 	// 2. Own prepared statement INSERT INTO otp_log(user_id, phone_last4).
 	const otpSQL = "INSERT INTO otp_log(user_id, phone_last4) VALUES (?, ?)"
@@ -92,16 +100,20 @@ func TestMySQL_MaskedAnswer_CutLast4UUIDAndCOMQuery(t *testing.T) {
 	mOtherNullExec.TestModeInfo.Lifetime = models.LifetimePerTest
 	mOtherNullExec.TestModeInfo.IsFiltered = true
 
-	ownMocks := []*models.Mock{mMaskedPhone, mOwnOTP, mOwnOrderOTP, mOwnUserQ, mOwnNullQ, mOwnNullExec}
+	ownMocks := []*models.Mock{mMaskedPhone, mMaskedEmail, mOwnOTP, mOwnOrderOTP, mOwnUserQ, mOwnNullQ, mOwnNullExec}
 	otherMocks := []*models.Mock{mOtherOTP, mOtherNullQ, mOtherNullExec}
 	mm, _, _ := setupPauseManager(t, true, recBase, otherMocks)
 	mm.SetMocksWithWindow(ownMocks, otherMocks, models.BaseTime, recBase.Add(time.Hour))
 	mm.ServeExactTest("test-1", ownMocks)
 
-	// Step A: Serve masked phone read -> ExactMatchingArmed stays true.
+	// Step A: Serve masked phone & email reads -> ExactMatchingArmed stays true.
 	reqPhone, dcPhone := mkPauseQueryLive("SELECT phone FROM users WHERE id=1")
 	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqPhone, mm, dcPhone); err != nil || !ok {
 		t.Fatalf("masked phone read failed: ok=%v err=%v miss=%s", ok, err, miss)
+	}
+	reqEmail, dcEmail := mkPauseQueryLive("SELECT email FROM users WHERE id=1")
+	if _, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), reqEmail, mm, dcEmail); err != nil || !ok {
+		t.Fatalf("masked email read failed: ok=%v err=%v miss=%s", ok, err, miss)
 	}
 	if !mm.ExactMatchingArmed() || mm.ExactMatchingSuppressed() {
 		t.Fatalf("masked phone read must keep ExactMatchingArmed=true and ExactMatchingSuppressed=false")

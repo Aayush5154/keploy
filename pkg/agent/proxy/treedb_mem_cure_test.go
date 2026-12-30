@@ -197,12 +197,12 @@ func TestTreeDbMemCure_NextDay8070LazyAndAliasBound(t *testing.T) {
 		deltaMiB, float64(msBefore.HeapAlloc)/(1024*1024), float64(msAfter.HeapAlloc)/(1024*1024))
 }
 
-// TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost pins
-// Question 21 (INBOX 15:23 #3): on a 30,000-recording single-kind pool, the
-// first call builds at most one keyIndex/keyPart and zero rangeValues walks,
-// and 200 concurrent callers add ZERO keyIndexBuilds, ZERO shownBuilds, and
-// ZERO rangeValues walks while keeping unfiltered.byName unmaterialized and
-// unfilteredByKind aliased.
+// TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost verifies
+// per-call cost on a 30,000-recording single-kind pool: the first call builds
+// at most one keyIndex/keyPart and zero rangeValues walks, and 200 concurrent
+// callers add ZERO keyIndexBuilds, ZERO shownBuilds, and ZERO rangeValues
+// walks while keeping unfiltered.byName unmaterialized and unfilteredByKind
+// aliased.
 func TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost(t *testing.T) {
 	const N = 30000
 	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
@@ -748,5 +748,169 @@ func TestTreeDbMemCure_ConcurrentLazyAndAliasRace(t *testing.T) {
 	wg.Wait()
 	if got := mm.SessionMockHitCounts(); len(got) == 0 {
 		t.Fatal("expected non-zero SessionMockHitCounts after concurrent race workload")
+	}
+}
+
+// TestTreeDbMemCure_ConcurrentSwapDetachAndMutateNoPanicRace exercises B1:
+// racing SetMocksWithWindow (single-kind alias swaps), ensureKindTrees(HTTP)
+// (concurrent detach), DeleteFilteredMock, DeleteUnFilteredMock, and
+// UpdateUnFilteredMock under -race must never panic on a backing alias or
+// corrupt per-kind trees.
+func TestTreeDbMemCure_ConcurrentSwapDetachAndMutateNoPanicRace(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	makeSet := func(gen int) ([]*models.Mock, []*models.Mock) {
+		flt := make([]*models.Mock, 16)
+		for i := range flt {
+			flt[i] = makeMemCureMock(fmt.Sprintf("sw-f-%d-%02d", gen, i), models.REDIS, winStart.Add(time.Duration(i)*time.Millisecond), models.LifetimePerTest, true, false, fmt.Sprintf("/sf/%d", i))
+		}
+		unf := make([]*models.Mock, 32)
+		for i := range unf {
+			unf[i] = makeMemCureMock(fmt.Sprintf("sw-u-%d-%02d", gen, i), models.REDIS, base.Add(time.Duration(i)*time.Millisecond), models.LifetimeSession, false, false, fmt.Sprintf("/su/%d", i))
+		}
+		return flt, unf
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	f0, u0 := makeSet(0)
+	mm.SetMocksWithWindow(f0, u0, winStart, winEnd)
+
+	var wg sync.WaitGroup
+	wg.Add(5)
+	// G1: repeatedly restage fresh single-kind trees.
+	go func() {
+		defer wg.Done()
+		for g := 1; g <= 30; g++ {
+			f, u := makeSet(g)
+			mm.SetMocksWithWindow(f, u, winStart, winEnd)
+		}
+	}()
+	// G2: concurrently introduce a second kind to trigger detachKindAliasLocked.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			mm.ensureKindTrees(models.HTTP)
+		}
+	}()
+	// G3: concurrently delete filtered mocks.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			if cur, _ := mm.GetFilteredMocks(); len(cur) > 0 {
+				mm.DeleteFilteredMock(*cur[i%len(cur)])
+			}
+		}
+	}()
+	// G4: concurrently delete unfiltered mocks.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			if cur, _ := mm.GetUnFilteredMocks(); len(cur) > 0 {
+				mm.DeleteUnFilteredMock(*cur[i%len(cur)])
+			}
+		}
+	}()
+	// G5: concurrently update unfiltered mocks (same-kind and cross-kind).
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			if cur, _ := mm.GetUnFilteredMocks(); len(cur) > 0 {
+				orig := cur[i%len(cur)]
+				next := orig.ShallowCopy()
+				next.TestModeInfo.SortOrder += int64(1000 + i)
+				if i%5 == 0 {
+					next.Kind = models.HTTP
+				}
+				mm.UpdateUnFilteredMock(orig, next)
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+// TestTreeDbMemCure_FindUnfilteredByNameFastConcurrentUpdateDeleteNoStale
+// exercises B2: concurrent UpdateUnFilteredMock + DeleteUnFilteredMock raced
+// against findResidentMockByName and lookupLiveOutsideMock must never return
+// a deleted mock after DeleteUnFilteredMock returns or leak a stale pre-update
+// pointer via findUnfilteredByNameFast.
+func TestTreeDbMemCure_FindUnfilteredByNameFastConcurrentUpdateDeleteNoStale(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	const N = 40
+	unf := make([]*models.Mock, N)
+	poolNames := make([]string, N)
+	for i := range unf {
+		name := fmt.Sprintf("b2-u-%02d", i)
+		poolNames[i] = name
+		unf[i] = makeMemCureMock(name, models.REDIS, base.Add(time.Duration(i)*time.Millisecond), models.LifetimeSession, false, false, fmt.Sprintf("/b2/%d", i))
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(nil, unf, winStart, winEnd)
+	mm.ServeExactPoolWithTrailing("b2-p0", poolNames, nil, nil)
+
+	// Deterministic check: delete one mock while another is updated; after
+	// DeleteUnFilteredMock returns, neither findResidentMockByName nor
+	// lookupLiveOutsideMock may ever return the deleted mock.
+	staged, _ := mm.GetUnFilteredMocks()
+	if len(staged) != N {
+		t.Fatalf("staged len = %d, want %d", len(staged), N)
+	}
+
+	var deletedIdx atomic.Int64
+	deletedIdx.Store(-1)
+	var wg sync.WaitGroup
+	wg.Add(4)
+	// G1: update even-indexed mocks.
+	go func() {
+		defer wg.Done()
+		for i := 0; i < N; i += 2 {
+			orig := staged[i]
+			next := orig.ShallowCopy()
+			next.TestModeInfo.SortOrder += 5000 + int64(i)
+			mm.UpdateUnFilteredMock(orig, next)
+		}
+	}()
+	// G2: delete odd-indexed mocks sequentially and publish highest deleted odd index.
+	go func() {
+		defer wg.Done()
+		for i := 1; i < N; i += 2 {
+			if mm.DeleteUnFilteredMock(*staged[i]) {
+				deletedIdx.Store(int64(i))
+			}
+		}
+	}()
+	// G3 & G4: concurrently query by name; any mock already deleted before the
+	// query must never be returned as live.
+	var staleErr atomic.Int64
+	for r := 0; r < 2; r++ {
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 400; iter++ {
+				di := int(deletedIdx.Load())
+				if di >= 1 {
+					name := poolNames[di]
+					if res, _ := mm.findResidentMockByName(models.REDIS, name); res != nil {
+						staleErr.Add(1)
+					}
+					if live := mm.lookupLiveOutsideMock(&models.Mock{Name: name, Kind: models.REDIS}); live != nil {
+						staleErr.Add(1)
+					}
+				}
+				evenName := poolNames[(iter*2)%N]
+				_, _ = mm.findResidentMockByName(models.REDIS, evenName)
+				_ = mm.lookupLiveOutsideMock(&models.Mock{Name: evenName, Kind: models.REDIS})
+			}
+		}()
+	}
+	wg.Wait()
+	if got := staleErr.Load(); got != 0 {
+		t.Fatalf("findResidentMockByName / lookupLiveOutsideMock returned deleted mock %d times", got)
 	}
 }

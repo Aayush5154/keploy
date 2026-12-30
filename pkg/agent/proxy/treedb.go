@@ -600,6 +600,7 @@ const lazyByNameLinearScanLimit = 16
 // the read lock using the incrementally maintained (or lazily materialized)
 // byName index.
 func (db *TreeDb) findByName(name string) *models.Mock {
+	db = db.target()
 	if db == nil || name == "" {
 		return nil
 	}
@@ -644,6 +645,7 @@ func (db *TreeDb) findByName(name string) *models.Mock {
 // It inspects both byName and byNameDup so duplicate mock names with distinct
 // kinds never silently miss, and avoids split-lock races with enableNameIndex.
 func (db *TreeDb) findByNameAndKind(name string, kind models.Kind) (*models.Mock, bool) {
+	db = db.target()
 	if db == nil || name == "" {
 		return nil, false
 	}
@@ -962,7 +964,6 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 		db.rbt.Remove(oldKey)
 		db.hasDeletes = true
 		db.delGen++
-		db.modGen.Add(1)
 		db.byNameRemoveLocked(cur)
 		if db.trackByName && !db.byNameLazy {
 			if prev, overwrote := db.rbt.Get(newKey); overwrote {
@@ -1019,7 +1020,6 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 	db.rbt.Remove(currentKey)
 	db.hasDeletes = true
 	db.delGen++
-	db.modGen.Add(1)
 	db.byNameRemoveLocked(cur)
 	if db.trackByName && !db.byNameLazy {
 		if prev, overwrote := db.rbt.Get(newKey); overwrote {

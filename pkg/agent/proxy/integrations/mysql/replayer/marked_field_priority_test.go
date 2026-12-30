@@ -108,7 +108,7 @@ func TestMySQL_OwnMarkedFieldPriorityOverOtherExact(t *testing.T) {
 						t.Fatalf("want test 1 own answer t1-read-ans with user noise, got %q", resp.Payload)
 					}
 
-					// 2. Learned mark alone (no user noise): Rule 2 (10:08) makes
+					// 2. Learned mark alone (no user noise): Rule 2 makes
 					//    mark-only m1 step aside when equal m2 exists in the set.
 					mmLearned := stagePair(t, m1, m2, stageMode)
 					lResp, lOK, _, lErr := replayer.MatchForTest(ctx, zap.NewNop(), mkReq("core", "m-alice/cache"), mmLearned, dc)
@@ -170,7 +170,7 @@ func TestMySQL_OwnMarkedFieldPriorityOverOtherExact(t *testing.T) {
 						t.Fatalf("want test 1 own answer t1-write-ans with user noise, got %q", resp.Payload)
 					}
 
-					// 2. Learned mark alone (no user noise): Rule 2 (10:08) makes
+					// 2. Learned mark alone (no user noise): Rule 2 makes
 					//    mark-only m1 step aside when equal data write m2 exists
 					//    in the set (exact_recorded_only refuses because m2 belongs
 					//    to another test; windowed_pool serves unowned pool m2,

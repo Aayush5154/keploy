@@ -247,8 +247,8 @@ func TestMySQL_Commit5_Rule6_CompoundExemptions(t *testing.T) {
 	}
 }
 
-// TestMySQL_Commit5_OpenTest_Final1115And1123 verifies the final open-test
-// rules (11:15, 11:17, 11:02 #4, 11:04 #3, 11:23 #1) for MySQL across both
+// TestMySQL_Commit5_OpenTest_Final1115And1123 verifies the open-test
+// learned-mark and unmarked-unclear rules for MySQL across both
 // marked and unmarked places:
 //   - ordtwice-: app writes its own new order number twice in one test -> served
 //   - ordreuse-: T1 creates ORD-1, T2 receives ORD-1 in inbound URL -> T1 served, T2 only counterpart
@@ -352,7 +352,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		})
 	}
 
-	// 2. ordbatchn- (11:23 #1): live N1, N1, N2, N2 on recorded ORD-1, ORD-1, ORD-2, ORD-2
+	// 2. ordbatchn-: live N1, N1, N2, N2 on recorded ORD-1, ORD-1, ORD-2, ORD-2
 	//    returns exact answers 1, 2, 3, 4 in recorded order (both single-stmt and order+line).
 	for _, marked := range []bool{false, true} {
 		suffix := "unmarked"
@@ -600,7 +600,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		})
 	}
 
-	// 6. ordreuse- (11:15 + 11:17): T1 creates ORD-1 (not inbound), T2 receives
+	// 6. ordreuse-: T1 creates ORD-1 (not inbound), T2 receives
 	//    ORD-1 in its inbound URL and writes ORD-1. T1 with new ORD-9001 -> SERVED;
 	//    T2 with ORD-9001 as counterpart of ORD-1 -> SERVED, wrong ORD-8888 -> REFUSED.
 	t.Run("ordreuse_t1_create_t2_url_counterpart", func(t *testing.T) {
@@ -663,7 +663,7 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 		}
 	})
 
-	// 7. ordtwicep- (11:31 #2 pause Step 2): one new order number per pause
+	// 7. ordtwicep- (pause Step 2): one new order number per pause
 	//    written twice -> SERVED (each order only in 1 pause); customer appearing
 	//    in 2+ different pauses -> unrecorded C REFUSED.
 	t.Run("ordtwicep_pause_single_pause_served_cross_pause_customer_refused", func(t *testing.T) {

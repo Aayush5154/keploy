@@ -316,25 +316,38 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 					}
 					all := append(append([]*models.Mock{}, t1Mocks...), t2Mocks...)
 					mm := newBaseManager(t, all, true)
+					mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
 					mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
 					mm.ServeExactTest("T2", t2Mocks)
 					gateBefore := replayer.MySQLMayServeGateCallsForTest()
 
-					// Call 1: unrecorded C MUST REFUSE.
+					// Call 1: when A/B are known from T1, unrecorded C MUST REFUSE;
+					// when not known earlier (single-test ownsess-/jobs- exemption,
+					// INBOX 13:20 #1), C MUST BE SERVED.
 					cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
 						{Type: uint16(mysql.FieldTypeVarString), Value: valC},
 						{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
 						{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
 					})
 					cDC.Database = "shop"
-					if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || ok || resp != nil {
+					cResp, cOK, cMiss, cErr := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC)
+					if !knownEarlier {
+						if cErr != nil || !cOK || cResp == nil {
+							t.Fatalf("custuuid unmarked not_known_earlier call1 C (%s): want SERVED (single-test exemption), got ok=%v err=%v miss=%s", valC, cOK, cErr, cMiss)
+						}
+						if gateDelta := replayer.MySQLMayServeGateCallsForTest() - gateBefore; gateDelta < 1 {
+							t.Fatalf("custuuid %s/%s: expected runtime MayServe gateCalls >= 1, got %d", tag, sh, gateDelta)
+						}
+						return
+					}
+					if cErr != nil || cOK || cResp != nil {
 						var gotID uint64
-						if resp != nil {
-							if okp, isOK := resp.Message.(*mysql.OKPacket); isOK && okp != nil {
+						if cResp != nil {
+							if okp, isOK := cResp.Message.(*mysql.OKPacket); isOK && okp != nil {
 								gotID = okp.LastInsertID
 							}
 						}
-						t.Fatalf("custuuid unmarked call1 C (%s): want REFUSED, got ok=%v lastInsertID=%d err=%v", valC, ok, gotID, err)
+						t.Fatalf("custuuid unmarked call1 C (%s): want REFUSED, got ok=%v lastInsertID=%d err=%v", valC, cOK, gotID, cErr)
 					}
 					// Calls 2, 3, 4: A1, A2, B -> 5037, 5038, 5039.
 					for idx, step := range []struct {
@@ -446,12 +459,13 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 								// Open test with no pause schedule (hasPauseSched=false) and unowned
 								// equal-OK background mocks -> match.go:8071 pickMySQLInTestBackgroundWrite.
 								expectReceipts = []uint64{0, 0, 0}
+								t1RecA0Bg := mkWrite("t1-a0", writeSQL, valA, mMode.recSib, reqIDFor(1), 0, windows[0].Start.Add(200*time.Millisecond), 2, models.LifetimePerTest, false, mMode, false)
 								mA1 := mkWrite("bg-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 0, pause1At.Add(100*time.Millisecond), 11, models.LifetimeSession, false, mMode, false)
 								mA2 := mkWrite("bg-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 0, pause1At.Add(200*time.Millisecond), 12, models.LifetimeSession, false, mMode, false)
 								mB1 := mkWrite("bg-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 0, pause1At.Add(300*time.Millisecond), 13, models.LifetimeSession, false, mMode, false)
 								bgPool := []*models.Mock{mA1, mA2, mB1}
 								own := []*models.Mock{t2DummyRead}
-								all := []*models.Mock{t2DummyRead}
+								all := []*models.Mock{t1RecA0Bg, t2DummyRead}
 								if mMode.piiSibling {
 									own = append(own, t2Phone)
 									all = append(all, t2Phone)
@@ -459,6 +473,8 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 								all = append(all, bgPool...)
 								mm = newBaseManager(t, all, false)
 								mm.SetMocksWithWindow(own, all, models.BaseTime, liveNow)
+								mm.ServeExactTest("T1", []*models.Mock{t1RecA0Bg})
+								mm.ReleaseExactTest("T1", windows[0].End)
 								mm.ServeExactBackground(models.RecordedWithS12Routing, namesOf(bgPool), nil)
 								mm.ServeExactTest("T2", own)
 
@@ -476,6 +492,7 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 								}
 								all = append(all, mA1, mA2, mB1)
 								mm = newBaseManager(t, all, true)
+								mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
 								mm.SetMocksWithWindow(own, nil, windows[1].Start, windows[1].End)
 								mm.ServeExactTest("T2", own)
 
@@ -614,6 +631,87 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 				cDC.Database = "shop"
 				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || !ok || resp == nil {
 					t.Fatalf("app-start beforeFirstTest (%s): want SERVED (never refuse before first test), got ok=%v err=%v miss=%s", form.custC, ok, err, miss)
+				}
+			})
+		}
+	})
+
+	// Regression guard for INBOX 13:59 #1 (custuuid- test 12): nothing masked,
+	// A1 and A2 served, then a THIRD A (A3) arrives while B1 (5039) is still
+	// unused -> A3 MUST BE REFUSED (never given B1's 5039 receipt), and B1 must
+	// remain unconsumed and serve 5039 right after.
+	t.Run("custuuid_unmarked_third_A_refused", func(t *testing.T) {
+		f := forms[0] // prefix_uuid
+		unmarked := maskModes[0]
+		for _, sh := range shapes {
+			sh := sh
+			t.Run(string(sh), func(t *testing.T) {
+				writeSQL := sqlFor("custuuid3a", sh, false)
+				valA := formatCust(f.custA, sh)
+				valB := formatCust(f.custB, sh)
+
+				t1Mocks := []*models.Mock{
+					mkPhoneRead("t1-ph", "1", "+1-555-010-3428", windows[0].Start.Add(100*time.Millisecond), 1, false),
+					mkWrite("t1-a1", writeSQL, valA, unmarked.recSib, reqIDFor(1), 5001, windows[0].Start.Add(200*time.Millisecond), 2, models.LifetimePerTest, false, unmarked, false),
+					mkWrite("t1-a2", writeSQL, valA, unmarked.recSib, reqIDFor(2), 5002, windows[0].Start.Add(300*time.Millisecond), 3, models.LifetimePerTest, false, unmarked, false),
+					mkWrite("t1-b1", writeSQL, valB, unmarked.recSib, reqIDFor(3), 5003, windows[0].Start.Add(400*time.Millisecond), 4, models.LifetimePerTest, false, unmarked, false),
+				}
+				t2Mocks := []*models.Mock{
+					mkWrite("t2-a1", writeSQL, valA, unmarked.recSib, reqIDFor(11), 5037, windows[1].Start.Add(200*time.Millisecond), 11, models.LifetimePerTest, true, unmarked, false),
+					mkWrite("t2-a2", writeSQL, valA, unmarked.recSib, reqIDFor(12), 5038, windows[1].Start.Add(300*time.Millisecond), 12, models.LifetimePerTest, true, unmarked, false),
+					mkWrite("t2-b1", writeSQL, valB, unmarked.recSib, reqIDFor(13), 5039, windows[1].Start.Add(400*time.Millisecond), 13, models.LifetimePerTest, true, unmarked, false),
+				}
+				all := append(append([]*models.Mock{}, t1Mocks...), t2Mocks...)
+				mm := newBaseManager(t, all, true)
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+				mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
+				mm.ServeExactTest("T2", t2Mocks)
+
+				// Serve A1 -> 5037, A2 -> 5038.
+				for idx, wantID := range []uint64{5037, 5038} {
+					wReq, wDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: valA},
+						{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
+						{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(101 + idx)},
+					})
+					wDC.Database = "shop"
+					resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+					if err != nil || !ok || resp == nil {
+						t.Fatalf("A%d: want served id=%d, got ok=%v err=%v miss=%s", idx+1, wantID, ok, err, miss)
+					}
+					if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != wantID {
+						t.Fatalf("A%d: want LastInsertID=%d, got %#v", idx+1, wantID, resp.Message)
+					}
+				}
+				// Third A (A3) while B1 (5039) is unused MUST BE REFUSED.
+				a3Req, a3DC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: valA},
+					{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(103)},
+				})
+				a3DC.Database = "shop"
+				if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), a3Req, mm, a3DC); err != nil || ok || resp != nil {
+					var gotID uint64
+					if resp != nil {
+						if okp, isOK := resp.Message.(*mysql.OKPacket); isOK && okp != nil {
+							gotID = okp.LastInsertID
+						}
+					}
+					t.Fatalf("third A (A3): want REFUSED (must not leak B1=5039), got ok=%v lastInsertID=%d err=%v", ok, gotID, err)
+				}
+				// B1 must still be unconsumed and serve 5039.
+				bReq, bDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: valB},
+					{Type: uint16(mysql.FieldTypeVarString), Value: unmarked.liveSib},
+					{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(104)},
+				})
+				bDC.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), bReq, mm, bDC)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("B1 after refused A3: want served id=5039, got ok=%v err=%v miss=%s", ok, err, miss)
+				}
+				if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != 5039 {
+					t.Fatalf("B1 after refused A3: want LastInsertID=5039, got %#v", resp.Message)
 				}
 			})
 		}

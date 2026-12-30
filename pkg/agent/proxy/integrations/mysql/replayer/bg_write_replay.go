@@ -1247,6 +1247,8 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 	firstParams []mysql.Parameter,
 	varies []bool,
 	slotNoised []bool,
+	slotMatchedAny []bool,
+	fixedOnly bool,
 	cands []*models.Mock,
 	haveFirst bool,
 	userBodyNoise map[string][]string,
@@ -1350,7 +1352,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 		for k := 0; k < n; k++ {
 			lv := liveShape.literals[k]
 			rv := firstVals[k]
-			if lv == rv {
+			if lv == rv || (k < len(slotMatchedAny) && slotMatchedAny[k]) || (fixedOnly && varies[k]) {
 				continue
 			}
 			colName := ""
@@ -1390,7 +1392,7 @@ func mysqlBgWriteFixedSlotsFitFromMeta(
 			}
 		}
 		for k := 0; k < n; k++ {
-			if sameMySQLParamExact(firstParams[k], liveParams[k], false) {
+			if sameMySQLParamExact(firstParams[k], liveParams[k], false) || (k < len(slotMatchedAny) && slotMatchedAny[k]) || (fixedOnly && varies[k]) {
 				continue
 			}
 			ls, lOK := rawMySQLParamScalarText(liveParams[k].Value)
@@ -1455,11 +1457,17 @@ func mysqlBgWriteFixedSlotsFit(
 		firstVals := make([]string, n)
 		varies := make([]bool, n)
 		slotNoised := make([]bool, n)
+		slotMatchedAny := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			rs := extractQueryShape(queryMockSQL(m))
 			if rs == nil || !rs.ok || len(rs.literals) != n {
 				continue
+			}
+			for k := 0; k < n; k++ {
+				if rs.literals[k] == liveShape.literals[k] {
+					slotMatchedAny[k] = true
+				}
 			}
 			if !haveFirst {
 				copy(firstVals, rs.literals)
@@ -1479,7 +1487,7 @@ func mysqlBgWriteFixedSlotsFit(
 				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, slotNoised, cands, haveFirst, userBodyNoise)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, firstVals, nil, varies, slotNoised, slotMatchedAny, false, cands, haveFirst, userBodyNoise)
 
 	case comStmtExecute:
 		actExec, _ := req.Message.(*mysql.StmtExecutePacket)
@@ -1494,6 +1502,7 @@ func mysqlBgWriteFixedSlotsFit(
 		firstParams := make([]mysql.Parameter, n)
 		varies := make([]bool, n)
 		slotNoised := make([]bool, n)
+		slotMatchedAny := make([]bool, n)
 		haveFirst := false
 		for _, m := range outside {
 			var expExec *mysql.StmtExecutePacket
@@ -1509,6 +1518,11 @@ func mysqlBgWriteFixedSlotsFit(
 			rp := expExec.Parameters[:recordedAttributesFrom(expExec, actExec, true, n)]
 			if len(rp) != n {
 				continue
+			}
+			for k := 0; k < n; k++ {
+				if sameMySQLParamExact(rp[k], liveParams[k], false) {
+					slotMatchedAny[k] = true
+				}
 			}
 			if !haveFirst {
 				copy(firstParams, rp)
@@ -1528,7 +1542,7 @@ func mysqlBgWriteFixedSlotsFit(
 				}
 			}
 		}
-		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, slotNoised, cands, haveFirst, userBodyNoise)
+		return mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, ref, nil, firstParams, varies, slotNoised, slotMatchedAny, false, cands, haveFirst, userBodyNoise)
 	}
 	return true
 }
@@ -1629,7 +1643,7 @@ func pickMySQLInTestBackgroundWrite(
 			if gate != nil {
 				userBodyNoise = gate.userBodyNoise
 			}
-			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, cands, shapeMeta.haveFirst, userBodyNoise) {
+			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, nil, true, cands, shapeMeta.haveFirst, userBodyNoise) {
 				return nil, false
 			}
 			fastPathMetaOK = true
@@ -1768,9 +1782,6 @@ func pickMySQLInTestBackgroundWrite(
 	if gate != nil {
 		userBodyNoise = gate.userBodyNoise
 	}
-	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside, cands, userBodyNoise) {
-		return nil, false
-	}
 
 	liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 	noticeKey := shapeKey.reqType + ":" + shapeKey.shape + ":" + strconv.Itoa(shapeKey.paramLen) + ":" + liveDB + ":" + liveUser
@@ -1780,14 +1791,27 @@ func pickMySQLInTestBackgroundWrite(
 		mysqlNoticeIfRenamedServed(logger, mockDb, chosen, decodeCtx)
 	}
 
-	var bgUserBodyNoise map[string][]string
-	if gate != nil {
-		bgUserBodyNoise = gate.userBodyNoise
-	}
 	bgAllShape := make([]*models.Mock, 0, len(outside)+len(ownSameShape))
 	bgAllShape = append(bgAllShape, outside...)
 	bgAllShape = append(bgAllShape, ownSameShape...)
-	msGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, bgUserBodyNoise, bgAllShape)
+	msGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, userBodyNoise, bgAllShape)
+
+	// Filter outside candidates through the single Commit 6D MayServe gate
+	// before slot checks or LRU tracking so every non-byte-equal outside
+	// background candidate goes through MayServe and rejected candidates
+	// consume nothing.
+	allowedOutside := make([]*models.Mock, 0, len(outside))
+	for _, m := range outside {
+		if msGate.Allow(m) {
+			allowedOutside = append(allowedOutside, m)
+		}
+	}
+	if len(allowedOutside) == 0 && len(ownUnused) == 0 {
+		return nil, false
+	}
+	if !mysqlBgWriteFixedSlotsFit(ctx, mockDb, req, liveSQL, liveStatementParams, outside, cands, userBodyNoise) {
+		return nil, false
+	}
 
 	// Order 1: Open test's own unused recording of this shape (must also carry
 	// the same receipt-equal answer). Always try own-test recordings before the
@@ -1839,15 +1863,7 @@ func pickMySQLInTestBackgroundWrite(
 	}
 
 	// Order 2 & 3: Unused recording of no test first (in recorded order), then
-	// the used recording of no test that was used longest ago (LRU). Filter
-	// through the single Commit 6D MayServe gate before taking idx.mu or
-	// updating usedSeq so rejected candidates consume nothing.
-	allowedOutside := make([]*models.Mock, 0, len(outside))
-	for _, m := range outside {
-		if msGate.Allow(m) {
-			allowedOutside = append(allowedOutside, m)
-		}
-	}
+	// the used recording of no test that was used longest ago (LRU).
 	if len(allowedOutside) == 0 {
 		return nil, false
 	}

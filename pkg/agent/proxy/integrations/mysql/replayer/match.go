@@ -4372,7 +4372,7 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 					}
 					return exactBareWritePauseRank(mk)
 				},
-				compareQuery:        compareQuery,
+				compareQuery: compareQuery,
 			}); ok {
 				defer func() {
 					if pickRelease != nil {

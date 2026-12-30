@@ -934,4 +934,175 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			}
 		}
 	})
+
+	// Regression guard for INBOX 14:45 #1 (6D final 2 B1: create -> list -> use):
+	// an app-minted ID written at t=0 (create), returned by a later read at
+	// t+1s (list), and sent again at t+2s (use) MUST be served (not refused as
+	// an outside-origin value) for both bare and prefixed UUIDs, while the
+	// reverse (list at t=0 returning recID before any outgoing send, then use
+	// with liveID at t+1s) MUST be refused.
+	t.Run("create_list_use", func(t *testing.T) {
+		const (
+			createSQL = "INSERT INTO clu_orders (order_id, tag) VALUES (?, ?)"
+			listSQL   = "SELECT order_id FROM clu_orders WHERE tag = ?"
+			useSQL    = "INSERT INTO clu_audit (order_id, action) VALUES (?, ?)"
+		)
+		cases := []struct {
+			name   string
+			recID  string
+			liveID string
+		}{
+			{
+				name:   "bare_uuid",
+				recID:  "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+				liveID: "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+			},
+			{
+				name:   "prefixed_uuid",
+				recID:  "req-c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e7f",
+				liveID: "req-d4e5f6a7-b8c9-4d0e-9f1a-3b4c5d6e7f8a",
+			},
+		}
+		extractParams := func(m *models.Mock) []integrations.ClearIDEntry {
+			if m == nil || len(m.Spec.MySQLRequests) == 0 {
+				return nil
+			}
+			ep, _ := m.Spec.MySQLRequests[0].Message.(*mysql.StmtExecutePacket)
+			if ep == nil {
+				return nil
+			}
+			out := make([]integrations.ClearIDEntry, 0, len(ep.Parameters))
+			for i, p := range ep.Parameters {
+				if s, ok := p.Value.(string); ok && s != "" {
+					out = append(out, integrations.ClearIDEntry{
+						Field: fmt.Sprintf("body.parameters.%d.value", i),
+						Value: s,
+					})
+				}
+			}
+			return out
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				mkWriteStep := func(name, sqlStmt, idVal, secondVal string, receiptID uint64, at time.Time, ord int64) *models.Mock {
+					m := mkBareOKExecWriteMock(name, sqlStmt, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: idVal},
+						{Type: uint16(mysql.FieldTypeVarString), Value: secondVal},
+					}, at, ord)
+					m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = receiptID
+					m.Spec.ResTimestampMock = at.Add(10 * time.Millisecond)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.IsFiltered = true
+					return m
+				}
+				mkListStep := func(name, idVal string, at time.Time, ord int64) *models.Mock {
+					m := mkCountedSelectExecMock(name, listSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: "batch"},
+					}, idVal, at, ord)
+					m.Spec.ResTimestampMock = at.Add(10 * time.Millisecond)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.IsFiltered = true
+					return m
+				}
+
+				// Positive: create(t+0.1s) -> list(t+1s) -> use(t+2s) MUST SERVE.
+				tBase := windows[1].Start
+				mCreate := mkWriteStep("clu-create-"+tc.name, createSQL, tc.recID, "batch", 6101, tBase.Add(100*time.Millisecond), 1)
+				mList := mkListStep("clu-list-"+tc.name, tc.recID, tBase.Add(1*time.Second), 2)
+				mUse := mkWriteStep("clu-use-"+tc.name, useSQL, tc.recID, "paid", 6103, tBase.Add(2*time.Second), 3)
+				mUse.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				posMocks := []*models.Mock{mCreate, mList, mUse}
+
+				mmPos := newBaseManager(t, posMocks, true)
+				mmPos.SetMocksWithWindow(nil, posMocks, models.BaseTime, liveNow)
+				mmPos.SetMocksWithWindow(posMocks, nil, windows[1].Start, windows[1].End)
+				mmPos.ServeExactTest("T2", posMocks)
+
+				if !integrations.MayServe(integrations.MayServeConfig{
+					DB:      mmPos,
+					Kind:    models.MySQL,
+					Extract: extractParams,
+				}, mUse, []integrations.ClearIDEntry{
+					{Field: "body.parameters.0.value", Value: tc.liveID},
+					{Field: "body.parameters.1.value", Value: "paid"},
+				}) {
+					t.Fatalf("%s MayServe(create->list->use): want SERVED (true), got REFUSED (false)", tc.name)
+				}
+
+				cReq, cDC := mkMySQLExecLive(1, createSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: tc.liveID},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "batch"},
+				})
+				cDC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mmPos, cDC); err != nil || !ok || resp == nil {
+					t.Fatalf("%s step1 create: want served 6101, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+				} else if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != 6101 {
+					t.Fatalf("%s step1 create: want LastInsertID=6101, got %#v", tc.name, resp.Message)
+				}
+
+				lReq, lDC := mkMySQLExecLive(2, listSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "batch"},
+				})
+				lDC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), lReq, mmPos, lDC); err != nil || !ok || resp == nil {
+					t.Fatalf("%s step2 list: want served, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+				}
+
+				uReq, uDC := mkMySQLExecLive(3, useSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: tc.liveID},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+				})
+				uDC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), uReq, mmPos, uDC); err != nil || !ok || resp == nil {
+					t.Fatalf("%s step3 use after create+list: want served 6103, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+				} else if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != 6103 {
+					t.Fatalf("%s step3 use after create+list: want LastInsertID=6103, got %#v", tc.name, resp.Message)
+				}
+
+				// Negative control: list(t+0.1s) BEFORE any outgoing send -> use(t+1s)
+				// with a different liveID MUST BE REFUSED (outside-origin ID).
+				mListOnly := mkListStep("clu-neg-list-"+tc.name, tc.recID, tBase.Add(100*time.Millisecond), 1)
+				mUseAfterList := mkWriteStep("clu-neg-use-"+tc.name, useSQL, tc.recID, "paid", 6203, tBase.Add(1*time.Second), 2)
+				mUseAfterList.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+				negMocks := []*models.Mock{mListOnly, mUseAfterList}
+
+				mmNeg := newBaseManager(t, negMocks, true)
+				mmNeg.SetMocksWithWindow(nil, negMocks, models.BaseTime, liveNow)
+				mmNeg.SetMocksWithWindow(negMocks, nil, windows[1].Start, windows[1].End)
+				mmNeg.ServeExactTest("T2", negMocks)
+
+				if integrations.MayServe(integrations.MayServeConfig{
+					DB:      mmNeg,
+					Kind:    models.MySQL,
+					Extract: extractParams,
+				}, mUseAfterList, []integrations.ClearIDEntry{
+					{Field: "body.parameters.0.value", Value: tc.liveID},
+					{Field: "body.parameters.1.value", Value: "paid"},
+				}) {
+					t.Fatalf("%s MayServe(list-first->use): want REFUSED (false), got SERVED (true)", tc.name)
+				}
+
+				nlReq, nlDC := mkMySQLExecLive(2, listSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "batch"},
+				})
+				nlDC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), nlReq, mmNeg, nlDC); err != nil || !ok || resp == nil {
+					t.Fatalf("%s neg step1 list: want served, got ok=%v err=%v miss=%s", tc.name, ok, err, miss)
+				}
+				nuReq, nuDC := mkMySQLExecLive(3, useSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: tc.liveID},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+				})
+				nuDC.Database = "shop"
+				if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), nuReq, mmNeg, nuDC); err != nil || ok || resp != nil {
+					t.Fatalf("%s neg step2 use after answer-first list: want REFUSED, got ok=%v err=%v", tc.name, ok, err)
+				}
+			})
+		}
+	})
 }

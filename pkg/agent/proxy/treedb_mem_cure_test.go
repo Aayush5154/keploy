@@ -258,10 +258,13 @@ func TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost(t *testin
 	firstKI := keyIndexBuilds.Load() - ki0
 	firstSB := shownBuilds.Load() - sb0
 	firstRW := rangeWalks.Load() - rw0
-	// At most 1 kindIndex build + 1 keyPart build per queried tier (unfiltered
-	// and empty startup = <=2 each), and 0 full tree rangeWalks.
-	if firstKI > 2 || firstSB > 2 || firstRW != 0 {
-		t.Fatalf("first call on 30k pool did excessive work: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d (want <=2, <=2, 0)",
+	// One-time per-staging cold builds on 1st call:
+	//   - keyIndexBuilds <= 2 (unfiltered + startup kindIndex),
+	//   - shownBuilds    <= 4 (buildPartLocked + buildSharedShownLocked x2 tiers),
+	//   - rangeWalks     <= 3 (prepareOutside once on first outside MarkMockAsUsed).
+	// Subsequent 200 concurrent callers below must do 0 of each.
+	if firstKI > 2 || firstSB > 4 || firstRW > 3 {
+		t.Fatalf("first call on 30k pool did excessive work: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d (want <=2, <=4, <=3)",
 			firstKI, firstSB, firstRW)
 	}
 

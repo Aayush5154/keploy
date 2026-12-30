@@ -282,6 +282,11 @@ func TestExtractRawPrefetchCarrier_MidPathURLSegment(t *testing.T) {
 			rawURL:  "http://svc.internal/v1/sessions/" + url.QueryEscape(tokRandom) + "/orders",
 			wantTok: []string{tokRandom},
 		},
+		{
+			name:    "pct_encoded_mid_path_alnum_4byte_aligned_api",
+			rawURL:  "http://svc.internal/v1/sessions%2F" + url.QueryEscape(tokAlnum) + "%2Fapi",
+			wantTok: []string{tokAlnum},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &Mock{
@@ -309,7 +314,7 @@ func TestExtractRawPrefetchCarrier_MidPathURLSegment(t *testing.T) {
 }
 
 // TestExtractRawPrefetchCarrier_RandomParityWithCollectMockTokens generates
-// 200 seeded random mocks mixing URL path segments, URL queries, form bodies,
+// 500 seeded random mocks mixing URL path segments, URL queries, form bodies,
 // JSON bodies (including ENC:-shaped JSON keys), XML bodies, SQL text, HTTP
 // headers, gRPC text, legacy StdEncoding tokens, and invalid stray ENC: text,
 // marshals each to YAML, and asserts extractRawPrefetchCarrier matches the
@@ -319,7 +324,7 @@ func TestExtractRawPrefetchCarrier_RandomParityWithCollectMockTokens(t *testing.
 	typeTags := []string{"string", "number", "boolean", "null", ""}
 	suffixSegs := []string{"orders", "api", "v2/items", "profile.json", "check?a=1"}
 
-	for i := 0; i < 200; i++ {
+	for i := 0; i < 500; i++ {
 		keyID := fmt.Sprintf("key_%d", rng.Intn(5))
 		tag := typeTags[rng.Intn(len(typeTags))]
 		newTok := func() string {
@@ -419,11 +424,11 @@ func TestExtractRawPrefetchCarrier_RandomParityWithCollectMockTokens(t *testing.
 	}
 }
 
-// TestExtractRawPrefetchCarrier_RandomBase64BinaryParity generates 100 seeded
+// TestExtractRawPrefetchCarrier_RandomBase64BinaryParity generates 500 seeded
 // random binary Generic (Redis-style) mocks with 1..4 encrypted tokens at
 // random byte offsets (exercising all three base64 alignment phases), plus
 // invalid stray ENC: text and arbitrary binary framing bytes, marshals each to
-// YAML, and verifies extractRawPrefetchCarrier matches the independent
+// YAML, and verifies extractBase64RawPrefetchCarrier matches the independent
 // refFindEncTokenRuns reference with zero YAML-decode fallback needed.
 func TestExtractRawPrefetchCarrier_RandomBase64BinaryParity(t *testing.T) {
 	rng := rand.New(rand.NewSource(20261231))
@@ -466,7 +471,7 @@ func TestExtractRawPrefetchCarrier_RandomBase64BinaryParity(t *testing.T) {
 	}
 
 	var scratch []byte
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 500; i++ {
 		reqRaw := buildBinPayload(1+rng.Intn(3), i%3)
 		respRaw := buildBinPayload(1+rng.Intn(2), (i+1)%3)
 		reqB64 := base64.StdEncoding.EncodeToString(reqRaw)
@@ -520,4 +525,92 @@ func TestExtractRawPrefetchCarrier_RandomBase64BinaryParity(t *testing.T) {
 			}
 		}
 	}
+}
+
+func wrapBase64Width(s string, width int) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i += width {
+		end := i + width
+		if end > len(s) {
+			end = len(s)
+		}
+		if i > 0 {
+			b.WriteString("\n          ")
+		}
+		b.WriteString(s[i:end])
+	}
+	return b.String()
+}
+
+// TestExtractBase64RawPrefetchCarrier_WrappedMultilineFallsBackToDecode proves
+// that wrapped/multiline base64 (widths 60/64/72/76/80 and !!binary) never
+// silently drops a second token by returning ok=true on a partial first line;
+// it signals fallback to decode() so Pass 1 prefetches every token in 1 batch.
+func TestExtractBase64RawPrefetchCarrier_WrappedMultilineFallsBackToDecode(t *testing.T) {
+	tok1 := "ENC:string:k1:" + base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	tok2 := "ENC:string:k1:" + base64.RawURLEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210"))
+	tok1s := "ENC:string:k1:" + base64.RawURLEncoding.EncodeToString([]byte("0123456789abcdef0123456789ab"))
+	tok2s := "ENC:string:k1:" + base64.RawURLEncoding.EncodeToString([]byte("fedcba9876543210fedcba987654"))
+	stub := &Mock{Version: V1Beta1, Kind: GENERIC, Name: "wrapped-b64"}
+
+	for _, width := range []int{60, 64, 72, 76, 80} {
+		t.Run(fmt.Sprintf("caseA_single_plus_wrapped_w%d", width), func(t *testing.T) {
+			f1 := base64.StdEncoding.EncodeToString([]byte("req=" + tok1))
+			f2 := wrapBase64Width(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 55)+tok2)), width)
+			raw := []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: " + f1 + "\n  genericResponses:\n    - message:\n        - data: >-\n          " + f2 + "\n")
+			if !rawHasWrappedBase64Continuation(raw) {
+				t.Fatalf("width=%d: rawHasWrappedBase64Continuation=false, want true", width)
+			}
+			var scratch []byte
+			if carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &scratch); ok {
+				t.Fatalf("width=%d: expected ok=false fallback to decode, got ok=true carrier=%v", width, carrierTokenSet(carrier))
+			}
+		})
+
+		t.Run(fmt.Sprintf("caseB_single_wrapped_two_tokens_w%d", width), func(t *testing.T) {
+			fB := wrapBase64Width(base64.StdEncoding.EncodeToString([]byte(tok1s+" "+tok2s)), width)
+			raw := []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: >-\n          " + fB + "\n")
+			if !rawHasWrappedBase64Continuation(raw) {
+				t.Fatalf("width=%d: rawHasWrappedBase64Continuation=false, want true", width)
+			}
+			var scratch []byte
+			if carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &scratch); ok {
+				t.Fatalf("width=%d: expected ok=false fallback to decode, got ok=true carrier=%v", width, carrierTokenSet(carrier))
+			}
+		})
+
+		t.Run(fmt.Sprintf("caseC_wrapped_only_split_marker_w%d", width), func(t *testing.T) {
+			fC := wrapBase64Width(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 55)+tok2)), width)
+			raw := []byte("kind: Generic\nspec:\n  genericResponses:\n    - message:\n        - data: >-\n          " + fC + "\n")
+			if !rawHasWrappedBase64Continuation(raw) {
+				t.Fatalf("width=%d: rawHasWrappedBase64Continuation=false, want true", width)
+			}
+		})
+	}
+
+	t.Run("yaml_binary_tag_fallback", func(t *testing.T) {
+		f := base64.StdEncoding.EncodeToString([]byte(tok1))
+		raw := []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: !!binary " + f + "\n")
+		if !rawHasWrappedBase64Continuation(raw) {
+			t.Fatal("expected !!binary tag to trigger decode fallback")
+		}
+	})
+
+	t.Run("b64_scratch_capped_at_1MiB", func(t *testing.T) {
+		// >1 MiB decoded single-line base64 payload must not permanently grow scratch.
+		big := make([]byte, maxKeptB64ScratchBytes+4096)
+		copy(big[32:], []byte("$"+tok1+"\r\n"))
+		raw := []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: " + base64.StdEncoding.EncodeToString(big) + "\n          type: binary\n")
+		var scratch []byte
+		carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &scratch)
+		if !ok {
+			t.Fatal("expected single-line >1 MiB base64 payload to succeed without decode fallback")
+		}
+		if _, found := carrierTokenSet(carrier)[tok1]; !found {
+			t.Fatalf("missing token %q in >1 MiB payload", tok1)
+		}
+		if cap(scratch) > maxKeptB64ScratchBytes {
+			t.Fatalf("scratch retained %d bytes > cap %d", cap(scratch), maxKeptB64ScratchBytes)
+		}
+	})
 }

@@ -365,30 +365,32 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 		}
 	}
 	// What each test owns: its definite recordings the agent holds.
-	p.lazyMu.Lock()
-	for test, entries := range narrowed {
-		owned := make([]string, 0, len(entries))
-		held := map[string]bool{}
-		for _, n := range p.owned[test] {
-			held[n] = true
-		}
-		for _, e := range entries {
-			if held[e.Name] {
-				owned = append(owned, e.Name)
+	func() {
+		p.lazyMu.Lock()
+		defer p.lazyMu.Unlock()
+		for test, entries := range narrowed {
+			owned := make([]string, 0, len(entries))
+			held := map[string]bool{}
+			for _, n := range p.owned[test] {
+				held[n] = true
 			}
-		}
-		p.owned[test] = owned
-		if p.ownedSet != nil {
-			set := make(map[string]bool, len(owned))
-			for _, n := range owned {
-				if n != "" {
-					set[n] = true
+			for _, e := range entries {
+				if held[e.Name] {
+					owned = append(owned, e.Name)
 				}
 			}
-			p.ownedSet[test] = set
+			p.owned[test] = owned
+			if p.ownedSet != nil {
+				set := make(map[string]bool, len(owned))
+				for _, n := range owned {
+					if n != "" {
+						set[n] = true
+					}
+				}
+				p.ownedSet[test] = set
+			}
 		}
-	}
-	p.lazyMu.Unlock()
+	}()
 	if len(shared) > 0 {
 		pool := p.pool[:0:0]
 		for _, n := range p.pool {

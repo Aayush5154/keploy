@@ -617,3 +617,142 @@ func TestWholeBatchPrefetchDecodesBase64BinaryKinds(t *testing.T) {
 		})
 	}
 }
+
+func TestWholeBatchPrefetchWrappedBase64FallsBackAndPrefetchesAllTokens(t *testing.T) {
+	ctx := context.Background()
+	base := time.Unix(1700000000, 0).UTC()
+	tok1 := makeParityEncToken("wrap1", 1)
+	tok2 := makeParityEncToken("wrap2", 2)
+
+	wrap76 := func(s string) string {
+		var b strings.Builder
+		for i := 0; i < len(s); i += 76 {
+			end := i + 76
+			if end > len(s) {
+				end = len(s)
+			}
+			if i > 0 {
+				b.WriteString("\n          ")
+			}
+			b.WriteString(s[i:end])
+		}
+		return b.String()
+	}
+
+	// Single-line 2-token across GENERIC, MySQL, PostgresV3, KAFKA: 0 Pass-1 YAML decode.
+	for _, kind := range []models.Kind{models.GENERIC, models.MySQL, models.PostgresV3, models.KAFKA} {
+		t.Run("single_line_2tok_"+string(kind), func(t *testing.T) {
+			f1 := base64.StdEncoding.EncodeToString([]byte("req=" + tok1))
+			f2 := base64.StdEncoding.EncodeToString([]byte("resp=" + tok2))
+			full := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    "sl-" + string(kind),
+				Kind:    kind,
+				Spec: models.MockSpec{
+					ReqTimestampMock: base,
+					ResTimestampMock: base.Add(time.Microsecond),
+					GenericRequests:  []models.Payload{{Message: []models.OutputBinary{{Type: "base64", Data: f1}}}},
+					GenericResponses: []models.Payload{{Message: []models.OutputBinary{{Type: "base64", Data: f2}}}},
+				},
+			}
+			raw := []byte("kind: " + string(kind) + "\nspec:\n  genericRequests:\n    - message:\n        - data: " + f1 + "\n          type: base64\n  genericResponses:\n    - message:\n        - data: " + f2 + "\n          type: base64\n")
+			src := &parityStreamSource{
+				docs:    map[string]*models.Mock{full.Name: full},
+				rawDocs: map[string][]byte{full.Name: raw},
+			}
+			seen := map[string]bool{}
+			src.SetBatchPayloadPrefetcher(func(_ context.Context, ms []*models.Mock) error {
+				for _, m := range ms {
+					if m.Spec.HTTPReq != nil {
+						for _, v := range m.Spec.HTTPReq.Header {
+							seen[v] = true
+						}
+					}
+				}
+				return nil
+			})
+			src.SetPayloadMutator(func(_ context.Context, _ *models.Mock) error { return nil })
+			stub := full.ShallowCopy()
+			stub.LeavePayloadOnDisk(src, models.PayloadAt{Offset: 0, Length: len(raw), Name: full.Name})
+			if _, err := models.ForEachPayload(ctx, []*models.Mock{stub}, 1<<20, func(_ int, _ *models.Mock) error { return nil }); err != nil {
+				t.Fatalf("ForEachPayload: %v", err)
+			}
+			if !seen[tok1] || !seen[tok2] {
+				t.Fatalf("kind %s missing tokens: got=%v want=%s,%s", kind, seen, tok1, tok2)
+			}
+			if got := src.decodeHits.Load(); got != 1 {
+				t.Fatalf("kind %s decodeHits=%d, want 1", kind, got)
+			}
+		})
+	}
+
+	// Wrapped 76-char base64 Case A (single-line tok1 + wrapped tok2) & Case B (one wrapped scalar with tok1+tok2):
+	// Pass 1 must fall back to decode() (decodeHits==2) and preserve GenericRequests/GenericResponses for bp.
+	f1 := base64.StdEncoding.EncodeToString([]byte("req=" + tok1))
+	f2Plain := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 55) + tok2))
+	fBPlain := base64.StdEncoding.EncodeToString([]byte(tok1 + " " + tok2))
+
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		req  string
+		resp string
+	}{
+		{
+			name: "wrapped76_caseA_single_plus_wrapped",
+			raw:  []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: " + f1 + "\n  genericResponses:\n    - message:\n        - data: >-\n          " + wrap76(f2Plain) + "\n"),
+			req:  f1,
+			resp: f2Plain,
+		},
+		{
+			name: "wrapped76_caseB_one_wrapped_two_tokens",
+			raw:  []byte("kind: Generic\nspec:\n  genericRequests:\n    - message:\n        - data: >-\n          " + wrap76(fBPlain) + "\n"),
+			req:  fBPlain,
+			resp: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := &models.Mock{
+				Version: models.GetVersion(),
+				Name:    tc.name,
+				Kind:    models.GENERIC,
+				Spec: models.MockSpec{
+					ReqTimestampMock: base,
+					ResTimestampMock: base.Add(time.Microsecond),
+					GenericRequests:  []models.Payload{{Message: []models.OutputBinary{{Type: "base64", Data: tc.req}}}},
+				},
+			}
+			if tc.resp != "" {
+				full.Spec.GenericResponses = []models.Payload{{Message: []models.OutputBinary{{Type: "base64", Data: tc.resp}}}}
+			}
+			src := &parityStreamSource{
+				docs:    map[string]*models.Mock{full.Name: full},
+				rawDocs: map[string][]byte{full.Name: tc.raw},
+			}
+			var batchSawReq, batchSawResp bool
+			src.SetBatchPayloadPrefetcher(func(_ context.Context, ms []*models.Mock) error {
+				for _, m := range ms {
+					if len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 && m.Spec.GenericRequests[0].Message[0].Data == tc.req {
+						batchSawReq = true
+					}
+					if tc.resp == "" || (len(m.Spec.GenericResponses) > 0 && len(m.Spec.GenericResponses[0].Message) > 0 && m.Spec.GenericResponses[0].Message[0].Data == tc.resp) {
+						batchSawResp = true
+					}
+				}
+				return nil
+			})
+			src.SetPayloadMutator(func(_ context.Context, _ *models.Mock) error { return nil })
+			stub := full.ShallowCopy()
+			stub.LeavePayloadOnDisk(src, models.PayloadAt{Offset: 0, Length: len(tc.raw), Name: full.Name})
+			if _, err := models.ForEachPayload(ctx, []*models.Mock{stub}, 1<<20, func(_ int, _ *models.Mock) error { return nil }); err != nil {
+				t.Fatalf("ForEachPayload: %v", err)
+			}
+			if !batchSawReq || !batchSawResp {
+				t.Fatalf("%s: Pass 1 did not fall back to decode() with full base64 fields (req=%v resp=%v)", tc.name, batchSawReq, batchSawResp)
+			}
+			if got := src.decodeHits.Load(); got != 2 {
+				t.Fatalf("%s: decodeHits=%d, want 2 (Pass 1 wrapped fallback + Pass 2 stream)", tc.name, got)
+			}
+		})
+	}
+}

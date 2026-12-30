@@ -1252,27 +1252,39 @@ func ForEachPayload(ctx context.Context, mocks []*Mock, maxBatchBytes int, fn fu
 					if err := rawSrc.StreamRawPayloads(ctx, ats, func(rel int, raw []byte, decode func() (*Mock, error)) error {
 						stub := mocks[pos+rel]
 						// Binary/base64 protocols may hide ENC: inside base64 payloads;
-						// scan base64 runs containing an aligned ENC: signature directly
-						// from raw bytes (zero YAML decode), falling back to decode()
-						// only for multiline/non-contiguous base64 scalars.
-						if isBase64EncProtocol(stub.Kind) && rawHasBase64EncMarker(raw) {
-							if carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &b64Scratch); ok {
-								prefetchBatch[rel] = carrier
+						// scan single-line base64 runs containing an aligned ENC:
+						// signature directly from raw bytes (zero YAML decode), falling
+						// back to decode() for multiline/wrapped or invalid base64.
+						if isBase64EncProtocol(stub.Kind) {
+							if rawHasWrappedBase64Continuation(raw) {
+								decoded, err := decode()
+								if err != nil {
+									return err
+								}
+								prefetchBatch[rel] = compactMockForTokenPrefetch(stub, decoded)
 								return nil
 							}
-							decoded, err := decode()
-							if err != nil {
-								return err
+							if rawHasBase64EncMarker(raw) {
+								if carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &b64Scratch); ok {
+									prefetchBatch[rel] = carrier
+									return nil
+								}
+								decoded, err := decode()
+								if err != nil {
+									return err
+								}
+								prefetchBatch[rel] = compactMockForTokenPrefetch(stub, decoded)
+								return nil
 							}
-							prefetchBatch[rel] = compactMockForTokenPrefetch(stub, decoded)
-							return nil
 						}
 						prefetchBatch[rel] = extractRawPrefetchCarrier(stub, raw)
 						return nil
 					}); err != nil {
+						b64Scratch = nil
 						clear(prefetchBatch)
 						return readBack, err
 					}
+					b64Scratch = nil
 					if err := bp(ctx, prefetchBatch); err != nil {
 						clear(prefetchBatch)
 						var refusal *MockPayloadRefusal
@@ -1583,8 +1595,10 @@ func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
 				end++
 			}
 			if decoded, err := url.QueryUnescape(string(raw[start:end])); err == nil && strings.HasPrefix(decoded, "ENC:") {
+				hasLeadingSlash := (start > 0 && raw[start-1] == '/') ||
+					(start >= 3 && raw[start-3] == '%' && raw[start-2] == '2' && (raw[start-1] == 'F' || raw[start-1] == 'f'))
 				decBytes := []byte(decoded)
-				if tokEnd, ok := matchRawEncTokenEnd(decBytes, 0); ok {
+				if tokEnd, ok := matchRawEncTokenEndWithPrefix(decBytes, 0, hasLeadingSlash); ok {
 					addTok(decoded[:tokEnd])
 				}
 			}
@@ -1645,6 +1659,10 @@ func isValidEncPayloadStd(b []byte) bool {
 // (/ENC:.../...), while still recognizing legacy StdEncoding tokens containing
 // +, /, or =.
 func matchRawEncTokenEnd(raw []byte, start int) (int, bool) {
+	return matchRawEncTokenEndWithPrefix(raw, start, start > 0 && raw[start-1] == '/')
+}
+
+func matchRawEncTokenEndWithPrefix(raw []byte, start int, precededBySlash bool) (int, bool) {
 	p := start + len(encPrefixPlainBytes)
 	if p >= len(raw) {
 		return 0, false
@@ -1688,9 +1706,9 @@ func matchRawEncTokenEnd(raw []byte, start int) (int, bool) {
 		return 0, false
 	}
 	// A token immediately preceded and followed by '/' is a URL path segment
-	// (e.g. /v1/sessions/ENC:string:k1:<rawurl>/orders): cut at '/' even if
-	// the trailing segment happens to have base64-aligned length.
-	if start > 0 && raw[start-1] == '/' && pEndURL > pStart && raw[pEndURL] == '/' && isValidEncPayloadURL(raw[pStart:pEndURL]) {
+	// (e.g. /v1/sessions/ENC:string:k1:<rawurl>/orders or %2FENC%3A...%2Fapi):
+	// cut at '/' even if the trailing segment happens to have base64-aligned length.
+	if precededBySlash && pEndURL > pStart && raw[pEndURL] == '/' && isValidEncPayloadURL(raw[pStart:pEndURL]) {
 		return pEndURL, true
 	}
 	if isValidEncPayloadStd(raw[pStart:pEndStd]) {
@@ -1700,6 +1718,52 @@ func matchRawEncTokenEnd(raw []byte, start int) (int, bool) {
 		return pEndURL, true
 	}
 	return 0, false
+}
+
+const maxKeptB64ScratchBytes = 1 << 20 // cap retained per-batch scratch at 1 MiB
+
+var yamlBinaryTagBytes = []byte("!!binary")
+
+// rawHasWrappedBase64Continuation reports whether raw YAML bytes contain a
+// multiline/wrapped base64 scalar (e.g. 60/64/72/76/80-char MIME wrapping or
+// a !!binary block scalar) where an ENC: token or marker could span a newline.
+// Single-line yaml.v3 binary scalars never match because every following line
+// starts a YAML key (ending with ':'), a sequence item ('-'), or EOF.
+func rawHasWrappedBase64Continuation(raw []byte) bool {
+	if bytes.Contains(raw, yamlBinaryTagBytes) {
+		return true
+	}
+	for pos := 0; pos < len(raw); {
+		idx := bytes.IndexByte(raw[pos:], '\n')
+		if idx < 0 {
+			break
+		}
+		nl := pos + idx
+		pos = nl + 1
+		end := nl
+		if end > 0 && raw[end-1] == '\r' {
+			end--
+		}
+		prevStart := end
+		for prevStart > 0 && isBase64StdRunByte(raw[prevStart-1]) {
+			prevStart--
+		}
+		if end-prevStart < 16 {
+			continue
+		}
+		next := pos
+		for next < len(raw) && (raw[next] == ' ' || raw[next] == '\t') {
+			next++
+		}
+		nextEnd := next
+		for nextEnd < len(raw) && isBase64StdRunByte(raw[nextEnd]) {
+			nextEnd++
+		}
+		if nextEnd > next && (nextEnd >= len(raw) || raw[nextEnd] != ':') {
+			return true
+		}
+	}
+	return false
 }
 
 func isBase64StdRunByte(c byte) bool {
@@ -1715,6 +1779,9 @@ func isBase64StdRunByte(c byte) bool {
 // Returns (nil, false) if any matched run is multiline/invalid base64 or yields
 // no tokens, signaling the caller to fall back to decode().
 func extractBase64RawPrefetchCarrier(stub *Mock, raw []byte, scratch *[]byte) (*Mock, bool) {
+	if rawHasWrappedBase64Continuation(raw) {
+		return nil, false
+	}
 	out := extractRawPrefetchCarrier(stub, raw)
 	var hdr map[string]string
 	seen := make(map[string]struct{}, 4)
@@ -1763,10 +1830,15 @@ func extractBase64RawPrefetchCarrier(stub *Mock, raw []byte, scratch *[]byte) (*
 			return nil, false
 		}
 		maxDec := base64.StdEncoding.DecodedLen(runLen)
-		if cap(*scratch) < maxDec {
-			*scratch = make([]byte, maxDec)
+		var buf []byte
+		if maxDec > maxKeptB64ScratchBytes {
+			buf = make([]byte, maxDec)
+		} else {
+			if cap(*scratch) < maxDec {
+				*scratch = make([]byte, maxDec)
+			}
+			buf = (*scratch)[:maxDec]
 		}
-		buf := (*scratch)[:maxDec]
 		n, err := base64.StdEncoding.Decode(buf, raw[bStart:bEnd])
 		if err != nil {
 			return nil, false

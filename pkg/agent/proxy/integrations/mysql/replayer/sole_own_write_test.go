@@ -188,44 +188,66 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 								wQ2 := "INSERT INTO words_w_" + tc.name + " (team, slot) VALUES ('core', '" + tc.rec2 + "')"
 								wQ3 := "INSERT INTO words_w_" + tc.name + " (team, slot) VALUES ('core', '" + tc.freshVal + "')"
 
-								// 1) words/slot WRITE (rec2 recorded in T2): SERVED with 1 notice and 0 marks even with detection ON.
+								// 1) words/slot WRITE (rec2 recorded in T2):
+								//    - VerdictUnclear (opaque_alnum, slash_same_prefix): SERVED with 1 notice and 0 marks.
+								//    - VerdictDifferent plain words (learning OFF): REFUSED naming field + both values
+								//      (v3.13.23 has no sole_own_write and refuses unmarked plain words; INBOX 14:35 #1 / 14:48, [dedup] YES 11:13).
 								mw1 := mkWrite("m-w-"+tc.name+"-1", wQ1, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec1)}, 41, t0)
 								mw2 := mkWrite("m-w-"+tc.name+"-2", wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec2)}, 42, otherAt)
 								mmW := setupSoleOwnWriteManager(t, "tc-w-"+tc.name, []*models.Mock{mw1, mw2}, []*models.Mock{mw1}, nil, winStart, winEnd, nil)
 								coreW, logsW := observer.New(zapcore.InfoLevel)
 								engDetect := replayer.NoiseEngineForTest(true, false)
+								wantField := "body.query.literals.1"
+								if isExec {
+									wantField = "body.parameters.1.value"
+								}
 								reqW, dctxW := mkLive(wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec2)})
-								respW, okW, missW, errW := replayer.MatchWithEngineForTest(ctx, zap.New(coreW), reqW, mmW, dctxW, engDetect)
-								if errW != nil || !okW || okRowsOf(respW) != 41 {
-									t.Fatalf("words write %s (%s->%s) must serve T1 (41), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.rec2, okW, okRowsOf(respW), errW, missW)
-								}
-								if got := logsW.FilterMessage(soleNoticeMsg).Len(); got != 1 {
-									t.Fatalf("words write %s expected 1 notice, got %d", tc.name, got)
-								}
-								if len(mw1.Noise) != 0 || len(mw1.Spec.ReqBodyNoise) != 0 || len(consumedNoiseByName(mmW.GetConsumedMocks(), mw1.Name)) != 0 {
-									t.Fatalf("words write %s must persist NO noise mark", tc.name)
-								}
-
-								// 2) wordsnew/fresh WRITE (freshVal recorded by nobody): SERVED.
-								mwn1 := mkWrite("m-wn-"+tc.name+"-1", wQ1, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec1)}, 51, t0)
-								mwn2 := mkWrite("m-wn-"+tc.name+"-2", wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec2)}, 52, otherAt)
-								mmWN := setupSoleOwnWriteManager(t, "tc-wn-"+tc.name, []*models.Mock{mwn1, mwn2}, []*models.Mock{mwn1}, nil, winStart, winEnd, nil)
-								var engWN = engDetect
 								if tc.unclearNew {
-									engWN = nil
-								}
-								reqWN, dctxWN := mkLive(wQ3, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.freshVal)})
-								respWN, okWN, missWN, errWN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqWN, mmWN, dctxWN, engWN)
-								if errWN != nil || !okWN || okRowsOf(respWN) != 51 {
-									t.Fatalf("wordsnew/fresh write %s (%s->%s) must serve T1 (51), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.freshVal, okWN, okRowsOf(respWN), errWN, missWN)
-								}
-								if !tc.unclearNew {
-									if len(mwn1.Noise) != 0 || len(mwn1.Spec.ReqBodyNoise) != 0 || len(consumedNoiseByName(mmWN.GetConsumedMocks(), mwn1.Name)) != 0 {
-										t.Fatalf("wordsnew write %s must persist NO noise mark", tc.name)
+									respW, okW, missW, errW := replayer.MatchWithEngineForTest(ctx, zap.New(coreW), reqW, mmW, dctxW, engDetect)
+									if errW != nil || !okW || okRowsOf(respW) != 41 {
+										t.Fatalf("words write %s (%s->%s) must serve T1 (41), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.rec2, okW, okRowsOf(respW), errW, missW)
+									}
+									if got := logsW.FilterMessage(soleNoticeMsg).Len(); got != 1 {
+										t.Fatalf("words write %s expected 1 notice, got %d", tc.name, got)
+									}
+									if len(mw1.Noise) != 0 || len(mw1.Spec.ReqBodyNoise) != 0 || len(consumedNoiseByName(mmW.GetConsumedMocks(), mw1.Name)) != 0 {
+										t.Fatalf("words write %s must persist NO noise mark", tc.name)
+									}
+								} else {
+									respW, okW, missW, errW := replayer.MatchWithEngineForTest(ctx, zap.New(coreW), reqW, mmW, dctxW, nil)
+									if errW != nil || okW || respW != nil {
+										t.Fatalf("plain-word write %s (%s->%s) must be refused (learning OFF), got ok=%v rows=%d err=%v", tc.name, tc.rec1, tc.rec2, okW, okRowsOf(respW), errW)
+									}
+									if !strings.Contains(missW, wantField) || !strings.Contains(missW, tc.rec1) || !strings.Contains(missW, tc.rec2) {
+										t.Fatalf("plain-word write %s refusal miss must name field %q and both values (%s, %s), got miss=%s", tc.name, wantField, tc.rec1, tc.rec2, missW)
 									}
 								}
 
-								// 3) wordsnew/fresh READ (freshVal recorded by nobody): SERVED.
+								// 2) wordsnew/fresh WRITE (freshVal recorded by nobody):
+								//    - VerdictUnclear: SERVED.
+								//    - VerdictDifferent plain words (learning OFF): REFUSED naming field + both values.
+								mwn1 := mkWrite("m-wn-"+tc.name+"-1", wQ1, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec1)}, 51, t0)
+								mwn2 := mkWrite("m-wn-"+tc.name+"-2", wQ2, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec2)}, 52, otherAt)
+								mmWN := setupSoleOwnWriteManager(t, "tc-wn-"+tc.name, []*models.Mock{mwn1, mwn2}, []*models.Mock{mwn1}, nil, winStart, winEnd, nil)
+								reqWN, dctxWN := mkLive(wQ3, wPrep, []mysql.Parameter{strParam("core"), strParam(tc.freshVal)})
+								if tc.unclearNew {
+									respWN, okWN, missWN, errWN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqWN, mmWN, dctxWN, nil)
+									if errWN != nil || !okWN || okRowsOf(respWN) != 51 {
+										t.Fatalf("wordsnew/fresh write %s (%s->%s) must serve T1 (51), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.freshVal, okWN, okRowsOf(respWN), errWN, missWN)
+									}
+								} else {
+									respWN, okWN, missWN, errWN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqWN, mmWN, dctxWN, nil)
+									if errWN != nil || okWN || respWN != nil {
+										t.Fatalf("plain-word fresh write %s (%s->%s) must be refused (learning OFF), got ok=%v rows=%d err=%v", tc.name, tc.rec1, tc.freshVal, okWN, okRowsOf(respWN), errWN)
+									}
+									if !strings.Contains(missWN, wantField) || !strings.Contains(missWN, tc.rec1) || !strings.Contains(missWN, tc.freshVal) {
+										t.Fatalf("plain-word fresh write %s refusal miss must name field %q and both values (%s, %s), got miss=%s", tc.name, wantField, tc.rec1, tc.freshVal, missWN)
+									}
+								}
+
+								// 3) wordsnew/fresh READ (freshVal recorded by nobody):
+								//    - VerdictUnclear: SERVED.
+								//    - VerdictDifferent plain words (learning OFF): REFUSED naming field + both values.
 								rPrep := "SELECT name FROM words_r_" + tc.name + " WHERE team = ? AND slot = ?"
 								rQ1 := "SELECT name FROM words_r_" + tc.name + " WHERE team = 'core' AND slot = '" + tc.rec1 + "'"
 								rQ2 := "SELECT name FROM words_r_" + tc.name + " WHERE team = 'core' AND slot = '" + tc.rec2 + "'"
@@ -234,13 +256,18 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 								mrn2 := mkWrite("m-rn-"+tc.name+"-2", rQ2, rPrep, []mysql.Parameter{strParam("core"), strParam(tc.rec2)}, 62, otherAt)
 								mmRN := setupSoleOwnWriteManager(t, "tc-rn-"+tc.name, []*models.Mock{mrn1, mrn2}, []*models.Mock{mrn1}, nil, winStart, winEnd, nil)
 								reqRN, dctxRN := mkLive(rQ3, rPrep, []mysql.Parameter{strParam("core"), strParam(tc.freshVal)})
-								respRN, okRN, missRN, errRN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqRN, mmRN, dctxRN, engWN)
-								if errRN != nil || !okRN || okRowsOf(respRN) != 61 {
-									t.Fatalf("wordsnew/fresh read %s (%s->%s) must serve T1 (61), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.freshVal, okRN, okRowsOf(respRN), errRN, missRN)
-								}
-								if !tc.unclearNew {
-									if len(mrn1.Noise) != 0 || len(mrn1.Spec.ReqBodyNoise) != 0 || len(consumedNoiseByName(mmRN.GetConsumedMocks(), mrn1.Name)) != 0 {
-										t.Fatalf("wordsnew read %s must persist NO noise mark", tc.name)
+								if tc.unclearNew {
+									respRN, okRN, missRN, errRN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqRN, mmRN, dctxRN, nil)
+									if errRN != nil || !okRN || okRowsOf(respRN) != 61 {
+										t.Fatalf("wordsnew/fresh read %s (%s->%s) must serve T1 (61), got ok=%v rows=%d err=%v miss=%s", tc.name, tc.rec1, tc.freshVal, okRN, okRowsOf(respRN), errRN, missRN)
+									}
+								} else {
+									respRN, okRN, missRN, errRN := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqRN, mmRN, dctxRN, nil)
+									if errRN != nil || okRN || respRN != nil {
+										t.Fatalf("plain-word fresh read %s (%s->%s) must be refused (learning OFF), got ok=%v rows=%d err=%v", tc.name, tc.rec1, tc.freshVal, okRN, okRowsOf(respRN), errRN)
+									}
+									if !strings.Contains(missRN, wantField) || !strings.Contains(missRN, tc.rec1) || !strings.Contains(missRN, tc.freshVal) {
+										t.Fatalf("plain-word fresh read %s refusal miss must name field %q and both values (%s, %s), got miss=%s", tc.name, wantField, tc.rec1, tc.freshVal, missRN)
 									}
 								}
 
@@ -331,7 +358,11 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 						}
 					})
 
-					t.Run("plain_word_slot_write_weekly_to_monthly_served_no_mark", func(t *testing.T) {
+					// v3.13.23 has no sole_own_write and refuses unmarked plain words;
+					// per INBOX 14:35 #1 / 14:48 ([dedup] YES 11:13), weekly->monthly
+					// at an unmarked slot (VerdictDifferent) MUST refuse (learning OFF)
+					// and name the differing field and both values.
+					t.Run("plain_word_slot_write_weekly_to_monthly_refused", func(t *testing.T) {
 						const (
 							planPrep = "INSERT INTO plans (team, slot) VALUES (?, ?)"
 							planQ1   = "INSERT INTO plans (team, slot) VALUES ('core', 'weekly')"
@@ -343,26 +374,29 @@ func TestMySQL_SoleOwnWrite(t *testing.T) {
 
 						core, logs := observer.New(zapcore.InfoLevel)
 						obsLogger := zap.New(core)
-						eng := replayer.NoiseEngineForTest(true, false)
+						wantField := "body.query.literals.1"
+						if isExec {
+							wantField = "body.parameters.1.value"
+						}
 						req, dctx := mkLive(planQ2, planPrep, []mysql.Parameter{strParam("core"), strParam("monthly")})
 
-						resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, obsLogger, req, mm, dctx, eng)
-						if err != nil || !ok || okRowsOf(resp) != 31 {
-							t.Fatalf("plain-word sole unused own write weekly->monthly must serve T1 answer (31), got ok=%v rows=%d err=%v miss=%s", ok, okRowsOf(resp), err, miss)
+						resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, obsLogger, req, mm, dctx, nil)
+						if err != nil || ok || resp != nil {
+							t.Fatalf("plain-word sole unused own write weekly->monthly must be refused (learning OFF), got ok=%v rows=%d err=%v", ok, okRowsOf(resp), err)
 						}
-						if got := logs.FilterMessage(soleNoticeMsg).Len(); got != 1 {
-							t.Fatalf("expected exactly 1 sole-own-write notice for weekly->monthly, got %d", got)
+						if !strings.Contains(miss, wantField) || !strings.Contains(miss, "weekly") || !strings.Contains(miss, "monthly") {
+							t.Fatalf("weekly->monthly refusal miss must name field %q and both values (weekly, monthly), got miss=%s", wantField, miss)
 						}
-						if len(m1.Noise) != 0 || len(m1.Spec.ReqBodyNoise) != 0 || len(consumedNoiseByName(mm.GetConsumedMocks(), m1.Name)) != 0 {
-							t.Fatalf("weekly->monthly sole own write must persist NO noise mark")
+						if got := logs.FilterMessage(soleNoticeMsg).Len(); got != 0 {
+							t.Fatalf("expected 0 sole-own-write notices on refused weekly->monthly, got %d", got)
 						}
 
-						// Same weekly->monthly write MUST be refused when monthly came from inbound request.
+						// Same weekly->monthly write MUST also stay refused when monthly came from inbound request.
 						m1Inb := mkWrite("m-plan-inb-1", planQ1, planPrep, []mysql.Parameter{strParam("core"), strParam("weekly")}, 31, t0)
 						m2Inb := mkWrite("m-plan-inb-2", planQ2, planPrep, []mysql.Parameter{strParam("core"), strParam("monthly")}, 32, otherAt)
 						mmInb := setupSoleOwnWriteManager(t, "tc-plan-inb", []*models.Mock{m1Inb, m2Inb}, []*models.Mock{m1Inb}, nil, winStart, winEnd, []string{"monthly"})
 						reqInb, dctxInb := mkLive(planQ2, planPrep, []mysql.Parameter{strParam("core"), strParam("monthly")})
-						if _, okInb, _, errInb := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqInb, mmInb, dctxInb, eng); errInb != nil || okInb {
+						if _, okInb, _, errInb := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), reqInb, mmInb, dctxInb, nil); errInb != nil || okInb {
 							t.Fatalf("inbound-origin monthly write must be refused, got ok=%v err=%v", okInb, errInb)
 						}
 					})

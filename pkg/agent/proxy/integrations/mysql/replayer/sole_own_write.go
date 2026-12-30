@@ -33,9 +33,10 @@ const maxMySQLSoleWriteShortCodeLen = 8
 //   - either knownWrite is true (another test recorded the verbatim write) or
 //     another recording of the exact same statement shape in the set differs
 //     solely at this same slot;
-//   - the differing pair is accepted by dynamicval (excluding only set-wide
-//     recorded-request membership), or is a non-origin plain alphabetic /
-//     interleaved alnum token pair (never short prefix-digit entity IDs).
+//   - the differing pair is accepted by dynamicval as VerdictAppMinted or
+//     VerdictUnclear (excluding only set-wide recorded-request membership);
+//     plain words at an unmarked place (VerdictDifferent) are always refused so
+//     the caller reports the differing field and both values (INBOX 14:35 #1).
 //
 // Callers must set skipAutoLearnNoise=true when this helper returns a mock so
 // no noise mark is persisted onto the recording.
@@ -267,9 +268,12 @@ func pickMySQLSoleUnusedOwnCall(
 			return nil
 		}
 	default:
-		if !mysqlSoleWriteAllowsPlainAlphaDiff(mockDb, evalOpts, colName, recVal, liveVal) {
-			return nil
-		}
+		// INBOX 14:35 #1 / 14:48: "the test has only this one write" may answer
+		// ONLY when every differing field is exempt or the shared judge says
+		// VerdictAppMinted or VerdictUnclear. A plain word at an unmarked place
+		// (VerdictDifferent) MUST be refused so the miss report names the field
+		// and both values.
+		return nil
 	}
 
 	if !probed {
@@ -994,76 +998,6 @@ func isMySQLSoleWriteIdentityField(colName string) bool {
 	return false
 }
 
-func mysqlSoleWriteAllowsPlainAlphaDiff(
-	mockDb integrations.MockMemDb,
-	evalOpts dynamicval.Options,
-	colName, recVal, liveVal string,
-) bool {
-	if evalOpts.IndexIncomplete || evalOpts.MockReplay {
-		return false
-	}
-	if isMySQLSoleWriteAmountOrNumericCol(colName) || isMySQLSoleWriteEnumOrStatusCol(colName) {
-		return false
-	}
-	if mysqlSoleCallHasChangedIdentityPrefix(recVal, liveVal) {
-		return false
-	}
-	rCmp, lCmp := recVal, liveVal
-	if rColon, lColon := strings.IndexByte(recVal, ':'), strings.IndexByte(liveVal, ':'); rColon > 0 && lColon > 0 {
-		rHead, lHead := recVal[:rColon], liveVal[:lColon]
-		if !isMySQLPlainAlphaIdentSeg(rHead) || !isMySQLPlainAlphaIdentSeg(lHead) ||
-			!strings.EqualFold(rHead, lHead) || isMySQLIdentityPrefixNoun(rHead) {
-			return false
-		}
-		rCmp = recVal[rColon+1:]
-		lCmp = liveVal[lColon+1:]
-	}
-	plainOK := isMySQLSoleWritePlainAlphaText(rCmp) && isMySQLSoleWritePlainAlphaText(lCmp)
-	alnumOK := isMySQLSoleCallOpaqueShortAlnum(rCmp) && isMySQLSoleCallOpaqueShortAlnum(lCmp)
-	if !plainOK && !alnumOK {
-		return false
-	}
-	return !mysqlSoleWriteValueKnownFromOrigin(mockDb, evalOpts, colName, recVal, liveVal)
-}
-
-func isMySQLSoleWritePlainAlphaText(s string) bool {
-	const (
-		minPlainAlphaLen = 4
-		maxPlainAlphaLen = 64
-	)
-	if len(s) < minPlainAlphaLen || len(s) > maxPlainAlphaLen {
-		return false
-	}
-	isAlpha := func(c byte) bool {
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-	}
-	if !isAlpha(s[0]) || !isAlpha(s[len(s)-1]) {
-		return false
-	}
-	prevSep := false
-	hasLower := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'a' && c <= 'z' {
-			hasLower = true
-			prevSep = false
-			continue
-		}
-		if c >= 'A' && c <= 'Z' {
-			prevSep = false
-			continue
-		}
-		if (c == '_' || c == '-') && !prevSep {
-			prevSep = true
-			continue
-		}
-		return false
-	}
-	// Refuse ALL-CAPS enum words (e.g. PAID, FAILED, SHIPPED, OPEN, CLOSED,
-	// PENDING, CANCELLED) so changed status/enum values never silently match.
-	return hasLower
-}
-
 // isMySQLSoleCallOpaqueShortAlnum reports whether s is a non-entity opaque
 // alphanumeric token (len >= 4, pure ASCII letters and digits with zero
 // separators, both letters and digits present, and at least 2 letter<->digit
@@ -1123,52 +1057,6 @@ func isMySQLPrefixDigitEntityID(s string) bool {
 		}
 	}
 	return true
-}
-
-func isMySQLSoleWriteAmountOrNumericCol(colName string) bool {
-	if colName == "" {
-		return false
-	}
-	s := strings.ToLower(strings.TrimSpace(colName))
-	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
-		s = s[dot+1:]
-	}
-	s = strings.Trim(s, "`\"[]")
-	s = strings.ReplaceAll(s, "-", "_")
-	switch s {
-	case "amount", "balance", "price", "total", "subtotal", "cost", "fee", "tax",
-		"rate", "qty", "quantity", "count", "limit", "offset", "page", "size",
-		"score", "weight", "currency", "currency_code", "delta",
-		"order_no", "order_number", "invoice_no", "invoice_number":
-		return true
-	}
-	return false
-}
-
-func isMySQLSoleWriteEnumOrStatusCol(colName string) bool {
-	if colName == "" {
-		return false
-	}
-	s := strings.ToLower(strings.TrimSpace(colName))
-	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
-		s = s[dot+1:]
-	}
-	s = strings.Trim(s, "`\"[]")
-	s = strings.ReplaceAll(s, "-", "_")
-	switch s {
-	case "status", "state", "stage", "type", "kind", "role", "tier", "level",
-		"mode", "phase", "action", "event", "result", "outcome", "priority",
-		"severity", "category", "scope", "env", "environment", "channel",
-		"method", "op", "operation", "code", "reason", "flag", "visibility",
-		"access":
-		return true
-	}
-	for _, suf := range []string{"status", "state", "stage", "type", "_kind", "_role", "_mode", "_code"} {
-		if strings.HasSuffix(s, suf) {
-			return true
-		}
-	}
-	return false
 }
 
 func mysqlSoleWriteValueKnownFromOrigin(

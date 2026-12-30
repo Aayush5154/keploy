@@ -3617,9 +3617,6 @@ func (s *KnownSet) FromOutsideAt(v string, at time.Time) bool {
 				return true
 			}
 		}
-		if idx, found := slices.BinarySearch(s.respStartKeys, key); found && s.respStartNanos[idx] <= atNano {
-			return true
-		}
 		return false
 	}
 	if s.frozen.Load() {
@@ -3638,7 +3635,7 @@ func (s *KnownSet) FromOutsideAt(v string, at time.Time) bool {
 		if e.flags&originBitOutside != 0 {
 			return true
 		}
-		if e.hasResp {
+		if e.isOutside() && e.hasResp {
 			return e.firstRespStart == 0 || e.firstRespStart <= atNano
 		}
 		return false

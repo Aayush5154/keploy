@@ -1,6 +1,7 @@
 package mocknoise
 
 import (
+	"net"
 	"strings"
 	"sync/atomic"
 
@@ -206,9 +207,10 @@ type MaskedMatchResult struct {
 }
 
 type piiFieldEntry struct {
-	kind string
-	path string // lowercased, normalized
-	leaf string // lowercased last dot-segment
+	kind     string
+	path     string // lowercased, normalized
+	leaf     string // lowercased last dot-segment
+	bareKind bool   // true for bare "<pii_kind>: <mock_kind>" (e.g. "phone: zookeeper")
 }
 
 // MaskedValueMatcher caches parsed Mock.Noise regexes and Spec.Metadata
@@ -398,35 +400,27 @@ func (mm *MaskedValueMatcher) IsFieldListed(fieldPath, recordedVal string) bool 
 // labels ("email", "phone", "custom", etc.) are preserved instead of being
 // shadowed by the generic "noise" label.
 func (mm *MaskedValueMatcher) listedAsMasked(fieldPath, recordedVal string) (string, bool) {
-	if len(mm.piiFields) > 0 && fieldPath != "" {
+	if len(mm.piiFields) > 0 && (fieldPath != "" || recordedVal != "") {
 		norm := normalizeMaskedFieldPathForKind(fieldPath, mm.mockKind)
 		leaf := lastPathSegment(norm)
-		isControl := isMongoQueryControlPath(norm)
+		isControl := norm != "" && isMongoQueryControlPathForKind(norm, mm.mockKind)
+		var normCollapsed string
+		collapsedReady := false
+		getCollapsed := func() string {
+			if !collapsedReady {
+				normCollapsed = collapseArrayDigits(norm)
+				collapsedReady = true
+			}
+			return normCollapsed
+		}
 		for _, entry := range mm.piiFields {
-			if entry.path == "" {
-				continue
-			}
-			if entry.path == norm {
-				return entry.kind, true
-			}
-			// Dotted/nested path in keployPIIFields (e.g. "filter.name",
-			// "projection.name", "q.name", "indexes[].name"): matches canonical
-			// paths carrying outer envelopes ("cmd.filter.name",
-			// "docs.msgs[].q.name").
-			if strings.Contains(entry.path, ".") {
-				if strings.HasSuffix(norm, "."+entry.path) {
-					return entry.kind, true
-				}
-				if strings.HasPrefix(entry.path, "[].") && strings.HasSuffix(norm, entry.path) {
+			if entry.bareKind {
+				if !isControl && bareKindMatchesPlace(entry.kind, leaf, recordedVal) {
 					return entry.kind, true
 				}
 				continue
 			}
-			// Bare single-segment field name (no dot in entry.path, e.g. "name"):
-			// never allow a bare name to excuse nested MongoDB query-control
-			// paths like projection.name or sort.name, and restrict to root or
-			// direct query/document leaf positions.
-			if !isControl && entry.leaf == leaf && leaf != "" && isDirectBareFieldPath(norm, entry.leaf) {
+			if norm != "" && matchNormalizedPIIPath(entry.path, entry.leaf, norm, leaf, getCollapsed, isControl, isDirectBareFieldPath) {
 				return entry.kind, true
 			}
 		}
@@ -435,6 +429,52 @@ func (mm *MaskedValueMatcher) listedAsMasked(fieldPath, recordedVal string) (str
 		return "noise", true
 	}
 	return "", false
+}
+
+// matchNormalizedPIIPath matches a normalized live field path against one
+// normalized keployPIIFields entry. Numeric segments collapse to "[]" ONLY
+// when the recorded keployPIIFields entry itself contains "[]" (meaning the
+// recorder wrote a JSON/BSON array wildcard for that path) or for a named
+// bare leaf (never a bare digit). Concrete positional paths ("key.seg.1",
+// "parameters.1.value", "args.1", "bind.1", "path.1", "bin.1", "2.3") keep
+// their exact indices so masking place N never hides clear neighbour N+1.
+func matchNormalizedPIIPath(
+	entryPath, entryLeaf, norm, normLeaf string,
+	getCollapsed func() string,
+	isControl bool,
+	directBare func(normPath, leaf string) bool,
+) bool {
+	if entryPath == "" || norm == "" {
+		return false
+	}
+	if entryPath == norm {
+		return true
+	}
+	if strings.Contains(entryPath, "[]") {
+		collapsed := getCollapsed()
+		if entryPath == collapsed {
+			return true
+		}
+		if strings.HasSuffix(collapsed, "."+entryPath) {
+			return true
+		}
+		if strings.HasPrefix(entryPath, "[].") && strings.HasSuffix(collapsed, entryPath) {
+			return true
+		}
+		return false
+	}
+	if strings.Contains(entryPath, ".") {
+		return strings.HasSuffix(norm, "."+entryPath)
+	}
+	if !isControl && entryLeaf != "" && entryLeaf == normLeaf {
+		if directBare(norm, entryLeaf) {
+			return true
+		}
+		if !isAllDigits(entryLeaf) && directBare(getCollapsed(), entryLeaf) {
+			return true
+		}
+	}
+	return false
 }
 
 // legacyPIIFieldFallback handles pre-fix PII-stamped recordings (which carry
@@ -547,6 +587,16 @@ func isLegacyTruncatedMaskedScalar(leaf, recordedVal, liveVal string) bool {
 	return SameMaskedFormForKind("", recordedVal, liveVal)
 }
 
+func isMongoQueryControlPathForKind(norm string, mockKind models.Kind) bool {
+	if mockKind != "" && mockKind != models.Mongo {
+		return false
+	}
+	if strings.HasPrefix(norm, "key.seg.") {
+		return false
+	}
+	return isMongoQueryControlPath(norm)
+}
+
 func isMongoQueryControlPath(norm string) bool {
 	for _, seg := range []string{
 		".projection.", ".sort.", ".hint.", ".fields.", ".$project.", ".$sort.", ".key.",
@@ -625,13 +675,23 @@ func parsePIIFieldsForKind(raw string, mockKind models.Kind) []piiFieldEntry {
 		}
 		kind := "pii"
 		path := p
+		hasKind := false
 		if k, rest, ok := strings.Cut(p, ":"); ok {
-			kind = strings.TrimSpace(k)
+			kind = strings.ToLower(strings.TrimSpace(k))
 			path = strings.TrimSpace(rest)
+			hasKind = kind != ""
 		}
-		// Bare kind-only entries ("email", "a field") carry no specific field
-		// path and must never act as a wildcard for arbitrary fields.
+		// Generic empty/placeholder entries ("a field", ellipsis) carry no
+		// specific field path and must never act as a wildcard.
 		if path == "" || path == "a field" || strings.Contains(path, "…") {
+			continue
+		}
+		if hasKind && isBareMockKindLabel(path, mockKind) {
+			out = append(out, piiFieldEntry{
+				kind:     kind,
+				path:     strings.ToLower(path),
+				bareKind: true,
+			})
 			continue
 		}
 		norm := normalizeMaskedFieldPathForKind(path, mockKind)
@@ -645,6 +705,285 @@ func parsePIIFieldsForKind(raw string, mockKind models.Kind) []piiFieldEntry {
 		})
 	}
 	return out
+}
+
+var knownBareMockKindLabels = map[string]bool{
+	"http":       true,
+	"http2":      true,
+	"grpc":       true,
+	"generic":    true,
+	"mysql":      true,
+	"mongo":      true,
+	"postgres":   true,
+	"postgresv2": true,
+	"postgresv3": true,
+	"redis":      true,
+	"kafka":      true,
+	"pulsar":     true,
+	"sqs":        true,
+	"memcached":  true,
+	"couchbase":  true,
+	"aerospike":  true,
+	"zk":         true,
+	"zookeeper":  true,
+	"hbase":      true,
+	"dns":        true,
+}
+
+// isBareMockKindLabel reports whether rawPath is a bare protocol/mock kind
+// label with no sub-path (as written by v3.13.23 PII masking on binary or flat
+// requests, e.g. "phone: zookeeper" or "email: mysql").
+func isBareMockKindLabel(rawPath string, mockKind models.Kind) bool {
+	lp := strings.ToLower(strings.TrimSpace(rawPath))
+	if lp == "" || strings.ContainsAny(lp, ".[]/") {
+		return false
+	}
+	if knownBareMockKindLabels[lp] {
+		return true
+	}
+	mk := strings.ToLower(strings.TrimSpace(string(mockKind)))
+	return mk != "" && lp == mk
+}
+
+// bareKindMatchesPlace matches a bare-kind keployPIIFields entry
+// ("<pii_kind>: <mock_kind>", e.g. "phone: zookeeper", "email: mysql") against
+// one request place WITHOUT ever wildcarding unrelated clear sibling fields
+// such as customer IDs or numeric IDs. It matches iff either:
+//  1. normLeaf explicitly names the PII kind (e.g. "phone", "work_phone",
+//     "email", "ip_address"), OR
+//  2. recordedVal strictly matches an unambiguous structural format for that
+//     PII kind (email, IP, formatted phone, SSN, formatted card, IBAN) that
+//     never collides with clear customer IDs, plain integers, or ISO dates.
+func bareKindMatchesPlace(entryKind, normLeaf, recordedVal string) bool {
+	k := strings.ToLower(strings.TrimSpace(entryKind))
+	if k == "" || k == "pii" || k == "custom" {
+		return false
+	}
+	if normLeaf != "" && !isAllDigits(normLeaf) && bareKindLeafMatches(k, normLeaf) {
+		return true
+	}
+	if recordedVal != "" && bareKindValueMatches(k, recordedVal) {
+		return true
+	}
+	return false
+}
+
+func hasWordToken(leaf, token string) bool {
+	if leaf == token {
+		return true
+	}
+	start := 0
+	for i := 0; i <= len(leaf); i++ {
+		if i == len(leaf) || leaf[i] == '_' || leaf[i] == '-' {
+			if leaf[start:i] == token {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return false
+}
+
+func bareKindLeafMatches(kind, leaf string) bool {
+	switch kind {
+	case "phone", "phone_number", "telephone", "mobile":
+		switch leaf {
+		case "phone", "phone_number", "phonenumber", "phone_no", "phoneno",
+			"mobile", "mobile_number", "mobilenumber", "tel", "telephone", "cell", "fax":
+			return true
+		}
+		return hasWordToken(leaf, "phone") || hasWordToken(leaf, "mobile")
+	case "email", "e-mail", "e_mail":
+		switch leaf {
+		case "email", "e_mail", "e-mail", "email_address", "emailaddress", "mail":
+			return true
+		}
+		return hasWordToken(leaf, "email")
+	case "ssn", "social_security", "social_security_number":
+		switch leaf {
+		case "ssn", "social_security", "social_security_number":
+			return true
+		}
+		return hasWordToken(leaf, "ssn")
+	case "card", "credit_card", "creditcard", "cc", "debit_card":
+		switch leaf {
+		case "card", "card_number", "cardnumber", "credit_card", "creditcard", "debit_card", "cc", "cc_number":
+			return true
+		}
+		return hasWordToken(leaf, "card")
+	case "ip", "ipv4", "ipv6", "ip_address":
+		switch leaf {
+		case "ip", "ipv4", "ipv6", "ip_address", "ipaddress":
+			return true
+		}
+		return hasWordToken(leaf, "ip")
+	case "iban":
+		return leaf == "iban" || hasWordToken(leaf, "iban")
+	case "pan":
+		switch leaf {
+		case "pan", "pan_number", "pannumber":
+			return true
+		}
+		return hasWordToken(leaf, "pan")
+	case "aadhaar", "aadhar":
+		switch leaf {
+		case "aadhaar", "aadhar", "aadhaar_number", "aadhar_number":
+			return true
+		}
+		return hasWordToken(leaf, "aadhaar") || hasWordToken(leaf, "aadhar")
+	case "passport":
+		switch leaf {
+		case "passport", "passport_number", "passportnumber":
+			return true
+		}
+		return hasWordToken(leaf, "passport")
+	case "dob", "date_of_birth":
+		switch leaf {
+		case "dob", "date_of_birth", "birth_date", "birthdate":
+			return true
+		}
+		return hasWordToken(leaf, "dob")
+	case "upi", "vpa":
+		switch leaf {
+		case "upi", "upi_id", "vpa":
+			return true
+		}
+		return hasWordToken(leaf, "upi")
+	case "uuid", "guid":
+		return leaf == "uuid" || leaf == "guid"
+	default:
+		return leaf == kind
+	}
+}
+
+func bareKindValueMatches(kind, val string) bool {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return false
+	}
+	switch kind {
+	case "email", "e-mail", "e_mail":
+		return isStrictEmailValue(val)
+	case "ip", "ipv4", "ipv6", "ip_address":
+		return net.ParseIP(val) != nil
+	case "phone", "phone_number", "telephone", "mobile":
+		return isStrictFormattedPhoneValue(val)
+	case "ssn", "social_security", "social_security_number":
+		return isStrictSSNValue(val)
+	case "card", "credit_card", "creditcard", "cc", "debit_card":
+		return isStrictFormattedCardValue(val)
+	case "iban":
+		return isStrictIBANValue(val)
+	default:
+		return false
+	}
+}
+
+func isStrictEmailValue(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n/=&?") {
+		return false
+	}
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at >= len(s)-1 || strings.LastIndexByte(s, '@') != at {
+		return false
+	}
+	domain := s[at+1:]
+	dot := strings.IndexByte(domain, '.')
+	return dot > 0 && dot < len(domain)-1
+}
+
+func isStrictSSNValue(s string) bool {
+	if len(s) != 11 || s[3] != '-' || s[6] != '-' {
+		return false
+	}
+	for i := 0; i < 11; i++ {
+		if i == 3 || i == 6 {
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictFormattedPhoneValue(s string) bool {
+	if len(s) < 8 || len(s) > 25 {
+		return false
+	}
+	// Reject ISO dates (YYYY-MM-DD), SSNs (DDD-DD-DDDD), and IPv4 addresses.
+	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
+		return false
+	}
+	if isStrictSSNValue(s) || net.ParseIP(s) != nil {
+		return false
+	}
+	digits := 0
+	nonDotSep := 0
+	dots := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch {
+		case b >= '0' && b <= '9':
+			digits++
+		case b == '+':
+			if i != 0 {
+				return false
+			}
+			nonDotSep++
+		case b == '-' || b == ' ' || b == '(' || b == ')':
+			nonDotSep++
+		case b == '.':
+			dots++
+		default:
+			return false
+		}
+	}
+	if digits < 7 || digits > 15 {
+		return false
+	}
+	// Require explicit phone formatting (never match plain integer IDs like
+	// "9876543210" or plain decimal numbers like "123456.78").
+	return nonDotSep > 0 || dots >= 2
+}
+
+func isStrictFormattedCardValue(s string) bool {
+	if len(s) < 15 || len(s) > 25 {
+		return false
+	}
+	digits := 0
+	seps := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch {
+		case b >= '0' && b <= '9':
+			digits++
+		case b == '-' || b == ' ':
+			seps++
+		default:
+			return false
+		}
+	}
+	return digits >= 13 && digits <= 19 && seps >= 2
+}
+
+func isStrictIBANValue(s string) bool {
+	if len(s) < 15 || len(s) > 34 {
+		return false
+	}
+	if s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return false
+	}
+	if s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9' {
+		return false
+	}
+	for i := 4; i < len(s); i++ {
+		b := s[i]
+		if (b < '0' || b > '9') && (b < 'A' || b > 'Z') {
+			return false
+		}
+	}
+	return true
 }
 
 func mockKindPrefix(mockKind models.Kind) string {
@@ -667,17 +1006,84 @@ var maskedFieldPathStaticPrefixes = []string{
 }
 
 var maskedEnvelopeWrapperPrefixes = []string{
-	"topics[].partitions[].recordbatches[].records[].headers[].value.",
-	"topics[].partitions[].recordbatches[].records[].value.",
-	"topics[].partitions[].recordbatches[].records[].key.",
 	"payloaddata.",
 	"messagebody.",
 	"body.",
 }
 
-// normalizeMaskedFieldPath canonicalizes dotted/bracketed field paths so
-// "mongo.filter.name", "body.cmd.indexes[3].name", "cmd.indexes.3.name", and
-// "indexes[].name" compare consistently without matching unrelated fields.
+// stripKafkaProduceEnvelope strips the fixed Kafka Produce record-batch wrapper
+// ("topics[N].partitions[N].recordbatches[N].records[N].{value,key,headers[N].value}.")
+// while preserving exact positional digits in any inner field path after it.
+func stripKafkaProduceEnvelope(norm string) string {
+	if !strings.HasPrefix(norm, "topics.") && !strings.HasPrefix(norm, "topics[]") {
+		return norm
+	}
+	segs := strings.Split(norm, ".")
+	i := 0
+	matchStep := func(name string) bool {
+		if i >= len(segs) {
+			return false
+		}
+		if segs[i] == name+"[]" {
+			i++
+			return true
+		}
+		if segs[i] != name {
+			return false
+		}
+		i++
+		if i < len(segs) && isAllDigits(segs[i]) {
+			i++
+		}
+		return true
+	}
+	if !matchStep("topics") || !matchStep("partitions") || !matchStep("recordbatches") || !matchStep("records") {
+		return norm
+	}
+	if i >= len(segs) {
+		return norm
+	}
+	if segs[i] == "value" || segs[i] == "key" {
+		i++
+	} else if matchStep("headers") && i < len(segs) && segs[i] == "value" {
+		i++
+	} else {
+		return norm
+	}
+	if i >= len(segs) {
+		return norm
+	}
+	return strings.Join(segs[i:], ".")
+}
+
+// collapseArrayDigits collapses mid-path numeric segments ("docs.msgs.0.q.name"
+// -> "docs.msgs[].q.name") ONLY when matching against a keployPIIFields entry
+// where the recorder itself wrote "[]" (or a named bare leaf).
+func collapseArrayDigits(norm string) string {
+	if norm == "" {
+		return ""
+	}
+	segs := strings.Split(norm, ".")
+	out := make([]string, 0, len(segs))
+	for _, s := range segs {
+		if s == "" {
+			continue
+		}
+		if isAllDigits(s) && len(out) > 0 {
+			if !strings.HasSuffix(out[len(out)-1], "[]") {
+				out[len(out)-1] += "[]"
+			}
+			continue
+		}
+		out = append(out, s)
+	}
+	return strings.Join(out, ".")
+}
+
+// normalizeMaskedFieldPath canonicalizes dotted/bracketed field paths while
+// preserving concrete numeric positions ("key.seg.1", "parameters.1.value",
+// "args.1", "grpc.body.2") and keeping literal "[]" where written by the
+// recorder.
 func normalizeMaskedFieldPath(p string) string {
 	return normalizeMaskedFieldPathForKind(p, "")
 }
@@ -712,48 +1118,39 @@ func normalizeMaskedFieldPathForKind(p string, mockKind models.Kind) string {
 	if p == "" {
 		return ""
 	}
-	// Replace numeric path segments ("indexes.3.name") and "[3]" with "[]",
-	// and strip leading JSON array indices ("0.email" -> "email"), while
-	// preserving pure-digit protobuf wire-tag paths ("grpc.body.2" -> "2",
-	// "grpc.body.2.3" -> "2.3").
+	// Canonicalize bracketed concrete indices ("items[3]" -> "items", "3")
+	// while keeping literal "[]" ("items[]") untouched and preserving concrete
+	// positional digits ("key.seg.1", "parameters.1.value", "grpc.body.2").
 	segs := strings.Split(p, ".")
+	out := make([]string, 0, len(segs))
 	allDigitPath := true
 	for _, s := range segs {
-		if s != "" && !isAllDigits(s) {
+		if s == "" {
+			continue
+		}
+		if lb := strings.IndexByte(s, '['); lb > 0 && strings.HasSuffix(s, "]") {
+			inner := s[lb+1 : len(s)-1]
+			if inner != "" && isAllDigits(inner) {
+				out = append(out, s[:lb], inner)
+				allDigitPath = false
+				continue
+			}
+		}
+		if !isAllDigits(s) {
 			allDigitPath = false
-			break
 		}
+		out = append(out, s)
 	}
-	out := make([]string, 0, len(segs))
-	if allDigitPath {
-		for _, s := range segs {
-			if s != "" {
-				out = append(out, s)
-			}
-		}
-	} else {
-		for _, s := range segs {
-			if s == "" {
-				continue
-			}
-			if isAllDigits(s) {
-				if len(out) > 0 && !strings.HasSuffix(out[len(out)-1], "[]") {
-					out[len(out)-1] += "[]"
-				}
-				continue
-			}
-			// Normalize foo[12] -> foo[]
-			if lb := strings.IndexByte(s, '['); lb >= 0 && strings.HasSuffix(s, "]") {
-				s = s[:lb] + "[]"
-			}
-			out = append(out, s)
-		}
+	// Strip a leading numeric JSON array index ("0.email" -> "email") without
+	// touching pure-digit protobuf wire-tag paths ("2", "2.3").
+	if !allDigitPath && len(out) > 1 && isAllDigits(out[0]) {
+		out = out[1:]
 	}
 	norm := strings.Join(out, ".")
-	// Strip protocol record-envelope wrappers (including Kafka recordBatches
-	// after numeric segment normalization, Pulsar payloadData, SQS MessageBody).
+	// Strip protocol record-envelope wrappers (Kafka recordBatches, Pulsar
+	// payloadData, SQS MessageBody).
 	for {
-		trimmed := norm
+		trimmed := stripKafkaProduceEnvelope(norm)
 		if kindPref != "" {
 			trimmed = strings.TrimPrefix(trimmed, kindPref)
 		}

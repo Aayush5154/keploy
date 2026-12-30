@@ -619,3 +619,88 @@ func TestHTTPLearnedMarkRules_Rule6_OneRecordedPodServedInOpenTest(t *testing.T)
 		})
 	}
 }
+
+func TestHTTPLearnedMarkRules_TwoPodBareUUIDHeartbeat_BareReceiptConfirmed_DataBearingRefused(t *testing.T) {
+	t.Setenv(provenswitch.Env, "")
+	base := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	p1 := base.Add(12 * time.Minute)
+	p2 := base.Add(35 * time.Minute)
+	openStart := base.Add(20 * time.Minute)
+	openEnd := base.Add(30 * time.Minute)
+	sched := models.NewWindowSchedule([]models.TestWindow{
+		{TestCase: "t1", Start: base.Add(5 * time.Minute), End: base.Add(10 * time.Minute)},
+		{TestCase: "t2", Start: openStart, End: openEnd},
+	})
+
+	const (
+		pod1UUID = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+		pod2UUID = "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e"
+		pod3UUID = "c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e7f"
+	)
+
+	makeHB := func(name, podID, reqID, respBody string, ts time.Time) *models.Mock {
+		m := makeLearnedMarkHTTPMock(
+			name,
+			`{"pod":"`+podID+`","req_id":"`+reqID+`","action":"heartbeat"}`,
+			respBody,
+			ts,
+			map[string][]string{"body.pod": nil, "body.req_id": nil},
+		)
+		m.Spec.HTTPResp.Body = respBody
+		return m
+	}
+
+	for _, tc := range []struct {
+		name      string
+		respBody  string
+		wantServe bool
+	}{
+		{name: "bare_receipt_confirmed", respBody: `{"ok":true}`, wantServe: true},
+		{name: "data_bearing_refused", respBody: `{"tenant":"acme","balance":4200,"plan":"enterprise"}`, wantServe: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hb1a := makeHB("hb-1a", pod1UUID, "d4e5f6a7-b8c9-4d0e-8f1a-10a2b3c4d501", tc.respBody, base.Add(time.Second))
+			hb2a := makeHB("hb-2a", pod2UUID, "d4e5f6a7-b8c9-4d0e-8f1a-10a2b3c4d502", tc.respBody, base.Add(2*time.Second))
+			hb1b := makeHB("hb-1b", pod1UUID, "d4e5f6a7-b8c9-4d0e-8f1a-10a2b3c4d503", tc.respBody, p1.Add(time.Second))
+			hb2b := makeHB("hb-2b", pod2UUID, "d4e5f6a7-b8c9-4d0e-8f1a-10a2b3c4d504", tc.respBody, p2.Add(time.Second))
+			all := []*models.Mock{hb1a, hb2a, hb1b, hb2b}
+
+			db := &learnedMarkRulesMockDb{
+				concurrentMaskedMockDb: concurrentMaskedMockDb{
+					filtered: all,
+					allMocks: all,
+					ownNames: map[string]bool{}, // pause candidates judged during open test
+					setGen:   9201,
+				},
+			}
+			dbWithSched := &httpHBWindowStore{learnedMarkRulesMockDb: db, sched: sched, winStart: openStart, winEnd: openEnd}
+			h := &HTTP{Logger: zap.NewNop()}
+			ctx := withLiveDestination(context.Background(), destination{host: "127.0.0.1:8097"})
+			opts := models.OutgoingOptions{Learn: true}
+			learnN := h.newLearnNoise(opts, nil, nil).withSources(dbWithSched)
+			in := makeLearnedMarkHTTPReq(t, `{"pod":"`+pod3UUID+`","req_id":"e5f6a7b8-c9d0-4e1f-9a2b-3c4d5e6f7a8b","action":"heartbeat"}`)
+			stub, err := h.learnedMatchOf(ctx, in, dbWithSched, dbWithSched, learnN, opts)
+			if err != nil {
+				t.Fatalf("learnedMatchOf unexpected err: %v", err)
+			}
+			if tc.wantServe && stub == nil {
+				t.Fatalf("%s: expected two-pod bare-UUID heartbeat to be confirmed during open test, got nil", tc.name)
+			}
+			if !tc.wantServe && stub != nil {
+				t.Fatalf("%s: expected data-bearing two-pod response to be refused, got %s", tc.name, stub.Name)
+			}
+		})
+	}
+}
+
+type httpHBWindowStore struct {
+	*learnedMarkRulesMockDb
+	sched    *models.WindowSchedule
+	winStart time.Time
+	winEnd   time.Time
+}
+
+func (s *httpHBWindowStore) RecordedWindowSchedule() *models.WindowSchedule { return s.sched }
+func (s *httpHBWindowStore) CurrentTestWindow() (time.Time, time.Time)      { return s.winStart, s.winEnd }
+func (s *httpHBWindowStore) IsOutsideEveryTestRecording(*models.Mock) bool  { return true }
+func (s *httpHBWindowStore) OwnedByOpenTest(*models.Mock) bool              { return false }

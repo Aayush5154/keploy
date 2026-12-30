@@ -129,6 +129,7 @@ type openTestOwnValCount struct {
 
 type openTestOwnFieldSummary struct {
 	valCounts []openTestOwnValCount
+	hasRepeat bool
 }
 
 func hashMaskedStatValue(raw string) maskedValueHash {
@@ -582,13 +583,14 @@ func (l *LearnedMarkRule5Lookup) ensureWholeShapes() {
 //   - Masked places, delivered/derived live fakes, equal Rule 6 rests, and
 //     dates/times/epoch/measured/flag exemptions (including on Rule 6 rests)
 //     are never refused.
-//   - Step 1 (origin via DynamicValOptions: IsKnownValue / IsInboundFieldValue /
-//     IsInboundPair / IsInboundPairMatch / IsDeliveredFake, never
-//     WasAnsweredBefore): if candidate's recorded value (or its Rule 6 rest)
-//     came into its test or pause (inbound request or earlier answer; <=4-digit
+//   - Step 1 (origin via DynamicValOptions: IsKnownValueAt / IsKnownValue /
+//     IsInboundFieldValue / IsInboundPair / IsInboundPairMatch /
+//     IsDeliveredFake / IsCredentialRotation): if candidate's recorded value
+//     (or its Rule 6 rest) came into its test or pause from outside (inbound
+//     request or earlier answer not preceded by an outgoing request; <=4-digit
 //     numbers only when the same field name came in), serve if liveVal is its
-//     live counterpart and refuse otherwise (runs before request-ID and
-//     <=4-digit exemptions).
+//     live counterpart or rotated credential from the same endpoint, and refuse
+//     otherwise (runs before request-ID and <=4-digit exemptions).
 //   - After Step 1 (origin NO): <=4-digit numbers and bare request-ID forms
 //     (UUID, ULID, long hex) are never refused.
 //   - Step 2 (app-made):
@@ -1002,6 +1004,9 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 			if opts.IsDeliveredFake != nil && opts.IsDeliveredFake(rv, lv) {
 				return false, true
 			}
+			if opts.IsCredentialRotation != nil && opts.IsCredentialRotation(rv, lv) {
+				return false, true
+			}
 			if opts.IsInboundPairMatch(rv, lv) {
 				return false, true
 			}
@@ -1051,6 +1056,28 @@ type openOwnShapesCacheEntry struct {
 	probeEntryHash maskedValueHash
 }
 
+type inMemShapesCacheKey struct {
+	gen         uint64
+	kind        models.Kind
+	extractorPC uintptr
+	shapeKeyPC  uintptr
+	mocksLen    int
+	firstMock   *models.Mock
+	midMock     *models.Mock
+	lastMock    *models.Mock
+	schedLen    int
+}
+
+type inMemShapesCacheEntry struct {
+	shapes         map[string]map[string]maskedFieldSummary
+	probeMock      *models.Mock
+	probeKnown     bool
+	probeShapeKey  string
+	probeEntryHash maskedValueHash
+}
+
+const maxInMemShapesCacheEntries = 16
+
 func hashClearIDEntries(ents []ClearIDEntry) maskedValueHash {
 	const (
 		fnvOffset64 uint64 = 14695981039346656037
@@ -1079,6 +1106,18 @@ func (l *LearnedMarkRule5Lookup) openOwnCacheEntryMatches(ent *openOwnShapesCach
 	return known && sk == ent.probeShapeKey && hashClearIDEntries(ents) == ent.probeEntryHash
 }
 
+func (l *LearnedMarkRule5Lookup) inMemCacheEntryMatches(ent *inMemShapesCacheEntry) bool {
+	if ent == nil || ent.probeMock == nil {
+		return false
+	}
+	ents := l.extractCached(ent.probeMock)
+	if len(ents) == 0 {
+		return !ent.probeKnown
+	}
+	sk, known := l.shapeKeyForMock(ent.probeMock, ents)
+	return known == ent.probeKnown && (!known || sk == ent.probeShapeKey) && hashClearIDEntries(ents) == ent.probeEntryHash
+}
+
 const maxOpenOwnRPMCacheEntries = 4096
 
 type openOwnShapesCache struct {
@@ -1087,6 +1126,7 @@ type openOwnShapesCache struct {
 	restageEpoch     atomic.Uint64
 	key              openOwnShapesCacheKey
 	entry            *openOwnShapesCacheEntry
+	inMemEntries     map[inMemShapesCacheKey]*inMemShapesCacheEntry
 	rpmWinStart      time.Time
 	rpmByName        map[string]*mocknoise.RequestPlaceMatcher
 	piiOnlyRPMByName map[string]*mocknoise.RequestPlaceMatcher
@@ -1097,6 +1137,7 @@ func (c *openOwnShapesCache) invalidate() {
 	c.restageEpoch.Add(1)
 	c.entry = nil
 	c.key = openOwnShapesCacheKey{}
+	c.inMemEntries = nil
 	c.rpmWinStart = time.Time{}
 	c.rpmByName = nil
 	c.piiOnlyRPMByName = nil
@@ -1395,11 +1436,16 @@ func (l *LearnedMarkRule5Lookup) ensureOpenOwnShapes() {
 		fm := make(map[string]openTestOwnFieldSummary, len(ft))
 		for field, acc := range ft {
 			vcs := make([]openTestOwnValCount, 0, len(acc.counts))
+			hasRepeat := false
 			for h, cnt := range acc.counts {
+				if cnt >= 2 {
+					hasRepeat = true
+				}
 				vcs = append(vcs, openTestOwnValCount{h: h, count: cnt})
 			}
 			fm[field] = openTestOwnFieldSummary{
 				valCounts: vcs,
+				hasRepeat: hasRepeat,
 			}
 		}
 		out[sk] = fm
@@ -1459,7 +1505,7 @@ func (l *LearnedMarkRule5Lookup) evalStep2OpenTest(candidate *models.Mock, field
 	}
 	ownFM := l.openOwnShapes[sk]
 	ownSum, okOwn := lookupOpenOwnSummaryNormalized(ownFM, field)
-	if !okOwn || len(ownSum.valCounts) < 2 {
+	if !okOwn || len(ownSum.valCounts) < 2 || !ownSum.hasRepeat {
 		return false
 	}
 	fm, _, lookupEntries, mismatch := l.lookupShapeFieldMap(candidate)
@@ -1587,10 +1633,54 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 	if len(l.inMemMocks) == 0 || l.extract == nil {
 		return
 	}
+	sched := safeRecordedWindows(l.db)
+	schedLen := 0
+	if sched != nil {
+		schedLen = sched.Len()
+	}
+
+	var cache *openOwnShapesCache
+	var cacheKey inMemShapesCacheKey
+	var cacheEpoch uint64
+	canCache := false
+	if l.db != nil {
+		if curGen, genOK := maskedFallbackSetGen(l.db); genOK && curGen != 0 {
+			if c := openOwnShapesCacheFor(l.db); c != nil {
+				cache = c
+				cacheEpoch = c.restageEpoch.Load()
+				cacheKey = inMemShapesCacheKey{
+					gen:         curGen,
+					kind:        l.kind,
+					extractorPC: reflect.ValueOf(l.extract).Pointer(),
+					shapeKeyPC:  l.shapeKeyPC(),
+					mocksLen:    len(l.inMemMocks),
+					firstMock:   l.inMemMocks[0],
+					midMock:     l.inMemMocks[len(l.inMemMocks)/2],
+					lastMock:    l.inMemMocks[len(l.inMemMocks)-1],
+					schedLen:    schedLen,
+				}
+				canCache = true
+				c.mu.Lock()
+				var ent *inMemShapesCacheEntry
+				if c.inMemEntries != nil {
+					ent = c.inMemEntries[cacheKey]
+				}
+				c.mu.Unlock()
+				if ent != nil && l.inMemCacheEntryMatches(ent) {
+					l.inMemShapes = ent.shapes
+					return
+				}
+			}
+		}
+	}
+
 	builders := make(map[string]map[string]*maskedFieldRepeatTracker, 4)
 	seenPtr := make(map[*models.Mock]struct{}, len(l.inMemMocks))
 	seenName := make(map[string]struct{}, len(l.inMemMocks))
-	sched := safeRecordedWindows(l.db)
+	var probeMock *models.Mock
+	var probeKnown bool
+	var probeShapeKey string
+	var probeEntryHash maskedValueHash
 	for _, m := range l.inMemMocks {
 		if m == nil {
 			continue
@@ -1610,11 +1700,24 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 		seenPtr[m] = struct{}{}
 		ents := l.extractCached(m)
 		if len(ents) == 0 {
+			if probeMock == nil {
+				probeMock = m
+			}
 			continue
 		}
 		sk, known := l.shapeKeyForMock(m, ents)
 		if !known {
+			if probeMock == nil {
+				probeMock = m
+				probeEntryHash = hashClearIDEntries(ents)
+			}
 			continue
+		}
+		if !probeKnown {
+			probeMock = m
+			probeKnown = true
+			probeShapeKey = sk
+			probeEntryHash = hashClearIDEntries(ents)
 		}
 		ft := builders[sk]
 		if ft == nil {
@@ -1634,6 +1737,22 @@ func (l *LearnedMarkRule5Lookup) ensureInMemShapes() {
 		out[sk] = fm
 	}
 	l.inMemShapes = out
+	if canCache && cache != nil && probeMock != nil {
+		cache.mu.Lock()
+		if cache.restageEpoch.Load() == cacheEpoch && cache.armed.Load() {
+			if cache.inMemEntries == nil || len(cache.inMemEntries) >= maxInMemShapesCacheEntries {
+				cache.inMemEntries = make(map[inMemShapesCacheKey]*inMemShapesCacheEntry, 4)
+			}
+			cache.inMemEntries[cacheKey] = &inMemShapesCacheEntry{
+				shapes:         out,
+				probeMock:      probeMock,
+				probeKnown:     probeKnown,
+				probeShapeKey:  probeShapeKey,
+				probeEntryHash: probeEntryHash,
+			}
+		}
+		cache.mu.Unlock()
+	}
 }
 
 // ClassifyLearnedMarkMatch classifies whether recEntries matches liveEntries
@@ -1802,7 +1921,7 @@ func SelectByLearnedMarkPrecedenceWithSet(
 ) (*models.Mock, bool) {
 	winners := filterByLearnedMarkPrecedence(
 		nil, false, liveEntries, unused, allSetMocks, fakes,
-		extract, learnedMarksOf, isMaskedPlace, hasUnmarkedElsewhere,
+		extract, learnedMarksOf, isMaskedPlace, hasUnmarkedElsewhere, nil,
 	)
 	if len(winners) == 0 {
 		return nil, false
@@ -1861,7 +1980,30 @@ func FilterByLearnedMarkPrecedenceWithRule5(
 ) []*models.Mock {
 	return filterByLearnedMarkPrecedence(
 		db, true, liveEntries, unused, allSetMocks, fakes,
-		extract, learnedMarksOf, isMaskedPlace, hasUnmarkedElsewhere,
+		extract, learnedMarksOf, isMaskedPlace, hasUnmarkedElsewhere, nil,
+	)
+}
+
+// FilterByLearnedMarkPrecedenceWithRule5BareReceipt behaves like
+// FilterByLearnedMarkPrecedenceWithRule5 while additionally consulting
+// isBareReceipt(cand) per candidate to opt bare-receipt writes into
+// dynamicval's repeat-value app-made-per-start rule (e.g. multi-pod bare-UUID
+// heartbeats) without ever relaxing reads or data-bearing answers.
+func FilterByLearnedMarkPrecedenceWithRule5BareReceipt(
+	db MockMemDb,
+	liveEntries []ClearIDEntry,
+	unused []*models.Mock,
+	allSetMocks []*models.Mock,
+	fakes *mocknoise.DeliveredFakes,
+	extract func(*models.Mock) []ClearIDEntry,
+	learnedMarksOf func(*models.Mock) map[string][]string,
+	isMaskedPlace func(field string) bool,
+	hasUnmarkedElsewhere func() bool,
+	isBareReceipt func(*models.Mock) bool,
+) []*models.Mock {
+	return filterByLearnedMarkPrecedence(
+		db, true, liveEntries, unused, allSetMocks, fakes,
+		extract, learnedMarksOf, isMaskedPlace, hasUnmarkedElsewhere, isBareReceipt,
 	)
 }
 
@@ -1876,6 +2018,7 @@ func filterByLearnedMarkPrecedence(
 	learnedMarksOf func(*models.Mock) map[string][]string,
 	isMaskedPlace func(field string) bool,
 	hasUnmarkedElsewhere func() bool,
+	isBareReceipt func(*models.Mock) bool,
 ) []*models.Mock {
 	if len(unused) == 0 || extract == nil {
 		return nil
@@ -1943,6 +2086,9 @@ func filterByLearnedMarkPrecedence(
 		var refuseFn func(field, recVal, liveVal string) bool
 		if rule5 != nil {
 			cand := m
+			if isBareReceipt != nil {
+				rule5.SetBareReceiptWrite(isBareReceipt(cand))
+			}
 			refuseFn = func(field, recVal, liveVal string) bool {
 				return rule5.RefusesField(cand, field, recVal, liveVal)
 			}
@@ -1979,6 +2125,9 @@ func filterByLearnedMarkPrecedence(
 		var refuseFn func(field, recVal, liveVal string) bool
 		if rule5 != nil {
 			cand := m
+			if isBareReceipt != nil {
+				rule5.SetBareReceiptWrite(isBareReceipt(cand))
+			}
 			refuseFn = func(field, recVal, liveVal string) bool {
 				return rule5.RefusesField(cand, field, recVal, liveVal)
 			}

@@ -577,7 +577,7 @@ func (h *HTTP) filterLearnedGroupByRules1To5(
 		skipUnstarted := httpCandidateDiffsAllRule5Exempt(db, group, liveByField, fakes, isUserExcused)
 		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen, skipUnstarted)
 	}
-	return integrations.FilterByLearnedMarkPrecedenceWithRule5(
+	return integrations.FilterByLearnedMarkPrecedenceWithRule5BareReceipt(
 		db,
 		liveEntries,
 		group,
@@ -587,6 +587,7 @@ func (h *HTTP) filterLearnedGroupByRules1To5(
 		nil,
 		isUserExcused,
 		hasUnmarkedElsewhere,
+		func(m *models.Mock) bool { return isHTTPDataFreeWrite(input, m) },
 	)
 }
 
@@ -759,6 +760,7 @@ func (h *HTTP) filterLearnedNoiseMapForCandidate(
 
 		// Rule 5: repeating multi-distinct customer field at a learned mark is
 		// refused unless exempt or statistics are incomplete.
+		lctx.rule5.SetBareReceiptWrite(isHTTPDataFreeWrite(lctx.input, m))
 		blocked := false
 		for _, lv := range liveVals {
 			if containsStr(recVals, lv) {
@@ -893,7 +895,7 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 		return httpHasUnmarkedMatchInRecordedSet(ctx, db, input, live, liveEntries, fakes, isUserExcused, allOpen, skipUnstarted)
 	}
 
-	return integrations.FilterByLearnedMarkPrecedenceWithRule5(
+	return integrations.FilterByLearnedMarkPrecedenceWithRule5BareReceipt(
 		db,
 		liveEntries,
 		fits,
@@ -903,6 +905,7 @@ func (h *HTTP) filterStrictFitsByLearnedMarkRules(
 		nil,
 		isUserExcused,
 		hasUnmarkedElsewhere,
+		func(m *models.Mock) bool { return isHTTPDataFreeWrite(input, m) },
 	)
 }
 

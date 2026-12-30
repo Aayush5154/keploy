@@ -185,9 +185,10 @@ type PlacesSummary struct {
 }
 
 type placePIIEntry struct {
-	kind string
-	path string // lowercased, normalized with side/protocol prefixes stripped
-	leaf string // lowercased last dot-segment
+	kind     string
+	path     string // lowercased, normalized with side/protocol prefixes stripped
+	leaf     string // lowercased last dot-segment
+	bareKind bool   // true for bare "<pii_kind>: <mock_kind>" (e.g. "phone: zookeeper")
 }
 
 type compoundSpan struct {
@@ -467,7 +468,7 @@ func (rpm *RequestPlaceMatcher) IsPlaceMasked(path, recordedVal string) bool {
 		}
 	}
 	if !rpm.hasPIINoiseProof {
-		if _, listed := rpm.matchPIIFieldByPath(path); listed {
+		if _, listed := rpm.matchPIIFieldByPath(path, recordedVal); listed {
 			return true
 		}
 		if rpm.allowDetectorFall && rpm.detector != nil && recordedVal != "" {
@@ -557,7 +558,7 @@ func (rpm *RequestPlaceMatcher) evalPlace(p RequestPlace, judgeOverride ClearPla
 	if rpm.hasNonEmptyNoise && p.Recorded != "" {
 		if rpm.isExactNoiseMatch(p.Recorded) {
 			masked = true
-			if k, ok := rpm.matchPIIFieldByPath(p.Path); ok && k != "" {
+			if k, ok := rpm.matchPIIFieldByPath(p.Path, p.Recorded); ok && k != "" {
 				kind = k
 			} else {
 				kind = "noise"
@@ -584,7 +585,7 @@ func (rpm *RequestPlaceMatcher) evalPlace(p RequestPlace, judgeOverride ClearPla
 	//     (a fake never equals a real value)
 	//   - live different from recorded -> undecidable (check remask, else PlaceMasked)
 	if !masked && !rpm.hasPIINoiseProof {
-		if k, ok := rpm.matchPIIFieldByPath(p.Path); ok {
+		if k, ok := rpm.matchPIIFieldByPath(p.Path, p.Recorded); ok {
 			if !p.TypeMismatch && p.Recorded == p.Live {
 				return PlaceEval{Verdict: PlaceEqual}
 			}
@@ -1208,12 +1209,22 @@ func parsePlacePIIFieldsForKind(raw string, mockKind models.Kind) ([]placePIIEnt
 		}
 		kind := "pii"
 		path := p
+		hasKind := false
 		if k, rest, ok := strings.Cut(p, ":"); ok {
-			kind = strings.TrimSpace(k)
+			kind = strings.ToLower(strings.TrimSpace(k))
 			path = strings.TrimSpace(rest)
+			hasKind = kind != ""
 		}
 		if path == "" || path == "a field" || strings.Contains(path, "...") || strings.Contains(path, "\u2026") {
 			truncated = true
+			continue
+		}
+		if hasKind && isBareMockKindLabel(path, mockKind) {
+			out = append(out, placePIIEntry{
+				kind:     kind,
+				path:     strings.ToLower(path),
+				bareKind: true,
+			})
 			continue
 		}
 		norm := normalizePlaceFieldPathForKind(path, mockKind)
@@ -1222,7 +1233,7 @@ func parsePlacePIIFieldsForKind(raw string, mockKind models.Kind) ([]placePIIEnt
 			continue
 		}
 		out = append(out, placePIIEntry{
-			kind: strings.ToLower(kind),
+			kind: kind,
 			path: norm,
 			leaf: lastPathSegment(norm),
 		})
@@ -1281,33 +1292,34 @@ func normalizePlaceFieldPathForKind(p string, mockKind models.Kind) string {
 	return normalizeMaskedFieldPathForKind(p, mockKind)
 }
 
-func (rpm *RequestPlaceMatcher) matchPIIFieldByPath(fieldPath string) (string, bool) {
-	if len(rpm.piiFields) == 0 || fieldPath == "" {
+func (rpm *RequestPlaceMatcher) matchPIIFieldByPath(fieldPath, recordedVal string) (string, bool) {
+	if len(rpm.piiFields) == 0 || (fieldPath == "" && recordedVal == "") {
 		return "", false
 	}
-	norm := normalizePlaceFieldPathForKind(fieldPath, rpm.mockKind)
-	if norm == "" {
-		return "", false
+	norm := ""
+	leaf := ""
+	if fieldPath != "" {
+		norm = normalizePlaceFieldPathForKind(fieldPath, rpm.mockKind)
+		leaf = lastPathSegment(norm)
 	}
-	leaf := lastPathSegment(norm)
-	isControl := isMongoQueryControlPath(norm)
+	isControl := norm != "" && isMongoQueryControlPathForKind(norm, rpm.mockKind)
+	var normCollapsed string
+	collapsedReady := false
+	getCollapsed := func() string {
+		if !collapsedReady {
+			normCollapsed = collapseArrayDigits(norm)
+			collapsedReady = true
+		}
+		return normCollapsed
+	}
 	for _, entry := range rpm.piiFields {
-		if entry.path == "" {
-			continue
-		}
-		if entry.path == norm {
-			return entry.kind, true
-		}
-		if strings.Contains(entry.path, ".") {
-			if strings.HasSuffix(norm, "."+entry.path) {
-				return entry.kind, true
-			}
-			if strings.HasPrefix(entry.path, "[].") && strings.HasSuffix(norm, entry.path) {
+		if entry.bareKind {
+			if !isControl && bareKindMatchesPlace(entry.kind, leaf, recordedVal) {
 				return entry.kind, true
 			}
 			continue
 		}
-		if !isControl && entry.leaf == leaf && leaf != "" && isDirectPlaceBareFieldPath(norm, entry.leaf) {
+		if norm != "" && matchNormalizedPIIPath(entry.path, entry.leaf, norm, leaf, getCollapsed, isControl, isDirectPlaceBareFieldPath) {
 			return entry.kind, true
 		}
 	}

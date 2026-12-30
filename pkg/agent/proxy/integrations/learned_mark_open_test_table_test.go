@@ -390,16 +390,48 @@ func TestOpenTestUnifiedChangedValueRule_Table(t *testing.T) {
 		}
 	})
 
-	t.Run("11_19_3_echo_uses_IsKnownValue_not_WasAnsweredBefore", func(t *testing.T) {
-		m1 := mkHTTP("e1", "body.order_no", "ORD-20261230-0001", "", tBase, true)
-		m2 := mkHTTP("e2", "body.order_no", "ORD-20261230-0001", "", tBase.Add(time.Second), true)
-		open := []*models.Mock{m1, m2}
-		// IsKnownValue returns false for app-written ORD-1 (not in knownVals) even if recorded before.
-		base := newStore(open, open, tBase, nil, nil)
-		base.recVals = map[string]bool{"ORD-20261230-0001": true}
-		db := &openTestKnownOnlyStore{openTestOriginStore: base}
-		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(db, liveEntries("body.order_no", "ORD-20261230-9901", false), open, open, nil, extract, nil, nil, nil); !ok || got != m1 {
-			t.Fatalf("app-written value echoed later (IsKnownValue=false) must stay served, got (%v, %v)", got, ok)
+	t.Run("11_19_3_echo_uses_IsKnownValueAt_time_ordered", func(t *testing.T) {
+		// Create (t=0) -> list echo (t+1s) -> use (t+2s): app-made ID echoed in
+		// a later response stays app-made (FromOutsideAt=false) and is served,
+		// whereas an ID answered first at t=0 and used at t+1s is refused.
+		mCreate := mkHTTP("e1-create", "body.order_no", "ORD-20261230-0001", "", tBase, true)
+		mList := &models.Mock{
+			Name: "e2-list",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: tBase.Add(time.Second),
+				ResTimestampMock: tBase.Add(1010 * time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1:8097/orders"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"order_no":"ORD-20261230-0001"}`},
+			},
+		}
+		mUse := mkHTTP("e3-use", "body.order_no", "ORD-20261230-0001", "", tBase.Add(2*time.Second), true)
+		allCreate := []*models.Mock{mCreate, mList, mUse}
+		dbCreate := &gap827AllSetStore{
+			mayServeTestStore: newMayServeTestStore(3931, allCreate, allCreate, tBase.Add(-time.Second), tBase.Add(10*time.Second), nil),
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(dbCreate, liveEntries("body.order_no", "ORD-20261230-9901", false), []*models.Mock{mUse}, allCreate, nil, extract, nil, nil, nil); !ok || got != mUse {
+			t.Fatalf("create->list->use app-written value echoed later must stay served, got (%v, %v)", got, ok)
+		}
+
+		// Reverse (no prior create): answer at t=0, send at t+1s -> refused.
+		mAns := &models.Mock{
+			Name: "e0-ans",
+			Kind: models.HTTP,
+			Spec: models.MockSpec{
+				ReqTimestampMock: tBase,
+				ResTimestampMock: tBase.Add(10 * time.Millisecond),
+				HTTPReq:          &models.HTTPReq{Method: models.Method("GET"), URL: "http://127.0.0.1:8097/orders"},
+				HTTPResp:         &models.HTTPResp{StatusCode: 200, Body: `{"order_no":"ORD-20261230-0002"}`},
+			},
+		}
+		mUseAfter := mkHTTP("e1-use", "body.order_no", "ORD-20261230-0002", "", tBase.Add(time.Second), true)
+		allAns := []*models.Mock{mAns, mUseAfter}
+		dbAns := &gap827AllSetStore{
+			mayServeTestStore: newMayServeTestStore(3932, allAns, allAns, tBase.Add(-time.Second), tBase.Add(10*time.Second), nil),
+		}
+		if got, ok := SelectByLearnedMarkPrecedenceWithRule5(dbAns, liveEntries("body.order_no", "ORD-20261230-9902", false), []*models.Mock{mUseAfter}, allAns, nil, extract, nil, nil, nil); ok || got != nil {
+			t.Fatalf("answer-first at t=0 then send at t+1s must be refused via IsKnownValueAt, got (%v, %v)", got, ok)
 		}
 	})
 

@@ -223,8 +223,18 @@ func TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost(t *testin
 	mm.ServeExactPoolWithTrailing("q21-p0", poolNames, nil, nil)
 	mm.ServeExactWorker(poolNames[:8])
 
+	// Disable test-only exactViewVerify so counters measure real production
+	// lookup work rather than the verify cross-check walk (same as
+	// exact_cold_cache_test.go and exact_shown_cache_test.go).
+	prevVerify := exactViewVerify.Swap(false)
+	t.Cleanup(func() { exactViewVerify.Store(prevVerify) })
+
 	var rangeWalks atomic.Uint64
-	watchFn := func(_ *TreeDb) { rangeWalks.Add(1) }
+	watchFn := func(db *TreeDb) {
+		if db == mm.unfiltered || db == mm.filtered || db == mm.startup {
+			rangeWalks.Add(1)
+		}
+	}
 	rangeValuesWatch.Store(&watchFn)
 	defer rangeValuesWatch.Store(nil)
 
@@ -248,8 +258,10 @@ func TestTreeDbMemCure_Q21_30kRecordingsFirstAnd200ConcurrentCallsCost(t *testin
 	firstKI := keyIndexBuilds.Load() - ki0
 	firstSB := shownBuilds.Load() - sb0
 	firstRW := rangeWalks.Load() - rw0
-	if firstKI > 1 || firstSB > 1 || firstRW != 0 {
-		t.Fatalf("first call on 30k pool did excessive work: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d (want <=1, <=1, 0)",
+	// At most 1 kindIndex build + 1 keyPart build per queried tier (unfiltered
+	// and empty startup = <=2 each), and 0 full tree rangeWalks.
+	if firstKI > 2 || firstSB > 2 || firstRW != 0 {
+		t.Fatalf("first call on 30k pool did excessive work: keyIndexBuilds=%d shownBuilds=%d rangeWalks=%d (want <=2, <=2, 0)",
 			firstKI, firstSB, firstRW)
 	}
 
@@ -853,7 +865,10 @@ func TestTreeDbMemCure_FindUnfilteredByNameFastConcurrentUpdateDeleteNoStale(t *
 	mm := NewMockManager(nil, nil, zap.NewNop())
 	defer mm.Close()
 	mm.SetMocksWithWindow(nil, unf, winStart, winEnd)
-	mm.ServeExactPoolWithTrailing("b2-p0", poolNames, nil, nil)
+	// Enable lazy tier name indexes directly (without exact serving) so
+	// DeleteUnFilteredMock actually deletes from m.unfiltered and sets
+	// m.unfilteredDeleted under treesMu rather than only marking exact-view spend.
+	mm.enableTierNameIndexes()
 
 	// Deterministic check: delete one mock while another is updated; after
 	// DeleteUnFilteredMock returns, neither findResidentMockByName nor

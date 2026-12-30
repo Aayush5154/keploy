@@ -36,10 +36,20 @@ type mysqlLearnedMarkOpenShapeIdx struct {
 	rule5Prewarmed bool
 }
 
+type mysqlLearnedMarkOpenCacheKey struct {
+	epoch        uint64
+	setGen       uint64
+	viewGen      uint64
+	hasView      bool
+	winStartNano int64
+	winEndNano   int64
+	outside      bool
+	fakes        *mocknoise.DeliveredFakes
+}
+
 type mysqlLearnedMarkOpenCache struct {
 	mu      sync.RWMutex
-	epoch   uint64
-	setGen  uint64
+	key     mysqlLearnedMarkOpenCacheKey
 	armed   bool
 	byShape map[string]*mysqlLearnedMarkOpenShapeIdx
 }
@@ -234,14 +244,18 @@ func buildMySQLLearnedMarkOpenShapeIdx(
 	fakes *mocknoise.DeliveredFakes,
 ) *mysqlLearnedMarkOpenShapeIdx {
 	allOpen := mysqlAllOpenTestRecordingsSameShape(mockDb, reqType, liveSQL)
-	rootDb := unwrapMySQLRootMockDb(mockDb)
-	if rootDb == nil {
-		rootDb = mockDb
+	rule5Db := mockDb
+	if rule5Db == nil {
+		rule5Db = unwrapMySQLRootMockDb(mockDb)
+	} else if _, ok := rule5Db.(integrations.RecordedSetRanger); !ok {
+		if rootDb := unwrapMySQLRootMockDb(mockDb); rootDb != nil {
+			rule5Db = rootDb
+		}
 	}
 	// Shared single reader: extractMySQLClearEntriesFromMock (same reader
 	// passed by masked_shape_fallback_mysql.go).
 	rule5 := integrations.NewLearnedMarkRule5Lookup(
-		rootDb, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
+		rule5Db, models.MySQL, allOpen, extractMySQLClearEntriesFromMock, fakes, nil,
 	)
 	fieldsByMock := make(map[*models.Mock]map[string][]string, len(allOpen))
 	maskedNCByMock := make(map[*models.Mock]*util.NoiseChecker, len(allOpen))
@@ -310,6 +324,12 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 	liveSQL string,
 	fakes *mocknoise.DeliveredFakes,
 ) *mysqlLearnedMarkOpenShapeIdx {
+	viewDb := unwrapMySQLViewMockDb(mockDb)
+	if viewDb != nil {
+		if rev, ok := integrations.OutsidePoolRevision(viewDb, models.MySQL); ok && rev != 0 && !integrations.KeptGeneration(rev) {
+			return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
+		}
+	}
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
@@ -330,6 +350,39 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 	if shapeKey == "" {
 		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
 	}
+	// Key on the open-test view generation (OwnedRecordings changes on every
+	// ServeExactTest even when stagingEpoch stays constant), window bounds
+	// (for non-exact windowed tests), outside-test state, and delivered-fakes
+	// pointer so each test builds its own open-test Rule 2 / Rule 5 index.
+	var viewGen uint64
+	var hasView bool
+	if ol, ok := mockDb.(integrations.OwnedLister); ok && ol != nil {
+		if vg, _, has := ol.OwnedRecordings(); has {
+			viewGen, hasView = vg, true
+		}
+	}
+	var winStartNano, winEndNano int64
+	if !hasView {
+		if wa, ok := mockDb.(interface{ CurrentTestWindow() (time.Time, time.Time) }); ok && wa != nil {
+			ws, we := wa.CurrentTestWindow()
+			if !ws.IsZero() {
+				winStartNano = ws.UnixNano()
+			}
+			if !we.IsZero() {
+				winEndNano = we.UnixNano()
+			}
+		}
+	}
+	cacheKey := mysqlLearnedMarkOpenCacheKey{
+		epoch:        epoch,
+		setGen:       setGen,
+		viewGen:      viewGen,
+		hasView:      hasView,
+		winStartNano: winStartNano,
+		winEndNano:   winEndNano,
+		outside:      integrations.IsOutsideTest(mockDb),
+		fakes:        fakes,
+	}
 	v, kept := integrations.Keep(rootDb, mysqlLearnedMarkOpenCacheSlot{}, func() any {
 		return &mysqlLearnedMarkOpenCache{}
 	})
@@ -341,7 +394,7 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 		return buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
 	}
 	cache.mu.RLock()
-	if cache.epoch == epoch && cache.setGen == setGen && cache.byShape != nil {
+	if cache.key == cacheKey && cache.byShape != nil {
 		if idx := cache.byShape[shapeKey]; idx != nil {
 			cache.mu.RUnlock()
 			return idx
@@ -351,9 +404,8 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 
 	idx := buildMySQLLearnedMarkOpenShapeIdx(mockDb, reqType, liveSQL, fakes)
 	cache.mu.Lock()
-	if cache.epoch != epoch || cache.setGen != setGen || cache.byShape == nil {
-		cache.epoch = epoch
-		cache.setGen = setGen
+	if cache.key != cacheKey || cache.byShape == nil {
+		cache.key = cacheKey
 		cache.byShape = make(map[string]*mysqlLearnedMarkOpenShapeIdx, 8)
 	}
 	if len(cache.byShape) >= 256 {
@@ -369,7 +421,7 @@ func getOrBuildMySQLLearnedMarkOpenIdx(
 		integrations.WhenRestaged(rootDb, mysqlLearnedMarkOpenCacheSlot{}, func() {
 			cache.mu.Lock()
 			cache.byShape = nil
-			cache.epoch = 0
+			cache.key = mysqlLearnedMarkOpenCacheKey{}
 			cache.armed = false
 			cache.mu.Unlock()
 		})
@@ -636,7 +688,25 @@ func mysqlValsMaskedOrObfuscated(vals []string, fakes *mocknoise.DeliveredFakes,
 	return true
 }
 
+func mysqlRecValsPlaceMasked(m *models.Mock, field string, recVals []string) bool {
+	if m == nil || len(recVals) == 0 {
+		return false
+	}
+	saw := false
+	for _, rv := range recVals {
+		if rv == "" {
+			continue
+		}
+		saw = true
+		if !mysqlRequestPlaceIsMasked(m, field, rv) {
+			return false
+		}
+	}
+	return saw
+}
+
 func mysqlDiffClearFields(
+	m *models.Mock,
 	liveByField map[string][]string,
 	recByField map[string][]string,
 	fakes *mocknoise.DeliveredFakes,
@@ -656,6 +726,9 @@ func mysqlDiffClearFields(
 		if mysqlValsMaskedOrObfuscated(liveVals, fakes, mockNC) {
 			continue
 		}
+		if mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) || mysqlRecValsPlaceMasked(m, field, recVals) {
+			continue
+		}
 		diffs = append(diffs, field)
 	}
 	for field, recVals := range recByField {
@@ -666,6 +739,9 @@ func mysqlDiffClearFields(
 			continue
 		}
 		if mysqlUserNoiseCoversClearField(userBodyNoise, reqType, field) {
+			continue
+		}
+		if mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) || mysqlRecValsPlaceMasked(m, field, recVals) {
 			continue
 		}
 		diffs = append(diffs, field)
@@ -713,7 +789,7 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 	getCandDiffs := func() []string {
 		if !candDiffReady {
 			candDiffReady = true
-			candDiffFields = mysqlDiffClearFields(c.liveByField, recByField, c.fakes, c.reqType, c.userBodyNoise, mockNC)
+			candDiffFields = mysqlDiffClearFields(m, c.liveByField, recByField, c.fakes, c.reqType, c.userBodyNoise, mockNC)
 		}
 		return candDiffFields
 	}
@@ -820,7 +896,7 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 			} else {
 				otherNC = mysqlMaskedNoiseChecker(other)
 			}
-			otherDiffs := mysqlDiffClearFields(c.liveByField, otherFields, c.fakes, c.reqType, c.userBodyNoise, otherNC)
+			otherDiffs := mysqlDiffClearFields(other, c.liveByField, otherFields, c.fakes, c.reqType, c.userBodyNoise, otherNC)
 			if len(otherDiffs) == 0 {
 				return true
 			}

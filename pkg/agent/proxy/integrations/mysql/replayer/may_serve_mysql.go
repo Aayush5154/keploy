@@ -86,14 +86,17 @@ func (g *mysqlMayServeGate) isUserNoisePlace(field string) bool {
 
 // Allow reports whether candidate may be served for this live call under the
 // shared Commit 6D MayServe gate. Exact byte-equal matches fast-exit true with
-// zero lookup cost. Non-byte-equal candidates always increment the runtime gate
-// counter and consult LearnedMarkRule5Lookup.MayServe without consuming
-// candidate.
+// zero lookup cost and zero allocations. Non-byte-equal candidates always
+// increment the runtime gate counter and consult LearnedMarkRule5Lookup.MayServe
+// without consuming candidate.
 func (g *mysqlMayServeGate) Allow(candidate *models.Mock) bool {
 	if g == nil || candidate == nil || g.req.Header == nil {
 		return true
 	}
 	if g.req.Header.Type != comQuery && g.req.Header.Type != comStmtExecute {
+		return true
+	}
+	if mysqlMayServeRequestByteEqual(g.req, g.liveSQL, g.liveStatementParams, candidate) {
 		return true
 	}
 	liveEntries := g.ensureLiveEntries()
@@ -119,7 +122,58 @@ func (g *mysqlMayServeGate) Allow(candidate *models.Mock) bool {
 			userNoiseFn,
 		)
 	}
+	isBareWrite := mysqlMockIsPlainOKNoData(candidate) && g.liveSQL != "" && !sqlIsReadOnly(g.liveSQL)
+	g.lookup.SetBareReceiptWrite(isBareWrite)
 	return g.lookup.MayServe(candidate, liveEntries)
+}
+
+// mysqlMayServeRequestByteEqual reports whether live req and candidate carry
+// identical scalar query text or identical prepared statement parameters with
+// zero allocations, avoiding ClearIDEntry extraction on exact matches.
+func mysqlMayServeRequestByteEqual(req mysql.Request, liveSQL string, liveStatementParams int, candidate *models.Mock) bool {
+	if candidate == nil || len(candidate.Spec.MySQLRequests) == 0 || req.Header == nil {
+		return false
+	}
+	r0 := &candidate.Spec.MySQLRequests[0]
+	if r0.Header == nil || r0.Header.Type != req.Header.Type {
+		return false
+	}
+	switch req.Header.Type {
+	case comQuery:
+		lq := liveSQL
+		if lq == "" {
+			if qp, ok := req.Message.(*mysql.QueryPacket); ok && qp != nil {
+				lq = qp.Query
+			}
+		}
+		rq := queryMockSQL(candidate)
+		return lq != "" && rq != "" && lq == rq
+	case comStmtExecute:
+		lpkt, _ := req.Message.(*mysql.StmtExecutePacket)
+		rpkt, _ := r0.Message.(*mysql.StmtExecutePacket)
+		if lpkt == nil || rpkt == nil {
+			return false
+		}
+		lps := lpkt.Parameters
+		if liveStatementParams >= 0 {
+			lps = executeOwnParameters(lpkt, liveStatementParams)
+		}
+		rps := rpkt.Parameters
+		if liveStatementParams >= 0 && len(rps) > liveStatementParams {
+			rps = executeOwnParameters(rpkt, liveStatementParams)
+		}
+		if len(lps) != len(rps) {
+			return false
+		}
+		for i := range lps {
+			if !sameMySQLParamExact(rps[i], lps[i], false) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func mysqlMayServeBaseSlotField(field string) string {

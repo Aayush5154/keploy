@@ -1646,7 +1646,9 @@ func pickMySQLInTestBackgroundWrite(
 			if !mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, nil, true, cands, shapeMeta.haveFirst, userBodyNoise) {
 				return nil, false
 			}
-			fastPathMetaOK = true
+			if mysqlBgWriteFixedSlotsFitFromMeta(ctx, mockDb, req, liveSQL, liveStatementParams, shapeMeta.ref, shapeMeta.firstVals, shapeMeta.firstParams, shapeMeta.varies, shapeMeta.slotNoised, nil, false, cands, shapeMeta.haveFirst, userBodyNoise) {
+				fastPathMetaOK = true
+			}
 		}
 	}
 
@@ -1655,6 +1657,11 @@ func pickMySQLInTestBackgroundWrite(
 	// cands or at most 1 outside mock via pickOneOutsideMockForShape instead of
 	// materializing thousands of outside mock bodies into RAM.
 	if fastPathMetaOK && preWMeta != nil {
+		var fastUserBodyNoise map[string][]string
+		if gate != nil {
+			fastUserBodyNoise = gate.userBodyNoise
+		}
+		fastGate := newMySQLMayServeGate(mockDb, req, liveSQL, liveStatementParams, fastUserBodyNoise, nil)
 		liveDB, liveUser := mysqlLiveDBAndUser(decodeCtx)
 		noticeKey := shapeKey.reqType + ":" + shapeKey.shape + ":" + strconv.Itoa(shapeKey.paramLen) + ":" + liveDB + ":" + liveUser
 		emitNotice := func(chosen *models.Mock) {
@@ -1670,6 +1677,9 @@ func pickMySQLInTestBackgroundWrite(
 				if mysqlWriteAnswersEqualIgnoringReceipt(shapeMeta.ref, m) {
 					hm, err := ensureMySQLMockHydrated(m)
 					if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
+						continue
+					}
+					if !fastGate.Allow(hm) {
 						continue
 					}
 					emitNotice(hm)
@@ -1692,8 +1702,10 @@ func pickMySQLInTestBackgroundWrite(
 			if err != nil || hm == nil || len(hm.Spec.MySQLResponses) == 0 {
 				return nil, false
 			}
-			emitNotice(hm)
-			return hm, false
+			if fastGate.Allow(hm) {
+				emitNotice(hm)
+				return hm, false
+			}
 		}
 	}
 

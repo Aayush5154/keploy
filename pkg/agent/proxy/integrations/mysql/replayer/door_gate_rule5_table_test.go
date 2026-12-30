@@ -716,4 +716,105 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			})
 		}
 	})
+
+	// Regression guard for INBOX 14:17 #2+#3 (neighbour position isolation):
+	// parameters.1 (phone_last4) is PII-masked, parameters.2 (customer) is in
+	// clear. Masking position 1 MUST NEVER exempt neighbouring position 2
+	// (mocknoise/masked.go:739 collapsing param.1/param.2 or
+	// body.parameters.1.value/body.parameters.2.value to param[]/parameters[].value).
+	t.Run("neighbor_position_param1_masked_param2_customer_refused", func(t *testing.T) {
+		const writeSQL = "INSERT INTO door_neighbor_pos (req_id, last4, customer) VALUES (?, ?, ?)"
+		f := forms[0] // prefix_uuid
+		valA := f.custA
+		valB := f.custB
+		valC := f.custC
+
+		mkNeighborWrite := func(name, reqID, last4Val, custVal string, receiptID uint64, at time.Time, ord int64, perTest bool) *models.Mock {
+			m := mkBareOKExecWriteMock(name, writeSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: reqID},
+				{Type: uint16(mysql.FieldTypeVarString), Value: last4Val},
+				{Type: uint16(mysql.FieldTypeVarString), Value: custVal},
+			}, at, ord)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = receiptID
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+			m.Spec.Metadata[models.PIIFieldsMetadataKey] = "phone: body.parameters.1.value, phone: mysql.param.1"
+			m.Spec.ReqBodyNoise = map[string][]string{
+				"body.parameters.1.value": {},
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = perTest
+			return m
+		}
+
+		t1Mocks := []*models.Mock{
+			mkPhoneRead("nb-t1-ph", "1", "+1-555-010-3428", windows[0].Start.Add(100*time.Millisecond), 1, false),
+			mkNeighborWrite("nb-t1-a1", reqIDFor(1), "6760", valA, 5001, windows[0].Start.Add(200*time.Millisecond), 2, false),
+			mkNeighborWrite("nb-t1-a2", reqIDFor(2), "6760", valA, 5002, windows[0].Start.Add(300*time.Millisecond), 3, false),
+			mkNeighborWrite("nb-t1-b1", reqIDFor(3), "6760", valB, 5003, windows[0].Start.Add(400*time.Millisecond), 4, false),
+		}
+		t2Mocks := []*models.Mock{
+			mkPhoneRead("nb-t2-ph", "2", "+1-555-010-8517", windows[1].Start.Add(100*time.Millisecond), 10, true),
+			mkNeighborWrite("nb-t2-a1", reqIDFor(11), "6760", valA, 5037, windows[1].Start.Add(200*time.Millisecond), 11, true),
+			mkNeighborWrite("nb-t2-a2", reqIDFor(12), "6760", valA, 5038, windows[1].Start.Add(300*time.Millisecond), 12, true),
+			mkNeighborWrite("nb-t2-b1", reqIDFor(13), "6760", valB, 5039, windows[1].Start.Add(400*time.Millisecond), 13, true),
+		}
+		all := append(append([]*models.Mock{}, t1Mocks...), t2Mocks...)
+		mm := newBaseManager(t, all, true)
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+		mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
+		mm.ServeExactTest("T2", t2Mocks)
+
+		// Deliver masked phone read first so live last4 "8517" is a known PII fake.
+		rReq, rDC := mkMySQLExecLive(1, selPhoneSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "2"},
+		})
+		rDC.Database = "shop"
+		if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), rReq, mm, rDC); err != nil || !ok || resp == nil {
+			t.Fatalf("neighbor phone read: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+		}
+
+		// Call 1: unrecorded customer C at parameters.2 MUST BE REFUSED even
+		// though neighbouring parameters.1 is PII-masked.
+		cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "8517"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: valC},
+		})
+		cDC.Database = "shop"
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || ok || resp != nil {
+			var gotID uint64
+			if resp != nil {
+				if okp, isOK := resp.Message.(*mysql.OKPacket); isOK && okp != nil {
+					gotID = okp.LastInsertID
+				}
+			}
+			t.Fatalf("neighbor_pos param1_masked param2_customer call1 C (%s): want REFUSED (mask on param.1 must not cover param.2), got ok=%v lastInsertID=%d err=%v", valC, ok, gotID, err)
+		}
+		// Calls 2, 3, 4: recorded A1, A2, B1 MUST serve 5037, 5038, 5039.
+		for idx, step := range []struct {
+			label  string
+			val    string
+			wantID uint64
+		}{
+			{"A1", valA, 5037},
+			{"A2", valA, 5038},
+			{"B1", valB, 5039},
+		} {
+			wReq, wDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(101 + idx)},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "8517"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: step.val},
+			})
+			wDC.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("neighbor_pos %s (%s): want served id=%d, got ok=%v err=%v miss=%s", step.label, step.val, step.wantID, ok, err, miss)
+			}
+			if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != step.wantID {
+				t.Fatalf("neighbor_pos %s (%s): want LastInsertID=%d, got %#v", step.label, step.val, step.wantID, resp.Message)
+			}
+		}
+	})
 }

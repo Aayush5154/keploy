@@ -1098,20 +1098,34 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 	matchedOther *models.Mock,
 	restaged func() bool,
 ) (*mysql.Response, bool) {
+	_, resp, ok := resolveMySQLWholeSetExactBareReceiptWriteMock(ctx, logger, req, mockDb, decodeCtx, outside, matchedOther, restaged)
+	return resp, ok
+}
+
+func resolveMySQLWholeSetExactBareReceiptWriteMock(
+	ctx context.Context,
+	logger *zap.Logger,
+	req mysql.Request,
+	mockDb integrations.MockMemDb,
+	decodeCtx *wire.DecodeContext,
+	outside bool,
+	matchedOther *models.Mock,
+	restaged func() bool,
+) (*models.Mock, *mysql.Response, bool) {
 	if mockDb == nil || !mysqlExactMatching(mockDb) || integrations.MockReplaySession(mockDb) {
-		return nil, false
+		return nil, nil, false
 	}
 	if restaged != nil && restaged() {
-		return nil, false
+		return nil, nil, false
 	}
 	if decodeCtx != nil && (decodeCtx.DatabaseUnknown || decodeCtx.UsernameUnknown) {
-		return nil, false
+		return nil, nil, false
 	}
 	if req.Header == nil || (req.Header.Type != comQuery && req.Header.Type != comStmtExecute) {
-		return nil, false
+		return nil, nil, false
 	}
 	if !mysqlCommandIsWrite(req, decodeCtx) {
-		return nil, false
+		return nil, nil, false
 	}
 
 	var keys []string
@@ -1123,7 +1137,7 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 	case comQuery:
 		qp, _ := req.Message.(*mysql.QueryPacket)
 		if qp == nil {
-			return nil, false
+			return nil, nil, false
 		}
 		liveStmtQuery = strings.TrimSpace(qp.Query)
 		liveQueryObj = liveQuery{identity: sqlStatementIdentity(qp.Query)}
@@ -1131,7 +1145,7 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 	case comStmtExecute:
 		ep, _ := req.Message.(*mysql.StmtExecutePacket)
 		if ep == nil {
-			return nil, false
+			return nil, nil, false
 		}
 		if decodeCtx != nil {
 			if prep := decodeCtx.PreparedStatements[ep.StatementID]; prep != nil {
@@ -1144,11 +1158,11 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 		}
 		liveExecObj = newLiveExecStatement(liveStmtQuery)
 		if liveExecObj.identity == "" {
-			return nil, false
+			return nil, nil, false
 		}
 		keys, _, _ = mysqlColdCacheExactExecKeys(req, decodeCtx)
 	default:
-		return nil, false
+		return nil, nil, false
 	}
 
 	hasMarkedSibling := false
@@ -1325,7 +1339,7 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 		_ = visit(matchedOther)
 	}
 	if loadFailed || len(cands) == 0 || (restaged != nil && restaged()) {
-		return nil, false
+		return nil, nil, false
 	}
 
 	sort.SliceStable(cands, func(i, j int) bool {
@@ -1421,11 +1435,11 @@ func resolveMySQLWholeSetExactBareReceiptWrite(
 		}
 	}
 	if chosen == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	if chosen.mock != nil && chosen.mock.Name != "" {
 		_ = integrations.RecordColdCacheRead(mockDb, models.MySQL, "", "", chosen.mock.Name)
 	}
 	respCopy := chosen.resp
-	return &respCopy, true
+	return chosen.mock, &respCopy, true
 }

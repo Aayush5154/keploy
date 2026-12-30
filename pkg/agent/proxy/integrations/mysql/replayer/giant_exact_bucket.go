@@ -849,6 +849,77 @@ func tryMySQLGiantExactPick(a mysqlGiantExactArgs) (pickMock *models.Mock, pickR
 		return true
 	}
 
+	if cmdType == comStmtExecute && execParamKey != "" {
+		stmtFold := foldKey(a.liveExec.identity)
+		rootDb := unwrapMySQLRootMockDb(a.mockDb)
+		if rootDb == nil {
+			rootDb = a.mockDb
+		}
+		probeKeys := []string{execParamKey, executeParamSkipKey(stmtFold), keyExecute + "<unnamed>"}
+		exactNames := make([]string, 0, 8)
+		seenNames := make(map[string]struct{}, 8)
+		capped := false
+		usedIdx, rerr := integrations.RangeAllRecordedSetByKeys(rootDb, models.MySQL, probeKeys, func(name string, _ func() (*models.Mock, error)) bool {
+			if name == "" {
+				return true
+			}
+			if _, dup := seenNames[name]; dup {
+				return true
+			}
+			seenNames[name] = struct{}{}
+			if len(exactNames) >= mysqlGiantExactChunkSize {
+				capped = true
+				return false
+			}
+			exactNames = append(exactNames, name)
+			return true
+		})
+		if rerr == nil && usedIdx && !capped {
+			if len(exactNames) == 0 {
+				return nil, nil, nil, false
+			}
+			allSupported := true
+			for _, name := range exactNames {
+				if isUsedName(name) || b.isServedName(name) {
+					continue
+				}
+				m, supported, herr := integrations.LoadWindowMockByName(a.mockDb, models.MySQL, name)
+				if !supported || herr != nil {
+					allSupported = false
+					break
+				}
+				if m == nil || isRefused(m) || isUsedMock(m) || !checkCandidateEligible(m) {
+					continue
+				}
+				mName := m.Name
+				b.mu.Lock()
+				if _, busy := b.inFlight[mName]; busy {
+					b.mu.Unlock()
+					continue
+				}
+				if _, served := b.servedNames[mName]; served {
+					b.mu.Unlock()
+					continue
+				}
+				b.inFlight[mName] = struct{}{}
+				b.mu.Unlock()
+				mysqlGiantExactServedCount.Add(1)
+				rel := func(committed bool) {
+					b.mu.Lock()
+					delete(b.inFlight, mName)
+					if committed || isUsedName(mName) {
+						b.servedNames[mName] = struct{}{}
+					}
+					b.mu.Unlock()
+				}
+				return m, &m.Spec.MySQLResponses[0], rel, true
+			}
+			if allSupported {
+				return nil, nil, nil, false
+			}
+		}
+	}
+
 	for attempt := 0; attempt < 16; attempt++ {
 		if m, _, repeat, ok := tryClaimLoaded(); ok {
 			mysqlGiantExactServedCount.Add(1)

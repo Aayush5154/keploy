@@ -207,14 +207,21 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
 		}
 		if useMockNoise {
-			// Legacy learned Mock.Noise regexes route COM_STMT_EXECUTE through
-			// match.go:5359 -> pickMaskedExecCand (match.go:7432).
+			// Legacy Mock.Noise regexes route COM_STMT_EXECUTE through
+			// match.go:5359 -> pickMaskedExecCand (match.go:7432). Per
+			// INBOX 14:20 #5, anchored ^...$ in Mock.Noise with 0 metadata is
+			// v3.13.23 secret masking (never a learned customer mark), so put
+			// Mock.Noise on reqID/sibling and learned marks in ReqBodyNoise.
 			m.Noise = []string{
-				"^" + regexp.QuoteMeta(custVal) + "$",
 				"^" + regexp.QuoteMeta(reqID) + "$",
 			}
 			if mm.piiSibling || mm.learnedSibling {
 				m.Noise = append(m.Noise, "^"+regexp.QuoteMeta(sibVal)+"$")
+			}
+			if mm.learnedCustomer {
+				m.Spec.ReqBodyNoise = map[string][]string{
+					"body.parameters.0.value": {},
+				}
 			}
 		} else {
 			reqNoise := map[string][]string{}
@@ -460,6 +467,7 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 								// equal-OK background mocks -> match.go:8071 pickMySQLInTestBackgroundWrite.
 								expectReceipts = []uint64{0, 0, 0}
 								t1RecA0Bg := mkWrite("t1-a0", writeSQL, valA, mMode.recSib, reqIDFor(1), 0, windows[0].Start.Add(200*time.Millisecond), 2, models.LifetimePerTest, false, mMode, false)
+								t1RecA0Bg.Spec.Metadata["test_case"] = "T1"
 								mA1 := mkWrite("bg-a1", writeSQL, valA, mMode.recSib, reqIDFor(11), 0, pause1At.Add(100*time.Millisecond), 11, models.LifetimeSession, false, mMode, false)
 								mA2 := mkWrite("bg-a2", writeSQL, valA, mMode.recSib, reqIDFor(12), 0, pause1At.Add(200*time.Millisecond), 12, models.LifetimeSession, false, mMode, false)
 								mB1 := mkWrite("bg-b1", writeSQL, valB, mMode.recSib, reqIDFor(13), 0, pause1At.Add(300*time.Millisecond), 13, models.LifetimeSession, false, mMode, false)
@@ -848,6 +856,81 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			}
 			if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != step.wantID {
 				t.Fatalf("neighbor_pos %s (%s): want LastInsertID=%d, got %#v", step.label, step.val, step.wantID, resp.Message)
+			}
+		}
+	})
+
+	// Regression guard for INBOX 14:20 #5 (secret Mock.Noise ^...$ with 0
+	// metadata): anchored secret on sibling is exempt while clear customer C
+	// is still refused and A1/A2/B1 serve their own receipts.
+	t.Run("secret_sibling_clear_customer", func(t *testing.T) {
+		const writeSQL = "INSERT INTO door_secret_sib (customer, api_secret, req_id) VALUES (?, ?, ?)"
+		f := forms[0]
+		valA, valB, valC := f.custA, f.custB, f.custC
+		mkSecWrite := func(name, custVal, secVal, reqID string, receiptID uint64, at time.Time, ord int64, perTest bool) *models.Mock {
+			m := mkBareOKExecWriteMock(name, writeSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: custVal},
+				{Type: uint16(mysql.FieldTypeVarString), Value: secVal},
+				{Type: uint16(mysql.FieldTypeVarString), Value: reqID},
+			}, at, ord)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = receiptID
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			// v3.13.23 secret masking: anchored ^...$ in Mock.Noise with 0 PII metadata.
+			m.Noise = []string{
+				"^" + regexp.QuoteMeta(secVal) + "$",
+				"^" + regexp.QuoteMeta(reqID) + "$",
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = perTest
+			return m
+		}
+		t1Mocks := []*models.Mock{
+			mkSecWrite("sec-t1-a1", valA, "sk_live_fake_a", reqIDFor(1), 5001, windows[0].Start.Add(200*time.Millisecond), 1, false),
+			mkSecWrite("sec-t1-a2", valA, "sk_live_fake_a", reqIDFor(2), 5002, windows[0].Start.Add(300*time.Millisecond), 2, false),
+			mkSecWrite("sec-t1-b1", valB, "sk_live_fake_b", reqIDFor(3), 5003, windows[0].Start.Add(400*time.Millisecond), 3, false),
+		}
+		t2Mocks := []*models.Mock{
+			mkSecWrite("sec-t2-a1", valA, "sk_live_fake_a", reqIDFor(11), 5037, windows[1].Start.Add(200*time.Millisecond), 11, true),
+			mkSecWrite("sec-t2-a2", valA, "sk_live_fake_a", reqIDFor(12), 5038, windows[1].Start.Add(300*time.Millisecond), 12, true),
+			mkSecWrite("sec-t2-b1", valB, "sk_live_fake_b", reqIDFor(13), 5039, windows[1].Start.Add(400*time.Millisecond), 13, true),
+		}
+		all := append(append([]*models.Mock{}, t1Mocks...), t2Mocks...)
+		mm := newBaseManager(t, all, true)
+		mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+		mm.SetMocksWithWindow(t2Mocks, nil, windows[1].Start, windows[1].End)
+		mm.ServeExactTest("T2", t2Mocks)
+
+		cReq, cDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: valC},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "sk_live_real_live"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(100)},
+		})
+		cDC.Database = "shop"
+		if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || ok || resp != nil {
+			t.Fatalf("secret_sib call1 C (%s): want REFUSED, got ok=%v err=%v", valC, ok, err)
+		}
+		for idx, step := range []struct {
+			label  string
+			val    string
+			wantID uint64
+		}{
+			{"A1", valA, 5037},
+			{"A2", valA, 5038},
+			{"B1", valB, 5039},
+		} {
+			wReq, wDC := mkMySQLExecLive(2, writeSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: step.val},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "sk_live_real_live"},
+				{Type: uint16(mysql.FieldTypeVarString), Value: reqIDFor(101 + idx)},
+			})
+			wDC.Database = "shop"
+			resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+			if err != nil || !ok || resp == nil {
+				t.Fatalf("secret_sib %s: want served id=%d, got ok=%v err=%v miss=%s", step.label, step.wantID, ok, err, miss)
+			}
+			if okp, isOK := resp.Message.(*mysql.OKPacket); !isOK || okp == nil || okp.LastInsertID != step.wantID {
+				t.Fatalf("secret_sib %s: want LastInsertID=%d, got %#v", step.label, step.wantID, resp.Message)
 			}
 		}
 	})

@@ -662,7 +662,8 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 			return false
 		}
 		// Rule 3: masked places and delivered/derived fakes stay untouched.
-		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) {
+		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) ||
+			mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) {
 			return false
 		}
 
@@ -882,7 +883,8 @@ func (c *mysqlLearnedMarkContext) blocksUnmarkedUnclearPath(
 		return false
 	}
 	mockNC := mysqlMaskedNoiseChecker(m)
-	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, mockNC) {
+	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, mockNC) ||
+		(mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal))) {
 		return false
 	}
 	return c.rule5.RefusesField(m, field, recVal, liveVal)

@@ -159,7 +159,10 @@ func (m *Mock) OverlapKeysWithClass() (shapeHash uint64, exactHash uint64, coars
 		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	if m.onDisk != nil {
-		return m.onDisk.overlapShape, m.onDisk.overlapExact, m.onDisk.overlapCoarse, m.onDisk.overlapIsRead, m.onDisk.overlapClass, m.onDisk.hasOverlapKeys
+		if ov := m.onDisk.overlap; ov != nil {
+			return ov.shape, ov.exact, ov.coarse, ov.isRead, ov.class, true
+		}
+		return 0, 0, 0, false, OutsideCallUnknown, false
 	}
 	return computeOverlapKeysFull(m)
 }

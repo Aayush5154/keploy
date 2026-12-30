@@ -258,7 +258,7 @@ func (r *Replayer) planLegacyUntaggedOrphanCandidates(
 				continue
 			}
 			seen[mk.Name] = true
-			if excluded[mk.Name] || r.exact.isWorker(mk.Name) || r.exact.answerPlaced[mk.Name] {
+			if excluded[mk.Name] || r.exact.isWorker(mk.Name) || r.exact.isAnswerPlaced(mk.Name) {
 				continue
 			}
 			if strings.TrimSpace(mk.Spec.Metadata[models.MetadataLifetimeKey]) != "" {

@@ -612,8 +612,8 @@ func (m *Mock) httpPassThroughParts() (host string, port uint32, method, reqPath
 		if pt := d.httpPassThrough; pt != nil {
 			return pt.host, pt.port, pt.method, pt.path, pt.header, true
 		}
-		if d.hasHTTPPassThrough {
-			return d.httpHost, d.httpPassThroughPort, d.httpMethod, d.httpPath, d.httpPassThroughHdr, true
+		if d.hasHTTPPassThrough && d.httpCall != nil {
+			return d.httpCall.host, d.httpPassThroughPort, d.httpCall.method, d.httpCall.path, d.httpPassThroughHdr, true
 		}
 		return "", 0, "", "", nil, false
 	}

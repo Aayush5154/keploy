@@ -2310,24 +2310,27 @@ func (a *AgentClient) storeMocksStream(ctx context.Context, filtered []*models.M
 					return err
 				}
 				chunk := nextStoreMocksBatch(mocks[pos:])
-				hydrated, rb, err := models.WithPayloads(ctx, chunk)
+				var encodeErr error
+				rb, err := models.ForEachPayload(ctx, chunk, storeMocksHydrateSubBatchMaxBytes, func(_ int, whole *models.Mock) error {
+					if e := enc.Encode(whole); e != nil {
+						encodeErr = e
+						return e
+					}
+					return nil
+				})
 				if rb > 0 {
 					sent.readBack.Add(rb)
 				}
 				if err != nil {
+					if encodeErr != nil {
+						return encodeErr
+					}
 					// Kept for the caller: the agent sees only a stream that
 					// ended early.
 					err = fmt.Errorf("failed to send the mocks to the agent: %w", err)
 					sent.err.Store(&err)
 					return err
 				}
-				for _, whole := range hydrated {
-					if err := enc.Encode(whole); err != nil {
-						clear(hydrated)
-						return err
-					}
-				}
-				clear(hydrated)
 				pos += len(chunk)
 			}
 			return nil

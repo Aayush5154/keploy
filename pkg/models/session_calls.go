@@ -240,8 +240,8 @@ func namedSessionCall(m *Mock) bool {
 // usually a path, with the upstream in the Host header.
 func httpCallOf(m *Mock) (method, host, path string, ok bool) {
 	if m != nil && m.onDisk != nil {
-		if m.onDisk.hasHTTPCall {
-			return m.onDisk.httpMethod, m.onDisk.httpHost, m.onDisk.httpPath, true
+		if hc := m.onDisk.httpCall; hc != nil && hc.hasCall {
+			return hc.method, hc.host, hc.path, true
 		}
 		return "", "", "", false
 	}

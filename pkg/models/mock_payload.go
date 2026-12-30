@@ -65,6 +65,15 @@ type BatchPayloadSource interface {
 	LoadPayloadBatch(ctx context.Context, ats []PayloadAt) ([]*Mock, error)
 }
 
+// StreamPayloadSource is an optional PayloadSource capability that opens the
+// backing mock file once and yields decoded mocks in order in chunks bounded
+// by maxChunkBytes (0 or negative means one mock at a time). Callers must not
+// retain the yielded slice across invocations so peak hydrated memory stays
+// bounded inside a single batched-v1 wire frame.
+type StreamPayloadSource interface {
+	StreamPayloads(ctx context.Context, ats []PayloadAt, maxChunkBytes int, yield func(startIdx int, loaded []*Mock) error) error
+}
+
 // BatchPayloadMutator changes a batch of mocks' payloads before they are sent
 // to the agent (for example, batching KMS decryption across a 500-mock batch).
 // Like PayloadMutator, it may change each mock's payload only.
@@ -137,8 +146,82 @@ func (e *TestCaseRefusal) Error() string {
 
 func (e *TestCaseRefusal) Unwrap() error { return e.Err }
 
+type onDiskHTTPCall struct {
+	method      string
+	host        string
+	path        string
+	sequence    string
+	hasCall     bool
+	hasSequence bool
+}
+
+type onDiskOverlap struct {
+	shape  uint64
+	exact  uint64
+	coarse uint64
+	isRead bool
+	class  OutsideCallClass
+}
+
+type onDiskRecordedCall struct {
+	call   RecordedCall
+	sealed bool
+}
+
+// internHTTPMethod returns a compile-time constant for standard HTTP methods
+// so LeavePayloadOnDisk does not heap-allocate a cloned string per mock.
+func internHTTPMethod(m string) string {
+	switch m {
+	case "GET":
+		return "GET"
+	case "POST":
+		return "POST"
+	case "PUT":
+		return "PUT"
+	case "DELETE":
+		return "DELETE"
+	case "PATCH":
+		return "PATCH"
+	case "HEAD":
+		return "HEAD"
+	case "OPTIONS":
+		return "OPTIONS"
+	case "CONNECT":
+		return "CONNECT"
+	case "TRACE":
+		return "TRACE"
+	default:
+		return strings.Clone(m)
+	}
+}
+
+// internWriteKind returns a compile-time constant for common static write-kind
+// strings instead of heap-cloning them per mock.
+func internWriteKind(wk string) string {
+	switch wk {
+	case "":
+		return ""
+	case "insert":
+		return "insert"
+	case "update":
+		return "update"
+	case "delete":
+		return "delete"
+	case "findAndModify":
+		return "findAndModify"
+	case "bulkWrite":
+		return "bulkWrite"
+	case "write":
+		return "write"
+	default:
+		return strings.Clone(wk)
+	}
+}
+
 // payloadOnDisk is where a mock's payload was left, and what the replay asks
-// of the payload, answered before it was.
+// of the payload, answered before it was. Protocol-rare metadata lives in
+// optional sub-structs (nil unless populated) so non-matching protocols pay
+// only one pointer instead of hundreds of zero bytes.
 type payloadOnDisk struct {
 	src PayloadSource
 	at  PayloadAt
@@ -147,87 +230,57 @@ type payloadOnDisk struct {
 	// its whole recorded command) is not kept (longSummary, longTarget): it
 	// is worked out again from the payload when it is asked for, which only
 	// a report naming the mock does.
-	summary, target         string
-	longSummary, longTarget bool
+	summary, target string
 	// fingerprint is RequestFingerprint's.
 	fingerprint string
-	// matched has the bit of each registry in onDiskPredicates that matched
-	// the mock.
-	matched uint8
-	// mysqlStatementLifecycle and mysqlSessionReusable are
-	// IsMySQLStatementLifecycle's and mysqlIsSessionReusableCommand's.
-	mysqlStatementLifecycle bool
-	mysqlSessionReusable    bool
-	// authored is IsAuthored's: whether the mock's Spec.Authored was set.
-	authored bool
-	// messageDelivery is isBuiltInMessageDelivery's: whether the mock carries
-	// a built-in broker message delivery (SQS ReceiveMessage with Messages,
-	// Kafka Fetch with records), answered before the payload was dropped.
-	messageDelivery bool
 	// replaces is Replaces': the recording a derived mock replaces in its
 	// own test.
 	replaces string
-	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
-	// a replay's summary names when the mock was served (FaultServed).
-	fault *Fault
-	// httpPassThrough keeps HTTP passthrough metadata ONLY when the parsed
-	// host/method/path differ from httpHost/httpMethod/httpPath (or
-	// hasHTTPCall is false). In the common case, AnsweredByPassThrough reuses
-	// httpHost/httpMethod/httpPath with httpPassThroughPort and
-	// httpPassThroughHdr (nil unless a header matches a telemetry fingerprint),
-	// avoiding per-mock heap allocations for 30k-mock HTTP/SQS sets.
-	httpPassThrough     *httpPassThroughMeta
-	httpPassThroughHdr  map[string][]string
-	httpPassThroughPort uint32
-	hasHTTPPassThrough  bool
-	// httpMethod, httpHost, httpPath retain httpCallOf(m) for HTTP and HTTP/2
-	// mocks so sessionCalls predicates keep working after Spec is cleared.
-	httpMethod  string
-	httpHost    string
-	httpPath    string
-	hasHTTPCall bool
-	// httpSequence is HTTPSequenceKey of an HTTP mock's request (method,
-	// URL, body hash): the part of StatefulSequenceKey the payload gives. The
-	// rest (whether the mock is a cursor recording, and its lifetime class)
-	// is worked out from the mock's state when it is asked for, as a replay
-	// can change that state either way (curation re-classing a mock as
-	// background config). hasHTTPSequence is false for a mock with no HTTP
-	// request.
-	httpSequence    string
-	hasHTTPSequence bool
-	// overlapShape, overlapExact, and overlapCoarse are the compact 24-byte
-	// overlap identity computed once while the payload is in memory
-	// (LeavePayloadOnDiskForOverlap) ONLY for recordings inside an overlap
-	// component. Zero extra heap allocations.
-	overlapShape   uint64
-	overlapExact   uint64
-	overlapCoarse  uint64
-	hasOverlapKeys bool
-	overlapIsRead  bool
-	overlapClass   OutsideCallClass
-	// consumerLoop is ConsumerLoopOf's: a registered predicate (Kafka's
-	// Fetch/OffsetCommit) reads the payload's requests.
-	consumerLoop ConsumerLoopInfo
 	// writeKind is WriteKindOf's, worked out before the payload is dropped so
 	// CLI-side window derivation and background write accounting see the
 	// registered write kind on slim mocks loaded from mocks.yaml.
 	writeKind string
-	// recordedCall caches RecordedCallOf's short shape string for HTTP and
-	// MongoDB mocks before LeavePayloadOnDisk clears Spec, avoiding 30,000+
-	// LoadPayload YAML re-decodes in the test process. recordedCallSealed is
-	// true only when an ENC: seal prevented reading the shape at read time so
-	// a later-registered Enterprise PayloadMutator still decrypts via LoadPayload.
-	recordedCall       RecordedCall
-	recordedCallSealed bool
-	hasRecordedCall    bool
 	// asRead is stateDigest of the mock when its payload was left on disk:
 	// RecordedDocument tells by it whether the mock is still as recorded.
 	asRead uint64
+	// fault is a copy of the mock's Spec.Fault (FaultOf), nil for none: what
+	// a replay's summary names when the mock was served (FaultServed).
+	fault *Fault
+	// httpPassThrough keeps HTTP passthrough metadata ONLY when the parsed
+	// host/method/path differ from httpCall (or httpCall is nil). In the common
+	// case, AnsweredByPassThrough reuses httpCall's host/method/path with
+	// httpPassThroughPort and httpPassThroughHdr (nil unless a header matches
+	// a telemetry fingerprint), avoiding per-mock heap allocations for 30k-mock
+	// HTTP/SQS sets.
+	httpPassThrough    *httpPassThroughMeta
+	httpPassThroughHdr map[string][]string
+	// httpCall retains httpCallOf(m) and HTTPSequenceKey for HTTP/HTTP2 mocks
+	// (nil for all non-HTTP protocols).
+	httpCall *onDiskHTTPCall
+	// overlap holds the compact 24-byte overlap identity computed ONLY when
+	// computeShape is true (nil for all non-overlap mocks).
+	overlap *onDiskOverlap
+	// consumerLoop is ConsumerLoopOf's (nil when Role == 0).
+	consumerLoop *ConsumerLoopInfo
+	// recordedCall caches RecordedCallOf's short shape string for HTTP and
+	// MongoDB mocks before LeavePayloadOnDisk clears Spec (nil for other kinds).
+	recordedCall *onDiskRecordedCall
 	// deps is DepsOf's for a kind other than HTTP whose kind registers a
-	// MockDepsFunc (MySQL's prepared statements), worked out while the
-	// payload was in memory: those read only the payload and the metadata
-	// kept with the mock.
-	deps MockDeps
+	// MockDepsFunc (nil when empty).
+	deps *MockDeps
+	// httpPassThroughPort pairs with hasHTTPPassThrough.
+	httpPassThroughPort uint32
+	// matched has the bit of each registry in onDiskPredicates that matched
+	// the mock.
+	matched uint8
+	// Packed boolean flags (zero padding waste).
+	longSummary             bool
+	longTarget              bool
+	mysqlStatementLifecycle bool
+	mysqlSessionReusable    bool
+	authored                bool
+	messageDelivery         bool
+	hasHTTPPassThrough      bool
 }
 
 // onDiskPredicates is every registry whose predicates read a mock's payload;
@@ -265,7 +318,16 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		mysqlSessionReusable:    mysqlIsSessionReusableCommand(m),
 	}
 	if computeShape {
-		d.overlapShape, d.overlapExact, d.overlapCoarse, d.overlapIsRead, d.overlapClass, d.hasOverlapKeys = computeOverlapKeysFull(m)
+		shape, exact, coarse, isRead, cls, ok := computeOverlapKeysFull(m)
+		if ok {
+			d.overlap = &onDiskOverlap{
+				shape:  shape,
+				exact:  exact,
+				coarse: coarse,
+				isRead: isRead,
+				class:  cls,
+			}
+		}
 	}
 	d.fingerprint = requestFingerprint(m)
 	d.summary, d.longSummary = keptDisplay(MockSummaryFromSpec(m))
@@ -274,13 +336,15 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 	d.messageDelivery, _ = isBuiltInMessageDelivery(m)
 	d.replaces = m.Spec.Authored.replaces()
 	if method, host, path, ok := httpCallOf(m); ok {
-		d.httpMethod = strings.Clone(method)
-		d.httpHost = strings.Clone(host)
-		d.httpPath = strings.Clone(path)
-		d.hasHTTPCall = true
+		d.httpCall = &onDiskHTTPCall{
+			method:  internHTTPMethod(method),
+			host:    strings.Clone(host),
+			path:    strings.Clone(path),
+			hasCall: true,
+		}
 	}
 	if ptHost, ptPort, ptMethod, ptPath, ptHdr, ok := extractHTTPPassThroughFields(m); ok {
-		if d.hasHTTPCall && ptHost == d.httpHost && ptMethod == d.httpMethod && ptPath == d.httpPath {
+		if d.httpCall != nil && d.httpCall.hasCall && ptHost == d.httpCall.host && ptMethod == d.httpCall.method && ptPath == d.httpCall.path {
 			d.httpPassThroughPort = ptPort
 			d.httpPassThroughHdr = ptHdr
 			d.hasHTTPPassThrough = true
@@ -288,19 +352,22 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 			d.httpPassThrough = &httpPassThroughMeta{
 				host:   strings.Clone(ptHost),
 				port:   ptPort,
-				method: strings.Clone(ptMethod),
+				method: internHTTPMethod(ptMethod),
 				path:   strings.Clone(ptPath),
 				header: ptHdr,
 			}
 		}
 	}
-	d.consumerLoop = consumerLoopHooks.lookup(m)
+	if cl := consumerLoopHooks.lookup(m); cl.Role != 0 || cl.ClientID != "" {
+		clCopy := cl
+		d.consumerLoop = &clCopy
+	}
 	if wk, ok := WriteKindOf(m); ok {
-		d.writeKind = strings.Clone(wk)
+		d.writeKind = internWriteKind(wk)
 	}
 	if m.Kind == HTTP || m.Kind == Mongo {
-		d.recordedCall, d.recordedCallSealed = recordedCallFromSpec(m)
-		d.hasRecordedCall = true
+		rc, sealed := recordedCallFromSpec(m)
+		d.recordedCall = &onDiskRecordedCall{call: rc, sealed: sealed}
 	}
 	if m.Kind == HTTP && m.Spec.HTTPReq != nil {
 		// Kept for every HTTP mock, not only a cursor recording: a replay can
@@ -309,10 +376,15 @@ func (m *Mock) LeavePayloadOnDiskForOverlap(src PayloadSource, at PayloadAt, com
 		// again, which the lax kind fallback makes a cursor recording), and
 		// it must then answer StatefulSequenceKey and DepsOf as the mock
 		// whole does. The cost is one body hash per HTTP mock on read.
-		d.httpSequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
-		d.hasHTTPSequence = true
+		if d.httpCall == nil {
+			d.httpCall = &onDiskHTTPCall{}
+		}
+		d.httpCall.sequence = HTTPSequenceKey(string(m.Spec.HTTPReq.Method), m.Spec.HTTPReq.URL, m.Spec.HTTPReq.Body)
+		d.httpCall.hasSequence = true
 	} else if fn := mockDepsFuncOf(m.Kind); fn != nil {
-		d.deps = fn(m)
+		if deps := fn(m); len(deps.Provides) > 0 || len(deps.Requires) > 0 {
+			d.deps = &deps
+		}
 	}
 	if f := m.Spec.Fault; f != nil {
 		kept := *f
@@ -425,19 +497,26 @@ func (d *payloadOnDisk) displayCtx(ctx context.Context, m *Mock, of func(*Mock) 
 }
 
 // OnDiskView is what a report reads of a mock whose payload a replay's read
-// left on disk (LeavePayloadOnDisk), kept without the mock: its name and kind,
-// when its request was recorded, its lifetime, and what the read kept to name
-// it (its summary, target and request fingerprint), the payload read back
-// for what it did not keep. A replay's lookup of a set's mocks holds a view
-// of each, not the mock: the mock (the Mock, its metadata) is the set's read,
-// about a kilobyte a mock, and goes once the mocks are on the agent, rather
-// than for the rest of the set's run.
+// left on disk (LeavePayloadOnDisk), kept without the mock or its
+// *payloadOnDisk indexing state: its name and kind, when its request was
+// recorded, its lifetime, its on-disk source/offset, and what the read kept to
+// name it (its summary, target and request fingerprint), the payload read back
+// for what it did not keep. Because OnDiskView holds no pointer to
+// *payloadOnDisk, dropping the mock slices before Test 1 allows GC to reclaim
+// every *Mock and *payloadOnDisk (and its protocol indexing sub-structs)
+// before the test loop begins.
 type OnDiskView struct {
-	name       string
-	kind       Kind
-	recordedAt time.Time
-	lifetime   Lifetime
-	d          *payloadOnDisk
+	name        string
+	kind        Kind
+	recordedAt  time.Time
+	lifetime    Lifetime
+	src         PayloadSource
+	at          PayloadAt
+	summary     string
+	target      string
+	fingerprint string
+	longSummary bool
+	longTarget  bool
 }
 
 // OnDiskView is m's view (above); nil when m's payload is in memory.
@@ -445,7 +524,20 @@ func (m *Mock) OnDiskView() *OnDiskView {
 	if !m.PayloadOnDisk() {
 		return nil
 	}
-	return &OnDiskView{name: m.Name, kind: m.Kind, recordedAt: m.Spec.ReqTimestampMock, lifetime: m.TestModeInfo.Lifetime, d: m.onDisk}
+	d := m.onDisk
+	return &OnDiskView{
+		name:        m.Name,
+		kind:        m.Kind,
+		recordedAt:  m.Spec.ReqTimestampMock,
+		lifetime:    m.TestModeInfo.Lifetime,
+		src:         d.src,
+		at:          d.at,
+		summary:     d.summary,
+		target:      d.target,
+		fingerprint: d.fingerprint,
+		longSummary: d.longSummary,
+		longTarget:  d.longTarget,
+	}
 }
 
 // skeleton is the mock the view is of, as display reads it: its name and
@@ -454,32 +546,46 @@ func (v *OnDiskView) skeleton() *Mock {
 	return &Mock{Name: v.name, Kind: v.kind}
 }
 
+func (v *OnDiskView) display(of func(*Mock) string, unknown string) string {
+	if v == nil || v.src == nil {
+		return unknown
+	}
+	read, err := v.src.LoadPayload(context.Background(), v.at)
+	if err != nil {
+		return unknown
+	}
+	c := *v.skeleton()
+	c.onDisk = nil
+	c.Spec = read.Spec
+	return of(&c)
+}
+
 // Summary is MockSummaryFromSpec of the mock.
 func (v *OnDiskView) Summary() string {
-	if v.d.longSummary {
-		return v.d.display(v.skeleton(), MockSummaryFromSpec, string(v.kind))
+	if v.longSummary {
+		return v.display(MockSummaryFromSpec, string(v.kind))
 	}
-	return v.d.summary
+	return v.summary
 }
 
 // Target is MockTargetFromSpec of the mock.
 func (v *OnDiskView) Target() string {
-	if v.d.longTarget {
-		return v.d.display(v.skeleton(), MockTargetFromSpec, "")
+	if v.longTarget {
+		return v.display(MockTargetFromSpec, "")
 	}
-	return v.d.target
+	return v.target
 }
 
 // Operation is MockOperation of the mock as recorded, its payload read back:
 // a read keeps none of it.
 func (v *OnDiskView) Operation() string {
-	return v.d.display(v.skeleton(), MockOperation, "")
+	return v.display(MockOperation, "")
 }
 
 // CallKey is MockCallKey of the mock as recorded, reading its payload back on
 // demand without retaining it in memory.
 func (v *OnDiskView) CallKey() string {
-	return v.d.display(v.skeleton(), MockCallKey, "")
+	return v.display(MockCallKey, "")
 }
 
 // OnDiskCallKeyResult holds the canonical call key computed from one on-disk
@@ -495,7 +601,7 @@ type OnDiskCallKeyResult struct {
 // stops disk reads promptly. It also reports whether a MySQL COM_STMT_EXECUTE
 // recording requires prepared-statement resolution without a second disk read.
 func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, error) {
-	if v == nil || v.d == nil {
+	if v == nil || v.src == nil {
 		return OnDiskCallKeyResult{}, nil
 	}
 	if ctx == nil {
@@ -504,7 +610,7 @@ func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, e
 	if err := ctx.Err(); err != nil {
 		return OnDiskCallKeyResult{}, err
 	}
-	read, err := v.d.src.LoadPayload(ctx, v.d.at)
+	read, err := v.src.LoadPayload(ctx, v.at)
 	if err != nil {
 		if ctx.Err() != nil {
 			return OnDiskCallKeyResult{}, ctx.Err()
@@ -512,7 +618,7 @@ func (v *OnDiskView) CallKeyContext(ctx context.Context) (OnDiskCallKeyResult, e
 		return OnDiskCallKeyResult{}, err
 	}
 	if read == nil {
-		return OnDiskCallKeyResult{}, fmt.Errorf("on-disk payload missing for %q", v.d.at.Name)
+		return OnDiskCallKeyResult{}, fmt.Errorf("on-disk payload missing for %q", v.at.Name)
 	}
 	c := *v.skeleton()
 	c.onDisk = nil
@@ -563,22 +669,22 @@ func LoadOnDiskCallKeysBatch(ctx context.Context, views []*OnDiskView) ([]OnDisk
 	}
 	var groups []srcGroup
 	for i, v := range views {
-		if v == nil || v.d == nil {
+		if v == nil || v.src == nil {
 			continue
 		}
 		gi := -1
 		for k := range groups {
-			if groups[k].src == v.d.src {
+			if groups[k].src == v.src {
 				gi = k
 				break
 			}
 		}
 		if gi < 0 {
-			groups = append(groups, srcGroup{src: v.d.src})
+			groups = append(groups, srcGroup{src: v.src})
 			gi = len(groups) - 1
 		}
 		groups[gi].indices = append(groups[gi].indices, i)
-		groups[gi].ats = append(groups[gi].ats, v.d.at)
+		groups[gi].ats = append(groups[gi].ats, v.at)
 	}
 	for _, g := range groups {
 		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
@@ -674,22 +780,22 @@ func LoadOnDiskMySQLPreparedInfoBatch(ctx context.Context, views []*OnDiskView) 
 	}
 	var groups []srcGroup
 	for i, v := range views {
-		if v == nil || v.d == nil || v.kind != MySQL {
+		if v == nil || v.src == nil || v.kind != MySQL {
 			continue
 		}
 		gi := -1
 		for k := range groups {
-			if groups[k].src == v.d.src {
+			if groups[k].src == v.src {
 				gi = k
 				break
 			}
 		}
 		if gi < 0 {
-			groups = append(groups, srcGroup{src: v.d.src})
+			groups = append(groups, srcGroup{src: v.src})
 			gi = len(groups) - 1
 		}
 		groups[gi].indices = append(groups[gi].indices, i)
-		groups[gi].ats = append(groups[gi].ats, v.d.at)
+		groups[gi].ats = append(groups[gi].ats, v.at)
 	}
 	for _, g := range groups {
 		for start := 0; start < len(g.ats); start += onDiskBatchChunk {
@@ -769,13 +875,13 @@ func (v *OnDiskView) MySQLPreparedStmtInfo() (connID string, stmtID uint32, sqlT
 // MySQLPreparedStmtInfoContext returns MySQLPreparedStmtInfo of the mock as
 // recorded using ctx so cancellation stops disk reads promptly.
 func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID string, stmtID uint32, sqlText string, isPrepare, isExecute bool) {
-	if v == nil || v.d == nil || v.kind != MySQL {
+	if v == nil || v.src == nil || v.kind != MySQL {
 		return "", 0, "", false, false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	read, err := v.d.src.LoadPayload(ctx, v.d.at)
+	read, err := v.src.LoadPayload(ctx, v.at)
 	if err != nil || read == nil {
 		return "", 0, "", false, false
 	}
@@ -786,7 +892,7 @@ func (v *OnDiskView) MySQLPreparedStmtInfoContext(ctx context.Context) (connID s
 }
 
 // RequestFingerprint is the mock's Mock.RequestFingerprint.
-func (v *OnDiskView) RequestFingerprint() string { return v.d.fingerprint }
+func (v *OnDiskView) RequestFingerprint() string { return v.fingerprint }
 
 // RecordedAt is when the mock's request was recorded (its
 // Spec.ReqTimestampMock).
@@ -858,12 +964,27 @@ func (m *Mock) IndexEntryBytes() int64 {
 	}
 	d := m.onDisk
 	// d.at.Name is m.Name's string, not a copy.
-	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.httpSequence) + str(d.consumerLoop.ClientID) + str(d.writeKind)
-	for _, k := range d.deps.Provides {
-		n += int(unsafe.Sizeof(k)) + str(k)
+	n += str(d.summary) + str(d.target) + str(d.fingerprint) + str(d.writeKind)
+	if hc := d.httpCall; hc != nil {
+		n += int(unsafe.Sizeof(*hc)) + str(hc.method) + str(hc.host) + str(hc.path) + str(hc.sequence)
 	}
-	for _, r := range d.deps.Requires {
-		n += int(unsafe.Sizeof(r)) + str(r.Key)
+	if ov := d.overlap; ov != nil {
+		n += int(unsafe.Sizeof(*ov))
+	}
+	if cl := d.consumerLoop; cl != nil {
+		n += int(unsafe.Sizeof(*cl)) + str(cl.ClientID)
+	}
+	if rc := d.recordedCall; rc != nil {
+		n += int(unsafe.Sizeof(*rc)) + str(rc.call.Shape)
+	}
+	if dp := d.deps; dp != nil {
+		n += int(unsafe.Sizeof(*dp))
+		for _, k := range dp.Provides {
+			n += int(unsafe.Sizeof(k)) + str(k)
+		}
+		for _, r := range dp.Requires {
+			n += int(unsafe.Sizeof(r)) + str(r.Key)
+		}
 	}
 	if f := d.fault; f != nil {
 		n += int(unsafe.Sizeof(*f)) + str(f.Observed)
@@ -1039,6 +1160,184 @@ func WithPayloads(ctx context.Context, mocks []*Mock) ([]*Mock, int64, error) {
 	}
 
 	return out, readBack, nil
+}
+
+// ForEachPayload resolves mocks in exact order 0..len(mocks)-1 and passes each
+// resolved mock to fn without retaining the entire batch's decoded payloads in
+// memory at once.
+//
+// Contiguous runs of on-disk mocks sharing a PayloadSource are streamed using
+// StreamPayloadSource when available (opening the backing file once per run):
+//   - When no BatchPayloadMutator is registered, mocks are decoded and passed
+//     to fn one at a time (peak 1 decoded mock).
+//   - When a BatchPayloadMutator is registered, mocks are decoded in
+//     byte-bounded sub-batches of at most maxBatchBytes raw on-disk bytes
+//     (always at least 1 mock), mutated via BatchPayloadMutator with poolKey
+//     validation, passed to fn, and cleared immediately before the next chunk.
+//
+// Returns the total number of mocks read back from disk and any error.
+func ForEachPayload(ctx context.Context, mocks []*Mock, maxBatchBytes int, fn func(idx int, m *Mock) error) (int64, error) {
+	if len(mocks) == 0 {
+		return 0, nil
+	}
+	var readBack int64
+	for pos := 0; pos < len(mocks); {
+		m := mocks[pos]
+		if !m.PayloadOnDisk() {
+			if err := fn(pos, m); err != nil {
+				return readBack, err
+			}
+			pos++
+			continue
+		}
+		src := m.onDisk.src
+		runEnd := pos + 1
+		for runEnd < len(mocks) && mocks[runEnd].PayloadOnDisk() && mocks[runEnd].onDisk.src == src {
+			runEnd++
+		}
+		runLen := runEnd - pos
+		ats := make([]PayloadAt, runLen)
+		for i := 0; i < runLen; i++ {
+			ats[i] = mocks[pos+i].onDisk.at
+		}
+
+		var bm BatchPayloadMutator
+		if bmSrc, ok := src.(BatchPayloadMutatorSource); ok {
+			bm = bmSrc.BatchPayloadMutator()
+		}
+		mut := src.PayloadMutator()
+
+		emitChunk := func(startRel int, loaded []*Mock) error {
+			readBack += int64(len(loaded))
+			if bm != nil {
+				copies := make([]*Mock, len(loaded))
+				before := make([]poolKey, len(loaded))
+				for j, raw := range loaded {
+					stub := mocks[pos+startRel+j]
+					c := stub.ShallowCopy()
+					c.onDisk = nil
+					c.Spec = raw.Spec
+					c.Noise = raw.Noise
+					copies[j] = c
+					before[j] = poolKeyOf(c)
+					loaded[j] = nil
+				}
+				if err := bm(ctx, copies); err != nil {
+					clear(copies)
+					var refusal *MockPayloadRefusal
+					if errors.As(err, &refusal) {
+						return err
+					}
+					name := ""
+					if len(before) > 0 {
+						name = before[0].name
+					}
+					return &MockPayloadRefusal{Mock: name, Err: err}
+				}
+				for j, c := range copies {
+					if after := poolKeyOf(c); after != before[j] {
+						clear(copies)
+						return fmt.Errorf("%w: mock %q, before %+v, after %+v", ErrPayloadMutatorChangedMock, before[j].name, before[j], after)
+					}
+				}
+				for j, c := range copies {
+					copies[j] = nil
+					if err := fn(pos+startRel+j, c); err != nil {
+						clear(copies[j:])
+						return err
+					}
+				}
+				return nil
+			}
+			for j, raw := range loaded {
+				loaded[j] = nil
+				stub := mocks[pos+startRel+j]
+				c := stub.ShallowCopy()
+				c.onDisk = nil
+				c.Spec = raw.Spec
+				c.Noise = raw.Noise
+				if mut != nil {
+					if err := MutatePayload(ctx, c, mut); err != nil {
+						return err
+					}
+				}
+				if err := fn(pos+startRel+j, c); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		if streamer, ok := src.(StreamPayloadSource); ok {
+			chunkLimit := 0
+			if bm != nil {
+				chunkLimit = maxBatchBytes
+			}
+			if err := streamer.StreamPayloads(ctx, ats, chunkLimit, emitChunk); err != nil {
+				return readBack, err
+			}
+			pos = runEnd
+			continue
+		}
+
+		if batcher, ok := src.(BatchPayloadSource); ok {
+			for rel := 0; rel < runLen; {
+				end := rel + 1
+				if maxBatchBytes > 0 {
+					bytes := ats[rel].Length
+					for end < runLen && bytes+ats[end].Length <= maxBatchBytes {
+						bytes += ats[end].Length
+						end++
+					}
+				} else {
+					end = runLen
+				}
+				loaded, err := batcher.LoadPayloadBatch(ctx, ats[rel:end])
+				if err != nil {
+					return readBack, err
+				}
+				if len(loaded) != end-rel {
+					return readBack, fmt.Errorf("batch payload load returned %d mocks, want %d", len(loaded), end-rel)
+				}
+				if err := emitChunk(rel, loaded); err != nil {
+					return readBack, err
+				}
+				rel = end
+			}
+			pos = runEnd
+			continue
+		}
+
+		// Fallback for sources implementing only LoadPayload.
+		for rel := 0; rel < runLen; {
+			end := rel + 1
+			if bm != nil {
+				if maxBatchBytes > 0 {
+					bytes := ats[rel].Length
+					for end < runLen && bytes+ats[end].Length <= maxBatchBytes {
+						bytes += ats[end].Length
+						end++
+					}
+				} else {
+					end = runLen
+				}
+			}
+			loaded := make([]*Mock, end-rel)
+			for j := 0; j < len(loaded); j++ {
+				read, err := src.LoadPayload(ctx, ats[rel+j])
+				if err != nil {
+					return readBack, err
+				}
+				loaded[j] = read
+			}
+			if err := emitChunk(rel, loaded); err != nil {
+				return readBack, err
+			}
+			rel = end
+		}
+		pos = runEnd
+	}
+	return readBack, nil
 }
 
 // MutatePayload has mutate change m's payload, and fails when mutate fails

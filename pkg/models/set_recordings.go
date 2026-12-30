@@ -44,8 +44,8 @@ func RecordedCallOf(m *Mock) RecordedCall {
 		return r
 	}
 	if d := m.onDisk; d != nil {
-		if d.hasRecordedCall && (!d.recordedCallSealed || d.src == nil || d.src.PayloadMutator() == nil) {
-			return d.recordedCall
+		if rc := d.recordedCall; rc != nil && (!rc.sealed || d.src == nil || d.src.PayloadMutator() == nil) {
+			return rc.call
 		}
 		if d.src == nil {
 			return r

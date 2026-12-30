@@ -25,6 +25,11 @@ import (
 const (
 	storeMocksBatchMaxMocks = 500
 	storeMocksBatchMaxBytes = 8 << 20 // 8 MiB uncompressed target per batch
+	// storeMocksHydrateSubBatchMaxBytes caps how many raw on-disk bytes of a
+	// single 500-mock / 8 MiB wire batch are decoded into Go structs at once
+	// when a BatchPayloadMutator is attached (when none is attached, mocks
+	// stream 1-by-1). Wire HTTP batches and zstd frames stay identical.
+	storeMocksHydrateSubBatchMaxBytes = 1 << 20
 	// storeMocksBatchZstdWindow bounds the client zstd encoder sliding window
 	// so its reusable history buffer is ~1 MiB instead of 16 MiB (8 MiB window)
 	// while remaining well within the agent's models.MockStreamZstdWindow limit.
@@ -286,6 +291,67 @@ func encodeStoreMocksBatch(seq int, mocks []*models.Mock, encoding string, zw *z
 	return wireBuf.Bytes(), rawBytes.Load(), nil
 }
 
+// encodeStoreMocksBatchStreaming encodes MockBatchHeader followed by chunk as a
+// gob stream (optionally zstd-compressed), hydrating on-disk payloads through
+// models.ForEachPayload so peak live decoded structs stay bounded (1 mock at a
+// time without a BatchPayloadMutator, <= storeMocksHydrateSubBatchMaxBytes with
+// one) inside the same batched-v1 HTTP request and zstd frame.
+func encodeStoreMocksBatchStreaming(ctx context.Context, seq int, chunk []*models.Mock, encoding string, zw *zstd.Encoder) ([]byte, int64, int64, error) {
+	var wireBuf bytes.Buffer
+	var rawBytes atomic.Int64
+	var out io.Writer = &wireBuf
+	var activeZW *zstd.Encoder
+	closeZW := func() {
+		if activeZW != nil {
+			_ = activeZW.Close()
+			if zw != nil {
+				zw.Reset(nil)
+			}
+		}
+	}
+	if encoding == models.MockStreamEncodingZstd {
+		if zw != nil {
+			zw.Reset(&wireBuf)
+			activeZW = zw
+		} else {
+			var err error
+			activeZW, err = zstd.NewWriter(&wireBuf,
+				zstd.WithEncoderLevel(zstd.SpeedFastest),
+				zstd.WithWindowSize(storeMocksBatchZstdWindow),
+				zstd.WithEncoderConcurrency(1))
+			if err != nil {
+				return nil, 0, 0, fmt.Errorf("start zstd encoder for batch %d: %w", seq, err)
+			}
+		}
+		out = activeZW
+	}
+	enc := gob.NewEncoder(countingWriter{w: out, n: &rawBytes})
+	if err := enc.Encode(models.MockBatchHeader{Seq: seq, Count: len(chunk)}); err != nil {
+		closeZW()
+		return nil, 0, 0, fmt.Errorf("encode batch %d header: %w", seq, err)
+	}
+	rb, err := models.ForEachPayload(ctx, chunk, storeMocksHydrateSubBatchMaxBytes, func(i int, m *models.Mock) error {
+		if err := enc.Encode(m); err != nil {
+			return fmt.Errorf("encode batch %d mock %d/%d: %w", seq, i+1, len(chunk), err)
+		}
+		return nil
+	})
+	if err != nil {
+		closeZW()
+		return nil, 0, rb, err
+	}
+	if activeZW != nil {
+		err := activeZW.Close()
+		if zw != nil {
+			zw.Reset(nil)
+		}
+		if err != nil {
+			return nil, 0, rb, fmt.Errorf("finish zstd frame for batch %d: %w", seq, err)
+		}
+	}
+	return wireBuf.Bytes(), rawBytes.Load(), rb, nil
+}
+
 // isTransientStoreMocksErr reports whether err is a transport drop/reset or
 // per-request timeout worth retrying against the same staging session.
 func isTransientStoreMocksErr(ctx context.Context, err error) bool {
@@ -376,10 +442,6 @@ func prepareStoreMocksBatch(
 	if largeBatch {
 		releaseBatchZW()
 	}
-	hydrated, rb, err := models.WithPayloads(ctx, chunk)
-	if err != nil {
-		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
-	}
 
 	var useZW *zstd.Encoder
 	if encoding == models.MockStreamEncodingZstd && !largeBatch {
@@ -388,7 +450,6 @@ func prepareStoreMocksBatch(
 			if zerr != nil {
 				return preparedStoreMocksBatch{
 					seq:        seq,
-					readBack:   rb,
 					largeBatch: largeBatch,
 					noPrefetch: noPrefetch,
 					err:        fmt.Errorf("start zstd encoder: %w", zerr),
@@ -399,8 +460,7 @@ func prepareStoreMocksBatch(
 		useZW = *batchZW
 	}
 
-	wireBytes, rawBytes, err := encodeStoreMocksBatch(seq, hydrated, encoding, useZW)
-	clear(hydrated)
+	wireBytes, rawBytes, rb, err := encodeStoreMocksBatchStreaming(ctx, seq, chunk, encoding, useZW)
 	if err != nil {
 		return preparedStoreMocksBatch{seq: seq, readBack: rb, largeBatch: largeBatch, noPrefetch: noPrefetch, err: err}
 	}

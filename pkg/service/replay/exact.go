@@ -49,6 +49,13 @@ import (
 //     the call after its consumption is read serves the pool again.
 //   - The replay never writes mappings.yaml: only record does.
 
+const (
+	exactFlagIdle uint8 = 1 << iota
+	exactFlagOptional
+	exactFlagUnheld
+	exactFlagAnswerPlaced
+)
+
 // exactPlan is the set's exact serving: what each test case owns, and the
 // set's pool.
 type exactPlan struct {
@@ -56,7 +63,10 @@ type exactPlan struct {
 	// filter the plan sends says so (models.MockFilterParams.LearnEnded).
 	learnEnded bool
 	owned      map[string][]string
-	ownedSet   map[string]map[string]bool
+	// ownedSet is lazily populated on demand for large per-test ownership lists
+	// (or directly set by unit tests); newExactPlanWithExcluded leaves it nil
+	// to avoid duplicating every owned mock name across tests.
+	ownedSet map[string]map[string]bool
 	// windowOverlap marks tests whose recorded window contains a recording
 	// owned by another test (computed once per set from recorded windows when
 	// mappings.yaml carries no explicit concurrency groups, e.g. agent-streamed
@@ -89,16 +99,17 @@ type exactPlan struct {
 	// on.
 	// worker names the worker-scope mocks of the set; workerSet indexes their
 	// names for O(1) lookup by isWorker.
-	worker    []models.MockEntry
-	workerSet map[string]struct{}
-	// idle names the worker-scope mocks whose recorded answer their parser
-	// declares idle (models.IsIdleAnswer): the set's end does not require
-	// them answered (D4).
-	idle map[string]bool
-	// optional names the worker-scope mocks that stay staged in p.worker (out
-	// of p.pool) for background serving, but are not required by the set's end
-	// (MockEntry.Optional).
-	optional map[string]bool
+	worker         []models.MockEntry
+	workerSet      map[string]struct{}
+	stagedCache    []models.MockEntry
+	stagedCacheLen int
+	// mockFlags packs per-mock boolean flags (exactFlagIdle, exactFlagOptional,
+	// exactFlagUnheld, exactFlagAnswerPlaced) into a single map instead of four
+	// separate map[string]bool allocations. unheld stays nil in production (set
+	// only by unit test literals).
+	mockFlags   map[string]uint8
+	unheld      map[string]bool
+	unheldCount int
 	// promotedGap names between-test gap mocks promoted from p.pool into
 	// p.worker by promoteSyncStartupPool so they can answer inside tests during
 	// replay without being artificially pinned against --remove-unused-mocks
@@ -130,9 +141,6 @@ type exactPlan struct {
 	// agent the run passed as a pass of it ended (passExactRun).
 	ordered bool
 	passed  int
-	// unheld names the worker-scope mocks the agent does not hold: required
-	// all the same, never asked of the agent (staged).
-	unheld map[string]bool
 	// bootSeen: keploy started the set's application for this set, so the
 	// worker-scope mocks placed at the set's start (its boot, and what the
 	// application did before the first test) are due by the set's end. An
@@ -150,9 +158,6 @@ type exactPlan struct {
 	// (models.ExactServing.Ahead): the replayed app may ask in the gap, as
 	// it did at record.
 	ahead map[string][]string
-	// answerPlaced names the held mocks placed at their answer
-	// (models.IsAnswerPlaced): their place is their recorded answer.
-	answerPlaced map[string]bool
 	// aheadNamed is the test case the latest pool call named the calls in
 	// flight of (serveExactPool's next), "" for none.
 	aheadNamed string
@@ -228,7 +233,29 @@ type exactPlan struct {
 	stopsDerived bool
 }
 
+func (p *exactPlan) setFlag(name string, flag uint8) {
+	if p.mockFlags == nil {
+		p.mockFlags = make(map[string]uint8)
+	}
+	prev := p.mockFlags[name]
+	if flag == exactFlagUnheld && prev&exactFlagUnheld == 0 {
+		p.unheldCount++
+	}
+	p.mockFlags[name] = prev | flag
+}
+
+func (p *exactPlan) hasFlag(name string, flag uint8) bool {
+	return p != nil && p.mockFlags[name]&flag != 0
+}
+
+func (p *exactPlan) isAnswerPlaced(name string) bool {
+	return p.hasFlag(name, exactFlagAnswerPlaced)
+}
+
 // isOwnedByTest reports whether test owns mockName in this plan's mapping.
+// Multi-owner mocks (a mock listed in >1 test's owned slice) are preserved
+// without lossy 1:1 collapsing; ownedSet is built lazily only if a large
+// per-test slice is actually queried.
 func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
 	if p == nil || test == "" || mockName == "" {
 		return false
@@ -236,7 +263,21 @@ func (p *exactPlan) isOwnedByTest(test, mockName string) bool {
 	if set := p.ownedSet[test]; set != nil {
 		return set[mockName]
 	}
-	return slices.Contains(p.owned[test], mockName)
+	names := p.owned[test]
+	if len(names) > 32 {
+		if p.ownedSet == nil {
+			p.ownedSet = make(map[string]map[string]bool)
+		}
+		set := make(map[string]bool, len(names))
+		for _, n := range names {
+			if n != "" {
+				set[n] = true
+			}
+		}
+		p.ownedSet[test] = set
+		return set[mockName]
+	}
+	return slices.Contains(names, mockName)
 }
 
 func (p *exactPlan) markPIIMaskedRelaxedTests(tests []string) {
@@ -261,17 +302,19 @@ func (p *exactPlan) isOwnedExclusivelyByOtherTest(test, mockName string) bool {
 	if p == nil || mockName == "" || p.isOwnedByTest(test, mockName) {
 		return false
 	}
-	if len(p.ownedSet) > 0 {
-		for other, set := range p.ownedSet {
-			if other != test && set[mockName] {
+	if len(p.owned) > 0 {
+		for other := range p.owned {
+			if other != test && p.isOwnedByTest(other, mockName) {
 				return true
 			}
 		}
 		return false
 	}
-	for other, names := range p.owned {
-		if other != test && slices.Contains(names, mockName) {
-			return true
+	if len(p.ownedSet) > 0 {
+		for other, set := range p.ownedSet {
+			if other != test && set[mockName] {
+				return true
+			}
 		}
 	}
 	return false
@@ -747,7 +790,7 @@ func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*m
 				continue
 			}
 			at := e.ReqTimestampMock
-			if p.answerPlaced[e.Name] {
+			if p.isAnswerPlaced(e.Name) {
 				at = e.ResTimestampMock
 			}
 			var place time.Time
@@ -759,7 +802,7 @@ func (p *exactPlan) noteAhead(mappings map[string][]models.MockEntry, cases []*m
 				}
 			} else if mk := lookupStored(e.Name); mk != nil {
 				place = mk.Spec.ReqTimestampMock
-				if p.answerPlaced[e.Name] {
+				if p.isAnswerPlaced(e.Name) {
 					place = mk.Spec.ResTimestampMock
 				}
 			}
@@ -881,18 +924,35 @@ func (p *exactPlan) stagedOwners() map[string]string {
 	return owners
 }
 
+func (p *exactPlan) isUnheld(name string) bool {
+	return p != nil && (p.mockFlags[name]&exactFlagUnheld != 0 || p.unheld[name])
+}
+
 // staged is the worker scope the agent stages: the entries of the mocks it
-// holds, in order.
+// holds, in order. When every worker mock is held (the common case), returns
+// p.worker directly with zero allocation; otherwise caches the filtered slice.
 func (p *exactPlan) staged() []models.MockEntry {
-	if p == nil {
+	if p == nil || len(p.worker) == 0 {
 		return nil
 	}
-	var out []models.MockEntry
+	if p.unheldCount == 0 && len(p.unheld) == 0 {
+		return p.worker
+	}
+	if p.stagedCache != nil && p.stagedCacheLen == len(p.worker) {
+		return p.stagedCache
+	}
+	capHint := len(p.worker) - p.unheldCount - len(p.unheld)
+	if capHint < 0 {
+		capHint = 0
+	}
+	out := make([]models.MockEntry, 0, capHint)
 	for _, e := range p.worker {
-		if !p.unheld[e.Name] {
+		if !p.isUnheld(e.Name) {
 			out = append(out, e)
 		}
 	}
+	p.stagedCache = out
+	p.stagedCacheLen = len(p.worker)
 	return out
 }
 
@@ -915,7 +975,7 @@ func (p *exactPlan) isWorker(name string) bool {
 
 // isIdleWorker reports whether name is an idle worker-scope mock (models.IsIdleAnswer).
 func (p *exactPlan) isIdleWorker(name string) bool {
-	return p != nil && p.idle[name]
+	return p.hasFlag(name, exactFlagIdle)
 }
 
 // takeWorker moves, of the mocks consumed before the set's first test that
@@ -999,7 +1059,7 @@ func (p *exactPlan) unansweredWorkerOf(consumed map[string]models.MockState, sto
 	var out []string
 	for _, e := range p.worker {
 		switch {
-		case p.idle[e.Name], e.Optional, p.optional[e.Name], e.AtStop && !stopped:
+		case p.hasFlag(e.Name, exactFlagIdle|exactFlagOptional), e.Optional, e.AtStop && !stopped:
 			continue
 		case e.Place == "" && !p.bootSeen, e.Place != "" && !p.begun[e.Place]:
 			continue
@@ -1504,16 +1564,19 @@ func newExactPlan(mappings map[string][]models.MockEntry, worker []models.MockEn
 
 func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []models.MockEntry, excluded map[string]bool, stored ...[]*models.Mock) *exactPlan {
 	p := &exactPlan{
-		owned:    make(map[string][]string, len(mappings)),
-		ownedSet: make(map[string]map[string]bool, len(mappings)),
+		owned: make(map[string][]string, len(mappings)),
+	}
+	totalStored := 0
+	for _, list := range stored {
+		totalStored += len(list)
 	}
 	// held: the stored mocks by name, true for a test mock
 	// (models.Mock.OutsideTestScopes: data-plane, and no answer the client
 	// never read, nor a recorded HTTP mock answered by egress passthrough,
 	// so whatever mapping lists one, neither its test nor the worker scope
 	// requires it).
-	held := map[string]bool{}
-	storedByName := map[string]*models.Mock{}
+	held := make(map[string]bool, totalStored)
+	storedByName := make(map[string]*models.Mock, totalStored)
 	for _, list := range stored {
 		for _, mk := range list {
 			if mk != nil && mk.Name != "" {
@@ -1522,10 +1585,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 					storedByName[mk.Name] = mk
 				}
 				if models.IsAnswerPlaced(mk) {
-					if p.answerPlaced == nil {
-						p.answerPlaced = map[string]bool{}
-					}
-					p.answerPlaced[mk.Name] = true
+					p.setFlag(mk.Name, exactFlagAnswerPlaced)
 				}
 			}
 		}
@@ -1535,7 +1595,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 	// entries) are staged in the worker scope so every test may be answered on
 	// exact match, even when a test's mapping also lists them. Message
 	// deliveries and unmarked writes fail closed and remain per-test owned.
-	reusableWorker := map[string]bool{}
+	var reusableWorker map[string]bool
 	for _, e := range worker {
 		if e.Name == "" {
 			continue
@@ -1545,14 +1605,16 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			continue
 		}
 		mk := storedByName[e.Name]
-		if models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk) {
-			reusableWorker[e.Name] = true
-		} else if models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk) {
+		if (models.IsWorkerRuleEntry(e) && !models.IsMessageDelivery(mk)) ||
+			(models.IsCuratedBackgroundEntry(e) && models.CanServeCuratedAsSession(mk)) {
+			if reusableWorker == nil {
+				reusableWorker = make(map[string]bool)
+			}
 			reusableWorker[e.Name] = true
 		}
 	}
 	liftSessionCalls := !provenswitch.On() && models.SessionCallsDeclared()
-	mapped := map[string]bool{}
+	mapped := make(map[string]bool, totalStored)
 	for test, entries := range mappings {
 		names := make([]string, 0, len(entries))
 		for _, e := range entries {
@@ -1573,21 +1635,10 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			p.ownsTestMocks = p.ownsTestMocks || dataPlane
 		}
 		p.owned[test] = names
-		if len(names) > 0 {
-			set := make(map[string]bool, len(names))
-			for _, n := range names {
-				set[n] = true
-			}
-			p.ownedSet[test] = set
-		}
 	}
-	idle := map[string]bool{}
-	for _, list := range stored {
-		for _, mk := range list {
-			if mk != nil && mk.Name != "" && models.IsIdleAnswer(mk) {
-				idle[mk.Name] = true
-			}
-		}
+	if len(worker) > 0 {
+		p.worker = make([]models.MockEntry, 0, len(worker))
+		p.workerSet = make(map[string]struct{}, len(worker))
 	}
 	for _, e := range worker {
 		if e.Name == "" || mapped[e.Name] {
@@ -1608,10 +1659,7 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 			if models.IsWorkerRuleEntry(e) {
 				continue
 			}
-			if p.unheld == nil {
-				p.unheld = map[string]bool{}
-			}
-			p.unheld[e.Name] = true
+			p.setFlag(e.Name, exactFlagUnheld)
 		}
 		if reusableWorker[e.Name] {
 			// Reachable from test 1 onward regardless of which test recorded
@@ -1622,32 +1670,21 @@ func newExactPlanWithExcluded(mappings map[string][]models.MockEntry, worker []m
 		}
 		mapped[e.Name] = true
 		p.worker = append(p.worker, e)
-		if p.workerSet == nil {
-			p.workerSet = make(map[string]struct{})
-		}
-		if e.Name != "" {
-			p.workerSet[e.Name] = struct{}{}
-		}
-		if idle[e.Name] {
-			if p.idle == nil {
-				p.idle = map[string]bool{}
-			}
-			p.idle[e.Name] = true
+		p.workerSet[e.Name] = struct{}{}
+		if mk := storedByName[e.Name]; mk != nil && models.IsIdleAnswer(mk) {
+			p.setFlag(e.Name, exactFlagIdle)
 		}
 		if e.Optional {
-			if p.optional == nil {
-				p.optional = map[string]bool{}
-			}
-			p.optional[e.Name] = true
+			p.setFlag(e.Name, exactFlagOptional)
 		}
 	}
-	seen := map[string]bool{}
+	// Reuse mapped to deduplicate pool entries without allocating a second map.
 	for _, list := range stored {
 		for _, mk := range list {
-			if mk == nil || mk.Name == "" || mapped[mk.Name] || seen[mk.Name] {
+			if mk == nil || mk.Name == "" || mapped[mk.Name] {
 				continue
 			}
-			seen[mk.Name] = true
+			mapped[mk.Name] = true
 			p.pool = append(p.pool, mk.Name)
 		}
 	}
@@ -1759,15 +1796,9 @@ func (p *exactPlan) promoteSyncStartupPool(cutoff time.Time, testCases []*models
 		}
 		p.workerSet[name] = struct{}{}
 		if models.IsIdleAnswer(mk) {
-			if p.idle == nil {
-				p.idle = make(map[string]bool)
-			}
-			p.idle[name] = true
+			p.setFlag(name, exactFlagIdle)
 		}
-		if p.optional == nil {
-			p.optional = make(map[string]bool)
-		}
-		p.optional[name] = true
+		p.setFlag(name, exactFlagOptional)
 		if !isBoot {
 			if p.promotedGap == nil {
 				p.promotedGap = make(map[string]bool)

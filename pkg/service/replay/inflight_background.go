@@ -110,7 +110,7 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 				msgDeliveryTests[tc] = true
 				continue
 			}
-			if r.exact.isWorker(name) || r.exact.answerPlaced[name] {
+			if r.exact.isWorker(name) || r.exact.isAnswerPlaced(name) {
 				continue
 			}
 			if !trailingGapEligible(mk) {
@@ -183,7 +183,7 @@ func (r *Replayer) planInFlightBackgroundCandidates(
 			continue
 		}
 		for _, name := range r.exact.owned[ownerTC] {
-			if name == "" || bgNames[name] || r.exact.isWorker(name) || r.exact.answerPlaced[name] {
+			if name == "" || bgNames[name] || r.exact.isWorker(name) || r.exact.isAnswerPlaced(name) {
 				continue
 			}
 			mk := storedByName[name]

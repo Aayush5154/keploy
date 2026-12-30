@@ -377,16 +377,15 @@ func (p *exactPlan) shareConcurrent(mappings map[string][]models.MockEntry) map[
 			}
 		}
 		p.owned[test] = owned
-		if p.ownedSet == nil {
-			p.ownedSet = make(map[string]map[string]bool, len(narrowed))
-		}
-		set := make(map[string]bool, len(owned))
-		for _, n := range owned {
-			if n != "" {
-				set[n] = true
+		if p.ownedSet != nil {
+			set := make(map[string]bool, len(owned))
+			for _, n := range owned {
+				if n != "" {
+					set[n] = true
+				}
 			}
+			p.ownedSet[test] = set
 		}
-		p.ownedSet[test] = set
 	}
 	if len(shared) > 0 {
 		pool := p.pool[:0:0]

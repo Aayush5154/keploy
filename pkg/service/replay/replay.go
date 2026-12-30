@@ -3286,29 +3286,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			return nil, nil, err
 		}
 		filtered, unfiltered = models.ServeWorkerScopeAsSession(filtered, unfiltered, workerRuleMocks, curatedMocks)
-		servingMappings := expectedTestMockMappings
-		if fromWindows {
-			fileWorker := workerScope
-			servingMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, filtered, unfiltered)
-			if len(fileWorker) > 0 {
-				servingMappings = excludeKeptFileWorkerFromWindowMappings(servingMappings, fileWorker, filtered, unfiltered)
-				workerScope = mergeKeptWorkerScope(workerScope, fileWorker)
-			}
-			if len(keployTestMappings) > 0 {
-				servingMappings = r.assignTimelessMocksFromFile(testSetID, testCases, servingMappings, keployTestMappings, workerScope, filtered, unfiltered)
-			}
-			if len(startupMockNames) > 0 {
-				workerScope = promoteTimelessStartupToWorker(servingMappings, workerScope, startupMockNames, filtered, unfiltered)
-			}
-			if !provenswitch.On() && fileUseMappingBased {
-				// Use the file's own tests: lists for dependency assertions
-				// (matching v3.8.9) while serving uses recorded windows.
-				expectedTestMockMappings = fileExpectedMappings
-				r.warnKeployTestMappingEdits(testSetID, fileExpectedMappings, servingMappings, filtered, unfiltered)
-			} else {
-				expectedTestMockMappings = servingMappings
-			}
-		}
+		allFiltered, allUnfiltered := filtered, unfiltered
 		mockLookup = lookup
 		if !useMappingBased && r.instrument {
 			recordedWindowExpected = deriveRecordedWindowExpected(testCases, filtered, startupMockNames)
@@ -3340,6 +3318,31 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			obs.AfterMocksStored(ctx, testSetID)
 		}
 		perTestRegion = pkg.PerTestRegion(filtered)
+		// Derive window ownership after StoreMocks finishes so window-derivation
+		// temporaries never overlap with StoreMocks hydration/encoding peak RAM.
+		servingMappings := expectedTestMockMappings
+		if fromWindows {
+			fileWorker := workerScope
+			servingMappings, workerScope, conc = r.windowOwnershipOf(testSetID, testCases, windowsWhy, skipped.windowed, allFiltered, allUnfiltered)
+			if len(fileWorker) > 0 {
+				servingMappings = excludeKeptFileWorkerFromWindowMappings(servingMappings, fileWorker, allFiltered, allUnfiltered)
+				workerScope = mergeKeptWorkerScope(workerScope, fileWorker)
+			}
+			if len(keployTestMappings) > 0 {
+				servingMappings = r.assignTimelessMocksFromFile(testSetID, testCases, servingMappings, keployTestMappings, workerScope, allFiltered, allUnfiltered)
+			}
+			if len(startupMockNames) > 0 {
+				workerScope = promoteTimelessStartupToWorker(servingMappings, workerScope, startupMockNames, allFiltered, allUnfiltered)
+			}
+			if !provenswitch.On() && fileUseMappingBased {
+				// Use the file's own tests: lists for dependency assertions
+				// (matching v3.8.9) while serving uses recorded windows.
+				expectedTestMockMappings = fileExpectedMappings
+				r.warnKeployTestMappingEdits(testSetID, fileExpectedMappings, servingMappings, allFiltered, allUnfiltered)
+			} else {
+				expectedTestMockMappings = servingMappings
+			}
+		}
 		if r.exactServing() {
 			r.exact = newExactPlanWithExcluded(servingMappings, workerScope, passThroughMockNames, filtered, unfiltered)
 			if !s12Background && !fromWindows {
@@ -3785,17 +3788,22 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 	}
 
 	if cmdType != utils.DockerCompose && !r.noAgent {
-
-		filteredMocks, unfilteredMocks, err := loadMocksForAgent()
-		if refusal := mockRefusal(ctx, err); refusal != nil {
-			return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
-		}
-		if errors.Is(err, models.ErrExactServingAgentMismatch) {
-			r.markNotJudged(testSetID)
-			return models.TestSetStatusInternalErr, err
-		}
-		if err != nil {
-			return models.TestSetStatusFailed, err
+		// Scope the full mock stub slices to the loading/StoreMocks phase so
+		// they are dead and eligible for GC before beginSession and Test 1.
+		var sortCount int64
+		{
+			filteredMocks, unfilteredMocks, err := loadMocksForAgent()
+			if refusal := mockRefusal(ctx, err); refusal != nil {
+				return models.TestSetStatusFailed, r.failSetRefusedMock(runTestSetCtx, testRunID, testSetID, testCases, notFoundRows, refusal, startTime)
+			}
+			if errors.Is(err, models.ErrExactServingAgentMismatch) {
+				r.markNotJudged(testSetID)
+				return models.TestSetStatusInternalErr, err
+			}
+			if err != nil {
+				return models.TestSetStatusFailed, err
+			}
+			sortCount = int64(max(len(filteredMocks), len(unfilteredMocks)))
 		}
 		r.beforeFirstTestSet(ctx, testRunID)
 		isMappingEnabled := !r.config.DisableMapping
@@ -3804,7 +3812,7 @@ func (r *Replayer) RunTestSet(ctx context.Context, testSetID string, testRunID s
 			r.logger.Debug("Mapping-based mock filtering strategy is disabled, using timestamp-based mock filtering strategy")
 		}
 
-		pkg.InitSortCounter(int64(max(len(filteredMocks), len(unfilteredMocks))))
+		pkg.InitSortCounter(sortCount)
 
 		// Prepare header + body noise configuration for mock matching
 		mockNoiseConfig := PrepareMockNoiseConfig(r.config.Test.GlobalNoise.Global, r.config.Test.GlobalNoise.Testsets, testSetID)

@@ -2299,7 +2299,7 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 	if p.overlap != nil && len(p.overlap.fileKeepOwned[test]) > 0 {
 		return true
 	}
-	if len(p.ownedSet[test]) == 0 {
+	if len(p.owned[test]) == 0 && len(p.ownedSet[test]) == 0 {
 		return false
 	}
 	if p.overlap == nil || !p.overlap.fromWindows {

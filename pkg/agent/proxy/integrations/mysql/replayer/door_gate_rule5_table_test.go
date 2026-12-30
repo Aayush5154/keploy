@@ -1105,4 +1105,120 @@ func TestMySQL_CustPod_C_A_A_B_AllDoors(t *testing.T) {
 			})
 		}
 	})
+
+	// Regression guard for INBOX 14:55 #3 (ordtwicep-): an app-made number
+	// sent twice in one pause, across five pauses, with all bare-OK receipts
+	// equal, MUST confirm all 10 calls (p1..p5 x 2) in both unmarked and
+	// learned-marked forms, while a cross-pause repeating customer value
+	// remains refused for an unrecorded customer.
+	t.Run("ordtwicep_5pauses_equal_receipts", func(t *testing.T) {
+		const ordSQL = "INSERT INTO door_ordtwicep (ord_no, step) VALUES (?, ?)"
+		pWins := make([]models.TestWindow, 6)
+		for w := 0; w < 6; w++ {
+			ws := t0.Add(time.Duration(w) * 10 * time.Second)
+			pWins[w] = models.TestWindow{
+				TestCase: fmt.Sprintf("OT%d", w+1),
+				Start:    ws,
+				End:      ws.Add(2 * time.Second),
+			}
+		}
+		for _, sub := range []struct {
+			name     string
+			steps    [2]string
+			marked   bool
+			recFmt   string
+			liveBase int
+		}{
+			{name: "same_step_unmarked", steps: [2]string{"write", "write"}, marked: false, recFmt: "ORD-20261230-%04d", liveBase: 9100},
+			{name: "same_step_learned_mark", steps: [2]string{"write", "write"}, marked: true, recFmt: "ORD-20261230-%04d", liveBase: 9200},
+			{name: "two_steps_learned_mark", steps: [2]string{"created", "confirmed"}, marked: true, recFmt: "ORD-20261230-%04d", liveBase: 9300},
+			{name: "numeric_app_id_5pauses", steps: [2]string{"write", "write"}, marked: true, recFmt: "880000%04d", liveBase: 9400},
+		} {
+			sub := sub
+			t.Run(sub.name, func(t *testing.T) {
+				var all []*models.Mock
+				var poolNames []string
+				var seq int64 = 1
+				for p := 0; p < 5; p++ {
+					pAt := pWins[p].End.Add(2 * time.Second)
+					recVal := fmt.Sprintf(sub.recFmt, 100+p)
+					for c := 0; c < 2; c++ {
+						name := fmt.Sprintf("ot-%s-p%d-c%d", sub.name, p+1, c+1)
+						m := mkBareOKExecWriteMock(name, ordSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: recVal},
+							{Type: uint16(mysql.FieldTypeVarString), Value: sub.steps[c]},
+						}, pAt.Add(time.Duration(c)*100*time.Millisecond), seq)
+						seq++
+						// All receipts strictly equal (LastInsertID=0, AffectedRows=1).
+						m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = 0
+						m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).AffectedRows = 1
+						m.Spec.Metadata["database"] = "shop"
+						m.Spec.Metadata["connID"] = "c1"
+						if sub.marked {
+							m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+						}
+						m.TestModeInfo.Lifetime = models.LifetimePerTest
+						m.TestModeInfo.IsFiltered = false
+						all = append(all, m)
+						poolNames = append(poolNames, name)
+					}
+				}
+
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetSortByReqTime()
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range all {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add %s: %v", m.Name, err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 256<<10, poolNames, false, t0, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(mm.Close)
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(pWins)
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.StageExactBackground("")
+				mm.SetMocksWithWindow(nil, all, models.BaseTime, liveNow)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				for p := 0; p < 5; p++ {
+					mm.ServeExactTest(pWins[p].TestCase, nil)
+					mm.ReleaseExactTest(pWins[p].TestCase, pWins[p].End)
+					mm.ServeExactPool(fmt.Sprintf("gap%d", p+1), poolNames)
+					liveVal := fmt.Sprintf(sub.recFmt, sub.liveBase+p)
+					for c := 0; c < 2; c++ {
+						req, dc := mkMySQLExecLive(1, ordSQL, []mysql.Parameter{
+							{Type: uint16(mysql.FieldTypeVarString), Value: liveVal},
+							{Type: uint16(mysql.FieldTypeVarString), Value: sub.steps[c]},
+						})
+						dc.Database = "shop"
+						resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), req, mm, dc)
+						if err != nil || !ok || resp == nil {
+							t.Fatalf("%s p%d call%d (%s, %s): want CONFIRMED, got ok=%v err=%v miss=%s", sub.name, p+1, c+1, liveVal, sub.steps[c], ok, err, miss)
+						}
+					}
+				}
+			})
+		}
+	})
 }

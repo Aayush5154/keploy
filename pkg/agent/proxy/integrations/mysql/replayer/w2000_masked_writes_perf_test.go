@@ -438,3 +438,153 @@ func TestMySQL_W2000_UnwindowedMaskedWrites_BoundedLoadsAndParity(t *testing.T) 
 		}
 	})
 }
+
+// TestMySQL_BgWrite_PickOneOutside_UsedOtherMockNeverFalseRefuses verifies
+// [uitwo] B2: when all outside recordings under coldKeys are already used and
+// an earlier used test-owned or other-database mock shares the same coldKeys,
+// pickOneOutsideMockForShape must never return (nil, true) and cause a false
+// refusal when valid used outside mocks of targetKey exist.
+func TestMySQL_BgWrite_PickOneOutside_UsedOtherMockNeverFalseRefuses(t *testing.T) {
+	ctx := context.Background()
+	logger := zap.NewNop()
+	const writeSQL = "INSERT INTO bg_lru_b2 (job_id, tag) VALUES (?, ?)"
+	base := time.Date(2026, 12, 30, 3, 0, 0, 0, time.UTC)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: base.Add(10 * time.Second), End: base.Add(11 * time.Second)},
+		{TestCase: "T2", Start: base.Add(20 * time.Second), End: base.Add(21 * time.Second)},
+	}
+
+	mkMock := func(name, dbName, jobUUID, tag string, at time.Time, life models.Lifetime, perTest bool) *models.Mock {
+		return &models.Mock{
+			Version: models.GetVersion(),
+			Name:    name,
+			Kind:    models.MySQL,
+			Spec: models.MockSpec{
+				Metadata: map[string]string{
+					"type":     "mocks",
+					"database": dbName,
+					"connID":   "c1",
+				},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(time.Millisecond),
+				MySQLRequests: []mysql.Request{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{
+								Header: &mysql.Header{PayloadLength: 64, SequenceID: 0},
+								Type:   mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE),
+							},
+							Message: &mysql.StmtExecutePacket{
+								Status:            0x17,
+								StatementID:       5,
+								IterationCount:    1,
+								ParameterCount:    2,
+								NullBitmap:        []byte{0},
+								NewParamsBindFlag: 1,
+								Parameters: []mysql.Parameter{
+									{Type: uint16(mysql.FieldTypeString), Value: jobUUID},
+									{Type: uint16(mysql.FieldTypeString), Value: tag},
+								},
+							},
+							Meta: map[string]string{"query": writeSQL},
+						},
+					},
+				},
+				MySQLResponses: []mysql.Response{
+					{
+						PacketBundle: mysql.PacketBundle{
+							Header: &mysql.PacketInfo{
+								Header: &mysql.Header{PayloadLength: 7, SequenceID: 1},
+								Type:   "OK",
+							},
+							Message: &mysql.OKPacket{AffectedRows: 1, LastInsertID: 0},
+						},
+					},
+				},
+			},
+			TestModeInfo: models.TestModeInfo{Lifetime: life, IsFiltered: perTest},
+		}
+	}
+
+	// Put a test-owned / other-DB mock FIRST under the same coldKeys before the
+	// two valid outside background mocks so any unvalidated lruName pick would
+	// hit the other-DB mock first.
+	otherDB := mkMock("a-otherdb-0", "other_db", w2000TestUUID(10), "hb", base.Add(1*time.Second), models.LifetimeSession, false)
+	bg1 := mkMock("b-bg-1", "shop", w2000TestUUID(11), "hb", base.Add(2*time.Second), models.LifetimeSession, false)
+	bg2 := mkMock("b-bg-2", "shop", w2000TestUUID(12), "hb", base.Add(3*time.Second), models.LifetimeSession, false)
+	all := []*models.Mock{otherDB, bg1, bg2}
+
+	disk, err := proxy.NewDiskMocksWithBudget(logger, 1<<20)
+	if err != nil {
+		t.Fatalf("NewDiskMocksWithBudget: %v", err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	disk.SetIndexBudget(16 << 20)
+	disk.SetSortByReqTime()
+	disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+	for _, m := range all {
+		if err := disk.Add(m); err != nil {
+			t.Fatalf("disk.Add(%s): %v", m.Name, err)
+		}
+	}
+	if err := disk.Flush(); err != nil {
+		t.Fatalf("disk.Flush: %v", err)
+	}
+	disk.Finalize()
+
+	mm := proxy.NewMockManager(nil, nil, logger)
+	t.Cleanup(mm.Close)
+	mm.SetExactMatching(true)
+	mm.SeedRecordedWindows(windows)
+	mm.SetRecordedAll(disk.RangeAll)
+	mm.SetRecordingSource(disk.RangeKeys)
+	mm.SetRecordedOfKind(disk.RangeKind)
+	mm.SetMocksWithWindow(nil, all, models.BaseTime, base.Add(time.Hour))
+	ks := dynamicval.NewKnownSet()
+	ks.Freeze()
+	mm.SetInboundOrigin(ks, false)
+	mm.ServeExactBackground(models.RecordedWithS12Routing, []string{otherDB.Name, bg1.Name, bg2.Name}, nil)
+	mm.ServeExactTest("T2", nil)
+
+	dc := &wire.DecodeContext{
+		Database: "shop",
+		StmtIDToQuery: map[uint32]string{
+			5: writeSQL,
+		},
+		PreparedStatements: map[uint32]*mysql.StmtPrepareOkPacket{
+			5: {StatementID: 5, NumParams: 2},
+		},
+	}
+	mkLive := func(id int) mysql.Request {
+		return mysql.Request{
+			PacketBundle: mysql.PacketBundle{
+				Header: &mysql.PacketInfo{
+					Header: &mysql.Header{PayloadLength: 64, SequenceID: 0},
+					Type:   mysql.CommandStatusToString(mysql.COM_STMT_EXECUTE),
+				},
+				Message: &mysql.StmtExecutePacket{
+					Status:            0x17,
+					StatementID:       5,
+					IterationCount:    1,
+					ParameterCount:    2,
+					NullBitmap:        []byte{0},
+					NewParamsBindFlag: 1,
+					Parameters: []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeString), Value: w2000TestUUID(id)},
+						{Type: uint16(mysql.FieldTypeString), Value: "hb"},
+					},
+				},
+				Meta: map[string]string{"query": writeSQL},
+			},
+		}
+	}
+
+	// Consume both bg1 & bg2 and also exercise a 3rd & 4th call (LRU wrap)
+	// while otherDB precedes them in coldKeys order.
+	for i, id := range []int{901, 902, 903, 904} {
+		resp, ok, miss, mErr := replayer.MatchForTest(ctx, logger, mkLive(id), mm, dc)
+		if mErr != nil || !ok || resp == nil {
+			t.Fatalf("call %d (id=%d): want served via bg LRU without false refusal, got ok=%v err=%v miss=%s", i, id, ok, mErr, miss)
+		}
+	}
+}

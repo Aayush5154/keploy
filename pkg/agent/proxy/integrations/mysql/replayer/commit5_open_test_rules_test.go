@@ -1149,3 +1149,385 @@ func TestMySQL_OwnIDMail_MaskedOrderPreserved(t *testing.T) {
 		})
 	}
 }
+
+// TestMySQL_CustPod1And3_Test13_UnrecordedCustomerRefused reproduces the
+// custpod1- / custpod3- Test 13 scenario with masked phone delivery and
+// production ExactMatching (noiseEngine == nil): A recorded twice and B once
+// in both an earlier test and the open test (with learned ReqBodyNoise on
+// customer and last4), and unrecorded C asks FIRST with a derived last4.
+// C must be REFUSED and must NOT steal A's row; subsequent A, A, B must get
+// 5037, 5038, 5039.
+func TestMySQL_CustPod1And3_Test13_UnrecordedCustomerRefused(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	liveNow := t0.Add(time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+		{TestCase: "T13", Start: t0.Add(40 * time.Second), End: t0.Add(50 * time.Second)},
+	}
+	const selPhoneSQL = "SELECT phone FROM customers WHERE id = ?"
+	const insSMSSQL = "INSERT INTO sms (customer, last4) VALUES (?, ?)"
+
+	for _, tc := range []struct {
+		name         string
+		a, b         string
+		c            string
+		noWindow     bool
+		noServeExact bool
+		residentOnly bool
+		barePII      bool
+		runT1First   bool
+	}{
+		{name: "custpod1_5digit_exact_window", a: "cust-24567", b: "cust-88888", c: "cust-66666"},
+		{name: "custpod1_5digit_exact_after_t1_same_epoch", a: "cust-24567", b: "cust-88888", c: "cust-66666", noWindow: true, residentOnly: true, barePII: true, runT1First: true},
+		{name: "custpod1_5digit_exact_zero_window", a: "cust-24567", b: "cust-88888", c: "cust-66666", noWindow: true, barePII: true},
+		{name: "custpod1_5digit_no_serve_exact_disk", a: "cust-24567", b: "cust-88888", c: "cust-66666", noServeExact: true, barePII: true},
+		{name: "custpod1_5digit_no_serve_exact_resident", a: "cust-24567", b: "cust-88888", c: "cust-66666", noServeExact: true, residentOnly: true, barePII: true},
+		{name: "custpod3_date_seq_after_t1_same_epoch", a: "cust-20261230-00017", b: "cust-20261230-00018", c: "cust-20261230-00019", noWindow: true, residentOnly: true, barePII: true, runT1First: true},
+		{name: "custpod3_date_seq_resident", a: "cust-20261230-00017", b: "cust-20261230-00018", c: "cust-20261230-00019", noServeExact: true, residentOnly: true, barePII: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mkPhone := func(name, id, phone string, at time.Time, ord int64, perTest bool) *models.Mock {
+				m := mkCountedSelectExecMock(name, selPhoneSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: id},
+				}, phone, at, ord)
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+				m.Spec.Metadata[models.PIIFieldsMetadataKey] = "phone: mysql.phone"
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = perTest
+				return m
+			}
+			mkSMS := func(name, cust, last4 string, id uint64, at time.Time, ord int64, perTest bool) *models.Mock {
+				m := mkBareOKExecWriteMock(name, insSMSSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+					{Type: uint16(mysql.FieldTypeVarString), Value: last4},
+				}, at, ord)
+				m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = id
+				m.Spec.Metadata["database"] = "shop"
+				m.Spec.Metadata["connID"] = "c1"
+				if tc.barePII {
+					m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+				}
+				m.Spec.ReqBodyNoise = map[string][]string{
+					"body.parameters.0.value": {},
+					"body.parameters.1.value": {},
+				}
+				m.TestModeInfo.Lifetime = models.LifetimePerTest
+				m.TestModeInfo.IsFiltered = perTest
+				return m
+			}
+
+			t1 := []*models.Mock{
+				mkPhone("m1-ph", "1", "+1-555-010-3428", windows[0].Start.Add(100*time.Millisecond), 1, false),
+				mkSMS("m1-a1", tc.a, "3428", 5001, windows[0].Start.Add(200*time.Millisecond), 2, false),
+				mkSMS("m1-a2", tc.a, "3428", 5002, windows[0].Start.Add(300*time.Millisecond), 3, false),
+				mkSMS("m1-b1", tc.b, "3428", 5003, windows[0].Start.Add(400*time.Millisecond), 4, false),
+			}
+			t13 := []*models.Mock{
+				mkPhone("m13-ph", "13", "+1-555-010-8517", windows[1].Start.Add(100*time.Millisecond), 10, true),
+				mkSMS("m13-a1", tc.a, "6760", 5037, windows[1].Start.Add(200*time.Millisecond), 11, true),
+				mkSMS("m13-a2", tc.a, "6760", 5038, windows[1].Start.Add(300*time.Millisecond), 12, true),
+				mkSMS("m13-b1", tc.b, "6760", 5039, windows[1].Start.Add(400*time.Millisecond), 13, true),
+			}
+			allMocks := append(append([]*models.Mock{}, t1...), t13...)
+
+			disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+			if err != nil {
+				t.Fatalf("NewDiskMocksWithBudget: %v", err)
+			}
+			t.Cleanup(func() { _ = disk.Close() })
+			disk.SetIndexBudget(16 << 20)
+			disk.SetSortByReqTime()
+			disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+			for _, m := range allMocks {
+				if err := disk.Add(m); err != nil {
+					t.Fatalf("disk.Add %s: %v", m.Name, err)
+				}
+			}
+			if err := disk.Flush(); err != nil {
+				t.Fatalf("disk.Flush: %v", err)
+			}
+			disk.Finalize()
+
+			mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+			t.Cleanup(func() { mm.Close() })
+			mm.SetExactMatching(true)
+			mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+			mm.SeedRecordedWindows(windows)
+			if tc.residentOnly {
+				mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+					for _, m := range allMocks {
+						cm := m
+						if !visit(cm.Name, func() (*models.Mock, error) { return cm, nil }) {
+							return nil
+						}
+					}
+					return nil
+				})
+				mm.SetRecordedOfKind(nil)
+			} else {
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+			}
+			mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+			ks := dynamicval.NewKnownSet()
+			ks.Freeze()
+			mm.SetInboundOrigin(ks, false)
+			if tc.runT1First {
+				// Run Test 1 first on the same stagingEpoch, exactly as
+				// production exact serving opens T1..T13 via ServeExactTest
+				// without re-staging the set.
+				mm.ServeExactTest("T1", t1)
+				r1Req, r1DC := mkMySQLExecLive(1, selPhoneSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "1"},
+				})
+				r1DC.Database = "shop"
+				if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), r1Req, mm, r1DC); err != nil || !ok || resp == nil {
+					t.Fatalf("T1 read phone: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+				}
+				for i, cust := range []string{tc.a, tc.a, tc.b} {
+					wReq, wDC := mkMySQLExecLive(2, insSMSSQL, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+						{Type: uint16(mysql.FieldTypeVarString), Value: "9999"},
+					})
+					wDC.Database = "shop"
+					if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC); err != nil || !ok || resp == nil {
+						t.Fatalf("T1 call %d (%s): want served, got ok=%v err=%v miss=%s", i+1, cust, ok, err, miss)
+					}
+				}
+				mm.ServeExactTest("T13", t13)
+			} else if tc.noWindow {
+				mm.ServeExactTest("T13", t13)
+			} else if tc.noServeExact {
+				mm.SetMocksWithWindow(t13, t1, windows[1].Start, windows[1].End)
+			} else {
+				mm.SetMocksWithWindow(t13, nil, windows[1].Start, windows[1].End)
+				mm.ServeExactTest("T13", t13)
+			}
+
+			// Step 1: masked phone read delivers "+1-555-010-8517" (last4 "8517").
+			rReq, rDC := mkMySQLExecLive(1, selPhoneSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: "13"},
+			})
+			rDC.Database = "shop"
+			if resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), rReq, mm, rDC); err != nil || !ok || resp == nil {
+				t.Fatalf("read phone: want served, got ok=%v err=%v miss=%s", ok, err, miss)
+			}
+
+			// Step 2: unrecorded customer C asks FIRST -> must REFUSE!
+			cReq, cDC := mkMySQLExecLive(2, insSMSSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: tc.c},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "8517"},
+			})
+			cDC.Database = "shop"
+			if resp, ok, _, err := replayer.MatchForTest(ctx, zap.NewNop(), cReq, mm, cDC); err != nil || ok || resp != nil {
+				var gotID uint64
+				if resp != nil {
+					if okp, ok2 := resp.Message.(*mysql.OKPacket); ok2 && okp != nil {
+						gotID = okp.LastInsertID
+					}
+				}
+				t.Fatalf("unrecorded %s MUST REFUSE, got ok=%v LastInsertID=%d err=%v", tc.c, ok, gotID, err)
+			}
+
+			// Step 3: A, A, B must get 5037, 5038, 5039.
+			for i, w := range []struct {
+				cust string
+				id   uint64
+			}{
+				{tc.a, 5037},
+				{tc.a, 5038},
+				{tc.b, 5039},
+			} {
+				wReq, wDC := mkMySQLExecLive(2, insSMSSQL, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: w.cust},
+					{Type: uint16(mysql.FieldTypeVarString), Value: "8517"},
+				})
+				wDC.Database = "shop"
+				resp, ok, miss, err := replayer.MatchForTest(ctx, zap.NewNop(), wReq, mm, wDC)
+				if err != nil || !ok || resp == nil {
+					t.Fatalf("call %d (%s): want %d, got ok=%v err=%v miss=%s", i+1, w.cust, w.id, ok, err, miss)
+				}
+				if got := resp.Message.(*mysql.OKPacket).LastInsertID; got != w.id {
+					t.Fatalf("call %d (%s): want %d, got %d", i+1, w.cust, w.id, got)
+				}
+			}
+		})
+	}
+}
+
+// TestMySQL_LearnedMark_AppMintedAndUserNoiseGuards covers:
+//  1. A learned mark on a VerdictAppMinted UUID field is still governed by
+//     Rule 2 (a spent own recording matching live literally blocks another
+//     unused recording whose learned mark would otherwise steal the call).
+//  2. User-configured userBodyNoise in sole_own_write bypasses the unmarked
+//     unclear repeat guard.
+//  3. Rec-side PII masking (keployPIIFields with empty m.Noise) is excluded
+//     when Rule 2 computes differing clear fields across own recordings.
+func TestMySQL_LearnedMark_AppMintedAndUserNoiseGuards(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	liveNow := t0.Add(time.Hour)
+	windows := []models.TestWindow{
+		{TestCase: "T1", Start: t0.Add(10 * time.Second), End: t0.Add(20 * time.Second)},
+		{TestCase: "T2", Start: t0.Add(40 * time.Second), End: t0.Add(50 * time.Second)},
+	}
+
+	t.Run("learned_mark_app_minted_uuid_blocked_by_spent_exact_own", func(t *testing.T) {
+		const insSQL = "INSERT INTO events (req_id, kind) VALUES (?, ?)"
+		const uuid1 = "11111111-1111-4111-8111-111111111111"
+		const uuid2 = "22222222-2222-4222-8222-222222222222"
+
+		mkEv := func(name, idVal string, lid uint64, at time.Time, ord int64, marked bool) *models.Mock {
+			m := mkBareOKExecWriteMock(name, insSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: idVal},
+				{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+			}, at, ord)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = lid
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			if marked {
+				m.Spec.ReqBodyNoise = map[string][]string{"body.parameters.0.value": {}}
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			return m
+		}
+
+		m1 := mkEv("ev-1", uuid1, 7001, windows[1].Start.Add(100*time.Millisecond), 1, false)
+		m2 := mkEv("ev-2", uuid2, 7002, windows[1].Start.Add(200*time.Millisecond), 2, true)
+		all := []*models.Mock{m1, m2}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cm := m
+				if !visit(cm.Name, func() (*models.Mock, error) { return cm, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+		mm.ServeExactTest("T2", all)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// First call consumes ev-1 (uuid1 -> 7001).
+		req1, dc1 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: uuid1},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+		})
+		dc1.Database = "shop"
+		resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+		if err1 != nil || !ok1 || resp1 == nil || resp1.Message.(*mysql.OKPacket).LastInsertID != 7001 {
+			t.Fatalf("first uuid1 call: want 7001, got ok=%v err=%v miss=%s", ok1, err1, miss1)
+		}
+
+		// Second call repeats uuid1: spent ev-1 matched literally so Rule 2 must
+		// block ev-2's learned mark on param.0 even though uuid1->uuid2 is VerdictAppMinted.
+		req2, dc2 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: uuid1},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "paid"},
+		})
+		dc2.Database = "shop"
+		if resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err2 != nil || ok2 || resp2 != nil {
+			var gotID uint64
+			if resp2 != nil {
+				if okp, ok := resp2.Message.(*mysql.OKPacket); ok && okp != nil {
+					gotID = okp.LastInsertID
+				}
+			}
+			t.Fatalf("second uuid1 call: Rule 2 must block learned-marked ev-2, got ok=%v id=%d err=%v", ok2, gotID, err2)
+		}
+	})
+
+	t.Run("rec_side_pii_only_excluded_from_rule2_diff_fields", func(t *testing.T) {
+		const insSQL = "INSERT INTO alerts (customer, email) VALUES (?, ?)"
+		mkAlert := func(name, cust, maskedEmail string, lid uint64, at time.Time, ord int64, marked bool) *models.Mock {
+			m := mkBareOKExecWriteMock(name, insSQL, []mysql.Parameter{
+				{Type: uint16(mysql.FieldTypeVarString), Value: cust},
+				{Type: uint16(mysql.FieldTypeVarString), Value: maskedEmail},
+			}, at, ord)
+			m.Spec.MySQLResponses[0].Message.(*mysql.OKPacket).LastInsertID = lid
+			m.Spec.Metadata["database"] = "shop"
+			m.Spec.Metadata["connID"] = "c1"
+			m.Spec.Metadata[models.PIIMetadataKey] = "v1:deadbeef"
+			m.Spec.Metadata[models.PIIFieldsMetadataKey] = "email: mysql.email"
+			if marked {
+				m.Spec.ReqBodyNoise = map[string][]string{
+					"body.parameters.0.value": {},
+					"body.parameters.1.value": {},
+				}
+			} else {
+				m.Spec.ReqBodyNoise = map[string][]string{
+					"body.parameters.1.value": {},
+				}
+			}
+			m.TestModeInfo.Lifetime = models.LifetimePerTest
+			m.TestModeInfo.IsFiltered = true
+			return m
+		}
+
+		mA := mkAlert("al-a", "cust-alpha", "fnci.qprj@shop-mail.com", 8001, windows[1].Start.Add(100*time.Millisecond), 1, false)
+		mB := mkAlert("al-b", "cust-beta", "xqzt.wklm@shop-mail.com", 8002, windows[1].Start.Add(200*time.Millisecond), 2, true)
+		all := []*models.Mock{mA, mB}
+
+		mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+		t.Cleanup(func() { mm.Close() })
+		mm.SetExactMatching(true)
+		mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+		mm.SeedRecordedWindows(windows)
+		mm.SetRecordedAll(func(visit func(name string, load func() (*models.Mock, error)) bool) error {
+			for _, m := range all {
+				cm := m
+				if !visit(cm.Name, func() (*models.Mock, error) { return cm, nil }) {
+					return nil
+				}
+			}
+			return nil
+		})
+		mm.SetMocksWithWindow(nil, nil, models.BaseTime, liveNow)
+		mm.ServeExactTest("T2", all)
+		ks := dynamicval.NewKnownSet()
+		ks.Freeze()
+		mm.SetInboundOrigin(ks, false)
+
+		// First call consumes al-a with real email.
+		req1, dc1 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-alpha"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@shop-mail.com"},
+		})
+		dc1.Database = "shop"
+		resp1, ok1, miss1, err1 := replayer.MatchForTest(ctx, zap.NewNop(), req1, mm, dc1)
+		if err1 != nil || !ok1 || resp1 == nil || resp1.Message.(*mysql.OKPacket).LastInsertID != 8001 {
+			t.Fatalf("first cust-alpha call: want 8001, got ok=%v err=%v miss=%s", ok1, err1, miss1)
+		}
+
+		// Extra cust-alpha call: spent al-a differs ONLY on PII-masked email
+		// (m.Noise == nil, keployPIIFields: email: mysql.email), so Rule 2 sees
+		// len(otherDiffs)==0 and refuses learned-marked al-b.
+		req2, dc2 := mkMySQLExecLive(1, insSQL, []mysql.Parameter{
+			{Type: uint16(mysql.FieldTypeVarString), Value: "cust-alpha"},
+			{Type: uint16(mysql.FieldTypeVarString), Value: "alice@shop-mail.com"},
+		})
+		dc2.Database = "shop"
+		if resp2, ok2, _, err2 := replayer.MatchForTest(ctx, zap.NewNop(), req2, mm, dc2); err2 != nil || ok2 || resp2 != nil {
+			var gotID uint64
+			if resp2 != nil {
+				if okp, ok := resp2.Message.(*mysql.OKPacket); ok && okp != nil {
+					gotID = okp.LastInsertID
+				}
+			}
+			t.Fatalf("extra cust-alpha call: Rule 2 must block al-b, got ok=%v id=%d err=%v", ok2, gotID, err2)
+		}
+	})
+}

@@ -3,6 +3,7 @@ package models
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -1247,14 +1248,18 @@ func ForEachPayload(ctx context.Context, mocks []*Mock, maxBatchBytes int, fn fu
 			if rawSrc, okRaw := src.(RawPayloadStreamSource); okRaw {
 				if streamer, okStream := src.(StreamPayloadSource); okStream {
 					prefetchBatch := make([]*Mock, runLen)
+					var b64Scratch []byte
 					if err := rawSrc.StreamRawPayloads(ctx, ats, func(rel int, raw []byte, decode func() (*Mock, error)) error {
 						stub := mocks[pos+rel]
 						// Binary/base64 protocols may hide ENC: inside base64 payloads;
-						// decode only those mocks when a base64-aligned ENC: signature
-						// is present. All plain/URL-encoded ENC: tokens (HTTP, HTTP/2,
-						// gRPC, MongoDB, YAML/JSON) are extracted directly from raw
-						// bytes with zero second YAML decode.
+						// scan base64 runs containing an aligned ENC: signature directly
+						// from raw bytes (zero YAML decode), falling back to decode()
+						// only for multiline/non-contiguous base64 scalars.
 						if isBase64EncProtocol(stub.Kind) && rawHasBase64EncMarker(raw) {
+							if carrier, ok := extractBase64RawPrefetchCarrier(stub, raw, &b64Scratch); ok {
+								prefetchBatch[rel] = carrier
+								return nil
+							}
 							decoded, err := decode()
 							if err != nil {
 								return err
@@ -1503,11 +1508,11 @@ func rawHasBase64EncMarker(raw []byte) bool {
 		bytes.Contains(raw, encPrefixB64C)
 }
 
-// extractRawPrefetchCarrier scans raw on-disk document bytes for plain ENC:
-// and URL-encoded ENC%3A token runs without YAML/JSON decoding, placing any
-// discovered tokens into a lightweight *Mock whose HTTPReq.Header is walked
-// by Enterprise's PrefetchMocks/collectMockTokens (which validates every token
-// via kms.IsEncrypted).
+// extractRawPrefetchCarrier scans raw YAML/JSON bytes for ENC: and ENC%3A
+// token runs using the KMS token grammar (ENC:[typeTag:]keyID:payload) and
+// returns a lightweight carrier mock holding only the distinct valid tokens in
+// HTTPReq.Header (where replay_batch.collectMockTokens reads them via
+// kms.IsEncrypted).
 func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
 	out := &Mock{Name: stub.Name, Kind: stub.Kind}
 	hasPlain := bytes.Contains(raw, encPrefixPlainBytes)
@@ -1537,9 +1542,10 @@ func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
 				break
 			}
 			start := i + idx
-			end := start + 4
-			for end < len(raw) && isEncTokenByte(raw[end]) {
-				end++
+			end, ok := matchRawEncTokenEnd(raw, start)
+			if !ok {
+				i = start + len(encPrefixPlainBytes)
+				continue
 			}
 			// Skip JSON object keys shaped like "ENC:...": (both raw JSON and
 			// JSON embedded inside a YAML double-quoted scalar \"ENC:...\":).
@@ -1573,11 +1579,14 @@ func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
 			}
 			start := i + idx
 			end := start + len(encPrefixPercentBytes)
-			for end < len(raw) && (isEncTokenByte(raw[end]) || raw[end] == '%') {
+			for end < len(raw) && isPctEncScanByte(raw[end]) {
 				end++
 			}
 			if decoded, err := url.QueryUnescape(string(raw[start:end])); err == nil && strings.HasPrefix(decoded, "ENC:") {
-				addTok(decoded)
+				decBytes := []byte(decoded)
+				if tokEnd, ok := matchRawEncTokenEnd(decBytes, 0); ok {
+					addTok(decoded[:tokEnd])
+				}
 			}
 			i = end
 		}
@@ -1588,11 +1597,202 @@ func extractRawPrefetchCarrier(stub *Mock, raw []byte) *Mock {
 	return out
 }
 
-func isEncTokenByte(c byte) bool {
+const minEncEnvelopeBytes = 12 + 16 // AES-GCM 12-byte nonce + 16-byte tag
+
+func isEncKeyIDByte(c byte) bool {
 	return (c >= 'A' && c <= 'Z') ||
 		(c >= 'a' && c <= 'z') ||
 		(c >= '0' && c <= '9') ||
-		c == ':' || c == '-' || c == '_' || c == '+' || c == '/' || c == '=' || c == '.'
+		c == '-' || c == '_'
+}
+
+func isEncPayloadStdByte(c byte) bool {
+	return isEncKeyIDByte(c) || c == '+' || c == '/' || c == '='
+}
+
+func isPctEncScanByte(c byte) bool {
+	return isEncKeyIDByte(c) || c == '%' || c == ':' || c == '+' || c == '='
+}
+
+func isEncTypeTagBytes(b []byte) bool {
+	switch string(b) {
+	case "string", "number", "boolean", "null":
+		return true
+	}
+	return false
+}
+
+func isValidEncPayloadURL(b []byte) bool {
+	if len(b) < 38 { // RawURLEncoding.EncodedLen(28) == 38
+		return false
+	}
+	dec, err := base64.RawURLEncoding.DecodeString(string(b))
+	return err == nil && len(dec) >= minEncEnvelopeBytes
+}
+
+func isValidEncPayloadStd(b []byte) bool {
+	if len(b) < 40 { // StdEncoding.EncodedLen(28) == 40
+		return false
+	}
+	dec, err := base64.StdEncoding.DecodeString(string(b))
+	return err == nil && len(dec) >= minEncEnvelopeBytes
+}
+
+// matchRawEncTokenEnd parses a single KMS ENC: token starting at raw[start:]
+// following the grammar ENC:[typeTag:]keyID:payload. It stops modern URL-safe
+// payloads at the first byte outside [A-Za-z0-9_-] when the greedy StdEncoding
+// run fails base64 validation or when the token sits inside a URL path segment
+// (/ENC:.../...), while still recognizing legacy StdEncoding tokens containing
+// +, /, or =.
+func matchRawEncTokenEnd(raw []byte, start int) (int, bool) {
+	p := start + len(encPrefixPlainBytes)
+	if p >= len(raw) {
+		return 0, false
+	}
+	j := p
+	for j < len(raw) && isEncKeyIDByte(raw[j]) {
+		j++
+	}
+	if j == p || j >= len(raw) || raw[j] != ':' {
+		return 0, false
+	}
+	pStart := -1
+	if isEncTypeTagBytes(raw[p:j]) {
+		kStart := j + 1
+		kEnd := kStart
+		for kEnd < len(raw) && isEncKeyIDByte(raw[kEnd]) {
+			kEnd++
+		}
+		if kEnd > kStart && kEnd < len(raw) && raw[kEnd] == ':' {
+			pStart = kEnd + 1
+		}
+	}
+	if pStart < 0 {
+		pStart = j + 1
+	}
+	if pStart >= len(raw) {
+		return 0, false
+	}
+	pEndURL := pStart
+	for pEndURL < len(raw) && isEncKeyIDByte(raw[pEndURL]) {
+		pEndURL++
+	}
+	pEndStd := pEndURL
+	for pEndStd < len(raw) && isEncPayloadStdByte(raw[pEndStd]) {
+		pEndStd++
+	}
+	if pEndStd == pEndURL {
+		if isValidEncPayloadURL(raw[pStart:pEndURL]) {
+			return pEndURL, true
+		}
+		return 0, false
+	}
+	// A token immediately preceded and followed by '/' is a URL path segment
+	// (e.g. /v1/sessions/ENC:string:k1:<rawurl>/orders): cut at '/' even if
+	// the trailing segment happens to have base64-aligned length.
+	if start > 0 && raw[start-1] == '/' && pEndURL > pStart && raw[pEndURL] == '/' && isValidEncPayloadURL(raw[pStart:pEndURL]) {
+		return pEndURL, true
+	}
+	if isValidEncPayloadStd(raw[pStart:pEndStd]) {
+		return pEndStd, true
+	}
+	if pEndURL > pStart && isValidEncPayloadURL(raw[pStart:pEndURL]) {
+		return pEndURL, true
+	}
+	return 0, false
+}
+
+func isBase64StdRunByte(c byte) bool {
+	return (c >= 'A' && c <= 'Z') ||
+		(c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') ||
+		c == '+' || c == '/' || c == '='
+}
+
+// extractBase64RawPrefetchCarrier decodes contiguous base64 runs in raw that
+// contain an aligned ENC: marker (RU5DO / VOQz / FTkM6) into *scratch and
+// extracts every ENC: / ENC%3A token without YAML-decoding the mock in Pass 1.
+// Returns (nil, false) if any matched run is multiline/invalid base64 or yields
+// no tokens, signaling the caller to fall back to decode().
+func extractBase64RawPrefetchCarrier(stub *Mock, raw []byte, scratch *[]byte) (*Mock, bool) {
+	out := extractRawPrefetchCarrier(stub, raw)
+	var hdr map[string]string
+	seen := make(map[string]struct{}, 4)
+	if out.Spec.HTTPReq != nil {
+		hdr = out.Spec.HTTPReq.Header
+		for _, tok := range hdr {
+			seen[tok] = struct{}{}
+		}
+	}
+	addTok := func(tok string) {
+		if len(tok) <= 4 {
+			return
+		}
+		if _, dup := seen[tok]; dup {
+			return
+		}
+		seen[tok] = struct{}{}
+		if hdr == nil {
+			hdr = make(map[string]string, 4)
+		}
+		hdr[fmt.Sprintf("k%d", len(hdr))] = tok
+	}
+	foundDecodedTok := false
+	markers := [3][]byte{encPrefixB64A, encPrefixB64B, encPrefixB64C}
+	for pos := 0; pos < len(raw); {
+		nextIdx := -1
+		for _, m := range markers {
+			if idx := bytes.Index(raw[pos:], m); idx >= 0 && (nextIdx < 0 || idx < nextIdx) {
+				nextIdx = idx
+			}
+		}
+		if nextIdx < 0 {
+			break
+		}
+		hit := pos + nextIdx
+		bStart := hit
+		for bStart > 0 && isBase64StdRunByte(raw[bStart-1]) {
+			bStart--
+		}
+		bEnd := hit + 4
+		for bEnd < len(raw) && isBase64StdRunByte(raw[bEnd]) {
+			bEnd++
+		}
+		runLen := bEnd - bStart
+		if runLen < 4 || runLen%4 != 0 {
+			return nil, false
+		}
+		maxDec := base64.StdEncoding.DecodedLen(runLen)
+		if cap(*scratch) < maxDec {
+			*scratch = make([]byte, maxDec)
+		}
+		buf := (*scratch)[:maxDec]
+		n, err := base64.StdEncoding.Decode(buf, raw[bStart:bEnd])
+		if err != nil {
+			return nil, false
+		}
+		dec := buf[:n]
+		if bytes.Contains(dec, encPrefixPlainBytes) || bytes.Contains(dec, encPrefixPercentBytes) {
+			before := len(seen)
+			sub := extractRawPrefetchCarrier(stub, dec)
+			if sub.Spec.HTTPReq != nil {
+				for _, tok := range sub.Spec.HTTPReq.Header {
+					addTok(tok)
+				}
+			}
+			if len(seen) > before {
+				foundDecodedTok = true
+			}
+		}
+		pos = bEnd
+	}
+	if !foundDecodedTok {
+		return nil, false
+	}
+	if len(hdr) > 0 {
+		out.Spec.HTTPReq = &HTTPReq{Header: hdr}
+	}
+	return out, true
 }
 
 // compactMockForTokenPrefetch preserves binary/base64 protocol payloads intact

@@ -2299,13 +2299,17 @@ func (p *exactPlan) hasServedOwnedByTest(test string) bool {
 	if p.overlap != nil && len(p.overlap.fileKeepOwned[test]) > 0 {
 		return true
 	}
-	if len(p.owned[test]) == 0 && len(p.ownedSet[test]) == 0 {
+	p.lazyMu.RLock()
+	owned := p.owned[test]
+	hasSet := len(p.ownedSet[test]) > 0
+	p.lazyMu.RUnlock()
+	if len(owned) == 0 && !hasSet {
 		return false
 	}
 	if p.overlap == nil || !p.overlap.fromWindows {
 		return true
 	}
-	for _, n := range p.owned[test] {
+	for _, n := range owned {
 		if p.isServedOwnedByTest(test, n) {
 			return true
 		}

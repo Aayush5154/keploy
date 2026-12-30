@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,11 @@ import (
 	"go.keploy.io/server/v3/pkg/models"
 	"go.keploy.io/server/v3/pkg/models/mysql"
 )
+
+func makeParityEncToken(tag string, idx int) string {
+	raw := []byte(fmt.Sprintf("nonce12bytes_secret_%s_%04d_gcmtag16bytes", tag, idx))
+	return "ENC:string:keyA:" + base64.RawURLEncoding.EncodeToString(raw)
+}
 
 type parityStreamSource struct {
 	docs        map[string]*models.Mock
@@ -133,8 +139,12 @@ func buildMixedParityMocks(t *testing.T, encrypted bool) ([]*models.Mock, map[st
 		switch i % 3 {
 		case 0:
 			tok := fmt.Sprintf("plain-val-%d", i)
+			urlStr := fmt.Sprintf("http://svc.local/api/%d", i)
 			if encrypted {
-				tok = fmt.Sprintf("ENC:v1:keyA:tok%04d==", i)
+				tok = makeParityEncToken("tok", i)
+				segTok := makeParityEncToken("seg", i)
+				qTok := makeParityEncToken("qry", i)
+				urlStr = fmt.Sprintf("http://svc.local/v1/sessions/%s/orders?token=%s", segTok, url.QueryEscape(qTok))
 			}
 			bodyObj := map[string]string{
 				"secret": tok,
@@ -143,7 +153,7 @@ func buildMixedParityMocks(t *testing.T, encrypted bool) ([]*models.Mock, map[st
 			bodyBytes, _ := json.Marshal(bodyObj)
 			hdrVal := "Bearer plain"
 			if encrypted {
-				hdrVal = fmt.Sprintf("ENC:v1:keyA:hdr%04d==", i)
+				hdrVal = makeParityEncToken("hdr", i)
 			}
 			m = &models.Mock{
 				Version: models.GetVersion(),
@@ -155,7 +165,7 @@ func buildMixedParityMocks(t *testing.T, encrypted bool) ([]*models.Mock, map[st
 					ResTimestampMock: base.Add(time.Duration(i)*time.Millisecond + time.Microsecond),
 					HTTPReq: &models.HTTPReq{
 						Method: "POST",
-						URL:    fmt.Sprintf("http://svc.local/api/%d", i),
+						URL:    urlStr,
 						Header: map[string]string{"Authorization": hdrVal},
 						Body:   string(bodyBytes),
 					},
@@ -166,11 +176,11 @@ func buildMixedParityMocks(t *testing.T, encrypted bool) ([]*models.Mock, map[st
 					},
 				},
 			}
-			raws[name] = []byte(hdrVal + " " + string(bodyBytes))
+			raws[name] = []byte(urlStr + " " + hdrVal + " " + string(bodyBytes))
 		case 1:
 			sec := fmt.Sprintf(`{"find":"items","filter":{"id":%d},"pad":"%s"}`, i, strings.Repeat("m", 5000))
 			if encrypted {
-				sec = fmt.Sprintf(`{"find":"items","filter":{"token":"ENC:v1:keyA:mgo%04d=="},"pad":"%s"}`, i, strings.Repeat("m", 5000))
+				sec = fmt.Sprintf(`{"find":"items","filter":{"token":"%s"},"pad":"%s"}`, makeParityEncToken("mgo", i), strings.Repeat("m", 5000))
 			}
 			m = &models.Mock{
 				Version: models.GetVersion(),
@@ -192,7 +202,7 @@ func buildMixedParityMocks(t *testing.T, encrypted bool) ([]*models.Mock, map[st
 		default:
 			q := fmt.Sprintf("SELECT %d, '%s'", i, strings.Repeat("s", 1024))
 			if encrypted {
-				q = fmt.Sprintf("SELECT '%s', '%s'", fmt.Sprintf("ENC:v1:keyA:sql%04d==", i), strings.Repeat("s", 1024))
+				q = fmt.Sprintf("SELECT '%s', '%s'", makeParityEncToken("sql", i), strings.Repeat("s", 1024))
 			}
 			m = &models.Mock{
 				Version: models.GetVersion(),
@@ -257,6 +267,20 @@ func TestEncodeStoreMocksBatchStreamingByteEqualToLegacy(t *testing.T) {
 										prefetched[v] = "DEC(" + v + ")"
 									}
 								}
+								if u, err := models.ParseRequestURL(m.Spec.HTTPReq.URL); err == nil {
+									for _, seg := range strings.Split(u.Path, "/") {
+										if strings.HasPrefix(seg, "ENC:") {
+											prefetched[seg] = "DEC(" + seg + ")"
+										}
+									}
+									for _, vals := range u.Query() {
+										for _, v := range vals {
+											if strings.HasPrefix(v, "ENC:") {
+												prefetched[v] = "DEC(" + v + ")"
+											}
+										}
+									}
+								}
 								if strings.Contains(m.Spec.HTTPReq.Body, "ENC:") {
 									var arr []string
 									if err := json.Unmarshal([]byte(m.Spec.HTTPReq.Body), &arr); err == nil {
@@ -316,6 +340,8 @@ func TestEncodeStoreMocksBatchStreamingByteEqualToLegacy(t *testing.T) {
 								}
 								m.Spec.HTTPReq.Header = hdr
 								for tok, dec := range prefetched {
+									m.Spec.HTTPReq.URL = strings.ReplaceAll(m.Spec.HTTPReq.URL, tok, dec)
+									m.Spec.HTTPReq.URL = strings.ReplaceAll(m.Spec.HTTPReq.URL, url.QueryEscape(tok), url.QueryEscape(dec))
 									m.Spec.HTTPReq.Body = strings.ReplaceAll(m.Spec.HTTPReq.Body, tok, dec)
 								}
 							}
@@ -477,7 +503,7 @@ func TestWholeBatchPrefetchCallsOncePerWireBatchOn100KBEncryptedMocks(t *testing
 	off := int64(0)
 	for i := 0; i < numMocks; i++ {
 		name := fmt.Sprintf("enc-100kb-%03d", i)
-		tok := fmt.Sprintf("ENC:v1:keyZ:payload%04d==", i)
+		tok := makeParityEncToken("bulk", i)
 		bodyBytes, _ := json.Marshal(map[string]string{"secret": tok, "bulk": pad})
 		full := &models.Mock{
 			Version: models.GetVersion(),
@@ -538,7 +564,7 @@ func TestWholeBatchPrefetchDecodesBase64BinaryKinds(t *testing.T) {
 		{name: "kafka_b64_align2", kind: models.KAFKA, pad: "xy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tok := "ENC:v1:keyB:secretTok=="
+			tok := makeParityEncToken("bin", 1)
 			b64 := base64.StdEncoding.EncodeToString([]byte(tc.pad + tok))
 			full := &models.Mock{
 				Version: models.GetVersion(),
@@ -557,12 +583,19 @@ func TestWholeBatchPrefetchDecodesBase64BinaryKinds(t *testing.T) {
 				docs:    map[string]*models.Mock{tc.name: full},
 				rawDocs: map[string][]byte{tc.name: []byte("data: " + b64)},
 			}
-			var sawGeneric atomic.Bool
+			var sawTok atomic.Bool
 			src.SetBatchPayloadPrefetcher(func(_ context.Context, ms []*models.Mock) error {
 				for _, m := range ms {
+					if m.Spec.HTTPReq != nil {
+						for _, v := range m.Spec.HTTPReq.Header {
+							if v == tok {
+								sawTok.Store(true)
+							}
+						}
+					}
 					if len(m.Spec.GenericRequests) > 0 && len(m.Spec.GenericRequests[0].Message) > 0 &&
 						m.Spec.GenericRequests[0].Message[0].Data == b64 {
-						sawGeneric.Store(true)
+						sawTok.Store(true)
 					}
 				}
 				return nil
@@ -575,8 +608,11 @@ func TestWholeBatchPrefetchDecodesBase64BinaryKinds(t *testing.T) {
 			if _, err := models.ForEachPayload(ctx, []*models.Mock{stub}, 1<<20, func(_ int, _ *models.Mock) error { return nil }); err != nil {
 				t.Fatalf("ForEachPayload: %v", err)
 			}
-			if !sawGeneric.Load() {
-				t.Fatalf("kind %q base64 ENC payload was not decoded into prefetch carrier", tc.kind)
+			if !sawTok.Load() {
+				t.Fatalf("kind %q base64 ENC payload token was not extracted into prefetch carrier", tc.kind)
+			}
+			if got := src.decodeHits.Load(); got != 1 {
+				t.Fatalf("kind %q YAML decodes = %d, want 1 (Pass 1 must extract base64 ENC without YAML decode)", tc.kind, got)
 			}
 		})
 	}

@@ -5210,8 +5210,21 @@ func mysqlMarkedReadFitsUnmarkedSlotsWithDb(
 		if strings.EqualFold(rv, lv) {
 			continue
 		}
-		if maskedMatcher != nil && maskedMatcher.Match(ls.FieldName, rv, lv).Matched {
-			continue
+		if maskedMatcher != nil {
+			fieldPath := ls.FieldName
+			if fieldPath == "" {
+				fieldPath = rs.FieldName
+			}
+			mRes := maskedMatcher.Match(fieldPath, rv, lv)
+			if mRes.Matched {
+				if mysqlLearnedMarkBlocksOutsideSlot(mockDb, m, isQueryReq, p, rs.Value, ls.Value, userBodyNoise) {
+					return false
+				}
+				continue
+			}
+			if mRes.Masked {
+				return false
+			}
 		}
 		if mysqlSlotValueIsListOrCompound(rv) || mysqlSlotValueIsListOrCompound(lv) {
 			continue

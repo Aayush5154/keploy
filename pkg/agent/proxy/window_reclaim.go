@@ -368,18 +368,16 @@ func (m *MockManager) takeReclaimedReplacement(mock *models.Mock) bool {
 	if mock == nil || mock.Name == "" || m.stalePooled(mock) {
 		return false
 	}
-	m.treesMu.RLock()
-	globalTree := m.filtered
-	m.treesMu.RUnlock()
-	if globalTree != nil {
-		globalTree.deleteByName(mock.Name)
-	}
-	flt, _ := m.ensureKindTrees(mock.Kind)
-	m.treesMu.Lock()
-	if flt != nil {
-		flt.deleteByName(mock.Name)
-	}
-	m.treesMu.Unlock()
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		if m.filtered != nil {
+			m.filtered.deleteByName(mock.Name)
+		}
+		if flt := m.filteredByKind[mock.Kind]; flt != nil && flt.backing == nil {
+			flt.deleteByName(mock.Name)
+		}
+	}()
 	m.bumpRevisionKind(mock.Kind)
 	// A call that consumed it meanwhile (it was free when the path was
 	// found) keeps it: no credit replaces that consume.

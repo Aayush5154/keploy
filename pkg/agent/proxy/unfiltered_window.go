@@ -1199,172 +1199,174 @@ func (w *UnfilteredWindow) slideForTest(m *MockManager, applyMapping bool, mockM
 
 	// Step 5: Apply incremental TreeDb mutations under m.treesMu (preserving
 	// lock order swapMu -> w.mu -> treesMu -> TreeDb.mu).
-	m.treesMu.Lock()
-	if m.unfiltered == nil {
-		m.unfiltered = NewTreeDb(customComparator)
-	}
-	if m.unfilteredByKind == nil {
-		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
-	}
-	if m.statelessUnfiltered == nil {
-		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
-	}
-	var dropKeysGlobal []models.TestModeInfo
-	dropByKind := make(map[models.Kind][]models.TestModeInfo)
-	if m.unfiltered != nil {
-		if len(evictKeysGlobal) > 0 {
-			m.unfiltered.removeBatchIncremental(evictKeysGlobal)
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		if m.unfiltered == nil {
+			m.unfiltered = NewTreeDb(customComparator)
 		}
-		if len(restoreOldKeys) > 0 {
-			m.unfiltered.removeBatchIncremental(restoreOldKeys)
-			m.unfiltered.insertBatchIncremental(restoreEntries)
-			m.noteWindowAdmitted(restoreEntries)
+		if m.unfilteredByKind == nil {
+			m.unfilteredByKind = make(map[models.Kind]*TreeDb)
 		}
-		if len(admitEntries) > 0 {
-			m.unfiltered.insertBatchIncremental(admitEntries)
-			m.noteWindowAdmitted(admitEntries)
+		if m.statelessUnfiltered == nil {
+			m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
 		}
-		for _, g := range flipIdxs {
-			rec, alive := w.resident[g]
-			if !alive {
-				continue
+		var dropKeysGlobal []models.TestModeInfo
+		dropByKind := make(map[models.Kind][]models.TestModeInfo)
+		if m.unfiltered != nil {
+			if len(evictKeysGlobal) > 0 {
+				m.unfiltered.removeBatchIncremental(evictKeysGlobal)
 			}
-			curObj, found := m.unfiltered.getByKeyOrID(rec.key)
-			if !found {
-				continue
+			if len(restoreOldKeys) > 0 {
+				m.unfiltered.removeBatchIncremental(restoreOldKeys)
+				m.unfiltered.insertBatchIncremental(restoreEntries)
+				m.noteWindowAdmitted(restoreEntries)
 			}
-			cur, ok := curObj.(*models.Mock)
-			if !ok || cur == nil {
-				continue
+			if len(admitEntries) > 0 {
+				m.unfiltered.insertBatchIncremental(admitEntries)
+				m.noteWindowAdmitted(admitEntries)
 			}
-			next := cur.ShallowCopy()
-			next.TestModeInfo.Lifetime = rec.origLifetime
-			include := w.stampKeyAndFilterLocked(next, int(g), rec.preSetSortOrder, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict)
-			if !include {
-				delete(w.resident, g)
-				if curG, okName := w.residentByName[rec.name]; okName && curG == g {
-					delete(w.residentByName, rec.name)
+			for _, g := range flipIdxs {
+				rec, alive := w.resident[g]
+				if !alive {
+					continue
 				}
-				w.residentByKind[rec.kind]--
-				if w.residentByKind[rec.kind] <= 0 {
-					delete(w.residentByKind, rec.kind)
+				curObj, found := m.unfiltered.getByKeyOrID(rec.key)
+				if !found {
+					continue
 				}
-				w.residentBytes -= rec.estBytes
-				dropKeysGlobal = append(dropKeysGlobal, cur.TestModeInfo)
-				if cur.Name != "" {
-					evictNames = append(evictNames, cur.Name)
+				cur, ok := curObj.(*models.Mock)
+				if !ok || cur == nil {
+					continue
 				}
-				dropByKind[cur.Kind] = append(dropByKind[cur.Kind], cur.TestModeInfo)
-				touched[cur.Kind] = struct{}{}
+				next := cur.ShallowCopy()
+				next.TestModeInfo.Lifetime = rec.origLifetime
+				include := w.stampKeyAndFilterLocked(next, int(g), rec.preSetSortOrder, setGen, applyMapping, newMapping, start, end, firstStart, tsStrict)
+				if !include {
+					delete(w.resident, g)
+					if curG, okName := w.residentByName[rec.name]; okName && curG == g {
+						delete(w.residentByName, rec.name)
+					}
+					w.residentByKind[rec.kind]--
+					if w.residentByKind[rec.kind] <= 0 {
+						delete(w.residentByKind, rec.kind)
+					}
+					w.residentBytes -= rec.estBytes
+					dropKeysGlobal = append(dropKeysGlobal, cur.TestModeInfo)
+					if cur.Name != "" {
+						evictNames = append(evictNames, cur.Name)
+					}
+					dropByKind[cur.Kind] = append(dropByKind[cur.Kind], cur.TestModeInfo)
+					touched[cur.Kind] = struct{}{}
+					if cur.Kind == models.DNS {
+						if evictDNSNames == nil {
+							evictDNSNames = make(map[string]struct{})
+						}
+						evictDNSNames[cur.Name] = struct{}{}
+					}
+					w.completeKeys = make(map[string]struct{})
+					w.giantKeys = make(map[string]struct{})
+					continue
+				}
+				if cur.TestModeInfo.IsFiltered == next.TestModeInfo.IsFiltered &&
+					cur.TestModeInfo.SortOrder == next.TestModeInfo.SortOrder &&
+					cur.TestModeInfo.Lifetime == next.TestModeInfo.Lifetime {
+					continue
+				}
+				next.MarkPooled()
+				m.unfiltered.updateReplacing(cur.TestModeInfo, next.TestModeInfo, next, *cur)
+				if kt := m.unfilteredByKind[cur.Kind]; kt != nil && kt.backing != m.unfiltered {
+					kt.update(cur.TestModeInfo, next.TestModeInfo, next, *cur)
+				}
 				if cur.Kind == models.DNS {
-					if evictDNSNames == nil {
-						evictDNSNames = make(map[string]struct{})
-					}
-					evictDNSNames[cur.Name] = struct{}{}
+					m.swapStatelessDNSLocked(cur, next)
 				}
-				w.completeKeys = make(map[string]struct{})
-				w.giantKeys = make(map[string]struct{})
-				continue
+				rec.key = next.TestModeInfo
+				w.resident[g] = rec
+				touched[cur.Kind] = struct{}{}
 			}
-			if cur.TestModeInfo.IsFiltered == next.TestModeInfo.IsFiltered &&
-				cur.TestModeInfo.SortOrder == next.TestModeInfo.SortOrder &&
-				cur.TestModeInfo.Lifetime == next.TestModeInfo.Lifetime {
-				continue
+			if len(dropKeysGlobal) > 0 {
+				m.unfiltered.removeBatchIncremental(dropKeysGlobal)
 			}
-			next.MarkPooled()
-			m.unfiltered.updateReplacing(cur.TestModeInfo, next.TestModeInfo, next, *cur)
-			if kt := m.unfilteredByKind[cur.Kind]; kt != nil && kt.backing != m.unfiltered {
-				kt.update(cur.TestModeInfo, next.TestModeInfo, next, *cur)
+			if len(evictNames) > 0 {
+				m.forgetPoolWindowAdmitted(evictNames)
 			}
-			if cur.Kind == models.DNS {
-				m.swapStatelessDNSLocked(cur, next)
+		}
+		w.residentBytesAtom.Store(w.residentBytes)
+		for k, keys := range dropByKind {
+			if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
+				kt.removeBatchIncremental(keys)
 			}
-			rec.key = next.TestModeInfo
-			w.resident[g] = rec
-			touched[cur.Kind] = struct{}{}
 		}
-		if len(dropKeysGlobal) > 0 {
-			m.unfiltered.removeBatchIncremental(dropKeysGlobal)
+		for k, keys := range evictByKind {
+			if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
+				kt.removeBatchIncremental(keys)
+			}
 		}
-		if len(evictNames) > 0 {
-			m.forgetPoolWindowAdmitted(evictNames)
+		for k, keys := range restoreOldByKind {
+			if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
+				kt.removeBatchIncremental(keys)
+			}
 		}
-	}
-	w.residentBytesAtom.Store(w.residentBytes)
-	for k, keys := range dropByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
-			kt.removeBatchIncremental(keys)
+		for k, entries := range restoreByKind {
+			kt := m.unfilteredByKind[k]
+			if kt == nil {
+				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[k] = kt
+			}
+			if kt.backing != m.unfiltered {
+				kt.insertBatchIncremental(entries)
+			}
 		}
-	}
-	for k, keys := range evictByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
-			kt.removeBatchIncremental(keys)
+		for k, entries := range admitByKind {
+			kt := m.unfilteredByKind[k]
+			if kt == nil {
+				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[k] = kt
+			}
+			if kt.backing != m.unfiltered {
+				kt.insertBatchIncremental(entries)
+			}
 		}
-	}
-	for k, keys := range restoreOldByKind {
-		if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
-			kt.removeBatchIncremental(keys)
+		if len(evictKeysGlobal) > 0 || len(dropKeysGlobal) > 0 {
+			w.lastSlideRemoved = true
+		} else {
+			w.lastSlideRemoved = false
 		}
-	}
-	for k, entries := range restoreByKind {
-		kt := m.unfilteredByKind[k]
-		if kt == nil {
-			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[k] = kt
-		}
-		if kt.backing != m.unfiltered {
-			kt.insertBatchIncremental(entries)
-		}
-	}
-	for k, entries := range admitByKind {
-		kt := m.unfilteredByKind[k]
-		if kt == nil {
-			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, k, false)
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[k] = kt
-		}
-		if kt.backing != m.unfiltered {
-			kt.insertBatchIncremental(entries)
-		}
-	}
-	if len(evictKeysGlobal) > 0 || len(dropKeysGlobal) > 0 {
-		w.lastSlideRemoved = true
-	} else {
-		w.lastSlideRemoved = false
-	}
-	// Update DNS statelessUnfiltered map incrementally.
-	if len(evictDNSNames) > 0 || len(restoreDNSOld) > 0 {
-		if km := m.statelessUnfiltered[models.DNS]; km != nil {
-			for dk, list := range km {
-				kept := list[:0]
-				for _, mk := range list {
-					if mk == nil {
-						continue
+		// Update DNS statelessUnfiltered map incrementally.
+		if len(evictDNSNames) > 0 || len(restoreDNSOld) > 0 {
+			if km := m.statelessUnfiltered[models.DNS]; km != nil {
+				for dk, list := range km {
+					kept := list[:0]
+					for _, mk := range list {
+						if mk == nil {
+							continue
+						}
+						if _, drop := evictDNSNames[mk.Name]; drop {
+							continue
+						}
+						if _, drop := restoreDNSOld[mk.Name]; drop {
+							continue
+						}
+						kept = append(kept, mk)
 					}
-					if _, drop := evictDNSNames[mk.Name]; drop {
-						continue
+					if len(kept) == 0 {
+						delete(km, dk)
+					} else {
+						km[dk] = kept
 					}
-					if _, drop := restoreDNSOld[mk.Name]; drop {
-						continue
-					}
-					kept = append(kept, mk)
-				}
-				if len(kept) == 0 {
-					delete(km, dk)
-				} else {
-					km[dk] = kept
 				}
 			}
 		}
-	}
-	for _, mk := range restoreDNSNew {
-		m.appendStatelessDNSLocked(mk)
-	}
-	for _, mk := range admitDNS {
-		m.appendStatelessDNSLocked(mk)
-	}
-	m.treesMu.Unlock()
+		for _, mk := range restoreDNSNew {
+			m.appendStatelessDNSLocked(mk)
+		}
+		for _, mk := range admitDNS {
+			m.appendStatelessDNSLocked(mk)
+		}
+	}()
 	w.mu.Unlock()
 	m.unfilteredStaged.Store(true)
 
@@ -1599,35 +1601,39 @@ func (w *UnfilteredWindow) EnsureCohort(m *MockManager, kind models.Kind, keys .
 			w.warnOverrunLocked("mid_test_cohort_admit")
 		}
 		w.noteMidTestHeapPressure()
-		m.treesMu.Lock()
-		if m.unfiltered != nil {
-			m.unfiltered.insertBatchIncremental(newEntries)
-		}
-		m.noteWindowAdmitted(newEntries)
-		kt := m.unfilteredByKind[kind]
-		if kt == nil {
-			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[kind] = kt
-		}
-		if kt.backing != m.unfiltered {
-			kt.insertBatchIncremental(newEntries)
-		}
-		for _, mk := range newDNS {
-			m.appendStatelessDNSLocked(mk)
-		}
-		m.treesMu.Unlock()
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			if m.unfiltered != nil {
+				m.unfiltered.insertBatchIncremental(newEntries)
+			}
+			m.noteWindowAdmitted(newEntries)
+			kt := m.unfilteredByKind[kind]
+			if kt == nil {
+				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[kind] = kt
+			}
+			if kt.backing != m.unfiltered {
+				kt.insertBatchIncremental(newEntries)
+			}
+			for _, mk := range newDNS {
+				m.appendStatelessDNSLocked(mk)
+			}
+		}()
 	}
 	w.mu.Unlock()
 
 	if len(readThroughOut) > 0 {
-		m.treesMu.Lock()
-		for _, rt := range readThroughOut {
-			rt.mock.MarkPooled()
-			m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
-		}
-		m.publishReadThroughPIIMaskedLocked()
-		m.treesMu.Unlock()
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			for _, rt := range readThroughOut {
+				rt.mock.MarkPooled()
+				m.readThrough.upsertKeyWithDigest(rt.mock, rt.key, rt.digest, models.DefaultReadThroughMaxEntries, m.logger)
+			}
+			m.publishReadThroughPIIMaskedLocked()
+		}()
 	}
 	if len(newEntries) > 0 {
 		pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
@@ -2059,33 +2065,35 @@ func (w *UnfilteredWindow) AdmitServedMock(m *MockManager, mk *models.Mock) erro
 	}
 	w.noteMidTestHeapPressure()
 	entry := []treeBatchEntry{{key: admittedPtr.TestModeInfo, mk: admittedPtr}}
-	m.treesMu.Lock()
-	if m.unfiltered == nil {
-		m.unfiltered = NewTreeDb(customComparator)
-	}
-	if m.unfilteredByKind == nil {
-		m.unfilteredByKind = make(map[models.Kind]*TreeDb)
-	}
-	if m.statelessUnfiltered == nil {
-		m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
-	}
-	if m.unfiltered != nil {
-		m.unfiltered.insertBatchIncremental(entry)
-	}
-	m.noteWindowAdmitted(entry)
-	kt := m.unfilteredByKind[admittedPtr.Kind]
-	if kt == nil {
-		detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, admittedPtr.Kind, false)
-		kt = newTreeDbUnindexed(customComparator)
-		m.unfilteredByKind[admittedPtr.Kind] = kt
-	}
-	if kt.backing != m.unfiltered {
-		kt.insertBatchIncremental(entry)
-	}
-	if admittedPtr.Kind == models.DNS {
-		m.appendStatelessDNSLocked(admittedPtr)
-	}
-	m.treesMu.Unlock()
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		if m.unfiltered == nil {
+			m.unfiltered = NewTreeDb(customComparator)
+		}
+		if m.unfilteredByKind == nil {
+			m.unfilteredByKind = make(map[models.Kind]*TreeDb)
+		}
+		if m.statelessUnfiltered == nil {
+			m.statelessUnfiltered = make(map[models.Kind]map[string][]*models.Mock)
+		}
+		if m.unfiltered != nil {
+			m.unfiltered.insertBatchIncremental(entry)
+		}
+		m.noteWindowAdmitted(entry)
+		kt := m.unfilteredByKind[admittedPtr.Kind]
+		if kt == nil {
+			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, admittedPtr.Kind, false)
+			kt = newTreeDbUnindexed(customComparator)
+			m.unfilteredByKind[admittedPtr.Kind] = kt
+		}
+		if kt.backing != m.unfiltered {
+			kt.insertBatchIncremental(entry)
+		}
+		if admittedPtr.Kind == models.DNS {
+			m.appendStatelessDNSLocked(admittedPtr)
+		}
+	}()
 	w.mu.Unlock()
 
 	pkg.UpdateSortCounterIfHigher(w.maxFullSortOrder)
@@ -2183,24 +2191,26 @@ func (w *UnfilteredWindow) PinKind(m *MockManager, kind models.Kind, reason stri
 	if len(newEntries) > 0 {
 		w.residentBytesAtom.Store(w.residentBytes)
 		w.admitCount.Add(int64(len(newEntries)))
-		m.treesMu.Lock()
-		if m.unfiltered != nil {
-			m.unfiltered.insertBatchIncremental(newEntries)
-		}
-		m.noteWindowAdmitted(newEntries)
-		kt := m.unfilteredByKind[kind]
-		if kt == nil {
-			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
-			kt = newTreeDbUnindexed(customComparator)
-			m.unfilteredByKind[kind] = kt
-		}
-		if kt.backing != m.unfiltered {
-			kt.insertBatchIncremental(newEntries)
-		}
-		for _, mk := range newDNS {
-			m.appendStatelessDNSLocked(mk)
-		}
-		m.treesMu.Unlock()
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			if m.unfiltered != nil {
+				m.unfiltered.insertBatchIncremental(newEntries)
+			}
+			m.noteWindowAdmitted(newEntries)
+			kt := m.unfilteredByKind[kind]
+			if kt == nil {
+				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, kind, false)
+				kt = newTreeDbUnindexed(customComparator)
+				m.unfilteredByKind[kind] = kt
+			}
+			if kt.backing != m.unfiltered {
+				kt.insertBatchIncremental(newEntries)
+			}
+			for _, mk := range newDNS {
+				m.appendStatelessDNSLocked(mk)
+			}
+		}()
 	}
 	if w.logger != nil {
 		w.logger.Info("mock window pinned kind resident for rest of set",
@@ -2401,41 +2411,43 @@ func (w *UnfilteredWindow) EvictOverBudget(m *MockManager) {
 		w.evictCount.Add(int64(len(evictKeysGlobal)))
 		w.completeKeys = make(map[string]struct{})
 		w.overrunWarnedThisTest = false
-		m.treesMu.Lock()
-		if m.activeUnfilteredWindow() == w {
-			if m.unfiltered != nil {
-				m.unfiltered.removeBatchIncremental(evictKeysGlobal)
-			}
-			for k, keys := range evictByKind {
-				if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
-					kt.removeBatchIncremental(keys)
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			if m.activeUnfilteredWindow() == w {
+				if m.unfiltered != nil {
+					m.unfiltered.removeBatchIncremental(evictKeysGlobal)
 				}
-			}
-			if len(evictDNSNames) > 0 {
-				if km := m.statelessUnfiltered[models.DNS]; km != nil {
-					for dk, list := range km {
-						out := list[:0]
-						for _, mk := range list {
-							if mk == nil {
-								continue
+				for k, keys := range evictByKind {
+					if kt := m.unfilteredByKind[k]; kt != nil && kt.backing != m.unfiltered {
+						kt.removeBatchIncremental(keys)
+					}
+				}
+				if len(evictDNSNames) > 0 {
+					if km := m.statelessUnfiltered[models.DNS]; km != nil {
+						for dk, list := range km {
+							out := list[:0]
+							for _, mk := range list {
+								if mk == nil {
+									continue
+								}
+								if _, drop := evictDNSNames[mk.Name]; drop {
+									continue
+								}
+								out = append(out, mk)
 							}
-							if _, drop := evictDNSNames[mk.Name]; drop {
-								continue
+							if len(out) == 0 {
+								delete(km, dk)
+							} else {
+								km[dk] = out
 							}
-							out = append(out, mk)
-						}
-						if len(out) == 0 {
-							delete(km, dk)
-						} else {
-							km[dk] = out
 						}
 					}
 				}
+				m.forgetPoolWindowAdmitted(evictNames)
+				removedFromMgr = true
 			}
-			m.forgetPoolWindowAdmitted(evictNames)
-			removedFromMgr = true
-		}
-		m.treesMu.Unlock()
+		}()
 		// Bump revisions while w.mu is still held (revMu is a pure leaf lock)
 		// so concurrent EnsureCohort callers see consistent revisions.
 		if removedFromMgr {

@@ -932,3 +932,464 @@ func TestTreeDbMemCure_FindUnfilteredByNameFastConcurrentUpdateDeleteNoStale(t *
 		t.Fatalf("findResidentMockByName / lookupLiveOutsideMock returned deleted mock %d times", got)
 	}
 }
+
+// TestTreeDbMemCure_B1_WindowReclaimSingleKindMySQLNoPanicOrDeadlock pins the
+// Claude B1 single-kind window-reclaim scenario: when inner's per-test tier
+// holds only MySQL recordings (so filteredByKind[MySQL] is a backing alias with
+// rbt == nil), CommitWindowReclaim -> takeReclaimedReplacement must delete from
+// m.filtered without panicking on the alias or leaving m.treesMu locked.
+func TestTreeDbMemCure_B1_WindowReclaimSingleKindMySQLNoPanicOrDeadlock(t *testing.T) {
+	mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+	t.Cleanup(mm.Close)
+	mm.SeedRecordedWindows([]models.TestWindow{
+		{TestCase: "outer", Start: pms(1000), End: pms(1100)},
+		{TestCase: "inner", Start: pms(1010), End: pms(1020)},
+		{TestCase: "unrelated", Start: pms(1080), End: pms(1090)},
+	})
+	mk := func(name string, at time.Time) *models.Mock {
+		return &models.Mock{
+			Name: name,
+			Kind: models.MySQL,
+			Spec: models.MockSpec{
+				Metadata:         map[string]string{"type": "mocks"},
+				ReqTimestampMock: at,
+				ResTimestampMock: at.Add(100 * time.Microsecond),
+			},
+			TestModeInfo: models.TestModeInfo{
+				Lifetime:        models.LifetimePerTest,
+				LifetimeDerived: true,
+				IsFiltered:      true,
+			},
+		}
+	}
+	mm.SetMocksWithWindow([]*models.Mock{mk("m-in", pms(1015)), mk("m-out", pms(1085))}, nil, pms(1000), pms(1100))
+	staged, err := mm.GetPerTestMocksInWindow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]*models.Mock{}
+	for _, m := range staged {
+		byName[m.Name] = m
+	}
+	in, out := byName["m-in"], byName["m-out"]
+	if in == nil || out == nil {
+		t.Fatalf("outer staging missing m-in/m-out: %v", byName)
+	}
+	if !mm.DeleteFilteredMock(*in) {
+		t.Fatal("DeleteFilteredMock(m-in) returned false")
+	}
+	mm.RecordWindowAlternatives(in, pms(1000), pms(1100), []*models.Mock{out})
+	_ = mm.GetConsumedMocks()
+
+	// Stage inner with ONE in-window MySQL recording so filteredByKind[MySQL]
+	// is a single-kind backing alias (rbt == nil).
+	mm.SetMocksWithWindow([]*models.Mock{mk("m-inner-users", pms(1012))}, nil, pms(1010), pms(1020))
+	mm.treesMu.RLock()
+	fltAlias := mm.filteredByKind[models.MySQL]
+	mm.treesMu.RUnlock()
+	if fltAlias == nil || fltAlias.backing != mm.filtered || fltAlias.rbt != nil {
+		t.Fatalf("precondition: expected single-kind MySQL alias (backing==filtered, rbt==nil); got %+v", fltAlias)
+	}
+
+	got, ok := mm.CommitWindowReclaim(in, pms(1010), pms(1020))
+	if !ok || got == nil || got.Name != "m-out" {
+		t.Fatalf("CommitWindowReclaim(m-in) = (%v, %v); want m-out", got, ok)
+	}
+
+	// Verify treesMu is NOT stuck locked and follow-up reads/stagings succeed.
+	after, err := mm.GetFilteredMocksByKind(models.MySQL)
+	if err != nil || len(after) != 1 || after[0].Name != "m-inner-users" {
+		t.Fatalf("post-reclaim GetFilteredMocksByKind(MySQL) = (%d, %v); want 1 (m-inner-users)", len(after), err)
+	}
+	credit := map[string]string{}
+	for _, st := range mm.GetConsumedMocks() {
+		credit[st.Name] = st.CreditTo + "/" + st.CreditReplaces
+	}
+	if credit["m-out"] != "outer/m-in" {
+		t.Fatalf("reclaim credit for m-out = %q, want outer/m-in (all=%v)", credit["m-out"], credit)
+	}
+}
+
+// TestTreeDbMemCure_B1_WindowReclaimSingleKind200CallersMySQLAndHTTP_Race
+// verifies one-kind sets (MySQL and HTTP) under 200 concurrent callers racing
+// CommitWindowReclaim, GetFilteredMocksByKind (present and absent kinds), and
+// GetConsumedMocks through the real MockManager with -race: exactly one caller
+// wins the reclaim, zero panics, zero treesMu deadlocks, and the single-kind
+// alias stays intact on absent-kind reads.
+func TestTreeDbMemCure_B1_WindowReclaimSingleKind200CallersMySQLAndHTTP_Race(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		kind       models.Kind
+		absentKind models.Kind
+	}{
+		{name: "MySQL", kind: models.MySQL, absentKind: models.Postgres},
+		{name: "HTTP", kind: models.HTTP, absentKind: models.REDIS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+			t.Cleanup(mm.Close)
+			mm.SeedRecordedWindows([]models.TestWindow{
+				{TestCase: "outer", Start: pms(1000), End: pms(1100)},
+				{TestCase: "inner", Start: pms(1010), End: pms(1020)},
+				{TestCase: "unrelated", Start: pms(1080), End: pms(1090)},
+			})
+			mk := func(name string, at time.Time) *models.Mock {
+				return &models.Mock{
+					Name: name,
+					Kind: tc.kind,
+					Spec: models.MockSpec{
+						Metadata:         map[string]string{"type": "mocks"},
+						ReqTimestampMock: at,
+						ResTimestampMock: at.Add(100 * time.Microsecond),
+					},
+					TestModeInfo: models.TestModeInfo{
+						Lifetime:        models.LifetimePerTest,
+						LifetimeDerived: true,
+						IsFiltered:      true,
+					},
+				}
+			}
+
+			mm.SetMocksWithWindow([]*models.Mock{mk("m-in", pms(1015)), mk("m-out", pms(1085))}, nil, pms(1000), pms(1100))
+			staged, err := mm.GetPerTestMocksInWindow()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var in, out *models.Mock
+			for _, m := range staged {
+				switch m.Name {
+				case "m-in":
+					in = m
+				case "m-out":
+					out = m
+				}
+			}
+			if in == nil || out == nil {
+				t.Fatalf("missing m-in/m-out in staging")
+			}
+			if !mm.DeleteFilteredMock(*in) {
+				t.Fatal("DeleteFilteredMock(m-in) returned false")
+			}
+			mm.RecordWindowAlternatives(in, pms(1000), pms(1100), []*models.Mock{out})
+			_ = mm.GetConsumedMocks()
+
+			// Stage inner with 4 in-window mocks of tc.kind only -> single-kind alias.
+			innerMocks := []*models.Mock{
+				mk("m-inner-1", pms(1011)),
+				mk("m-inner-2", pms(1012)),
+				mk("m-inner-3", pms(1013)),
+				mk("m-inner-4", pms(1014)),
+			}
+			mm.SetMocksWithWindow(innerMocks, nil, pms(1010), pms(1020))
+
+			var wins atomic.Int64
+			var errCnt atomic.Int64
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			for g := 0; g < 200; g++ {
+				g := g
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					if got, ok := mm.CommitWindowReclaim(in, pms(1010), pms(1020)); ok {
+						if got == nil || got.Name != "m-out" {
+							errCnt.Add(1)
+						}
+						wins.Add(1)
+					}
+					if list, e := mm.GetFilteredMocksByKind(tc.kind); e != nil || len(list) != 4 {
+						errCnt.Add(1)
+					}
+					if absent, e := mm.GetFilteredMocksByKind(tc.absentKind); e != nil || len(absent) != 0 {
+						errCnt.Add(1)
+					}
+					if g%10 == 0 {
+						_ = mm.GetConsumedMocks()
+					}
+				}()
+			}
+			close(startCh)
+			wg.Wait()
+
+			if ec := errCnt.Load(); ec != 0 {
+				t.Fatalf("%s 200c reclaim race had %d errors", tc.name, ec)
+			}
+			if w := wins.Load(); w != 1 {
+				t.Fatalf("%s CommitWindowReclaim winners = %d, want 1", tc.name, w)
+			}
+			mm.treesMu.RLock()
+			alias := mm.filteredByKind[tc.kind]
+			absentEntry := mm.filteredByKind[tc.absentKind]
+			mm.treesMu.RUnlock()
+			if alias == nil || alias.backing != mm.filtered || alias.rbt != nil {
+				t.Fatalf("%s single-kind alias was unexpectedly detached: %+v", tc.name, alias)
+			}
+			if absentEntry != nil {
+				t.Fatalf("%s absent-kind read unexpectedly materialized filteredByKind[%s]", tc.name, tc.absentKind)
+			}
+		})
+	}
+}
+
+// TestTreeDbMemCure_F1_AbsentKindReadDoesNotDetachSingleKindAlias verifies that
+// reading absent kinds via GetFilteredMocksByKind / GetUnFilteredMocksByKind on
+// a 30,000-recording single-kind pool neither detaches the single-kind alias nor
+// copies the 30k tree (both non-exact and exact serving modes).
+func TestTreeDbMemCure_F1_AbsentKindReadDoesNotDetachSingleKindAlias(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	winStart := base.Add(time.Hour)
+	winEnd := winStart.Add(time.Minute)
+
+	const N = 30000
+	unf := make([]*models.Mock, N)
+	poolNames := make([]string, N)
+	for i := 0; i < N; i++ {
+		name := fmt.Sprintf("f1-30k-%05d", i)
+		poolNames[i] = name
+		unf[i] = makeMemCureMock(name, models.REDIS, base.Add(time.Duration(i)*time.Microsecond), models.LifetimeSession, false, false, fmt.Sprintf("/f1/%d", i%64))
+	}
+	flt := []*models.Mock{
+		makeMemCureMock("f1-flt-0", models.REDIS, winStart.Add(time.Millisecond), models.LifetimePerTest, true, false, "/f1/flt"),
+	}
+
+	mm := NewMockManager(nil, nil, zap.NewNop())
+	defer mm.Close()
+	mm.SetMocksWithWindow(flt, unf, winStart, winEnd)
+
+	checkAbsent := func(mode string) {
+		t.Helper()
+		t0 := time.Now()
+		for _, k := range []models.Kind{models.Postgres, models.HTTP, models.MySQL, models.Mongo} {
+			gf, err := mm.GetFilteredMocksByKind(k)
+			if err != nil || len(gf) != 0 {
+				t.Fatalf("%s GetFilteredMocksByKind(%s) = (%d, %v), want (0, nil)", mode, k, len(gf), err)
+			}
+			gu, err := mm.GetUnFilteredMocksByKind(k)
+			if err != nil || len(gu) != 0 {
+				t.Fatalf("%s GetUnFilteredMocksByKind(%s) = (%d, %v), want (0, nil)", mode, k, len(gu), err)
+			}
+		}
+		elapsed := time.Since(t0)
+		mm.treesMu.RLock()
+		unfAlias := mm.unfilteredByKind[models.REDIS]
+		fltAlias := mm.filteredByKind[models.REDIS]
+		unfKinds := len(mm.unfilteredByKind)
+		fltKinds := len(mm.filteredByKind)
+		mm.treesMu.RUnlock()
+		if unfAlias == nil || unfAlias.backing != mm.unfiltered || unfAlias.rbt != nil {
+			t.Fatalf("%s unfiltered single-kind alias detached on absent-kind read: %+v", mode, unfAlias)
+		}
+		if fltAlias == nil || fltAlias.backing != mm.filtered || fltAlias.rbt != nil {
+			t.Fatalf("%s filtered single-kind alias detached on absent-kind read: %+v", mode, fltAlias)
+		}
+		if unfKinds != 1 || fltKinds != 1 {
+			t.Fatalf("%s absent-kind read polluted byKind maps: unfKinds=%d fltKinds=%d, want 1, 1", mode, unfKinds, fltKinds)
+		}
+		t.Logf("F1_ABSENT_KIND mode=%s 4_absent_kinds_elapsed=%s unfAlias.rbt=nil fltAlias.rbt=nil", mode, elapsed)
+	}
+
+	checkAbsent("non_exact")
+	mm.ServeExactPoolWithTrailing("f1-p0", poolNames, nil, nil)
+	checkAbsent("exact")
+}
+
+// TestTreeDbMemCure_F2_AliasWriterGuardNoPanic verifies every TreeDb writer and
+// index-mutation method is a safe no-op on a single-kind backing alias (rbt == nil)
+// and leaves the underlying root TreeDb completely untouched.
+func TestTreeDbMemCure_F2_AliasWriterGuardNoPanic(t *testing.T) {
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	root := newTreeDbLazyIndexedWithCap(customComparator, 4)
+	mk := makeMemCureMock("f2-root-0", models.MySQL, base, models.LifetimePerTest, true, false, "/f2")
+	mk.TestModeInfo.ID = 1
+	mk.TestModeInfo.SortOrder = 1
+	root.insert(mk.TestModeInfo, mk)
+
+	alias := &TreeDb{backing: root}
+	alias.hold(map[*models.Mock]struct{}{mk: {}})
+	alias.armLazyNameIndex()
+	alias.enableNameIndex()
+	alias.insert(mk.TestModeInfo, mk)
+	alias.insertBatchIncremental([]treeBatchEntry{{key: mk.TestModeInfo, mk: mk}})
+	if n := alias.removeBatchIncremental([]models.TestModeInfo{mk.TestModeInfo}); n != 0 {
+		t.Fatalf("alias.removeBatchIncremental = %d, want 0", n)
+	}
+	if alias.delete(mk.TestModeInfo) {
+		t.Fatal("alias.delete returned true, want false")
+	}
+	if ok, _ := alias.deleteMockReturning(mk.TestModeInfo, *mk); ok {
+		t.Fatal("alias.deleteMockReturning returned true, want false")
+	}
+	if alias.deleteByName(mk.Name) {
+		t.Fatal("alias.deleteByName returned true, want false")
+	}
+	if alias.swapValue(mk.TestModeInfo, mk, mk) {
+		t.Fatal("alias.swapValue returned true, want false")
+	}
+	if alias.removeValue(mk.TestModeInfo, mk) {
+		t.Fatal("alias.removeValue returned true, want false")
+	}
+	if ok, _, _ := alias.updateReplacingWithKey(mk.TestModeInfo, mk.TestModeInfo, mk, *mk); ok {
+		t.Fatal("alias.updateReplacingWithKey returned true, want false")
+	}
+	alias.deleteAll()
+
+	if root.size() != 1 {
+		t.Fatalf("root.size() after alias writer calls = %d, want 1", root.size())
+	}
+	if alias.size() != 1 {
+		t.Fatalf("alias.size() = %d, want 1", alias.size())
+	}
+	if alias.trackByName || alias.byName != nil || alias.rbt != nil {
+		t.Fatalf("alias mutated: trackByName=%v byName=%v rbt=%v", alias.trackByName, alias.byName, alias.rbt)
+	}
+}
+
+// TestTreeDbMemCure_F3_RandomParityWithRestageReclaimAndAbsentKind exercises 12
+// seeded random sequences mixing mid-run restages (SetMocksWithWindow), window
+// reclaims (CommitWindowReclaim), absent-kind reads, updates, deletes, and
+// consumed-credit drains, comparing cured single-kind alias+lazy mode against
+// eager detached mode step-by-step.
+func TestTreeDbMemCure_F3_RandomParityWithRestageReclaimAndAbsentKind(t *testing.T) {
+	runArm := func(seed int64, forceEager bool) []string {
+		rng := rand.New(rand.NewSource(seed))
+		mm := NewMockManager(NewTreeDb(customComparator), NewTreeDb(customComparator), zap.NewNop())
+		defer mm.Close()
+
+		mm.SeedRecordedWindows([]models.TestWindow{
+			{TestCase: "outer", Start: pms(1000), End: pms(1200)},
+			{TestCase: "inner", Start: pms(1010), End: pms(1030)},
+			{TestCase: "unrelated", Start: pms(1150), End: pms(1180)},
+		})
+
+		kind := models.MySQL
+		absentKind := models.Postgres
+		if seed%2 == 1 {
+			kind = models.HTTP
+			absentKind = models.REDIS
+		}
+		mkMock := func(name string, at time.Time, perTest bool) *models.Mock {
+			lt := models.LifetimeSession
+			if perTest {
+				lt = models.LifetimePerTest
+			}
+			return &models.Mock{
+				Name: name,
+				Kind: kind,
+				Spec: models.MockSpec{
+					Metadata:         map[string]string{"type": "mocks"},
+					ReqTimestampMock: at,
+					ResTimestampMock: at.Add(100 * time.Microsecond),
+				},
+				TestModeInfo: models.TestModeInfo{
+					Lifetime:        lt,
+					LifetimeDerived: true,
+					IsFiltered:      perTest,
+				},
+			}
+		}
+
+		detachIfEager := func() {
+			if !forceEager {
+				return
+			}
+			mm.treesMu.Lock()
+			detachKindAliasLocked(mm.filtered, mm.filteredByKind, "", true)
+			detachKindAliasLocked(mm.unfiltered, mm.unfilteredByKind, "", true)
+			mm.treesMu.Unlock()
+			mm.filtered.enableNameIndex()
+			mm.unfiltered.enableNameIndex()
+		}
+
+		var trace []string
+		for round := 0; round < 4; round++ {
+			tag := fmt.Sprintf("r%d", round)
+			inName := tag + "-in"
+			outName := tag + "-out"
+			unfA := tag + "-u0"
+			unfB := tag + "-u1"
+
+			mm.SetMocksWithWindow(
+				[]*models.Mock{mkMock(inName, pms(1015), true), mkMock(outName, pms(1160), true)},
+				[]*models.Mock{mkMock(unfA, pms(900), false), mkMock(unfB, pms(910), false)},
+				pms(1000), pms(1200),
+			)
+			detachIfEager()
+
+			// Absent-kind reads must match and never disturb present-kind views.
+			absF, _ := mm.GetFilteredMocksByKind(absentKind)
+			absU, _ := mm.GetUnFilteredMocksByKind(absentKind)
+			trace = append(trace, fmt.Sprintf("%s:abs=%d/%d", tag, len(absF), len(absU)))
+
+			staged, _ := mm.GetPerTestMocksInWindow()
+			var inMk, outMk *models.Mock
+			for _, m := range staged {
+				if m.Name == inName {
+					inMk = m
+				} else if m.Name == outName {
+					outMk = m
+				}
+			}
+			if inMk != nil && outMk != nil && rng.Intn(2) == 0 {
+				delOK := mm.DeleteFilteredMock(*inMk)
+				mm.RecordWindowAlternatives(inMk, pms(1000), pms(1200), []*models.Mock{outMk})
+				_ = mm.GetConsumedMocks()
+
+				// Restage inner with 1..3 single-kind in-window mocks -> exercises alias + reclaim.
+				nInner := 1 + rng.Intn(3)
+				innerList := make([]*models.Mock, nInner)
+				for j := 0; j < nInner; j++ {
+					innerList[j] = mkMock(fmt.Sprintf("%s-inner-%d", tag, j), pms(1011+j), true)
+				}
+				mm.SetMocksWithWindow(innerList, []*models.Mock{mkMock(unfA, pms(900), false)}, pms(1010), pms(1030))
+				detachIfEager()
+
+				rec, recOK := mm.CommitWindowReclaim(inMk, pms(1010), pms(1030))
+				recName := ""
+				if rec != nil {
+					recName = rec.Name
+				}
+				fltAfter, _ := mm.GetFilteredMocksByKind(kind)
+				unfAfter, _ := mm.GetUnFilteredMocksByKind(kind)
+				var fNames, uNames []string
+				for _, m := range fltAfter {
+					fNames = append(fNames, m.Name)
+				}
+				for _, m := range unfAfter {
+					uNames = append(uNames, m.Name)
+				}
+				var credits []string
+				for _, st := range mm.GetConsumedMocks() {
+					credits = append(credits, fmt.Sprintf("%s:%s/%s", st.Name, st.CreditTo, st.CreditReplaces))
+				}
+				slices.Sort(credits)
+				trace = append(trace, fmt.Sprintf("%s:del=%v:rec=%v/%s:f=%v:u=%v:c=%v",
+					tag, delOK, recOK, recName, fNames, uNames, credits))
+			} else {
+				// Alternate path: update unfiltered + absent-kind read + lookup.
+				uList, _ := mm.GetUnFilteredMocksByKind(kind)
+				if len(uList) > 0 {
+					orig := uList[0]
+					upd := orig.ShallowCopy()
+					upd.TestModeInfo.SortOrder += 100
+					ok := mm.UpdateUnFilteredMock(orig, upd)
+					res, _ := mm.findResidentMockByName(kind, orig.Name)
+					resSort := int64(-1)
+					if res != nil {
+						resSort = res.TestModeInfo.SortOrder
+					}
+					trace = append(trace, fmt.Sprintf("%s:upd=%v:sort=%d", tag, ok, resSort))
+				}
+			}
+		}
+		return trace
+	}
+
+	for seed := int64(1); seed <= 12; seed++ {
+		want := runArm(seed, true)
+		got := runArm(seed, false)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("seed %d parity mismatch:\ngot =%v\nwant=%v", seed, got, want)
+		}
+	}
+}

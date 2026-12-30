@@ -2227,6 +2227,7 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 
 	// Slow path: upgrade to write lock and double-check
 	m.treesMu.Lock()
+	defer m.treesMu.Unlock()
 	if f = m.filteredByKind[kind]; f == nil {
 		detachKindAliasLocked(m.filtered, m.filteredByKind, kind, false)
 		f = newTreeDbUnindexed(customComparator)
@@ -2237,7 +2238,6 @@ func (m *MockManager) ensureKindTrees(kind models.Kind) (f *TreeDb, u *TreeDb) {
 		u = newTreeDbUnindexed(customComparator)
 		m.unfilteredByKind[kind] = u
 	}
-	m.treesMu.Unlock()
 	return f, u
 }
 
@@ -7037,16 +7037,17 @@ func (m *MockManager) GetFilteredMocksByKind(kind models.Kind) ([]*models.Mock, 
 // getFilteredMocksByKindIn is GetFilteredMocksByKind read in v: the view in force, or the view a call held to
 // its mark was read in (heldScope.readView); nil with exact serving off.
 func (m *MockManager) getFilteredMocksByKindIn(v *exactView, kind models.Kind) ([]*models.Mock, error) {
-	// Fetch pointer safely; the tree itself is responsible for its own safety.
+	// Fetch pointer safely; absent kinds stay nil without detaching any
+	// single-kind backing alias on the tier.
 	m.treesMu.RLock()
 	flt := m.filteredByKind[kind]
 	m.treesMu.RUnlock()
-	if flt == nil {
-		flt, _ = m.ensureKindTrees(kind)
-	}
 
 	if v != nil {
 		return m.exactPerTestTreeIn(v, kind, flt, ""), nil
+	}
+	if flt == nil {
+		return make([]*models.Mock, 0), nil
 	}
 	results := make([]*models.Mock, 0, 64)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -7069,12 +7070,12 @@ func (m *MockManager) getUnFilteredMocksByKindIn(v *exactView, kind models.Kind)
 	m.treesMu.RLock()
 	unf := m.unfilteredByKind[kind]
 	m.treesMu.RUnlock()
-	if unf == nil {
-		_, unf = m.ensureKindTrees(kind)
-	}
 
 	if v != nil {
 		return m.exactReusableTreeIn(v, tierSlotUnfiltered, kind, unf, "", m.startupTree(), kind, true), nil
+	}
+	if unf == nil {
+		return make([]*models.Mock, 0), nil
 	}
 	results := make([]*models.Mock, 0, 128)
 	hideUnscoped := m.hidesUnscopedSpent()
@@ -7473,20 +7474,22 @@ func (m *MockManager) publishFiltered(b tierBuild, bump bool) {
 	if b.maxSortOrder > 0 {
 		pkg.UpdateSortCounterIfHigher(b.maxSortOrder)
 	}
-	m.treesMu.Lock()
-	// A kind that LEAVES the pool must be bumped too: `touched` is built from
-	// the incoming slice only, so a kind present before and absent now keeps
-	// its old revision — and a consumer caching by that revision never learns
-	// its mocks are gone and keeps serving them.
-	for k := range m.filteredByKind {
-		b.touched[k] = struct{}{}
-	}
-	if m.tierNameIndexEnabled.Load() {
-		b.tree.armLazyNameIndex()
-	}
-	m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
-	m.exact.piiMaskedFiltered.Store(b.piiMaskedPtr())
-	m.treesMu.Unlock()
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		// A kind that LEAVES the pool must be bumped too: `touched` is built from
+		// the incoming slice only, so a kind present before and absent now keeps
+		// its old revision — and a consumer caching by that revision never learns
+		// its mocks are gone and keeps serving them.
+		for k := range m.filteredByKind {
+			b.touched[k] = struct{}{}
+		}
+		if m.tierNameIndexEnabled.Load() {
+			b.tree.armLazyNameIndex()
+		}
+		m.filtered, m.filteredByKind, m.statelessFiltered = b.tree, b.byKind, b.stateless
+		m.exact.piiMaskedFiltered.Store(b.piiMaskedPtr())
+	}()
 	if bump {
 		for k := range b.touched {
 			m.bumpRevisionKind(k)
@@ -7530,39 +7533,41 @@ func (m *MockManager) publishUnfiltered(b tierBuild, bump bool) map[models.Kind]
 	if b.maxSortOrder > 0 {
 		pkg.UpdateSortCounterIfHigher(b.maxSortOrder)
 	}
-	m.treesMu.Lock()
-	// Same as the filtered path: bump kinds leaving the pool, not just those
-	// arriving, or a consumer caches a stale index for a kind that emptied.
-	for k := range m.unfilteredByKind {
-		b.touched[k] = struct{}{}
-	}
-	if m.tierNameIndexEnabled.Load() {
-		b.tree.armLazyNameIndex()
-	}
-	m.unfiltered, m.unfilteredByKind, m.statelessUnfiltered = b.tree, b.byKind, b.stateless
-	m.retainedDirty = nil
-	m.unfilteredByName = b.byName
-	m.unfilteredNameDups = b.nameDups
-	m.unfilteredByNameModGen = b.tree.modGenLoad()
-	m.mappedUnfiltered = b.mappedNames
-	m.sessionMappedUnfiltered = b.sessionMappedNames
-	switch {
-	case len(b.sessionMappedNames) == 0:
-		m.sessionMappedState = sessionMappedUnknown
-	case !b.sessionMappedMappingMismatch && b.sessionMappedTimestampMismatch:
-		m.sessionMappedState = sessionMappedMapping
-	case !b.sessionMappedTimestampMismatch && b.sessionMappedMappingMismatch:
-		m.sessionMappedState = sessionMappedTimestamp
-	case !b.sessionMappedMappingMismatch && !b.sessionMappedTimestampMismatch:
-		m.sessionMappedState = sessionMappedMapping
-	default:
-		m.sessionMappedState = sessionMappedUnknown
-	}
-	m.unfilteredUntimed = b.untimedNames
-	m.hasUnnamedUntimedTrue = b.hasUnnamedUntimedTrue
-	m.hasUnnamedUntimedFalse = b.hasUnnamedUntimedFalse
-	m.exact.piiMaskedUnfiltered.Store(b.piiMaskedPtr())
-	m.treesMu.Unlock()
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		// Same as the filtered path: bump kinds leaving the pool, not just those
+		// arriving, or a consumer caches a stale index for a kind that emptied.
+		for k := range m.unfilteredByKind {
+			b.touched[k] = struct{}{}
+		}
+		if m.tierNameIndexEnabled.Load() {
+			b.tree.armLazyNameIndex()
+		}
+		m.unfiltered, m.unfilteredByKind, m.statelessUnfiltered = b.tree, b.byKind, b.stateless
+		m.retainedDirty = nil
+		m.unfilteredByName = b.byName
+		m.unfilteredNameDups = b.nameDups
+		m.unfilteredByNameModGen = b.tree.modGenLoad()
+		m.mappedUnfiltered = b.mappedNames
+		m.sessionMappedUnfiltered = b.sessionMappedNames
+		switch {
+		case len(b.sessionMappedNames) == 0:
+			m.sessionMappedState = sessionMappedUnknown
+		case !b.sessionMappedMappingMismatch && b.sessionMappedTimestampMismatch:
+			m.sessionMappedState = sessionMappedMapping
+		case !b.sessionMappedTimestampMismatch && b.sessionMappedMappingMismatch:
+			m.sessionMappedState = sessionMappedTimestamp
+		case !b.sessionMappedMappingMismatch && !b.sessionMappedTimestampMismatch:
+			m.sessionMappedState = sessionMappedMapping
+		default:
+			m.sessionMappedState = sessionMappedUnknown
+		}
+		m.unfilteredUntimed = b.untimedNames
+		m.hasUnnamedUntimedTrue = b.hasUnnamedUntimedTrue
+		m.hasUnnamedUntimedFalse = b.hasUnnamedUntimedFalse
+		m.exact.piiMaskedUnfiltered.Store(b.piiMaskedPtr())
+	}()
 	m.unfilteredStaged.Store(true)
 	m.unfilteredDeleted.Store(false)
 	if bump {
@@ -8214,109 +8219,113 @@ func (m *MockManager) updateUnFilteredTier(old *models.Mock, new *models.Mock, t
 		// a concurrent publishUnfiltered or detachKindAliasLocked can never
 		// hand us a detached/stale backing alias (rbt == nil) or skip the
 		// materialized per-kind tree.
-		m.treesMu.Lock()
-		if m.unfiltered == globalTree {
-			unf := m.unfilteredByKind[newK]
-			if unf == nil {
-				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, newK, false)
-				unf = newTreeDbUnindexed(customComparator)
-				m.unfilteredByKind[newK] = unf
-			}
-			switch unf.backing {
-			case globalTree:
-				updatedNewKind = updatedGlobal
-			case nil:
-				updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
-			}
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			if m.unfiltered == globalTree {
+				unf := m.unfilteredByKind[newK]
+				if unf == nil {
+					detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, newK, false)
+					unf = newTreeDbUnindexed(customComparator)
+					m.unfilteredByKind[newK] = unf
+				}
+				switch unf.backing {
+				case globalTree:
+					updatedNewKind = updatedGlobal
+				case nil:
+					updatedNewKind = unf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
+				}
 
-			// Self-heal if global updated but per-kind missed.
-			//
-			// This is the legitimate filtered->unfiltered promotion case: a
-			// parser (Postgres v2 matcher is the load-bearing caller) calls
-			// UpdateUnFilteredMock on a mock that lived only in the filtered
-			// pool, so the unfiltered per-kind tree was never seeded with
-			// it. The insert below brings per-kind into sync with global so
-			// future per-kind fast-path reads (GetMySQLCounts,
-			// GetPostgresSessionMocks, etc.) see the consumed mock. Kept at
-			// Debug because it fires dozens of times per normal replay and
-			// is not user-actionable.
-			if updatedGlobal && !updatedNewKind && unf.backing == nil {
-				if m.logger != nil && m.logger.Core().Enabled(zap.DebugLevel) {
-					m.logger.Debug("seeding per-kind unfiltered tree from global on first update",
-						zap.String("kind", string(newK)),
-						zap.String("mockName", new.Name),
-						zap.Any("testModeInfo", new.TestModeInfo),
-					)
-				}
-				unf.insert(new.TestModeInfo, new)
-				updatedNewKind = true
-				promotedUnf = true
-				// Filtered->unfiltered promotion added an entry not present at
-				// initial staging; force full reload on next staging.
-				m.unfilteredDeleted.Store(true)
-				m.retainedDirty = nil
-			} else if updatedGlobal {
-				// Track O(touched) rollback back to the original staged entry so
-				// SetFilteredMocksWithWindow restores exact staged order between
-				// tests. Same-pointer updates whose SortOrder and IsFiltered did
-				// not change are no-ops and keep retention intact; DNS updates
-				// with the same lookup key update statelessUnfiltered in place and
-				// roll back via retainedDirty. Non-restorable mutations (in-place
-				// key edits, renames, or DNS key changes) force a full reload.
-				samePtrNoOp := replaced == new &&
-					replacedKey.SortOrder == new.TestModeInfo.SortOrder &&
-					replacedKey.IsFiltered == new.TestModeInfo.IsFiltered &&
-					old.TestModeInfo.SortOrder == new.TestModeInfo.SortOrder &&
-					old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered
-				if samePtrNoOp {
-					// No pointer, SortOrder, or IsFiltered change; keep retention intact.
-				} else if replaced == nil || replaced == new || replaced.Name != new.Name {
+				// Self-heal if global updated but per-kind missed.
+				//
+				// This is the legitimate filtered->unfiltered promotion case: a
+				// parser (Postgres v2 matcher is the load-bearing caller) calls
+				// UpdateUnFilteredMock on a mock that lived only in the filtered
+				// pool, so the unfiltered per-kind tree was never seeded with
+				// it. The insert below brings per-kind into sync with global so
+				// future per-kind fast-path reads (GetMySQLCounts,
+				// GetPostgresSessionMocks, etc.) see the consumed mock. Kept at
+				// Debug because it fires dozens of times per normal replay and
+				// is not user-actionable.
+				if updatedGlobal && !updatedNewKind && unf.backing == nil {
+					if m.logger != nil && m.logger.Core().Enabled(zap.DebugLevel) {
+						m.logger.Debug("seeding per-kind unfiltered tree from global on first update",
+							zap.String("kind", string(newK)),
+							zap.String("mockName", new.Name),
+							zap.Any("testModeInfo", new.TestModeInfo),
+						)
+					}
+					unf.insert(new.TestModeInfo, new)
+					updatedNewKind = true
+					promotedUnf = true
+					// Filtered->unfiltered promotion added an entry not present at
+					// initial staging; force full reload on next staging.
 					m.unfilteredDeleted.Store(true)
 					m.retainedDirty = nil
-				} else if oldK == models.DNS && !m.swapStatelessDNSLocked(replaced, new) {
-					m.unfilteredDeleted.Store(true)
-					m.retainedDirty = nil
-				} else if m.unfilteredStaged.Load() {
-					if m.retainedDirty == nil {
-						m.retainedDirty = make(map[*models.Mock]*models.Mock)
+				} else if updatedGlobal {
+					// Track O(touched) rollback back to the original staged entry so
+					// SetFilteredMocksWithWindow restores exact staged order between
+					// tests. Same-pointer updates whose SortOrder and IsFiltered did
+					// not change are no-ops and keep retention intact; DNS updates
+					// with the same lookup key update statelessUnfiltered in place and
+					// roll back via retainedDirty. Non-restorable mutations (in-place
+					// key edits, renames, or DNS key changes) force a full reload.
+					samePtrNoOp := replaced == new &&
+						replacedKey.SortOrder == new.TestModeInfo.SortOrder &&
+						replacedKey.IsFiltered == new.TestModeInfo.IsFiltered &&
+						old.TestModeInfo.SortOrder == new.TestModeInfo.SortOrder &&
+						old.TestModeInfo.IsFiltered == new.TestModeInfo.IsFiltered
+					if samePtrNoOp {
+						// No pointer, SortOrder, or IsFiltered change; keep retention intact.
+					} else if replaced == nil || replaced == new || replaced.Name != new.Name {
+						m.unfilteredDeleted.Store(true)
+						m.retainedDirty = nil
+					} else if oldK == models.DNS && !m.swapStatelessDNSLocked(replaced, new) {
+						m.unfilteredDeleted.Store(true)
+						m.retainedDirty = nil
+					} else if m.unfilteredStaged.Load() {
+						if m.retainedDirty == nil {
+							m.retainedDirty = make(map[*models.Mock]*models.Mock)
+						}
+						if orig, ok := m.retainedDirty[replaced]; ok {
+							delete(m.retainedDirty, replaced)
+							m.retainedDirty[new] = orig
+						} else {
+							m.retainedDirty[new] = replaced
+						}
+						m.swapUnfilteredByNameLocked(replaced, new)
 					}
-					if orig, ok := m.retainedDirty[replaced]; ok {
-						delete(m.retainedDirty, replaced)
-						m.retainedDirty[new] = orig
-					} else {
-						m.retainedDirty[new] = replaced
-					}
-					m.swapUnfilteredByNameLocked(replaced, new)
 				}
 			}
-		}
-		m.treesMu.Unlock()
+		}()
 	} else {
 		// Kind changed: remove from old kind tree, insert/update in new kind
 		// tree under one lock, re-reading both per-kind trees inside treesMu
 		// so a concurrent swap or detach can never dereference a backing alias.
-		m.treesMu.Lock()
-		if m.unfiltered == globalTree {
-			detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, newK, true)
-			if oldUnf := m.unfilteredByKind[oldK]; oldUnf != nil && oldUnf.backing == nil {
-				updatedOldKind = oldUnf.delete(old.TestModeInfo)
-			}
-			newUnf := m.unfilteredByKind[newK]
-			if newUnf == nil {
-				newUnf = newTreeDbUnindexed(customComparator)
-				m.unfilteredByKind[newK] = newUnf
-			}
-			if newUnf.backing == nil {
-				updatedNewKind = newUnf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
-				if !updatedNewKind {
-					newUnf.insert(new.TestModeInfo, new)
-					updatedNewKind = true
+		func() {
+			m.treesMu.Lock()
+			defer m.treesMu.Unlock()
+			if m.unfiltered == globalTree {
+				detachKindAliasLocked(m.unfiltered, m.unfilteredByKind, newK, true)
+				if oldUnf := m.unfilteredByKind[oldK]; oldUnf != nil && oldUnf.backing == nil {
+					updatedOldKind = oldUnf.delete(old.TestModeInfo)
 				}
+				newUnf := m.unfilteredByKind[newK]
+				if newUnf == nil {
+					newUnf = newTreeDbUnindexed(customComparator)
+					m.unfilteredByKind[newK] = newUnf
+				}
+				if newUnf.backing == nil {
+					updatedNewKind = newUnf.update(old.TestModeInfo, new.TestModeInfo, new, *old)
+					if !updatedNewKind {
+						newUnf.insert(new.TestModeInfo, new)
+						updatedNewKind = true
+					}
+				}
+				m.unfilteredDeleted.Store(true)
+				m.retainedDirty = nil
 			}
-			m.unfilteredDeleted.Store(true)
-			m.retainedDirty = nil
-		}
-		m.treesMu.Unlock()
+		}()
 		if m.logger != nil {
 			m.logger.Info("moved mock across kinds",
 				zap.String("mockName", new.Name),
@@ -8478,17 +8487,19 @@ func (m *MockManager) deleteFilteredTierWithTrack(mock models.Mock, trackUnscope
 	// or detachKindAliasLocked can never hand us a nil-rbt backing alias or
 	// skip a freshly detached per-kind tree.
 	k := mock.Kind
-	m.treesMu.Lock()
 	var deletedKind bool
-	if flt := m.filteredByKind[k]; flt != nil {
-		switch flt.backing {
-		case globalTree:
-			deletedKind = deletedGlobal
-		case nil:
-			deletedKind = flt.deleteMock(mock.TestModeInfo, mock)
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		if flt := m.filteredByKind[k]; flt != nil {
+			switch flt.backing {
+			case globalTree:
+				deletedKind = deletedGlobal
+			case nil:
+				deletedKind = flt.deleteMock(mock.TestModeInfo, mock)
+			}
 		}
-	}
-	m.treesMu.Unlock()
+	}()
 
 	// consumed: the per-test tree held it and the consume counts. A
 	// carry-over mock or message delivery the app consumed as it started is
@@ -8684,21 +8695,23 @@ func (m *MockManager) deleteUnFilteredTierWithTrack(mock models.Mock, trackUnsco
 	// the same lock so findUnfilteredByNameFast can never observe a deleted
 	// mock as live and a concurrent swap/detach never panics on a backing alias.
 	k := mock.Kind
-	m.treesMu.Lock()
 	var deletedKind bool
-	if unf := m.unfilteredByKind[k]; unf != nil {
-		switch unf.backing {
-		case globalTree:
-			deletedKind = deletedGlobal
-		case nil:
-			deletedKind = unf.deleteMock(mock.TestModeInfo, mock)
+	func() {
+		m.treesMu.Lock()
+		defer m.treesMu.Unlock()
+		if unf := m.unfilteredByKind[k]; unf != nil {
+			switch unf.backing {
+			case globalTree:
+				deletedKind = deletedGlobal
+			case nil:
+				deletedKind = unf.deleteMock(mock.TestModeInfo, mock)
+			}
 		}
-	}
-	if deletedGlobal {
-		m.unfilteredDeleted.Store(true)
-		m.retainedDirty = nil
-	}
-	m.treesMu.Unlock()
+		if deletedGlobal {
+			m.unfilteredDeleted.Store(true)
+			m.retainedDirty = nil
+		}
+	}()
 
 	if deletedGlobal {
 		if w := m.activeUnfilteredWindow(); w != nil {
@@ -8856,7 +8869,7 @@ func (m *MockManager) deleteStartupMockFrom(tree *TreeDb, mock models.Mock) bool
 }
 
 func (m *MockManager) deleteStartupMockFromRelaxed(tree *TreeDb, mock models.Mock, piiRelaxed bool, piiTest string) bool {
-	if tree == nil {
+	if tree == nil || tree.backing != nil {
 		return false
 	}
 

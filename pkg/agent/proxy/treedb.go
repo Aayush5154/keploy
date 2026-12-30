@@ -134,6 +134,9 @@ func (db *TreeDb) hasVariables() bool {
 // hold sets what the tree stores but does not serve without exact serving
 // (held). Called before the tree is published.
 func (db *TreeDb) hold(set map[*models.Mock]struct{}) {
+	if db == nil || db.backing != nil {
+		return
+	}
 	db.held.Store(&set)
 }
 
@@ -232,15 +235,15 @@ func newTreeDbLazyIndexedWithCap(comparator func(a, b interface{}) int, capHint 
 // armLazyNameIndex marks an unindexed TreeDb as name-indexed without eagerly
 // allocating byName until a name lookup actually needs it.
 func (db *TreeDb) armLazyNameIndex() {
-	if db == nil {
+	if db == nil || db.backing != nil {
 		return
 	}
 	db.mu.Lock()
+	defer db.mu.Unlock()
 	if !db.trackByName {
 		db.trackByName = true
 		db.byNameLazy = true
 	}
-	db.mu.Unlock()
 }
 
 // ensureByNameLocked materializes db.byName / db.byNameDup from db.rbt when
@@ -262,15 +265,15 @@ func (db *TreeDb) ensureByNameLocked() {
 // in O(1) under RLock and every subsequent mutation keeps byName/byNameDup in
 // step. No-op when name indexing is already eagerly materialized.
 func (db *TreeDb) enableNameIndex() {
-	if db == nil {
+	if db == nil || db.backing != nil {
 		return
 	}
 	db.mu.Lock()
+	defer db.mu.Unlock()
 	if db.trackByName {
 		if db.byNameLazy {
 			db.ensureByNameLocked()
 		}
-		db.mu.Unlock()
 		return
 	}
 	db.trackByName = true
@@ -281,7 +284,6 @@ func (db *TreeDb) enableNameIndex() {
 	for it.Next() {
 		db.byNameAddLocked(it.Key(), it.Value())
 	}
-	db.mu.Unlock()
 }
 
 // notePerTestTSLocked tracks the latest ReqTimestampMock among
@@ -416,7 +418,11 @@ func (db *TreeDb) byNameRemoveLocked(obj interface{}) {
 }
 
 func (db *TreeDb) insert(key interface{}, obj interface{}) {
+	if db == nil || db.backing != nil {
+		return
+	}
 	db.mu.Lock()
+	defer db.mu.Unlock()
 	db.win = nil   // an entry the window index does not know
 	db.keyed = nil // nor do the key indexes
 	db.storedStructLocked()
@@ -444,7 +450,6 @@ func (db *TreeDb) insert(key interface{}, obj interface{}) {
 	if isInfo {
 		db.idIndex[info.ID] = info
 	}
-	db.mu.Unlock()
 }
 
 type treeBatchEntry struct {
@@ -457,7 +462,7 @@ type treeBatchEntry struct {
 // db.storedLocked() runs once for the whole batch so exactView.shown sees the
 // newly admitted mocks.
 func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
-	if len(entries) == 0 {
+	if db == nil || db.backing != nil || len(entries) == 0 {
 		return
 	}
 	db.mu.Lock()
@@ -511,7 +516,7 @@ func (db *TreeDb) insertBatchIncremental(entries []treeBatchEntry) {
 // dropping or rebuilding them. Clears db.parts once so evicted mock
 // pointers are immediately eligible for GC.
 func (db *TreeDb) removeBatchIncremental(keys []models.TestModeInfo) int {
-	if len(keys) == 0 {
+	if db == nil || db.backing != nil || len(keys) == 0 {
 		return 0
 	}
 	db.mu.Lock()
@@ -761,6 +766,9 @@ func sameMock(stored interface{}, want models.Mock) bool {
 }
 
 func (db *TreeDb) delete(key interface{}) bool {
+	if db == nil || db.backing != nil {
+		return false
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	v, found := db.rbt.Get(key)
@@ -800,6 +808,9 @@ func (db *TreeDb) deleteMock(key interface{}, want models.Mock) bool {
 
 // deleteMockReturning is deleteMock, also returning the mock it removed.
 func (db *TreeDb) deleteMockReturning(key interface{}, want models.Mock) (bool, *models.Mock) {
+	if db == nil || db.backing != nil {
+		return false, nil
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	v, found := db.rbt.Get(key)
@@ -825,7 +836,7 @@ func (db *TreeDb) deleteMockReturning(key interface{}, want models.Mock) (bool, 
 // consuming a mock captured from an earlier staging whose tier-local ID may
 // differ in the current staging's tree.
 func (db *TreeDb) deleteByName(name string) bool {
-	if db == nil || name == "" {
+	if db == nil || db.backing != nil || name == "" {
 		return false
 	}
 	db.mu.Lock()
@@ -856,6 +867,9 @@ func (db *TreeDb) deleteByName(name string) bool {
 // entry in place (or is dropped, when newObj files under other keys). It
 // reports whether it swapped.
 func (db *TreeDb) swapValue(key models.TestModeInfo, old, newObj *models.Mock) bool {
+	if db == nil || db.backing != nil {
+		return false
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	cur, found := db.rbt.Get(key)
@@ -895,6 +909,9 @@ func (db *TreeDb) swapValue(key models.TestModeInfo, old, newObj *models.Mock) b
 // removeValue removes the entry under key when the tree holds old itself there
 // (by pointer). It reports whether it removed.
 func (db *TreeDb) removeValue(key models.TestModeInfo, old *models.Mock) bool {
+	if db == nil || db.backing != nil {
+		return false
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	cur, found := db.rbt.Get(key)
@@ -943,6 +960,9 @@ func (db *TreeDb) updateReplacing(oldKey interface{}, newKey interface{}, newObj
 // updateReplacingWithKey is updateReplacing, also returning the TestModeInfo
 // key under which the replaced mock was stored prior to the update.
 func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{}, newObj interface{}, want models.Mock) (bool, *models.Mock, models.TestModeInfo) {
+	if db == nil || db.backing != nil {
+		return false, nil, models.TestModeInfo{}
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -1041,7 +1061,11 @@ func (db *TreeDb) updateReplacingWithKey(oldKey interface{}, newKey interface{},
 }
 
 func (db *TreeDb) deleteAll() {
+	if db == nil || db.backing != nil {
+		return
+	}
 	db.mu.Lock()
+	defer db.mu.Unlock()
 	db.rbt.Clear()
 	db.idIndex = make(map[int]models.TestModeInfo) // Reset ID index
 	db.hasDeletes = false
@@ -1065,7 +1089,6 @@ func (db *TreeDb) deleteAll() {
 	db.win = nil
 	db.keyed = nil
 	db.storedStructLocked()
-	db.mu.Unlock()
 }
 
 // size returns the number of entries the tree holds.

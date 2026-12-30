@@ -154,6 +154,7 @@ type LearnedMarkRule5Lookup struct {
 	inMemBuilt  bool
 	inMemMocks  []*models.Mock
 	inMemShapes map[string]map[string]maskedFieldSummary
+	rpmByMock   map[*models.Mock]*mocknoise.RequestPlaceMatcher
 }
 
 func safeCurrentTestWindowStart(db MockMemDb) (start time.Time) {
@@ -486,12 +487,7 @@ func (l *LearnedMarkRule5Lookup) lookupShapeFieldMap(candidate *models.Mock) (fm
 	return l.inMemShapes[sk], false
 }
 
-func (l *LearnedMarkRule5Lookup) evalStep1Origin(
-	field, recVal, liveVal string,
-	appliesRule6 bool,
-	recRest, liveRest string,
-	recordedAt time.Time,
-) (refuses bool, decided bool) {
+func (l *LearnedMarkRule5Lookup) ensureBaseDVOpts(recordedAt time.Time) dynamicval.Options {
 	if !l.step1OptsBuilt {
 		l.step1OptsBuilt = true
 		opts := DynamicValOptions(l.db, recordedAt)
@@ -515,6 +511,33 @@ func (l *LearnedMarkRule5Lookup) evalStep1Origin(
 	}
 	opts := l.step1BaseOpts
 	opts.RecordedAt = recordedAt
+	opts.ClockZonePin = l.step1BaseOpts.ClockZonePin.Clone()
+	opts.ClockZonePinReadOnly = true
+	return opts
+}
+
+func (l *LearnedMarkRule5Lookup) requestPlaceMatcherFor(candidate *models.Mock) *mocknoise.RequestPlaceMatcher {
+	if l == nil || candidate == nil {
+		return nil
+	}
+	if l.rpmByMock == nil {
+		l.rpmByMock = make(map[*models.Mock]*mocknoise.RequestPlaceMatcher, 4)
+	}
+	if rpm, ok := l.rpmByMock[candidate]; ok {
+		return rpm
+	}
+	rpm := mocknoise.NewRequestPlaceMatcher(candidate)
+	l.rpmByMock[candidate] = rpm
+	return rpm
+}
+
+func (l *LearnedMarkRule5Lookup) evalStep1Origin(
+	field, recVal, liveVal string,
+	appliesRule6 bool,
+	recRest, liveRest string,
+	recordedAt time.Time,
+) (refuses bool, decided bool) {
+	opts := l.ensureBaseDVOpts(recordedAt)
 	if opts.IsKnownValue == nil && opts.IsInboundFieldValue == nil {
 		return false, false
 	}

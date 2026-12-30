@@ -1495,24 +1495,36 @@ func hasRefusedUnrecordedClearValue(
 			if matchedRest {
 				continue
 			}
-			// Refuse as a whole ONLY if NO own candidate fits by Step 1
-			// counterpart (or Rule 6 rest) and at least one candidate refuses.
-			// When one candidate fits by Step 1, let the candidate loop pick
-			// that candidate and skip any candidate for which RefusesField
-			// refuses.
+			// Ask the ordinary judge first for unmasked, unmarked, non-derived
+			// fields (with plain-number VerdictDifferent routed to Steps 1 & 2).
+			// Refuse as a whole if every own candidate is refused by the
+			// ordinary judge, OR if no candidate is allowed/Step-1-matched and
+			// Rule 5 refuses.
 			anyStep1Match := false
-			anyRefused := false
+			anyJudgeAllowed := false
+			anyRule5Refused := false
+			judgeRefusedCount := 0
 			for _, c := range cands {
+				if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, c.mock, e.Field, c.val, e.Value); decided {
+					if v == dynamicval.VerdictAppMinted {
+						anyJudgeAllowed = true
+						break
+					}
+					if v == dynamicval.VerdictDifferent {
+						judgeRefusedCount++
+						continue
+					}
+				}
 				refused, s1Match := rule5.refusesFieldDetailed(c.mock, e.Field, c.val, e.Value)
 				if s1Match {
 					anyStep1Match = true
 					break
 				}
 				if refused {
-					anyRefused = true
+					anyRule5Refused = true
 				}
 			}
-			if !anyStep1Match && anyRefused {
+			if judgeRefusedCount == len(cands) || (!anyStep1Match && !anyJudgeAllowed && anyRule5Refused) {
 				return true
 			}
 		}
@@ -2870,6 +2882,106 @@ func clearIDEntriesMatchCompoundRest(have []ClearIDEntry, field, wantRest string
 	return false
 }
 
+func isCaseDPlainNumber(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" || len(t) > 32 {
+		return false
+	}
+	i := 0
+	if t[0] == '+' || t[0] == '-' {
+		i = 1
+	}
+	if i >= len(t) {
+		return false
+	}
+	digits := 0
+	dots := 0
+	for ; i < len(t); i++ {
+		c := t[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
+func isCaseDPlaceMasked(rule5 *LearnedMarkRule5Lookup, cand *models.Mock, field, recVal string) bool {
+	if rule5 == nil || cand == nil || field == "" {
+		return false
+	}
+	rpm := rule5.requestPlaceMatcherFor(cand)
+	if rpm == nil || !rpm.HasRequestMask() {
+		return false
+	}
+	if rpm.IsPlaceMasked(field, recVal) {
+		return true
+	}
+	for _, alt := range normalizedLearnedFieldNames(field) {
+		if rpm.IsPlaceMasked(alt, recVal) {
+			return true
+		}
+	}
+	return false
+}
+
+// caseDOrdinaryJudgeVerdict evaluates an unmasked, unmarked, non-derived Case D
+// clear field with dynamicval.MatchFieldValueVerdict using the same options as
+// an ordinary call (with a read-only ClockZonePin clone).
+//
+//   - Before the first test: never refuses by itself (returns VerdictUnclear, false).
+//   - Masked place, learned mark, or delivered/derived fake: skipped (VerdictUnclear, false).
+//   - VerdictAppMinted: allowed (VerdictAppMinted, true).
+//   - VerdictDifferent: refused ONLY when neither side is a plain number; plain
+//     numbers fall through to Steps 1 & 2 (VerdictUnclear, false).
+//   - VerdictUnclear: Steps 1 & 2 as today (VerdictUnclear, false).
+func caseDOrdinaryJudgeVerdict(
+	rule5 *LearnedMarkRule5Lookup,
+	fakes *mocknoise.DeliveredFakes,
+	cand *models.Mock,
+	field, recVal, liveVal string,
+) (dynamicval.Verdict, bool) {
+	if rule5 == nil || rule5.beforeFirstTest || cand == nil || field == "" || recVal == "" || liveVal == "" || recVal == liveVal {
+		return dynamicval.VerdictUnclear, false
+	}
+	if fakes != nil && (fakes.ContainsLiveFake(liveVal) || fakes.IsDerivedFromLiveFake(liveVal)) {
+		return dynamicval.VerdictUnclear, false
+	}
+	if fieldHasLearnedMark(cand.Spec.ReqBodyNoise, field) {
+		return dynamicval.VerdictUnclear, false
+	}
+	if isCaseDPlaceMasked(rule5, cand, field, recVal) {
+		return dynamicval.VerdictUnclear, false
+	}
+	opts := rule5.ensureBaseDVOpts(mockRecordedTime(cand))
+	// Preserve Step 1 inbound-counterpart matches (including weak plain-word
+	// inbound pairs such as cust-a -> cust-b) before applying ordinary-judge
+	// plain-word VerdictDifferent.
+	if opts.IsInboundPairMatch(recVal, liveVal) ||
+		(opts.IsInboundFieldPair != nil && opts.IsInboundFieldPair(field, recVal, liveVal)) ||
+		(!isUpTo4DigitNumber(recVal) && opts.IsInboundPair != nil && opts.IsInboundPair(recVal, liveVal)) {
+		return dynamicval.VerdictUnclear, false
+	}
+	v, _, _ := dynamicval.MatchFieldValueVerdict(field, recVal, liveVal, opts)
+	switch v {
+	case dynamicval.VerdictAppMinted:
+		return dynamicval.VerdictAppMinted, true
+	case dynamicval.VerdictDifferent:
+		if isCaseDPlainNumber(recVal) || isCaseDPlainNumber(liveVal) {
+			return dynamicval.VerdictUnclear, false
+		}
+		return dynamicval.VerdictDifferent, true
+	default:
+		return dynamicval.VerdictUnclear, false
+	}
+}
+
 func clearIDEntriesRefusedByUnrecordedRule(
 	rule5 *LearnedMarkRule5Lookup,
 	fakes *mocknoise.DeliveredFakes,
@@ -2902,6 +3014,16 @@ func clearIDEntriesRefusedByUnrecordedRule(
 			if applies, eq := learnedMarkRestCompare([]string{want.Value}, []string{h.Value}); applies && eq {
 				matchedRest = true
 				break
+			}
+			if v, decided := caseDOrdinaryJudgeVerdict(rule5, fakes, cand, want.Field, h.Value, want.Value); decided {
+				if v == dynamicval.VerdictAppMinted {
+					matchedRest = true
+					break
+				}
+				if v == dynamicval.VerdictDifferent {
+					refusedField = true
+					continue
+				}
 			}
 			refused, s1Match := rule5.refusesFieldDetailed(cand, want.Field, h.Value, want.Value)
 			if s1Match {

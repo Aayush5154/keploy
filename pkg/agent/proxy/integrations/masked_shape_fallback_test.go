@@ -823,7 +823,7 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 		df := mocknoise.NewDeliveredFakes()
 		df.AddLiteral("+15550198841") // E.164 without hyphens
 
-		// 3a. All distinct values -> allowed.
+		// 3a. All distinct numbered IDs -> allowed via Step 2; plain-word live value -> refused by ordinary judge.
 		m1 := makePOST("d1", "http://svc/ord")
 		m2 := makePOST("d2", "http://svc/ord")
 		m3 := makePOST("d3", "http://svc/ord")
@@ -835,19 +835,32 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 		exD := extractFromEntries(byDistinct)
 		poolD := []*models.Mock{m1, m2, m3}
 		dbD := &fakeDeliveredStore{fakes: df, ownMock: map[string]bool{"d1": true, "d2": true, "d3": true}}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "req_id", Value: "req-new"}}, poolD, buildLookup(poolD, exD), exD); !ok || got != m1 {
-			t.Fatalf("all-distinct field must allow as today, got (%v, %v)", got, ok)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "req_id", Value: "req-99"}}, poolD, buildLookup(poolD, exD), exD); !ok || got != m1 {
+			t.Fatalf("all-distinct numbered field must allow as today, got (%v, %v)", got, ok)
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "req_id", Value: "req-new"}}, poolD, buildLookup(poolD, exD), exD); ok || got != nil {
+			t.Fatalf("plain-word req-new against req-1 must be refused by Case D ordinary judge, got (%v, %v)", got, ok)
 		}
 
-		// 3b. Single distinct value across all recordings -> allowed.
+		// 3b. Single distinct numbered value across all recordings -> allowed via Step 2;
+		// cloud region plain words (us-east -> eu-west) -> refused by ordinary judge.
+		byConstNum := map[*models.Mock][]ClearIDEntry{
+			m1: {{Field: "ord_id", Value: "ord-1"}},
+			m2: {{Field: "ord_id", Value: "ord-1"}},
+			m3: {{Field: "ord_id", Value: "ord-1"}},
+		}
+		exCN := extractFromEntries(byConstNum)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "ord_id", Value: "ord-99"}}, poolD, buildLookup(poolD, exCN), exCN); !ok || got != m1 {
+			t.Fatalf("single-value numbered field must allow as today, got (%v, %v)", got, ok)
+		}
 		byConst := map[*models.Mock][]ClearIDEntry{
 			m1: {{Field: "region", Value: "us-east"}},
 			m2: {{Field: "region", Value: "us-east"}},
 			m3: {{Field: "region", Value: "us-east"}},
 		}
 		exC := extractFromEntries(byConst)
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "region", Value: "eu-west"}}, poolD, buildLookup(poolD, exC), exC); !ok || got != m1 {
-			t.Fatalf("single-value field must allow as today, got (%v, %v)", got, ok)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "region", Value: "eu-west"}}, poolD, buildLookup(poolD, exC), exC); ok || got != nil {
+			t.Fatalf("plain-word cloud region us-east -> eu-west must be refused by Case D ordinary judge, got (%v, %v)", got, ok)
 		}
 
 		// 3c. Two repeating pods [pod-1, pod-1, pod-2, pod-2] with earlier test -> REFUSED inside masked fallback.
@@ -909,24 +922,34 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 			t.Fatalf("never-recorded Caller C beside cut phone_last4 must refuse, got (%v, %v)", got, ok)
 		}
 
-		// 3e. Duplicate element inside ONE recording's list does NOT count as cross-recording repeat.
+		// 3e. Duplicate element inside ONE recording's list does NOT count as cross-recording repeat
+		// for Step-2 numbered IDs; plain-word tag-a/tag-b -> tag-new is refused by Case D ordinary judge.
 		byDupList := map[*models.Mock][]ClearIDEntry{
-			m1: {{Field: "tags[]", Value: "tag-a"}, {Field: "tags[]", Value: "tag-a"}},
-			m2: {{Field: "tags[]", Value: "tag-b"}},
+			m1: {{Field: "tags[]", Value: "tag-1"}, {Field: "tags[]", Value: "tag-1"}},
+			m2: {{Field: "tags[]", Value: "tag-2"}},
 		}
 		exDup := extractFromEntries(byDupList)
 		poolDup := []*models.Mock{m1, m2}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "tags[]", Value: "tag-new"}}, poolDup, buildLookup(poolDup, exDup), exDup); !ok || got != m1 {
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "tags[]", Value: "tag-99"}}, poolDup, buildLookup(poolDup, exDup), exDup); !ok || got != m1 {
 			t.Fatalf("duplicate value within a single recording's list must not count as cross-recording repeat, got (%v, %v)", got, ok)
 		}
+		byDupPlain := map[*models.Mock][]ClearIDEntry{
+			m1: {{Field: "tags[]", Value: "tag-a"}, {Field: "tags[]", Value: "tag-a"}},
+			m2: {{Field: "tags[]", Value: "tag-b"}},
+		}
+		exDupPlain := extractFromEntries(byDupPlain)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbD, []ClearIDEntry{{Field: "tags[]", Value: "tag-new"}}, poolDup, buildLookup(poolDup, exDupPlain), exDupPlain); ok || got != nil {
+			t.Fatalf("plain-word tag-a/tag-b -> tag-new must be refused by Case D ordinary judge, got (%v, %v)", got, ok)
+		}
 
-		// 3f. Spent GET /profile mock with customer="cust-a" must NOT pollute
-		// POST /sms shape whose own recordings are distinct [cust-a, cust-b].
+		// 3f. Spent GET /profile mock with customer="cust-1" must NOT pollute
+		// POST /sms shape whose own recordings are distinct [cust-1, cust-2];
+		// plain-word cust-a/cust-b -> cust-new is refused by Case D ordinary judge.
 		mGet := makeGET("get-prof", "http://svc/profile")
 		byNoPollute := map[*models.Mock][]ClearIDEntry{
-			mGet: {{Field: "customer", Value: "cust-a"}},
-			m1:   {{Field: "customer", Value: "cust-a"}, {Field: "last4", Value: "6760"}},
-			m2:   {{Field: "customer", Value: "cust-b"}, {Field: "last4", Value: "6760"}},
+			mGet: {{Field: "customer", Value: "cust-1"}},
+			m1:   {{Field: "customer", Value: "cust-1"}, {Field: "last4", Value: "6760"}},
+			m2:   {{Field: "customer", Value: "cust-2"}, {Field: "last4", Value: "6760"}},
 		}
 		exNP := extractFromEntries(byNoPollute)
 		poolNP := []*models.Mock{m1, m2}
@@ -938,8 +961,17 @@ func TestSelectOwnMaskedShapeFallback_CaseD_Table(t *testing.T) {
 			ownMock:  map[string]bool{mGet.Name: true, m1.Name: true, m2.Name: true},
 			usedMock: map[string]bool{mGet.Name: true},
 		}
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbNP, []ClearIDEntry{{Field: "customer", Value: "cust-new"}, {Field: "last4", Value: "8841"}}, poolNP, buildLookup(poolNP, exNP), exNP); !ok || got != m1 {
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbNP, []ClearIDEntry{{Field: "customer", Value: "cust-99"}, {Field: "last4", Value: "8841"}}, poolNP, buildLookup(poolNP, exNP), exNP); !ok || got != m1 {
 			t.Fatalf("spent GET /profile must not pollute distinct POST /sms field stats, got (%v, %v)", got, ok)
+		}
+		byNPPlain := map[*models.Mock][]ClearIDEntry{
+			mGet: {{Field: "customer", Value: "cust-a"}},
+			m1:   {{Field: "customer", Value: "cust-a"}, {Field: "last4", Value: "6760"}},
+			m2:   {{Field: "customer", Value: "cust-b"}, {Field: "last4", Value: "6760"}},
+		}
+		exNPPlain := extractFromEntries(byNPPlain)
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbNP, []ClearIDEntry{{Field: "customer", Value: "cust-new"}, {Field: "last4", Value: "8841"}}, poolNP, buildLookup(poolNP, exNPPlain), exNPPlain); ok || got != nil {
+			t.Fatalf("plain-word cust-a/cust-b -> cust-new must be refused by Case D ordinary judge, got (%v, %v)", got, ok)
 		}
 	})
 
@@ -1466,7 +1498,9 @@ func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing
 		}
 	})
 
-	// 4. Incomplete recorded-set scan MUST NEVER refuse (as today).
+	// 4. Incomplete recorded-set scan MUST NEVER refuse Step-2 unclear values,
+	// while a differing plain-word value (own-m -> fresh-m) is refused locally
+	// by the Case D ordinary judge without depending on the incomplete count.
 	t.Run("incomplete_set_never_refuses", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -1477,18 +1511,30 @@ func TestSelectOwnMaskedShapeFallback_WholeShapeSetIndex_OwnIDAnd4096(t *testing
 			{name: "load_error_mid_scan", mut: func(db *recordedSetTestStore) { db.loadErrAt = "other-cust-0010" }},
 			{name: "elsewhere_generation", mut: func(db *recordedSetTestStore) { db.setGen = ElsewhereGeneration }},
 		}
-		liveFresh := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
+		liveUnclear := []ClearIDEntry{{Field: "customer", Value: "fresh-99"}, {Field: "last4", Value: "8841"}}
+		livePlainWord := []ClearIDEntry{{Field: "customer", Value: "fresh-m"}, {Field: "last4", Value: "8841"}}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				db, ownMocks, lookup := buildOwnIDSet(20)
 				db.inbound = nil
+				for _, m := range ownMocks {
+					m.Spec.Metadata["customer"] = "own-1"
+				}
 				tc.mut(db)
-				got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveFresh, ownMocks, lookup, extract)
+				got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, liveUnclear, ownMocks, lookup, extract)
 				if !ok || got == nil || got.Name != "own-m-1" {
-					t.Fatalf("%s: incomplete whole-shape scan must never refuse, got (%v, %v)", tc.name, got, ok)
+					t.Fatalf("%s: incomplete whole-shape scan must never refuse unclear numbered ID, got (%v, %v)", tc.name, got, ok)
 				}
 			})
 		}
+		t.Run("plain_word_own_m_vs_fresh_m_refused_locally", func(t *testing.T) {
+			db, ownMocks, lookup := buildOwnIDSet(20)
+			db.inbound = nil
+			db.rangeWhole = false
+			if got, ok := SelectOwnMaskedShapeFallbackWithLookup(db, livePlainWord, ownMocks, lookup, extract); ok || got != nil {
+				t.Fatalf("plain-word own-m -> fresh-m must be refused by local ordinary judge, got (%v, %v)", got, ok)
+			}
+		})
 	})
 
 	// 5. Restaging clears cache and re-arms WhenRestaged across multiple sets reusing mock names.
@@ -1610,15 +1656,15 @@ func TestSelectOwnMaskedShapeFallback_ShapeIsolation(t *testing.T) {
 				},
 			}
 		}
-		mAud1 := mkHTTP("audit-1", "http://svc/audit", "cust-a")
-		mAud2 := mkHTTP("audit-2", "http://svc/audit", "cust-a")
-		mOrd1 := mkHTTP("ord-1", "http://svc/orders", "cust-a")
-		mOrd2 := mkHTTP("ord-2", "http://svc/orders", "cust-b")
+		mAud1 := mkHTTP("audit-1", "http://svc/audit", "cust-1")
+		mAud2 := mkHTTP("audit-2", "http://svc/audit", "cust-1")
+		mOrd1 := mkHTTP("ord-1", "http://svc/orders", "cust-1")
+		mOrd2 := mkHTTP("ord-2", "http://svc/orders", "cust-2")
 		extract := func(m *models.Mock) []ClearIDEntry {
 			return []ClearIDEntry{{Field: "customer", Value: m.Spec.Metadata["customer"]}}
 		}
 		lkOrd := func(field, val string) bool {
-			return field == "customer" && (val == "cust-a" || val == "cust-b")
+			return field == "customer" && (val == "cust-1" || val == "cust-2")
 		}
 		all := []*models.Mock{mAud1, mAud2, mOrd1, mOrd2}
 		dbSet := &recordedSetTestStore{
@@ -1630,9 +1676,25 @@ func TestSelectOwnMaskedShapeFallback_ShapeIsolation(t *testing.T) {
 			usedMock:   map[string]bool{mAud1.Name: true, mAud2.Name: true},
 			rangeWhole: true,
 		}
-		// POST /orders has distinct [cust-a, cust-b] -> new value allowed; POST /audit repeats must NOT pollute it.
-		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbSet, []ClearIDEntry{{Field: "customer", Value: "cust-new"}}, []*models.Mock{mOrd1, mOrd2}, lkOrd, extract); !ok || got != mOrd1 {
+		// POST /orders has distinct numbered [cust-1, cust-2] -> new numbered value allowed; POST /audit repeats must NOT pollute it.
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbSet, []ClearIDEntry{{Field: "customer", Value: "cust-99"}}, []*models.Mock{mOrd1, mOrd2}, lkOrd, extract); !ok || got != mOrd1 {
 			t.Fatalf("POST /audit repeats must not pollute distinct POST /orders, got (%v, %v)", got, ok)
+		}
+		// Plain-word cust-a / cust-b -> cust-new is refused by Case D ordinary judge.
+		mPlain1 := mkHTTP("ord-p1", "http://svc/orders", "cust-a")
+		mPlain2 := mkHTTP("ord-p2", "http://svc/orders", "cust-b")
+		dbPlain := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     2,
+			allMocks:   []*models.Mock{mPlain1, mPlain2},
+			owned:      []*models.Mock{mPlain1, mPlain2},
+			ownMock:    map[string]bool{mPlain1.Name: true, mPlain2.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		lkPlain := func(field, val string) bool { return field == "customer" && (val == "cust-a" || val == "cust-b") }
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(dbPlain, []ClearIDEntry{{Field: "customer", Value: "cust-new"}}, []*models.Mock{mPlain1, mPlain2}, lkPlain, extract); ok || got != nil {
+			t.Fatalf("plain-word cust-a/cust-b -> cust-new must be refused by Case D ordinary judge, got (%v, %v)", got, ok)
 		}
 	})
 
@@ -2399,6 +2461,269 @@ func TestGenericBase64TextShape_RefusesFieldAndNeverMixesBinary(t *testing.T) {
 		mBin := mkGenMock("g-bin", models.GENERIC, "base64", "\x00\x01\x02\x03cust-a", true, t0)
 		if shBin, okBin := extractGenericOrWireDiscriminator(mBin, nil); okBin || shBin != "" {
 			t.Fatalf("opaque binary Generic payload must stay unmixed, got (%q, %v)", shBin, okBin)
+		}
+	})
+}
+
+func TestCaseDOrdinaryJudge_OwnIDAndPlainNumberException(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	mkHTTP := func(name, body string, md map[string]string, noise []string, reqBodyNoise map[string][]string, ts time.Time) *models.Mock {
+		return &models.Mock{
+			Name:  name,
+			Kind:  models.HTTP,
+			Noise: noise,
+			Spec: models.MockSpec{
+				Metadata:         md,
+				ReqBodyNoise:     reqBodyNoise,
+				ReqTimestampMock: ts,
+				HTTPReq: &models.HTTPReq{
+					Method: models.Method("POST"),
+					URL:    "http://svc.local/events",
+					Body:   body,
+				},
+				HTTPResp: &models.HTTPResp{
+					StatusCode: 200,
+					Body:       fmt.Sprintf(`{"served":"%s"}`, name),
+				},
+			},
+		}
+	}
+	extractKV := func(m *models.Mock) []ClearIDEntry {
+		if m == nil || m.Spec.HTTPReq == nil {
+			return nil
+		}
+		var out []ClearIDEntry
+		// Simple k=v;k=v format for deterministic, zero-import extraction.
+		s := m.Spec.HTTPReq.Body
+		start := 0
+		for i := 0; i <= len(s); i++ {
+			if i == len(s) || s[i] == ';' {
+				part := s[start:i]
+				start = i + 1
+				for j := 0; j < len(part); j++ {
+					if part[j] == '=' {
+						k, v := part[:j], part[j+1:]
+						if k != "" && v != "" {
+							out = append(out, ClearIDEntry{Field: "body." + k, Value: v})
+						}
+						break
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	// 1. RED-BEFORE (ownid- test 10): 5 own rows holding ONE unmasked customer
+	// "own-m" alongside a masked phone + derived last4. Stranger "fresh-m"
+	// must be refused 6/6 (0 own rows consumed); real customer "own-m" (sending
+	// REAL phone different from MASKED recorded phone + derived last4) gets 5/5!
+	t.Run("ownid_test10_stranger_refused_and_real_customer_with_real_phone_served", func(t *testing.T) {
+		df := mocknoise.NewDeliveredFakes()
+		df.AddLiteral("555-0199-4321") // masked read phone -> "4321" is derived
+		piiMD := map[string]string{
+			"keployPII":       "v1:hmac",
+			"keployPIIFields": "phone: request.body.phone",
+			"keployPIINoise":  "1",
+		}
+		own := make([]*models.Mock, 5)
+		ownMap := make(map[string]bool, 5)
+		for i := 0; i < 5; i++ {
+			m := mkHTTP(
+				fmt.Sprintf("ownid-%d", i+1),
+				fmt.Sprintf("customer=own-m;phone=555-0100-9999;last4=9999;seq=%d", i+1),
+				piiMD,
+				[]string{`^555-0100-9999$`},
+				nil,
+				t0.Add(time.Duration(i)*time.Second),
+			)
+			own[i] = m
+			ownMap[m.Name] = true
+		}
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     201,
+			allMocks:   own,
+			owned:      own,
+			ownMock:    ownMap,
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		isRec := func(field, val string) bool {
+			return field == "body.customer" && val == "own-m"
+		}
+		// Stranger "fresh-m" 6 times: 6/6 refused, 0 own rows consumed.
+		for i := 0; i < 6; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+				db,
+				[]ClearIDEntry{
+					{Field: "body.customer", Value: "fresh-m"},
+					{Field: "body.phone", Value: "999-888-7777"},
+					{Field: "body.last4", Value: "4321"},
+				},
+				own, isRec, extractKV,
+			)
+			if ok || got != nil {
+				t.Fatalf("stranger call %d must be refused, got (%v, %v)", i+1, got, ok)
+			}
+		}
+		if len(db.usedMock) != 0 {
+			t.Fatalf("stranger calls must consume 0 own rows, got %d", len(db.usedMock))
+		}
+		// Real customer "own-m" sending REAL phone (different from MASKED recorded phone)
+		// + derived last4: 5/5 served in order with matching response bodies.
+		for i := 0; i < 5; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+				db,
+				[]ClearIDEntry{
+					{Field: "body.customer", Value: "own-m"},
+					{Field: "body.phone", Value: "212-555-0142"}, // real live phone != masked 555-0100-9999
+					{Field: "body.last4", Value: "4321"},
+				},
+				own, isRec, extractKV,
+			)
+			wantName := fmt.Sprintf("ownid-%d", i+1)
+			wantBody := fmt.Sprintf(`{"served":"%s"}`, wantName)
+			if !ok || got == nil || got.Name != wantName || got.Spec.HTTPResp.Body != wantBody {
+				t.Fatalf("real customer call %d got (%v, %v), want %s body=%s", i+1, got, ok, wantName, wantBody)
+			}
+			db.usedMock[got.Name] = true
+		}
+	})
+
+	// 2. Plain-number exception (ordclr- / ordten-): unmasked 10-digit order
+	// number alongside derived last4 MUST stay served (goes to Steps 1 & 2,
+	// never refused by ordinary judge Step 7).
+	t.Run("plain_number_ordclr_stays_served_in_case_d", func(t *testing.T) {
+		df := mocknoise.NewDeliveredFakes()
+		df.AddLiteral("555-0199-4321")
+		m1 := mkHTTP("ordclr-1", "order_no=5000010001;last4=9999", nil, nil, nil, t0)
+		m2 := mkHTTP("ordclr-2", "order_no=5000010001;last4=9999", nil, nil, nil, t0.Add(time.Second))
+		own := []*models.Mock{m1, m2}
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     202,
+			allMocks:   own,
+			owned:      own,
+			ownMock:    map[string]bool{m1.Name: true, m2.Name: true},
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		isRec := func(field, val string) bool { return false }
+		for i := 0; i < 2; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+				db,
+				[]ClearIDEntry{
+					{Field: "body.order_no", Value: "5000099999"},
+					{Field: "body.last4", Value: "4321"},
+				},
+				own, isRec, extractKV,
+			)
+			if !ok || got == nil {
+				t.Fatalf("ordclr write %d: plain-number order_no must stay served, got refused", i+1)
+			}
+			db.usedMock[got.Name] = true
+		}
+	})
+
+	// 3. Masked customer email (ownidmail-): recording holds MASKED email,
+	// live sends REAL email -> 5/5 served (masked place skips ordinary judge).
+	t.Run("masked_email_recorded_masked_live_real_five_served", func(t *testing.T) {
+		df := mocknoise.NewDeliveredFakes()
+		df.AddLiteral("555-0199-4321")
+		mailMD := map[string]string{
+			"keployPII":       "v1:hmac",
+			"keployPIIFields": "email: request.body.email",
+			"keployPIINoise":  "1",
+		}
+		own := make([]*models.Mock, 5)
+		ownMap := make(map[string]bool, 5)
+		for i := 0; i < 5; i++ {
+			m := mkHTTP(
+				fmt.Sprintf("mail-%d", i+1),
+				"email=fake.alice@example.test;last4=9999",
+				mailMD,
+				[]string{`^fake\.alice@example\.test$`},
+				nil,
+				t0.Add(time.Duration(i)*time.Second),
+			)
+			own[i] = m
+			ownMap[m.Name] = true
+		}
+		db := &recordedSetTestStore{
+			fakes:      df,
+			setGen:     203,
+			allMocks:   own,
+			owned:      own,
+			ownMock:    ownMap,
+			usedMock:   map[string]bool{},
+			rangeWhole: true,
+		}
+		isRec := func(field, val string) bool { return false }
+		for i := 0; i < 5; i++ {
+			got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+				db,
+				[]ClearIDEntry{
+					{Field: "body.email", Value: "real.alice@acme.org"},
+					{Field: "body.last4", Value: "4321"},
+				},
+				own, isRec, extractKV,
+			)
+			if !ok || got == nil || got.Name != fmt.Sprintf("mail-%d", i+1) {
+				t.Fatalf("ownidmail call %d got (%v, %v), want mail-%d", i+1, got, ok, i+1)
+			}
+			db.usedMock[got.Name] = true
+		}
+	})
+
+	// 4. Secret-only Noise (one3ktok-), learned mark (ReqBodyNoise),
+	// numbered order (ordbatch-), and live UUID (ownsess-) all stay allowed.
+	t.Run("secret_noise_learned_mark_ordbatch_and_uuid_stay_allowed", func(t *testing.T) {
+		df := mocknoise.NewDeliveredFakes()
+		df.AddLiteral("555-0199-4321")
+
+		// Secret-only Noise on token field.
+		mTok := mkHTTP("tok-1", "token=secret-tok-alpha;last4=9999", nil, []string{`^secret-tok-alpha$`}, nil, t0)
+		dbTok := &recordedSetTestStore{
+			fakes: df, setGen: 204, allMocks: []*models.Mock{mTok}, owned: []*models.Mock{mTok},
+			ownMock: map[string]bool{mTok.Name: true}, usedMock: map[string]bool{}, rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			dbTok, []ClearIDEntry{{Field: "body.token", Value: "secret-tok-beta"}, {Field: "body.last4", Value: "4321"}},
+			[]*models.Mock{mTok}, func(string, string) bool { return false }, extractKV,
+		); !ok || got != mTok {
+			t.Fatalf("secret-only Noise must stay allowed, got (%v, %v)", got, ok)
+		}
+
+		// Learned mark in ReqBodyNoise on customer field.
+		mMark := mkHTTP("mark-1", "customer=own-m;last4=9999", nil, nil, map[string][]string{"body.customer": {}}, t0)
+		dbMark := &recordedSetTestStore{
+			fakes: df, setGen: 205, allMocks: []*models.Mock{mMark}, owned: []*models.Mock{mMark},
+			ownMock: map[string]bool{mMark.Name: true}, usedMock: map[string]bool{}, rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			dbMark, []ClearIDEntry{{Field: "body.customer", Value: "fresh-m"}, {Field: "body.last4", Value: "4321"}},
+			[]*models.Mock{mMark}, func(string, string) bool { return false }, extractKV,
+		); !ok || got != mMark {
+			t.Fatalf("learned-marked field must skip ordinary judge and stay allowed, got (%v, %v)", got, ok)
+		}
+
+		// Numbered order (ORD-2026-0001 -> ORD-2026-9999) + live UUID.
+		mOrd := mkHTTP("ord-1", "order_no=ORD-2026-0001;sess=11111111-2222-4333-8444-555555555555;last4=9999", nil, nil, nil, t0)
+		dbOrd := &recordedSetTestStore{
+			fakes: df, setGen: 206, allMocks: []*models.Mock{mOrd}, owned: []*models.Mock{mOrd},
+			ownMock: map[string]bool{mOrd.Name: true}, usedMock: map[string]bool{}, rangeWhole: true,
+		}
+		if got, ok := SelectOwnMaskedShapeFallbackWithLookup(
+			dbOrd,
+			[]ClearIDEntry{
+				{Field: "body.order_no", Value: "ORD-2026-9999"},
+				{Field: "body.sess", Value: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"},
+				{Field: "body.last4", Value: "4321"},
+			},
+			[]*models.Mock{mOrd}, func(string, string) bool { return false }, extractKV,
+		); !ok || got != mOrd {
+			t.Fatalf("ordbatch + live UUID must stay allowed, got (%v, %v)", got, ok)
 		}
 	})
 }

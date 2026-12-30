@@ -1950,8 +1950,14 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		if curUsed != candUsed {
 			return curUsed && !candUsed
 		}
-		if curUsed && isReadCmd {
-			return cand.Spec.ReqTimestampMock.After(curBest.Spec.ReqTimestampMock)
+		if curUsed && (isReadCmd || (rawExactServing && outside &&
+			len(curBest.Spec.MySQLResponses) > 0 && len(cand.Spec.MySQLResponses) > 0 &&
+			mysqlRespIsBareOKReceipt(&curBest.Spec.MySQLResponses[0]) &&
+			mysqlRespIsBareOKReceipt(&cand.Spec.MySQLResponses[0]))) {
+			if !cand.Spec.ReqTimestampMock.Equal(curBest.Spec.ReqTimestampMock) {
+				return cand.Spec.ReqTimestampMock.After(curBest.Spec.ReqTimestampMock)
+			}
+			return cand.TestModeInfo.SortOrder > curBest.TestModeInfo.SortOrder
 		}
 		return false
 	}
@@ -8825,6 +8831,9 @@ func matchCommandWithCore(ctx context.Context, logger *zap.Logger, req mysql.Req
 		hasCurPause && curPauseSched != nil &&
 		mysqlRespIsBareOKReceipt(matchedResp) &&
 		func() bool {
+			if matchedMock.Name != "" && isMySQLOutsideMockUsed(mockDb, matchedMock.Name) {
+				return true
+			}
 			rp, okRP := integrations.RecordingPauseIndex(curPauseSched, matchedMock)
 			return okRP && rp != curPauseIdx
 		}() {

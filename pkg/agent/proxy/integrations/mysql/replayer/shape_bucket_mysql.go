@@ -2812,7 +2812,14 @@ func mysqlRunShapeBucketQuery(
 				scope, liveSlots, baseSlotCount, calReadSlots, baseOpts, false, qOpts, streamFn, isHidden, hasRedaction, hydrateOne, userBodyNoise,
 			)
 		}
-		if atAppStart && !isWrite && idx.Complete && !idx.Truncated && hydrateOne != nil && idx.NumRecs >= 16 {
+		allPureVolatile := len(liveSlots) > 0
+		for p := 0; p < len(liveSlots) && allPureVolatile; p++ {
+			if isJSONContainerString(liveSlots[p].Value) ||
+				!mysqlGiantReadSlotIsCalendarOrBootUUID(req, liveSQL, liveParams, p, liveSlots[p], true) {
+				allPureVolatile = false
+			}
+		}
+		if atAppStart && !isWrite && allPureVolatile && idx.Complete && !idx.Truncated && hydrateOne != nil && idx.NumRecs >= 16 {
 			// Every slot in this app-start read shape is changing (e.g. a new
 			// request ID and another day). Probe a bounded prefix of Pause 0
 			// same-login recordings from the single-flight index so 12+

@@ -72,6 +72,37 @@ func mysqlMaskedNoiseChecker(m *models.Mock) *util.NoiseChecker {
 	return util.NewNoiseChecker(m.Noise)
 }
 
+// mysqlRequestPlaceIsMasked consults the shared mocknoise.RequestPlaceMatcher
+// so both secret-only Noise recordings (no metadata) and real 3.13.23 PII-only
+// recordings (keployPII/keployPIIFields with empty m.Noise) are recognized
+// identically across open tests and pauses.
+func mysqlRequestPlaceIsMasked(m *models.Mock, field, recVal string) bool {
+	if m == nil {
+		return false
+	}
+	rpm := mocknoise.NewRequestPlaceMatcher(m)
+	if !rpm.HasRequestMask() {
+		return false
+	}
+	if rpm.IsPlaceMasked(field, recVal) {
+		return true
+	}
+	if strings.HasPrefix(field, "param.") {
+		idx := strings.TrimPrefix(field, "param.")
+		if rpm.IsPlaceMasked("body.parameters."+idx+".value", recVal) ||
+			rpm.IsPlaceMasked("parameters."+idx+".value", recVal) {
+			return true
+		}
+	} else if strings.HasPrefix(field, "lit.") {
+		idx := strings.TrimPrefix(field, "lit.")
+		if rpm.IsPlaceMasked("body.query.literals."+idx, recVal) ||
+			rpm.IsPlaceMasked("query.literals."+idx, recVal) {
+			return true
+		}
+	}
+	return false
+}
+
 func newMySQLLearnedMarkContext(
 	mockDb integrations.MockMemDb,
 	req mysql.Request,
@@ -661,10 +692,24 @@ func (c *mysqlLearnedMarkContext) filterLearnedNoise(m *models.Mock, learned map
 		if mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
 			return false
 		}
-		// Rule 3: masked places and delivered/derived fakes stay untouched.
-		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, mockNC) ||
-			mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) {
+		// Rule 3: delivered/derived fakes, secret-only masked places, and
+		// pause-side PII-masked places (via shared RequestPlaceMatcher) stay
+		// untouched. Open-test PII-masked places without a delivered fake still
+		// flow to shared rule5.RefusesField so open-test repeating-PII stranger
+		// protection stays active while single-recording PII remains served.
+		if mysqlValsMaskedOrObfuscated(liveVals, c.fakes, nil) {
 			return false
+		}
+		if integrations.IsOutsideTest(c.mockDb) || !models.MockHasPIIMaskedValues(m) {
+			if mysqlValsMaskedOrObfuscated(liveVals, nil, mockNC) ||
+				mysqlValsMaskedOrObfuscated(recVals, nil, mockNC) {
+				return false
+			}
+			for _, rv := range recVals {
+				if mysqlRequestPlaceIsMasked(m, field, rv) {
+					return false
+				}
+			}
 		}
 
 		recSample := ""
@@ -882,10 +927,16 @@ func (c *mysqlLearnedMarkContext) blocksUnmarkedUnclearPath(
 	if mysqlUserNoiseCoversClearField(c.userBodyNoise, c.reqType, field) {
 		return false
 	}
-	mockNC := mysqlMaskedNoiseChecker(m)
-	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, mockNC) ||
-		(mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal))) {
+	if mysqlValsMaskedOrObfuscated([]string{liveVal}, c.fakes, nil) {
 		return false
+	}
+	if integrations.IsOutsideTest(c.mockDb) || !models.MockHasPIIMaskedValues(m) {
+		mockNC := mysqlMaskedNoiseChecker(m)
+		if mysqlValsMaskedOrObfuscated([]string{liveVal}, nil, mockNC) ||
+			(mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal))) ||
+			mysqlRequestPlaceIsMasked(m, field, recVal) {
+			return false
+		}
 	}
 	return c.rule5.RefusesField(m, field, recVal, liveVal)
 }
@@ -924,6 +975,9 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 	if mockNC != nil && recVal != "" && (mockNC.IsNoisy(recVal) || mockNC.IsNoisyWithin(recVal)) {
 		return false
 	}
+	if mysqlRequestPlaceIsMasked(m, field, recVal) {
+		return false
+	}
 	rootDb := unwrapMySQLRootMockDb(mockDb)
 	if rootDb == nil {
 		rootDb = mockDb
@@ -940,8 +994,15 @@ func mysqlLearnedMarkBlocksOutsideSlot(
 			fallbackMocks = append(fallbackMocks, ss...)
 		}
 	}
+	rpm := mocknoise.NewRequestPlaceMatcher(m)
+	var isMaskedPlace func(string) bool
+	if rpm != nil && rpm.HasRequestMask() {
+		isMaskedPlace = func(f string) bool {
+			return mysqlRequestPlaceIsMasked(m, f, recVal)
+		}
+	}
 	rule5 := integrations.NewLearnedMarkRule5Lookup(
-		rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, nil,
+		rootDb, models.MySQL, fallbackMocks, extractMySQLClearEntriesFromMock, fakes, isMaskedPlace,
 	)
 	return rule5.RefusesField(m, field, recVal, liveVal)
 }

@@ -827,4 +827,122 @@ func TestMySQL_Commit5_OpenTest_Final1115And1123(t *testing.T) {
 			}
 		})
 	}
+
+	// 9. Real-form 3-way masking check (PII-only with m.Noise==nil, secret-only
+	//    with Noise ^...$ and no metadata, and both) across pause and open test.
+	t.Run("real_masked_three_forms_pii_only_secret_only_both", func(t *testing.T) {
+		const sqlText = "SELECT status FROM real_mask_3way WHERE tag = ? AND token = ?"
+		for _, tc := range []struct {
+			name   string
+			meta   map[string]string
+			noise  []string
+			recTok string
+			live   string
+		}{
+			{
+				name: "pii_only_no_noise_pause",
+				meta: map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "parameters.1.value: mysql.email",
+				},
+				noise:  nil,
+				recTok: "alice@example.invalid",
+				live:   "bob@example.com",
+			},
+			{
+				name:   "secret_only_noise_no_meta_pause",
+				meta:   nil,
+				noise:  []string{`^tok-secret-rec-1$`, `^tok-secret-rec-2$`},
+				recTok: "tok-secret-rec-1",
+				live:   "tok-secret-live-99",
+			},
+			{
+				name: "both_pii_and_secret_pause",
+				meta: map[string]string{
+					models.PIIMetadataKey:       "v1:deadbeef",
+					models.PIIFieldsMetadataKey: "parameters.1.value: mysql.email",
+				},
+				noise:  []string{`^alice@example\.invalid$`},
+				recTok: "alice@example.invalid",
+				live:   "carol@example.com",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p1At := windows[0].End.Add(2 * time.Second)
+				p2At := windows[1].End.Add(2 * time.Second)
+				mkP := func(name, tok string, at time.Time, ord int64) *models.Mock {
+					m := mkCountedSelectExecMock(name, sqlText, []mysql.Parameter{
+						{Type: uint16(mysql.FieldTypeVarString), Value: "same"},
+						{Type: uint16(mysql.FieldTypeVarString), Value: tok},
+					}, "ok-"+tc.name, at, ord)
+					m.Spec.Metadata["database"] = "shop"
+					m.Spec.Metadata["connID"] = "c1"
+					for k, v := range tc.meta {
+						m.Spec.Metadata[k] = v
+					}
+					m.Noise = append([]string(nil), tc.noise...)
+					m.Spec.ReqBodyNoise = map[string][]string{"parameters.1.value": {}}
+					m.TestModeInfo.Lifetime = models.LifetimePerTest
+					m.TestModeInfo.IsFiltered = false
+					return m
+				}
+				mocks := []*models.Mock{
+					mkP("rm-p1-1", tc.recTok, p1At, 1),
+					mkP("rm-p1-2", tc.recTok, p1At.Add(10*time.Millisecond), 2),
+					mkP("rm-p2-1", "tok-secret-rec-2", p2At, 3),
+					mkP("rm-p2-2", "tok-secret-rec-2", p2At.Add(10*time.Millisecond), 4),
+				}
+				poolNames := []string{"rm-p1-1", "rm-p1-2", "rm-p2-1", "rm-p2-2"}
+				disk, err := proxy.NewDiskMocksWithBudget(zap.NewNop(), 4<<20)
+				if err != nil {
+					t.Fatalf("NewDiskMocksWithBudget: %v", err)
+				}
+				t.Cleanup(func() { _ = disk.Close() })
+				disk.SetIndexBudget(16 << 20)
+				disk.SetSortByReqTime()
+				disk.SetWindowKeyExtractor(integrations.ExtractWindowKeys)
+				for _, m := range mocks {
+					if err := disk.Add(m); err != nil {
+						t.Fatalf("disk.Add: %v", err)
+					}
+				}
+				if err := disk.Flush(); err != nil {
+					t.Fatalf("disk.Flush: %v", err)
+				}
+				disk.Finalize()
+				pw, err := proxy.NewExactPoolWindow(disk, 256<<10, poolNames, false, t0, zap.NewNop())
+				if err != nil {
+					t.Fatalf("NewExactPoolWindow: %v", err)
+				}
+				mm := proxy.NewMockManager(nil, nil, zap.NewNop())
+				t.Cleanup(func() { mm.Close() })
+				mm.SetExactMatching(true)
+				mm.SetAppClock(func(time.Time) (time.Time, bool) { return liveNow, true })
+				mm.SeedRecordedWindows(windows)
+				mm.SetExactPoolWindow(pw)
+				mm.SetRecordedAll(disk.RangeAll)
+				mm.SetRecordingSource(disk.RangeKeys)
+				mm.SetAppStartRecordingSource(disk.RangeKeys)
+				mm.SetRecordedOfKind(disk.RangeKind)
+				mm.StageExactBackground("")
+				mm.SetMocksWithWindow(nil, mocks, models.BaseTime, liveNow)
+				mm.ServeExactTest("T1", nil)
+				mm.ReleaseExactTest("T1", windows[0].End)
+				mm.ServeExactPool("p1", poolNames)
+				ks := dynamicval.NewKnownSet()
+				ks.Freeze()
+				mm.SetInboundOrigin(ks, false)
+
+				req, dc := mkMySQLExecLive(1, sqlText, []mysql.Parameter{
+					{Type: uint16(mysql.FieldTypeVarString), Value: "same"},
+					{Type: uint16(mysql.FieldTypeVarString), Value: tc.live},
+				})
+				dc.Database = "shop"
+				resp, ok, miss, err := replayer.MatchWithEngineForTest(ctx, zap.NewNop(), req, mm, dc, strict)
+				if err != nil || !ok || resp == nil || firstRowString(resp) != "ok-"+tc.name {
+					t.Fatalf("%s: masked place must be served, got ok=%v row=%q err=%v miss=%s", tc.name, ok, firstRowString(resp), err, miss)
+				}
+			})
+		}
+	})
 }
